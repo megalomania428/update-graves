@@ -14,7 +14,11 @@ A declarative application builder for upstream projects with local patches. Go h
 - `golang/cmd/graves/` – the `prepare`, `fetch`, `build`, `upload` and `telegram` commands.
 - `.graves/` – ignored upstream clone or release asset, target downloads, published assets and release notes.
 
-The first recipes build opencode CLI and Electron desktop for Linux/Windows x64, the patched `@raven428/pi-web` and `@raven428/pi-subagents` npm tarballs, and `duplicacy` CLI binaries with a file-based GOPROXY of its Go module, and the `happ` Android APK with neutralized traps, rebuilt from a private release asset and published only to the private `megalomania428/update-bunker` repository, and the `donut` Tauri desktop application as a Windows x64 installer, a Windows x64 portable archive and a Linux x64 AppImage, cross-built in local Podman images and published only to the same private repository. Patched `xray-core` binaries for 34 platforms are published to this repository. Heavy application builds run only in the build workflow.
+The first recipes build opencode CLI and Electron desktop for Linux/Windows x64, the patched `@raven428/pi-web` npm tarball with the `@raven428/pi2lc` LibreChat export tarball in its release, the patched `@raven428/pi-subagents` npm tarball, and `duplicacy` CLI binaries with a file-based GOPROXY of its Go module.
+
+The `happ` Android APK with neutralized traps is rebuilt from a private release asset and published only to the private `megalomania428/update-bunker` repository. The `donut` Tauri desktop application is built as a Windows x64 installer, a Windows x64 portable archive and a Linux x64 AppImage, cross-built in local Podman images and published only to the same private repository.
+
+Patched `xray-core` binaries for 34 platforms are published to this repository. Heavy application builds run only in the build workflow.
 
 ## Recipe schema
 

@@ -5,6 +5,8 @@
 
 Patched build of [pi-web](https://github.com/jmfederico/pi-web), distributed as the `@raven428/pi-web` npm tarball in [GitHub Releases](https://github.com/megalomania428/update-graves/releases). The upstream ref and the patch number live in `build.yaml`: `ref: v1.202609.0` with `patch: 10` and `patch_width: 3` sets the package version to `1.202609.0-p010`. Pull requests and manual builds use `1.202609.0-p010.dev.<run>.<attempt>` and the shared `v999` draft.
 
+`pi2lc` has its own semver in `pi2lc/package.json`, starting at `0.1.0` and independent of the pi-web version: every change under `pi2lc/` raises it, and its release asset is `pi2lc-<version>.tgz`. Pull requests and manual builds use `<version>-dev.<run>.<attempt>`.
+
 Installation: `npm i -g <asset .tgz URL>`. For example:
 
 ```bash
@@ -87,3 +89,85 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
 `--data-dir` defaults to `PI_WEB_DATA_DIR` or `~/.pi-web`. Every run can be repeated, and an interrupted run, including one cut by a power loss, is first repeated as is: a run stopped by an error or Ctrl+C keeps the records of the files it has already moved, and `--repair` after it picks up a file moved right before the stop. `--dry-run` only reports; the exit code is 1 when a problem left a file or record unconverted or unrepaired or a session with messages not imported, while warnings keep both files and leave it 0. Every 5 seconds or so, between sessions, records and opencode messages, a run prints `processed N/TOTAL` with the counters so far, without the total in `--repair`, and `--name-unnamed` prints `naming <file>…` before every pi call.
 
 The tests of the script in `tests/test_convert_session_archive.py` run in `scripts/build.sh` before `npm ci` and a failing test fails the build; run them by hand from the repository root with `python3 -B -m unittest discover -s sources/pi-web/tests -p 'test_*.py' -v`.
+
+## Export to LibreChat: `pi2lc`
+
+`pi2lc-<version>.tgz`, a separate asset of the same release, is the `@raven428/pi2lc` command-line tool that converts pi sessions into the LibreChat import format, imports them into LibreChat and optionally shares them. It needs Node.js >=22.19.0 and depends neither on pi nor on PI WEB at run time.
+
+Installation: `npm i -g <asset .tgz URL>`. For example:
+
+```bash
+npm i -g 'https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p010/pi2lc-0.1.0.tgz'
+```
+
+Commands:
+
+- `pi2lc convert <session>... [-o <path>]` – writes `<name>.librechat.json` into the current directory for every session; `-o` names the file for one session or the directory for several, `-o -` prints one to stdout.
+- `pi2lc import <file.json>... [--share]` – imports every converted file as a new LibreChat conversation and prints its link; `--share` also links the whole conversation tree and warns if the link needs a login.
+- `pi2lc --version` and `pi2lc --help` print the version, which every converted file also keeps in its `pi_session` block.
+
+A session is a `.jsonl` path, a session UUID or its unique prefix. `pi2lc` takes the id from the header, the first non-empty line of the file, and not from the file name; a file without a valid header there is skipped, even where pi finds a header after a broken line. Like in pi, a `.jsonl` file with a leading dot and a link to a `.jsonl` file are used, and a broken link is skipped.
+
+The id is looked up first in the session directory of the current directory – `PI_CODING_AGENT_SESSION_DIR`, else `sessionDir` of the project or agent `settings.json`, else `sessions/--<path>--` of `PI_CODING_AGENT_DIR` or `~/.pi/agent`. A leading `~/` in these paths and in `PI_WEB_DATA_DIR` means the home directory, and `~\` does too only on Windows, as in pi.
+
+Only if nothing matches there, it searches every `sessions/*/` directory and `archived-projects/` of `PI_WEB_DATA_DIR` or `~/.pi-web`; with an override it searches that directory together with the archive and no other `sessions/*/`. A full id wins over a prefix, and an ambiguous prefix fails with the matching files of that step.
+
+In `--<path>--` the current directory is written as pi does it: its leading `/` is dropped and every `/`, `\` and `:` becomes `-`. A match in the current directory wins silently over the same id elsewhere.
+
+`import` takes the address, which starts with `http://` or `https://`, and the account only from `LIBRECHAT_URL`, `LIBRECHAT_EMAIL` and `LIBRECHAT_PASSWORD`. It logs in at the start and again after an HTTP 401 of a request, keeps the token only in memory and does not support accounts with two-factor authentication.
+
+No request with the password, the token or the file follows a redirect, so they go only to `LIBRECHAT_URL`: an HTTP 3xx fails with its `Location`, and `LIBRECHAT_URL` must be that final address. A repeated import creates a new conversation and a new link, and `pi2lc` neither revokes links nor deletes conversations.
+
+LibreChat answers an import without the conversation id, so `import` adds a one-off `pi2lc-<random>` tag to `options.tags` of the uploaded copy, finds the conversation by it, compares its message count with the file and puts the original tags of the file back. A wrong count fails the file without a share link.
+
+If `import` fails after the server accepted or may have accepted the upload, for example when the connection breaks while the file is sent or the reply is read, a conversation may exist and a repeated import makes a duplicate. Until the conversation is found the error names the `pi2lc-<random>` tag, and with no conversation or several carrying it says so.
+
+A reply that is not the expected JSON, such as a login page with HTTP 200, is no success: the search for the conversation fails with the tag named, the removal of the tag has an unknown outcome, and the message count cannot be read.
+
+Afterwards the error gives the conversation link and names the tag if it stayed on the conversation: after an HTTP error of the removal request, or after any failure of a repeated login following its HTTP 401, even a network one. Only if the connection broke during the removal request itself or its answer, the error and the warning say the conversation may still carry the tag.
+
+A file over the import limit of the server, `CONVERSATION_IMPORT_MAX_FILE_SIZE_BYTES` or 250 MiB by default, fails with that hint, even if the connection breaks while the HTTP 413 reply is read.
+
+LibreChat also allows 50 imports per user and 100 per address in 15 minutes by default and answers HTTP 429 to the rest. A tag that cannot be removed, for example without the `BOOKMARKS` permission, and a link that is not public, described below, are only warnings.
+
+After `--share`, `import` requests the link without a login and follows no redirects. With `ALLOW_SHARED_LINKS_PUBLIC` off, `GET /api/share/<shareId>` answers HTTP 401 or 403, and a redirect, for example by a proxy, means the same: the link needs a login.
+
+Any other failed answer, a network error and an HTTP 200 that is not the JSON of the shared conversation, such as a login page of a proxy, give a warning that the check could not tell.
+
+Every file of `pi2lc` has tool call cards, so in LibreChat 0.8.5 the page `/share/<shareId>` sends visitors without a LibreChat session to the login page even with `ALLOW_SHARED_LINKS_PUBLIC` on: a card requests `/api/mcp/servers`, which needs a login, and its HTTP 401 triggers the redirect. No server setting changes this.
+
+When the link is public, `import` also requests `/api/mcp/servers` without a login, because the `pi_session` card of every file makes the page request it. HTTP 401 gives a warning with the redirect and the public JSON address `/api/share/<shareId>`, a redirect gives the login warning with its `Location`, and HTTP 404 or an HTTP 200 with a JSON object give none.
+
+Any other answer to that request, a network error and an HTTP 200 without JSON give a warning that the check failed. Visitors with a LibreChat session see the page.
+
+### Conversion tree
+
+- The whole session tree is kept: entries of an assistant turn, tool results included, join into one message until an entry with several children, whose children start sibling messages.
+- A user message is always a message of its own, and messages keep the times of their first entries, so LibreChat shows the latest sibling, which is the active pi branch unless an older branch was continued later.
+- The first message holds the session header and the `pi2lc` version in a `pi_session` block, followed by the entries before the first user message.
+- LibreChat keeps a message in one MongoDB document of at most 16 MiB, so a turn that would pass 8 MiB continues in the next assistant message, and a message over 15 MiB fails the conversion.
+  - The size is the BSON size of the message: a string counts its UTF-8 bytes, and the escapes of JSON add nothing.
+- A line that is not valid JSON, a repeated id or a `parentId` cycle fails the conversion with the file and its lines, while pi itself skips lines it cannot parse.
+- The title is the name of the last `session_info`, else the local creation time like `2026-10-22 14:05:31`; secrets are not masked.
+
+### Message content
+
+- `thinking` becomes a `think` part, `text` a text part, and a tool call with its result one tool card with the full arguments and output.
+  - LibreChat draws flat arguments as chips and collapses line breaks, tabs, repeated and edge spaces in them, so with such a value the card shows all arguments as indented JSON.
+- A result in another message than its call repeats the arguments of the call, and a call with its result below it says that the result is in a later message.
+  - A result with no call on its branch takes the call of its id only if the session has exactly one. Else it shows no arguments and says under `----- pi -----` that the call is not on this branch, or not in the session.
+- `isError`, `details` and `usage` of a tool result follow its output under `----- pi -----`, and a failed call is shown as failed.
+- An output LibreChat would change – one with leading spaces, starting like its error mark or JSON it would reformat – starts with a `----- pi ----- shown as is` line and stays plain text.
+- Images of messages and tool results become `image_file` parts with data URIs right after their source.
+- Every assistant answer is followed by a line of its model, stop reason, tokens and cost, and then by an error part with its `errorMessage`, if any.
+- Tool names that LibreChat draws with its own components get a `pi-` prefix.
+
+### Other entries
+
+- `compaction`, `branch_summary` and summary messages become summary parts with the rest of their fields in a JSON block.
+- `custom_message` and custom messages are shown whatever their `display` flag, and `bashExecution` becomes a `bash_execution` tool card.
+- `model_change`, `thinking_level_change`, `session_info`, `label`, `custom` and unknown entries become collapsed JSON blocks named `pi_<type>`, and a `/tree` label also heads the labeled message.
+- A `pi_entries` block ends every message with entries and lists them with their ids, times and the fields shown nowhere else; a shown text keeps there the whitespace at its ends, which LibreChat trims.
+  - A value that the rendering could not show, such as a number instead of a text, stays in its entry.
+
+The tests in `pi2lc/test/` run in `scripts/build.sh` before the pi-web build, and a failing test fails the build; by hand, run `npm ci && npm test` in `sources/pi-web/pi2lc`.
