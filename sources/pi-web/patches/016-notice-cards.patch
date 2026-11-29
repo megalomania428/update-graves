@@ -1,0 +1,1369 @@
+diff -ruN -x .git a/src/client/src/chatGroups.ts b/src/client/src/chatGroups.ts
+--- a/src/client/src/chatGroups.ts	2026-11-29 10:33:30.151191001 +0000
++++ b/src/client/src/chatGroups.ts	2026-11-29 12:13:19.371685994 +0000
+@@ -108,6 +108,6 @@
+ 
+ function isReadablePart(message: ChatLine, part: ChatPart): boolean {
+   if (message.source === "compaction" || message.source === "branch_summary") return false;
+-  if (part.type === "skillInvocation" || part.type === "skillRead" || part.type === "image" || part.type === "askUserRecord") return true;
++  if (part.type === "skillInvocation" || part.type === "skillRead" || part.type === "image" || part.type === "askUserRecord" || part.type === "notice") return true;
+   return part.type === "text" && (message.role === "user" || message.role === "assistant" || message.role === "system" || message.role === "bash");
+ }
+diff -ruN -x .git a/src/client/src/chatHistoryCache.ts b/src/client/src/chatHistoryCache.ts
+--- a/src/client/src/chatHistoryCache.ts	2026-11-29 10:33:30.151191001 +0000
++++ b/src/client/src/chatHistoryCache.ts	2026-11-29 12:13:19.375686100 +0000
+@@ -1,4 +1,4 @@
+-const CACHE_PREFIX = "pi-web:chat-history:v3:";
++const CACHE_PREFIX = "pi-web:chat-history:v4:";
+ const CACHE_TTL_MS = 30 * 60 * 1000;
+ 
+ export interface RawMessagePage {
+diff -ruN -x .git a/src/client/src/chatMessages.ts b/src/client/src/chatMessages.ts
+--- a/src/client/src/chatMessages.ts	2026-11-29 10:33:30.195192083 +0000
++++ b/src/client/src/chatMessages.ts	2026-11-29 14:25:30.924244710 +0000
+@@ -52,7 +52,14 @@
+ }
+ 
+ export function normalizeMessage(message: unknown): ChatLine[] {
++  const lines = normalizeMessageLines(message);
++  if (getBoolean(message, "echo") !== true || isChatLine(message)) return lines;
++  return lines.map((line) => line.role === "user" ? { ...line, promptEcho: true } : line);
++}
++
++function normalizeMessageLines(message: unknown): ChatLine[] {
+   if (isChatLine(message)) return [message];
++  if (getString(message, "role") === "notice") return normalizeNotice(message);
+   if (getString(message, "role") === "bashExecution") return [withBashEndTime(withMessageMeta(normalizeBashExecution(message), message))];
+   const rawRole = getString(message, "role");
+   const role = normalizeRole(rawRole);
+@@ -83,9 +90,30 @@
+   return textMessage("system", `Model response failed: ${detail}`);
+ }
+ 
++/** A notice entry line as the server projects it; one without a non-empty text shows nothing. */
++function normalizeNotice(message: unknown): ChatLine[] {
++  const text = getString(message, "text");
++  if (text === undefined || text === "") return [];
++  const level = getString(message, "level");
++  const details = getString(message, "details");
++  const entryId = getString(message, "entryId");
++  const hasDetails = details !== undefined && details !== "";
++  const part: ChatPart = {
++    type: "notice",
++    customType: getString(message, "customType") ?? "",
++    level: level === "warning" || level === "error" ? level : "info",
++    text,
++    ...(getBoolean(message, "textTruncated") === true ? { textTruncated: true } : {}),
++    ...(hasDetails ? { details } : {}),
++    ...(hasDetails && getBoolean(message, "detailsTruncated") === true ? { detailsTruncated: true } : {}),
++    ...(entryId === undefined || entryId === "" ? {} : { entryId }),
++  };
++  return [withMessageMeta({ role: "notice", parts: [part] }, message)];
++}
++
+ function isChatLine(message: unknown): message is ChatLine {
+   const role = getString(message, "role");
+-  return (role === "user" || role === "assistant" || role === "tool" || role === "system" || role === "bash" || role === "skill")
++  return (role === "user" || role === "assistant" || role === "tool" || role === "system" || role === "bash" || role === "skill" || role === "notice")
+     && Array.isArray(getProperty(message, "parts"));
+ }
+ 
+@@ -296,17 +324,21 @@
+ 
+   for (const line of lines) {
+     let passthroughParts: ChatPart[] = [];
++    let mergedResultId: string | undefined;
+     const metadata = {
+       ...(line.streamId === undefined ? {} : { streamId: line.streamId }),
+       ...(line.source === undefined ? {} : { source: line.source }),
+       ...(line.meta === undefined ? {} : { meta: line.meta }),
++      ...(line.promptEcho === undefined ? {} : { promptEcho: line.promptEcho }),
+     };
+     // Pi starts a call after its answer ends; with several calls in one answer they share that start, so only a lone call gets it.
+     const callCount = line.parts.filter((part) => part.type === "toolCall" || part.type === "skillRead").length;
+     const loneCallStart = line.role === "assistant" && callCount === 1 ? line.meta?.completedAt : undefined;
+     const flushPassthrough = () => {
+       if (passthroughParts.length === 0) return;
+-      result.push({ role: line.role, parts: passthroughParts, ...metadata });
++      // The images left of a merged result stay tied to it, so a live repeat of the result finds its line.
++      const owner = mergedResultId !== undefined && passthroughParts.every((part) => part.type === "image") ? { resultToolCallId: mergedResultId } : {};
++      result.push({ role: line.role, parts: passthroughParts, ...metadata, ...owner });
+       passthroughParts = [];
+     };
+ 
+@@ -324,6 +356,7 @@
+         const target = part.toolCallId === undefined ? undefined : pendingTools.get(part.toolCallId);
+         if (target !== undefined && mergeToolResultInto(result, target, part, line.meta?.timestamp, line.meta?.usage)) {
+           pendingTools.delete(part.toolCallId ?? "");
++          mergedResultId = part.toolCallId;
+           continue;
+         }
+       }
+diff -ruN -x .git a/src/client/src/chatNotice.ts b/src/client/src/chatNotice.ts
+--- a/src/client/src/chatNotice.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/client/src/chatNotice.ts	2026-11-29 12:13:19.219681976 +0000
+@@ -0,0 +1,25 @@
++import { SESSION_NOTICE_DETAILS_BYTES, SESSION_NOTICE_TEXT_BYTES } from "../../shared/sessionNotice";
++import type { ChatLine, ChatPart } from "./components/shared";
++
++type NoticePart = Extract<ChatPart, { type: "notice" }>;
++
++export const NOTICE_TEXT_TRUNCATED_LABEL = `Text truncated at ${String(SESSION_NOTICE_TEXT_BYTES / 1024)} KiB.`;
++export const NOTICE_DETAILS_TRUNCATED_LABEL = `Details truncated at ${String(SESSION_NOTICE_DETAILS_BYTES / 1024)} KiB.`;
++
++/** The card class; a notice card is styled by its level. */
++export function chatMessageClassName(message: ChatLine): string {
++  const notice = noticePart(message);
++  return notice === undefined ? `msg ${message.role}` : `msg notice notice-${notice.level}`;
++}
++
++/** The card label; a notice card shows the `customType` of its entry. */
++export function chatMessageLabel(message: ChatLine): string {
++  const notice = noticePart(message);
++  if (notice === undefined) return message.role;
++  return notice.customType === "" ? "notice" : notice.customType;
++}
++
++function noticePart(message: ChatLine): NoticePart | undefined {
++  if (message.role !== "notice") return undefined;
++  return message.parts.find((part): part is NoticePart => part.type === "notice");
++}
+diff -ruN -x .git a/src/client/src/chatNotices.test.ts b/src/client/src/chatNotices.test.ts
+--- a/src/client/src/chatNotices.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/client/src/chatNotices.test.ts	2026-11-29 14:23:56.994014666 +0000
+@@ -0,0 +1,391 @@
++import { describe, expect, it } from "vitest";
++import { groupChatMessages } from "./chatGroups";
++import { normalizeMessages } from "./chatMessages";
++import { applyTranscriptEvent } from "./chatTranscript";
++import type { ChatLine } from "./components/shared";
++import type { SessionUiEvent } from "./sessionSocket";
++
++const TIME = "2026-11-29T12:00:00.000Z";
++
++function notice(entryId: string, text: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
++  return { role: "notice", customType: "llm-retry", level: "warning", text, entryId, timestamp: TIME, ...extra };
++}
++
++function apply(messages: ChatLine[], event: SessionUiEvent): ChatLine[] {
++  return applyTranscriptEvent(messages, event) ?? messages;
++}
++
++describe("chat notice lines", () => {
++  it("normalizes a notice into its own line with its level, type, text, details and time", () => {
++    expect(normalizeMessages([notice("n1", "retry", { details: "a\n  b", textTruncated: true, detailsTruncated: true })])).toEqual([
++      {
++        role: "notice",
++        parts: [{ type: "notice", customType: "llm-retry", level: "warning", text: "retry", textTruncated: true, details: "a\n  b", detailsTruncated: true, entryId: "n1" }],
++        meta: { timestamp: TIME },
++      },
++    ]);
++    expect(normalizeMessages([notice("n2", "odd", { level: "fatal", details: "" })])[0]?.parts).toEqual([
++      { type: "notice", customType: "llm-retry", level: "info", text: "odd", entryId: "n2" },
++    ]);
++    expect(normalizeMessages([notice("n3", "")])).toEqual([]);
++  });
++
++  it("keeps a notice out of event groups as a card of its own", () => {
++    const messages = normalizeMessages([
++      { role: "system", source: "compaction", content: "Compacted history:\n\none" },
++      notice("n1", "between"),
++      { role: "system", source: "compaction", content: "Compacted history:\n\ntwo" },
++    ]);
++
++    const groups = groupChatMessages(messages);
++
++    expect(groups.map((group) => group.kind)).toEqual(["group", "message", "group"]);
++    expect(groups[1]).toMatchObject({ kind: "message", index: 1, message: { role: "notice" } });
++  });
++
++  it("inserts a live notice before the streaming answer and keeps the answer one card", () => {
++    let lines = normalizeMessages([{ role: "user", content: "question", timestamp: TIME }]);
++    lines = apply(lines, { type: "assistant.delta", text: "partial", streamId: "s1" });
++    lines = apply(lines, { type: "message.append", message: notice("n1", "retrying", { beforeStreamId: "s1" }) });
++
++    expect(lines.map((line) => line.role)).toEqual(["user", "notice", "assistant"]);
++
++    lines = apply(lines, { type: "assistant.delta", text: " answer", streamId: "s1" });
++    lines = apply(lines, { type: "message.end", message: { role: "assistant", provider: "fake", model: "fake-model", content: [{ type: "text", text: "partial answer" }], streamId: "s1" } });
++
++    expect(lines.map((line) => line.role)).toEqual(["user", "notice", "assistant"]);
++    expect(lines[2]?.parts).toEqual([{ type: "text", text: "partial answer" }]);
++  });
++
++  it("appends a live notice without a known streaming answer at the end", () => {
++    const history = normalizeMessages([{ role: "user", content: "question" }, { role: "assistant", content: "answer" }]);
++
++    const lines = apply(apply(history, { type: "message.append", message: notice("n1", "gone", { beforeStreamId: "s-old" }) }), { type: "message.append", message: notice("n2", "idle") });
++
++    expect(lines.map((line) => line.role)).toEqual(["user", "assistant", "notice", "notice"]);
++  });
++
++  it("puts the final prompt after notices appended after its echo, without a duplicate", () => {
++    let lines = apply([], { type: "message.append", message: { role: "user", content: "question", echo: true, timestamp: TIME } });
++    lines = apply(lines, { type: "message.append", message: notice("n1", "context loaded") });
++    lines = apply(lines, { type: "message.end", message: { role: "user", content: [{ type: "text", text: "question" }], timestamp: TIME } });
++
++    expect(lines.map((line) => line.role)).toEqual(["notice", "user"]);
++    expect(lines.map((line) => line.role)).toEqual(normalizeMessages([notice("n1", "context loaded"), { role: "user", content: "question" }]).map((line) => line.role));
++  });
++
++  it("removes the echo of a snapshot joined in the middle of an input hook", () => {
++    let lines = normalizeMessages([{ role: "user", content: "question", echo: true }]);
++    lines = apply(lines, { type: "message.append", message: notice("n1", "context loaded") });
++    lines = apply(lines, { type: "message.end", message: { role: "user", content: "question", timestamp: TIME } });
++
++    expect(lines.map((line) => line.role)).toEqual(["notice", "user"]);
++    expect(lines[1]?.promptEcho).toBeUndefined();
++  });
++
++  it("keeps an earlier prompt of the same text when the new prompt has no echo", () => {
++    const history = normalizeMessages([{ role: "user", content: "go" }]);
++    let lines = apply(history, { type: "message.append", message: notice("n1", "one") });
++    lines = apply(lines, { type: "message.append", message: notice("n2", "two") });
++    lines = apply(lines, { type: "message.end", message: { role: "user", content: "go", timestamp: TIME } });
++    const expected = normalizeMessages([{ role: "user", content: "go" }, notice("n1", "one"), notice("n2", "two"), { role: "user", content: "go" }]);
++
++    expect(lines.map((line) => line.role)).toEqual(["user", "notice", "notice", "user"]);
++    expect(lines.map((line) => line.role)).toEqual(expected.map((line) => line.role));
++    expect(lines.map((line) => line.parts)).toEqual(expected.map((line) => line.parts));
++  });
++
++  it("removes only the marked echo when an earlier prompt has the same text", () => {
++    let lines = normalizeMessages([{ role: "user", content: "go" }, { role: "assistant", content: "done" }]);
++    lines = apply(lines, { type: "message.append", message: { role: "user", content: "go", echo: true } });
++    lines = apply(lines, { type: "message.append", message: notice("n1", "context loaded") });
++    lines = apply(lines, { type: "message.end", message: { role: "user", content: "go", timestamp: TIME } });
++
++    expect(lines.map((line) => line.role)).toEqual(["user", "assistant", "notice", "user"]);
++  });
++
++  it("does not duplicate a notice already shown from history", () => {
++    const history = normalizeMessages([{ role: "user", content: "question" }, notice("n1", "retrying")]);
++
++    expect(apply(history, { type: "message.append", message: notice("n1", "retrying") })).toBe(history);
++    const live = apply(apply([], { type: "message.append", message: notice("n2", "once") }), { type: "message.append", message: notice("n2", "once") });
++    expect(live).toHaveLength(1);
++  });
++  describe("a notice written while a `!` command runs", () => {
++    const bash = (exclude = false) => ({ role: "bashExecution", command: "echo hi", output: "hi\n", exitCode: 0, cancelled: false, truncated: false, timestamp: TIME, ...(exclude ? { excludeFromContext: true } : {}) });
++    const textOf = (lines: ChatLine[]) => lines.map((line) => ({ role: line.role, parts: line.parts }));
++    const started = (exclude = false) => apply([], { type: "shell.start", command: "echo hi", excludeFromContext: exclude, at: TIME });
++    const finish = (lines: ChatLine[]) => apply(lines, { type: "shell.end", output: "hi\n", exitCode: 0, cancelled: false, truncated: false, at: TIME });
++
++    it.each([false, true])("keeps one command card with all its output and exit code (excluded: %s)", (exclude) => {
++      let lines = apply(started(exclude), { type: "message.append", message: notice("n1", "while it runs") });
++      lines = apply(lines, { type: "shell.chunk", chunk: "hi\n" });
++      lines = finish(lines);
++
++      expect(lines.map((line) => line.role)).toEqual(["notice", "bash"]);
++      expect(textOf(lines)).toEqual(textOf(normalizeMessages([notice("n1", "while it runs"), bash(exclude)])));
++    });
++
++    it("keeps the order of two notices written while it runs", () => {
++      let lines = apply(started(), { type: "message.append", message: notice("n1", "one") });
++      lines = apply(lines, { type: "message.append", message: notice("n2", "two") });
++      lines = finish(apply(lines, { type: "shell.chunk", chunk: "hi\n" }));
++
++      expect(textOf(lines)).toEqual(textOf(normalizeMessages([notice("n1", "one"), notice("n2", "two"), bash()])));
++    });
++
++    it("puts a notice written after the command ended behind it", () => {
++      let lines = finish(apply(started(), { type: "shell.chunk", chunk: "hi\n" }));
++      lines = apply(lines, { type: "message.append", message: notice("n1", "after") });
++
++      expect(lines.map((line) => line.role)).toEqual(["bash", "notice"]);
++      expect(textOf(lines)).toEqual(textOf(normalizeMessages([bash(), notice("n1", "after")])));
++    });
++
++    it("puts a notice behind a command that history already holds", () => {
++      const lines = apply(normalizeMessages([bash()]), { type: "message.append", message: notice("n1", "after") });
++
++      expect(lines.map((line) => line.role)).toEqual(["bash", "notice"]);
++    });
++  });
++
++  describe("tool-result images behind a notice", () => {
++    const image = { type: "image" as const, mimeType: "image/png", data: "RklOQUw=" };
++    const otherImage = { type: "image" as const, mimeType: "image/png", data: "T1RIRVI=" };
++    const call = (id: string, path: string) => ({ type: "toolCall", id, name: "read", arguments: { path } });
++    const result = (id: string, img: typeof image, stamp: string) => ({
++      role: "toolResult",
++      toolCallId: id,
++      toolName: "read",
++      content: [{ type: "text", text: `Read ${id}` }, img],
++      isError: false,
++      timestamp: stamp,
++    });
++    const answer = (calls: ReturnType<typeof call>[]) => ({ role: "assistant", provider: "fake", model: "fake-model", content: calls, stopReason: "toolUse", timestamp: TIME, streamId: "s1" });
++    // Times of execution differ between live and history; the rest of a line has to match.
++    const shape = (lines: ChatLine[]) => lines.map((line) => ({
++      role: line.role,
++      parts: line.parts.map((part) => part.type === "toolExecution" ? { ...part, startedAt: undefined, endedAt: undefined } : part),
++    }));
++    const live = (calls: ReturnType<typeof call>[], finish: (lines: ChatLine[]) => ChatLine[]): ChatLine[] => {
++      let lines = apply([], { type: "assistant.delta", text: "", streamId: "s1" });
++      lines = apply(lines, { type: "message.end", message: answer(calls) });
++      for (const item of calls) lines = apply(lines, { type: "tool.start", toolName: "read", toolCallId: item.id, summary: item.arguments.path, args: item.arguments });
++      return finish(lines);
++    };
++    const end = (lines: ChatLine[], id: string, img: typeof image, stamp: string): ChatLine[] => {
++      const message = result(id, img, stamp);
++      const ended = apply(lines, { type: "tool.end", toolName: "read", toolCallId: id, text: `Read ${id}\n[image]`, isError: false, content: message.content });
++      return apply(ended, { type: "message.end", message });
++    };
++
++    it("puts the images of one call after a notice written while it ran, as history does", () => {
++      const calls = [call("c1", "a.png")];
++      const lines = live(calls, (started) => end(apply(started, { type: "message.append", message: notice("n1", "running") }), "c1", image, TIME));
++      const history = normalizeMessages([answer(calls), notice("n1", "running"), result("c1", image, TIME)]);
++
++      expect(lines.map((line) => line.role)).toEqual(["tool", "notice", "tool"]);
++      expect(lines[0]?.parts.some((part) => part.type === "image")).toBe(false);
++      expect(lines[2]?.parts).toEqual([image]);
++      expect(lines[2]?.meta).toEqual({ timestamp: TIME });
++      expect(shape(lines)).toEqual(shape(history));
++    });
++
++    it("puts the images of the first of two calls after a notice that follows both cards", () => {
++      const calls = [call("c1", "a.png"), call("c2", "b.txt")];
++      const lines = live(calls, (started) => {
++        const noted = apply(started, { type: "message.append", message: notice("n1", "running") });
++        const first = end(noted, "c1", image, TIME);
++        return apply(first, { type: "message.end", message: { role: "toolResult", toolCallId: "c2", toolName: "read", content: [{ type: "text", text: "plain" }], isError: false, timestamp: TIME } });
++      });
++      const history = normalizeMessages([
++        answer(calls),
++        notice("n1", "running"),
++        result("c1", image, TIME),
++        { role: "toolResult", toolCallId: "c2", toolName: "read", content: [{ type: "text", text: "plain" }], isError: false, timestamp: TIME },
++      ]);
++
++      expect(lines.map((line) => line.role)).toEqual(["tool", "tool", "notice", "tool"]);
++      expect(shape(lines)).toEqual(shape(history));
++    });
++
++    it("keeps the images of two calls in the order of their results behind a notice", () => {
++      const calls = [call("c1", "a.png"), call("c2", "b.png")];
++      const lines = live(calls, (started) => {
++        const noted = apply(started, { type: "message.append", message: notice("n1", "running") });
++        return end(end(noted, "c1", image, TIME), "c2", otherImage, TIME);
++      });
++      const history = normalizeMessages([answer(calls), notice("n1", "running"), result("c1", image, TIME), result("c2", otherImage, TIME)]);
++
++      expect(lines.map((line) => line.role)).toEqual(["tool", "tool", "notice", "tool", "tool"]);
++      expect(shape(lines)).toEqual(shape(history));
++    });
++
++    it("keeps the images in the card without a notice after it", () => {
++      const calls = [call("c1", "a.png"), call("c2", "b.png")];
++      const lines = live(calls, (started) => end(end(started, "c1", image, TIME), "c2", otherImage, TIME));
++
++      expect(lines.map((line) => line.role)).toEqual(["tool", "tool"]);
++      expect(lines[0]?.parts.filter((part) => part.type === "image")).toEqual([image]);
++      expect(lines[1]?.parts.filter((part) => part.type === "image")).toEqual([otherImage]);
++    });
++
++    it("keeps a notice written before the cards from moving the images", () => {
++      const calls = [call("c1", "a.png")];
++      const lines = apply([], { type: "message.append", message: notice("n0", "before") });
++      const done = end(live(calls, (started) => [...lines, ...started]), "c1", image, TIME);
++
++      expect(done.map((line) => line.role)).toEqual(["notice", "tool"]);
++      expect(done[1]?.parts.filter((part) => part.type === "image")).toEqual([image]);
++    });
++
++    it("does not add a second image line when a result ends again", () => {
++      const calls = [call("c1", "a.png")];
++      const once = live(calls, (started) => end(apply(started, { type: "message.append", message: notice("n1", "running") }), "c1", image, TIME));
++      const twice = apply(once, { type: "message.end", message: result("c1", image, TIME) });
++
++      expect(twice.map((line) => line.role)).toEqual(["tool", "notice", "tool"]);
++      expect(twice).toEqual(once);
++    });
++
++    it("replaces the provisional image line with the final one", () => {
++      const calls = [call("c1", "a.png")];
++      const started = live(calls, (lines) => apply(lines, { type: "message.append", message: notice("n1", "running") }));
++      const provisional = apply(started, { type: "tool.end", toolName: "read", toolCallId: "c1", text: "Read c1\n[image]", isError: false, content: [{ type: "text", text: "Read c1" }, otherImage] });
++      const final = apply(provisional, { type: "message.end", message: result("c1", image, TIME) });
++
++      expect(provisional.at(-1)?.parts).toEqual([otherImage]);
++      expect(final.map((line) => line.role)).toEqual(["tool", "notice", "tool"]);
++      expect(final.at(-1)?.parts).toEqual([image]);
++    });
++
++    describe("with several results of one answer", () => {
++      const startOf = (lines: ChatLine[], id: string) => apply(lines, { type: "tool.start", toolName: "read", toolCallId: id, summary: `${id}.png`, args: { path: `${id}.png` } });
++      const toolEnd = (lines: ChatLine[], id: string, img: typeof image) => apply(lines, { type: "tool.end", toolName: "read", toolCallId: id, text: `Read ${id}\n[image]`, isError: false, content: result(id, img, TIME).content });
++      const messageEnd = (lines: ChatLine[], id: string, img: typeof image) => apply(lines, { type: "message.end", message: result(id, img, TIME) });
++      const withNotice = (lines: ChatLine[]) => apply(lines, { type: "message.append", message: notice("n1", "running") });
++      const answered = (ids: string[]) => apply(apply([], { type: "assistant.delta", text: "", streamId: "s1" }), { type: "message.end", message: answer(ids.map((id) => call(id, `${id}.png`))) });
++      const imageRows = (lines: ChatLine[]) => lines.filter((line) => line.role === "tool" && line.parts.every((part) => part.type === "image")).map((line) => line.parts.map((part) => part.type === "image" ? part.data : ""));
++      const same = { ...image, data: "U0FNRQ==" };
++      const first = { ...image, data: "QUFB" };
++      const second = { ...image, data: "QkJC" };
++
++      it("keeps one line for each of two results with equal images (parallel, notice during the tools)", () => {
++        let lines = startOf(startOf(answered(["c1", "c2"]), "c1"), "c2");
++        lines = toolEnd(lines, "c1", same);
++        lines = withNotice(lines);
++        lines = toolEnd(lines, "c2", same);
++        lines = messageEnd(lines, "c1", same);
++
++        expect(imageRows(lines)).toHaveLength(2);
++
++        lines = messageEnd(lines, "c2", same);
++        const history = normalizeMessages([answer([call("c1", "c1.png"), call("c2", "c2.png")]), notice("n1", "running"), result("c1", same, TIME), result("c2", same, TIME)]);
++
++        expect(imageRows(lines)).toHaveLength(2);
++        expect(shape(lines)).toEqual(shape(history));
++      });
++
++      it("puts the lines of different images in the order of the results (parallel)", () => {
++        let lines = startOf(startOf(answered(["c1", "c2"]), "c1"), "c2");
++        lines = toolEnd(lines, "c1", first);
++        lines = withNotice(lines);
++        lines = toolEnd(lines, "c2", second);
++        lines = messageEnd(lines, "c1", first);
++
++        expect(imageRows(lines)).toEqual([[second.data], [first.data]]);
++
++        lines = messageEnd(lines, "c2", second);
++        const history = normalizeMessages([answer([call("c1", "c1.png"), call("c2", "c2.png")]), notice("n1", "running"), result("c1", first, TIME), result("c2", second, TIME)]);
++
++        expect(imageRows(lines)).toEqual([[first.data], [second.data]]);
++        expect(shape(lines)).toEqual(shape(history));
++      });
++
++      it("matches history for sequential calls with equal images and a notice between the ends", () => {
++        let lines = startOf(answered(["c1", "c2"]), "c1");
++        lines = toolEnd(lines, "c1", same);
++        lines = withNotice(lines);
++        lines = messageEnd(lines, "c1", same);
++        lines = toolEnd(startOf(lines, "c2"), "c2", same);
++        lines = messageEnd(lines, "c2", same);
++        const history = normalizeMessages([answer([call("c1", "c1.png"), call("c2", "c2.png")]), notice("n1", "running"), result("c1", same, TIME), result("c2", same, TIME)]);
++
++        expect(imageRows(lines)).toHaveLength(2);
++        expect(shape(lines)).toEqual(shape(history));
++      });
++
++      it("loses no line at any result of a parallel run in pi order and ends as history", () => {
++        const ids = ["c1", "c2", "c3"];
++        const images: Record<string, typeof image> = { c1: same, c2: second, c3: same };
++        let lines = ids.reduce((next, id) => startOf(next, id), answered(ids));
++        lines = withNotice(lines);
++        lines = toolEnd(lines, "c2", second);
++        lines = toolEnd(lines, "c1", same);
++        lines = toolEnd(lines, "c3", same);
++
++        expect(imageRows(lines)).toHaveLength(3);
++
++        for (const id of ids) {
++          lines = messageEnd(lines, id, images[id] ?? same);
++          expect(imageRows(lines)).toHaveLength(3);
++          expect(lines.filter((line) => line.role === "notice")).toHaveLength(1);
++        }
++        const history = normalizeMessages([
++          answer(ids.map((id) => call(id, `${id}.png`))),
++          notice("n1", "running"),
++          ...ids.map((id) => result(id, images[id] ?? same, TIME)),
++        ]);
++
++        expect(shape(lines)).toEqual(shape(history));
++        expect(imageRows(lines)).toEqual([[same.data], [second.data], [same.data]]);
++      });
++
++      it("lets history rows be replaced by a repeated result of the same call", () => {
++        const calls = [call("c1", "c1.png"), call("c2", "c2.png")];
++        const history = normalizeMessages([answer(calls), notice("n1", "running"), result("c1", same, TIME), result("c2", same, TIME)]);
++        const repeated = messageEnd(history, "c2", same);
++
++        expect(imageRows(repeated)).toHaveLength(2);
++        expect(shape(repeated)).toEqual(shape(history));
++      });
++    });
++
++    describe("with a call id repeated by the next answer", () => {
++      const calls = [call("call_1", "a.png")];
++      const earlier = [answer(calls), result("call_1", image, TIME)];
++      const next = { ...answer(calls), streamId: "s2" };
++      const run = (later: ReturnType<typeof result>) => {
++        let lines = normalizeMessages(earlier);
++        lines = apply(lines, { type: "assistant.delta", text: "", streamId: "s2" });
++        lines = apply(lines, { type: "message.end", message: next });
++        lines = apply(lines, { type: "tool.start", toolName: "read", toolCallId: "call_1", summary: "a.png", args: { path: "a.png" } });
++        lines = apply(lines, { type: "message.append", message: notice("n1", "running") });
++        const ended = apply(lines, { type: "tool.end", toolName: "read", toolCallId: "call_1", text: "Read call_1", isError: false, content: later.content });
++        return { ended, done: apply(ended, { type: "message.end", message: later }) };
++      };
++      const imageRows = (lines: ChatLine[]) => lines.filter((line) => line.parts.length > 0 && line.parts.every((part) => part.type === "image")).map((line) => line.parts.map((part) => part.type === "image" ? part.data : ""));
++
++      it("keeps the images of the earlier answer and adds those of the new one", () => {
++        const later = result("call_1", otherImage, TIME);
++        const { ended, done } = run(later);
++        const history = normalizeMessages([...earlier, next, notice("n1", "running"), later]);
++
++        expect(imageRows(ended)).toEqual([[image.data], [otherImage.data]]);
++        expect(imageRows(done)).toEqual([[image.data], [otherImage.data]]);
++        expect(done.map((line) => line.role)).toEqual(["tool", "tool", "tool", "notice", "tool"]);
++        expect(shape(done)).toEqual(shape(history));
++      });
++
++      it("keeps the images of the earlier answer when the new result has none", () => {
++        const later = { ...result("call_1", otherImage, TIME), content: [{ type: "text", text: "Read call_1" }] };
++        const { ended, done } = run(later);
++        const history = normalizeMessages([...earlier, next, notice("n1", "running"), later]);
++
++        expect(imageRows(ended)).toEqual([[image.data]]);
++        expect(imageRows(done)).toEqual([[image.data]]);
++        expect(shape(done)).toEqual(shape(history));
++      });
++    });
++  });
++});
+diff -ruN -x .git a/src/client/src/chatTranscript.ts b/src/client/src/chatTranscript.ts
+--- a/src/client/src/chatTranscript.ts	2026-11-29 10:33:30.195192083 +0000
++++ b/src/client/src/chatTranscript.ts	2026-11-29 14:25:30.916244520 +0000
+@@ -21,6 +21,8 @@
+   content: unknown;
+   details: unknown;
+   presentation: ToolResultPresentation;
++  /** The result message written to the session, not the earlier end of the execution. */
++  final: boolean;
+   endedAt?: string;
+   usage?: ChatUsage;
+ }
+@@ -89,6 +91,7 @@
+       content: event.content,
+       details: event.details,
+       presentation: toolResultPresentation({ role: "toolResult", content: event.content }),
++      final: false,
+       ...(event.at === undefined ? {} : { endedAt: event.at }),
+     });
+   }
+@@ -206,6 +209,8 @@
+   if (skillReadIndexes.length > 0) return replaceSkillReadLines(messages, skillReadIndexes, displayEnded);
+   const askUserRecord = displayEnded.parts.find((part) => part.type === "askUserRecord");
+   if (askUserRecord !== undefined) return reconcileFinalAskUserRecord(messages, displayEnded, askUserRecord);
++  const echo = displayEnded.role === "user" ? userEchoBeforeNotices(messages, displayEnded) : -1;
++  if (echo >= 0) return [...messages.slice(0, echo), ...messages.slice(echo + 1), displayEnded];
+   const last = messages.at(-1);
+   if (last?.role !== displayEnded.role) return [...messages, displayEnded];
+   if (displayEnded.role === "assistant" || sameMessageText(last, displayEnded)) return [...messages.slice(0, -1), displayEnded];
+@@ -436,7 +441,10 @@
+ }
+ 
+ function finalizeToolExecution(messages: ChatLine[], result: ToolResultUpdate): ChatLine[] {
+-  const { toolCallId, toolName, text, isError, content, details, presentation, endedAt, usage } = result;
++  const { toolCallId, toolName, text, isError, content, details, presentation, final, endedAt, usage } = result;
++  const card = findToolCard(messages, toolCallId);
++  const detached = card !== undefined && messages.slice(card.lineIndex + 1).some((line) => line.role === "notice");
++  const cardPresentation = detached ? { ...presentation, images: [] } : presentation;
+   const updated = updateToolExecution(messages, toolCallId, (part) => {
+     const preview = previewFromDetails(details) ?? part.preview;
+     return {
+@@ -449,9 +457,9 @@
+       ...(part.endedAt !== undefined || endedAt === undefined ? {} : { endedAt }),
+       ...(usage === undefined ? {} : { usage }),
+     };
+-  }, (line) => reconcileToolResultPresentation(line, presentation));
++  }, (line) => reconcileToolResultPresentation(line, cardPresentation));
+ 
+-  let finalized = updated;
++  let finalized = card !== undefined && detached ? placeDetachedImages(updated, card.lineIndex, card.part.toolCallId ?? "", presentation, final) : updated;
+   if (updated === messages) {
+     const preview = previewFromDetails(details);
+     const part: ToolExecutionPart = {
+@@ -472,6 +480,38 @@
+   return reconcileAskUserToolRecord(finalized, toolName, details, presentation.meta);
+ }
+ 
++/** The newest line of a call's card and the card itself, as `updateToolExecution` finds it. */
++function findToolCard(messages: ChatLine[], toolCallId: string | undefined): { lineIndex: number; part: ToolExecutionPart } | undefined {
++  if (toolCallId === undefined || toolCallId === "") return undefined;
++  for (let lineIndex = messages.length - 1; lineIndex >= 0; lineIndex--) {
++    const part = messages[lineIndex]?.parts.find((candidate): candidate is ToolExecutionPart => candidate.type === "toolExecution" && candidate.toolCallId === toolCallId);
++    if (part !== undefined) return { lineIndex, part };
++  }
++  return undefined;
++}
++
++/**
++ * History puts the images of a result on a line of their own where Pi wrote the
++ * result, behind a notice written while the tool ran. So when a notice follows the
++ * card, the images go to a line of their own instead of the card, tied to the call
++ * by `resultToolCallId`. The end of the execution shows them provisionally; the
++ * result message moves them to the end, where the file holds the result. A provider
++ * may repeat a call id between answers, so the line belongs to the card instance:
++ * it is looked for only after that card and before the next card of the same id.
++ */
++function placeDetachedImages(messages: ChatLine[], cardIndex: number, toolCallId: string, presentation: ToolResultPresentation, final: boolean): ChatLine[] {
++  const nextCard = messages.findIndex((line, index) => index > cardIndex && line.parts.some((part) => part.type === "toolExecution" && part.toolCallId === toolCallId));
++  const limit = nextCard < 0 ? messages.length : nextCard;
++  const found = messages.slice(cardIndex + 1, limit).findIndex((line) => line.resultToolCallId === toolCallId);
++  const shown = found < 0 ? -1 : cardIndex + 1 + found;
++  const next: ChatLine | undefined = presentation.images.length === 0
++    ? undefined
++    : { role: "tool", parts: presentation.images, resultToolCallId: toolCallId, ...(presentation.meta === undefined ? {} : { meta: presentation.meta }) };
++  if (shown < 0) return next === undefined ? messages : [...messages, next];
++  if (final || next === undefined) return [...messages.slice(0, shown), ...messages.slice(shown + 1), ...(next === undefined ? [] : [next])];
++  return [...messages.slice(0, shown), next, ...messages.slice(shown + 1)];
++}
++
+ function reconcileAskUserToolRecord(messages: ChatLine[], toolName: string, details: unknown, meta: ChatLine["meta"] | undefined): ChatLine[] {
+   const record = askUserRecordFromToolDetails(toolName, details);
+   if (record === undefined) return messages;
+@@ -541,6 +581,7 @@
+     content,
+     details: getProperty(message, "details"),
+     presentation,
++    final: true,
+     ...(endedAt === undefined ? {} : { endedAt }),
+     ...(usage === undefined ? {} : { usage }),
+   };
+@@ -624,6 +665,19 @@
+   return path.replace(/\\/g, "/");
+ }
+ 
++/**
++ * Pi writes a prompt on its end, after the notices an extension appended while
++ * the prompt echo was shown, so the final prompt replaces that echo after them.
++ * Only a line the server marked as an echo is one: a prompt sent without an echo
++ * stays after an earlier prompt of the same text.
++ */
++function userEchoBeforeNotices(messages: ChatLine[], ended: ChatLine): number {
++  let index = messages.length - 1;
++  while (index >= 0 && messages[index]?.role === "notice") index -= 1;
++  const line = messages[index];
++  return index < messages.length - 1 && line?.role === "user" && line.promptEcho === true && sameMessageText(line, ended) ? index : -1;
++}
++
+ function sameMessageText(left: ChatLine, right: ChatLine): boolean {
+   return messageText(left) === messageText(right);
+ }
+@@ -637,7 +691,27 @@
+ 
+ function appendNewMessage(messages: ChatLine[], rawMessage: unknown): ChatLine[] {
+   const lines = normalizeMessage(rawMessage);
+-  return lines.length === 0 ? messages : [...messages, ...lines];
++  if (lines.length === 0) return messages;
++  if (lines.every((line) => line.role === "notice")) return insertNoticeLines(messages, lines, getString(rawMessage, "beforeStreamId"));
++  return [...messages, ...lines];
++}
++
++/**
++ * Pi writes a notice appended during an answer before that answer, so the live
++ * card goes in front of the answer's first streamed line, where history shows it
++ * after a reload. Pi writes a `!` command when it finishes, so a notice written
++ * while it runs goes in front of its line, which stays one card. A notice of an
++ * entry already shown is not added again.
++ */
++function insertNoticeLines(messages: ChatLine[], lines: ChatLine[], beforeStreamId: string | undefined): ChatLine[] {
++  const shown = new Set(messages.flatMap((line) => line.parts.flatMap((part) => part.type === "notice" && part.entryId !== undefined ? [part.entryId] : [])));
++  const added = lines.filter((line) => !line.parts.some((part) => part.type === "notice" && part.entryId !== undefined && shown.has(part.entryId)));
++  if (added.length === 0) return messages;
++  const first = beforeStreamId === undefined ? -1 : messages.findIndex((line) => line.streamId === beforeStreamId);
++  if (first >= 0) return [...messages.slice(0, first), ...added, ...messages.slice(first)];
++  const last = messages.at(-1);
++  if (last?.role === "bash" && last.meta?.completedAt === undefined) return [...messages.slice(0, -1), ...added, last];
++  return [...messages, ...added];
+ }
+ 
+ function appendLine(messages: ChatLine[], line: ChatLine): ChatLine[] {
+diff -ruN -x .git a/src/client/src/components/ChatView.notices.test.ts b/src/client/src/components/ChatView.notices.test.ts
+--- a/src/client/src/components/ChatView.notices.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/client/src/components/ChatView.notices.test.ts	2026-11-29 12:13:19.219681976 +0000
+@@ -0,0 +1,82 @@
++// @vitest-environment happy-dom
++
++import { afterEach, describe, expect, it } from "vitest";
++import { normalizeMessages } from "../chatMessages";
++import { ChatView } from "./ChatView";
++
++afterEach(() => {
++  document.body.replaceChildren();
++});
++
++const TIME = "2026-11-29T12:00:00.000Z";
++const DETAILS = ["{", "  \"error\": {", "    \"type\": \"overloaded_error\",", "    \"message\": \"Overloaded\"", "  }", "}"].join("\n");
++
++function notice(entryId: string, level: string, text: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
++  return { role: "notice", customType: "llm-retry", level, text, entryId, timestamp: TIME, ...extra };
++}
++
++async function renderView(raw: unknown[]): Promise<ChatView> {
++  const view = new ChatView();
++  view.sessionId = "session-1";
++  view.messages = normalizeMessages(raw);
++  document.body.append(view);
++  await view.updateComplete;
++  return view;
++}
++
++function noticeCards(view: ChatView): HTMLElement[] {
++  return [...(view.shadowRoot?.querySelectorAll<HTMLElement>("article.msg.notice") ?? [])];
++}
++
++describe("ChatView notice cards", () => {
++  it("renders each notice as a card of its own with its level, custom type, time and literal text", async () => {
++    const view = await renderView([
++      { role: "system", source: "compaction", content: "Compacted history:\n\none", timestamp: TIME },
++      notice("n1", "info", "**bold** <b>html</b>\n  indented"),
++      notice("n2", "warning", "second"),
++      notice("n3", "error", "third"),
++      { role: "system", source: "compaction", content: "Compacted history:\n\ntwo", timestamp: TIME },
++    ]);
++
++    const cards = noticeCards(view);
++    expect(cards.map((card) => card.className)).toEqual(["msg notice notice-info", "msg notice notice-warning", "msg notice notice-error"]);
++    expect(cards.map((card) => card.querySelector(".notice-level")?.textContent)).toEqual(["info", "warning", "error"]);
++    expect(cards.map((card) => card.querySelector(".msg-header .label")?.textContent)).toEqual(["llm-retry", "llm-retry", "llm-retry"]);
++    expect(cards[0]?.querySelector(".msg-meta")?.textContent).toMatch(/2026-11-(29|30) \d{2}:\d{2}:\d{2}/);
++    const text = cards[0]?.querySelector(".notice-text");
++    expect(text?.textContent).toBe("**bold** <b>html</b>\n  indented");
++    expect(text?.querySelector("b")).toBeNull();
++    expect(cards[0]?.querySelector("formatted-text")).toBeNull();
++    expect(cards.every((card) => card.closest("details") === null)).toBe(true);
++  });
++
++  it("shows collapsed details only for a notice that has them, keeping line breaks and indents", async () => {
++    const view = await renderView([notice("n1", "warning", "with details", { details: DETAILS }), notice("n2", "info", "without details")]);
++
++    const [withDetails, withoutDetails] = noticeCards(view);
++    const details = withDetails?.querySelector<HTMLDetailsElement>("details.notice-details");
++    expect(details?.open).toBe(false);
++    expect(details?.querySelector("pre.notice-details-body")?.textContent).toBe(DETAILS);
++    expect(withoutDetails?.querySelector("details")).toBeNull();
++  });
++
++  it("notes a cut text and cut details", async () => {
++    const view = await renderView([notice("n1", "error", "cut", { textTruncated: true, details: "partial", detailsTruncated: true })]);
++
++    const notes = [...(noticeCards(view)[0]?.querySelectorAll(".notice-truncated") ?? [])].map((note) => note.textContent);
++    expect(notes).toEqual(["Text truncated at 8 KiB.", "Details truncated at 64 KiB."]);
++  });
++
++  it("keeps opened details open when new events arrive", async () => {
++    const view = await renderView([{ role: "user", content: "question", timestamp: TIME }, notice("n1", "warning", "with details", { details: DETAILS })]);
++    const details = noticeCards(view)[0]?.querySelector<HTMLDetailsElement>("details.notice-details");
++    if (details === null || details === undefined) throw new Error("no notice details");
++    details.open = true;
++
++    view.messages = [...view.messages, ...normalizeMessages([{ role: "assistant", content: "later answer", timestamp: TIME }])];
++    await view.updateComplete;
++
++    expect(noticeCards(view)[0]?.querySelector("details.notice-details")).toBe(details);
++    expect(details.open).toBe(true);
++  });
++});
+diff -ruN -x .git a/src/client/src/components/ChatView.ts b/src/client/src/components/ChatView.ts
+--- a/src/client/src/components/ChatView.ts	2026-11-29 10:33:30.159191199 +0000
++++ b/src/client/src/components/ChatView.ts	2026-11-29 12:13:19.379686205 +0000
+@@ -5,6 +5,7 @@
+ import { chatCardKey, chatCardOpen, eventsGroupDisclosureMode, groupDisclosureOpen, lastDisclosureCards, lastEventsGroupIndex, type PiWebPartDisclosureKind } from "../chatDisclosureModes";
+ import { chatGroupPartLabel, DEFAULT_EVENTS_GROUP_LIMIT, groupChatMessages, summarizeChatGroup, type ChatGroup } from "../chatGroups";
+ import { chatGroupMetaSegments, chatMessageMetaSegments, chatMetaFirstIndexes, chatToolAnswerHeaderIndexes, chatTurnDurations, metaSegmentsText, type MetaSegment } from "../chatMeta";
++import { chatMessageClassName, chatMessageLabel, NOTICE_DETAILS_TRUNCATED_LABEL, NOTICE_TEXT_TRUNCATED_LABEL } from "../chatNotice";
+ import { writeClipboardText } from "../clipboard";
+ import { capturePrependScrollAnchor, PREPEND_RESTORE_SETTLE_FRAMES, restorePrependScrollAnchor, type PrependScrollAnchor } from "../chatScrollAnchoring";
+ import { shouldRequestEarlierMessages } from "../chatHistoryLoading";
+@@ -984,8 +985,8 @@
+     const shellClass = toolOnly ? "msg tool-execution-shell" : "msg ask-user-record-shell";
+     return html`
+       ${this.renderScrollMarker(this.messageScrollMarkerId(index))}
+-      <article class=${toolOnly || askUserRecordOnly ? shellClass : `msg ${message.role}`} data-index=${index} data-scroll-anchor-id=${this.messageAnchorKey(index)}>
+-        ${toolOnly || askUserRecordOnly ? null : this.renderMessageHeader(message, String(index), message.role, this.turnDurationsCache.get(index))}
++      <article class=${toolOnly || askUserRecordOnly ? shellClass : chatMessageClassName(message)} data-index=${index} data-scroll-anchor-id=${this.messageAnchorKey(index)}>
++        ${toolOnly || askUserRecordOnly ? null : this.renderMessageHeader(message, String(index), chatMessageLabel(message), this.turnDurationsCache.get(index))}
+         ${message.parts.map((part, partIndex) => this.renderPart(part, message, index, partIndex))}
+       </article>
+     `;
+@@ -1152,6 +1153,20 @@
+     }
+     if (part.type === "toolCall") return html`<div class="part tool-line">▶ ${part.toolName}<span class="summary">${part.summary}</span></div>`;
+     if (part.type === "toolExecution") return html`<tool-execution-view class="part" .execution=${part} .detailsOpen=${this.partOpen("toolDetails", cardKey)} .resultOpen=${this.partOpen("toolResult", cardKey)} .diffOpen=${this.partOpen("toolDiff", cardKey)} .argsOpen=${this.partOpen("toolArgs", cardKey)} .contentOpen=${this.partOpen("toolContent", cardKey)}></tool-execution-view>`;
++    if (part.type === "notice") return html`
++      <div class="part notice-body">
++        <span class="notice-level">${part.level}</span>
++        <div class="notice-text">${part.text}</div>
++      </div>
++      ${part.textTruncated === true ? html`<small class="part notice-truncated">${NOTICE_TEXT_TRUNCATED_LABEL}</small>` : null}
++      ${part.details === undefined ? null : html`
++        <details class="part notice-details">
++          <summary>details</summary>
++          <pre class="notice-details-body">${part.details}</pre>
++          ${part.detailsTruncated === true ? html`<small class="notice-truncated">${NOTICE_DETAILS_TRUNCATED_LABEL}</small>` : null}
++        </details>
++      `}
++    `;
+     if (part.type === "toolResult") return html`
+       <details class="part tool-result" ?open=${this.partOpen("toolResult", cardKey, part.isError)}>
+         <summary>${part.isError ? "✖" : "✓"} ${part.toolName} result</summary>
+diff -ruN -x .git a/src/client/src/components/shared.ts b/src/client/src/components/shared.ts
+--- a/src/client/src/components/shared.ts	2026-11-29 10:33:30.199192182 +0000
++++ b/src/client/src/components/shared.ts	2026-11-29 14:25:16.879910907 +0000
+@@ -1,5 +1,6 @@
+ import { css, html, svg, type TemplateResult } from "lit";
+ import type { AskUserOutcome } from "../../../shared/apiTypes";
++import type { SessionNoticeLevel } from "../../../shared/sessionNotice";
+ import type { SessionWarningSeverity } from "../api";
+ import type { MetaSegment } from "../chatMeta";
+ 
+@@ -83,12 +84,17 @@
+   | { type: "toolCall"; toolCallId?: string; toolName: string; summary: string; args?: unknown; inputRevision?: number }
+   | ToolExecutionPart
+   | { type: "toolResult"; toolCallId?: string; toolName: string; text: string; isError: boolean; content?: unknown; details?: unknown }
++  | { type: "notice"; customType: string; level: SessionNoticeLevel; text: string; textTruncated?: boolean; details?: string; detailsTruncated?: boolean; entryId?: string }
+   | { type: "empty" };
+ 
+ export interface ChatLine {
+   /** Identity of one live assistant answer, kept on its lines and cards through finalization. */
+   streamId?: string;
+-  role: "user" | "assistant" | "tool" | "system" | "bash" | "skill";
++  /** Call whose result owns this line when it holds only that result's images, left apart from the call's card. */
++  resultToolCallId?: string;
++  /** Set on a user line the server echoed before Pi wrote the prompt; only such a line is replaced by it. */
++  promptEcho?: true;
++  role: "user" | "assistant" | "tool" | "system" | "bash" | "skill" | "notice";
+   parts: ChatPart[];
+   source?: "compaction" | "branch_summary";
+   meta?: {
+@@ -421,6 +427,16 @@
+   .msg.tool-execution-shell, .msg.ask-user-record-shell { padding: 0; border: 0; background: transparent; color: var(--pi-text); }
+   .msg.ask-user-record-shell ask-user-card { margin: 0 auto; }
+   .msg.system { color: var(--pi-danger); }
++  .msg.notice { border-color: var(--pi-accent-border); }
++  .msg.notice-warning { border-color: var(--pi-warning-border); background: var(--pi-warning-surface); }
++  .msg.notice-error { border-color: var(--pi-danger); }
++  .notice-body { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
++  .notice-level { flex: 0 0 auto; padding: 0 6px; border: 1px solid currentColor; border-radius: 999px; color: var(--pi-accent); font-size: 11px; text-transform: uppercase; }
++  .notice-warning .notice-level { color: var(--pi-warning); }
++  .notice-error .notice-level { color: var(--pi-danger); }
++  .notice-text { flex: 1 1 auto; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
++  .notice-truncated { display: block; color: var(--pi-muted); }
++  .notice-details-body { max-height: 50vh; max-height: 50dvh; margin: 6px 0 0; padding: 8px; overflow: auto; white-space: pre; font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; line-height: 1.45; }
+   .msg.bash { border-color: var(--pi-success); background: var(--pi-success-bg); }
+   .msg.skill { border-color: var(--pi-purple-border); background: var(--pi-purple-surface); }
+   .msg.event-group { padding: 0; border-color: var(--pi-border); background: var(--pi-bg); color: var(--pi-muted); }
+@@ -472,6 +488,7 @@
+   .msg.tool > .msg-header { border-bottom-color: color-mix(in srgb, var(--pi-warning-border) 35%, transparent); background: var(--pi-warning-surface); }
+   .msg.bash > .msg-header { border-bottom-color: color-mix(in srgb, var(--pi-success) 35%, transparent); background: var(--pi-success-bg); }
+   .msg.skill > .msg-header { border-bottom-color: color-mix(in srgb, var(--pi-purple-border) 35%, transparent); background: var(--pi-purple-surface); }
++  .msg.notice > .msg-header { background: inherit; }
+   .group-msg > .msg-header { position: sticky; top: -26px; z-index: 4; margin: -10px 0 8px; padding: 7px 0 6px; border-bottom: 1px solid color-mix(in srgb, var(--pi-border-muted) 35%, transparent); background: var(--pi-bg); }
+   .msg-header-trailing { min-width: 0; flex: 1 1 auto; display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; }
+   .msg-actions { flex: 0 0 auto; display: inline-flex; gap: 6px; opacity: 0; transition: opacity .12s ease; }
+diff -ruN -x .git a/src/server/sessions/piSessionService.notices.test.ts b/src/server/sessions/piSessionService.notices.test.ts
+--- a/src/server/sessions/piSessionService.notices.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessions/piSessionService.notices.test.ts	2026-11-29 14:28:45.860889078 +0000
+@@ -0,0 +1,251 @@
++import { SessionManager } from "@earendil-works/pi-coding-agent";
++import { describe, expect, it } from "vitest";
++import type { SessionUiEvent } from "../../shared/apiTypes.js";
++import { PiSessionService } from "./piSessionService.js";
++import { CapturingSessionEventHub, fakeRuntime, fakeSessionManager, runtimeCreator, sessionGateway, sessionRecord, sessionRef, testModelRuntime } from "./piSessionService.testSupport.js";
++
++const TEST_AGENT_DIR = "/tmp/pi-web-test-agent";
++const TIME = "2026-11-29T12:00:00.000Z";
++
++function noticeEntry(id: string, notice: unknown, customType = "llm-retry"): Record<string, unknown> {
++  return { type: "custom", id, parentId: null, timestamp: TIME, customType, data: { notice, attempt: 1 } };
++}
++
++function isRecord(value: unknown): value is Record<string, unknown> {
++  return typeof value === "object" && value !== null;
++}
++
++function userEntry(text: string): Record<string, unknown> {
++  return { type: "message", message: { role: "user", content: [{ type: "text", text }] } };
++}
++
++function assistantEntry(text: string): Record<string, unknown> {
++  return { type: "message", message: { role: "assistant", provider: "fake", model: "fake-model", content: [{ type: "text", text }] } };
++}
++
++async function onlineService(branch: () => unknown[], patch: Parameters<typeof fakeRuntime>[1] = {}) {
++  const fake = fakeRuntime("session-1", {
++    sessionFile: "/tmp/session-1.jsonl",
++    sessionManager: fakeSessionManager("/workspace", { getBranch: branch }),
++    ...patch,
++  });
++  const events = new CapturingSessionEventHub();
++  const service = new PiSessionService(events, {
++    agentDir: TEST_AGENT_DIR,
++    modelRuntime: testModelRuntime,
++    createAgentRuntime: runtimeCreator(fake.runtime),
++    sessionManager: sessionGateway([sessionRecord("session-1")]),
++    heartbeatIntervalMs: 60_000,
++  });
++  await service.status(sessionRef("session-1")); // bring the session online so it publishes events
++  events.sessionEvents.length = 0;
++  events.globalEvents.length = 0;
++  return { fake, service, events, published: () => events.sessionEvents.map(({ event }) => event) };
++}
++
++function streamIdOf(events: SessionUiEvent[]): string {
++  const start = events.find((event) => event.type === "assistant.start");
++  const message: unknown = start?.type === "assistant.start" ? start.message : undefined;
++  const streamId = typeof message === "object" && message !== null && "streamId" in message ? message.streamId : undefined;
++  if (typeof streamId !== "string") throw new Error("no assistant.start with a streamId");
++  return streamId;
++}
++
++describe("PiSessionService notice entries", () => {
++  it("puts notices into history in branch order, between messages and after a compaction", async () => {
++    const branch = [
++      userEntry("first"),
++      noticeEntry("n1", { text: "retry 1 of 3", level: "warning" }),
++      assistantEntry("answer"),
++      { type: "compaction", summary: "short", timestamp: TIME },
++      noticeEntry("n2", { text: "after compaction", level: "error", details: "line 1\n  line 2" }),
++      userEntry("second"),
++    ];
++    const { service } = await onlineService(() => branch);
++
++    const page = await service.messages(sessionRef("session-1"));
++
++    expect(page.total).toBe(6);
++    expect(page.messages).toEqual([
++      { role: "user", content: [{ type: "text", text: "first" }] },
++      { role: "notice", customType: "llm-retry", level: "warning", text: "retry 1 of 3", entryId: "n1", timestamp: TIME },
++      { role: "assistant", provider: "fake", model: "fake-model", content: [{ type: "text", text: "answer" }] },
++      { role: "system", source: "compaction", content: "Compacted history:\n\nshort", timestamp: TIME },
++      { role: "notice", customType: "llm-retry", level: "error", text: "after compaction", details: "line 1\n  line 2", entryId: "n2", timestamp: TIME },
++      { role: "user", content: [{ type: "text", text: "second" }] },
++    ]);
++    await service.dispose();
++  });
++
++  it("keeps notices of an abandoned tree branch out of history", async () => {
++    const manager = SessionManager.inMemory("/workspace", { id: "session-1" });
++    const firstId = manager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
++    manager.appendCustomEntry("llm-retry", { notice: { text: "abandoned notice" } });
++    manager.appendMessage({ role: "user", content: "abandoned", timestamp: Date.now() });
++    manager.branch(firstId);
++    manager.appendCustomEntry("llm-retry", { notice: { text: "kept notice" } });
++    const { service } = await onlineService(() => [], { sessionFile: undefined, sessionManager: manager });
++
++    const page = await service.messages(sessionRef("session-1"));
++
++    expect(page.messages).toHaveLength(2);
++    expect(page.messages).toMatchObject([
++      { role: "user", content: "first" },
++      { role: "notice", customType: "llm-retry", level: "info", text: "kept notice" },
++    ]);
++    await service.dispose();
++  });
++
++  it("shows only custom entries with a valid data.notice and defaults the level to info", async () => {
++    const branch = [
++      userEntry("only message"),
++      { type: "custom", id: "c1", customType: "state", data: { attempt: 1 } },
++      { type: "custom", id: "c2", customType: "state" },
++      noticeEntry("c3", "not an object"),
++      noticeEntry("c4", { text: "" }),
++      noticeEntry("c5", { text: 42, level: "error" }),
++      noticeEntry("c6", { level: "warning" }),
++      { type: "custom", id: "c7", customType: "pi-web.subsession.link", data: { version: 1, spawnedBySessionId: "session-1", spawnedSessionId: "child-1" } },
++      noticeEntry("c8", { text: "unknown level", level: "fatal" }),
++      noticeEntry("c9", { text: "no level" }),
++    ];
++    const { service } = await onlineService(() => branch);
++
++    const page = await service.messages(sessionRef("session-1"));
++
++    expect(page.messages).toEqual([
++      { role: "user", content: [{ type: "text", text: "only message" }] },
++      { role: "notice", customType: "llm-retry", level: "info", text: "unknown level", entryId: "c8", timestamp: TIME },
++      { role: "notice", customType: "llm-retry", level: "info", text: "no level", entryId: "c9", timestamp: TIME },
++    ]);
++    await service.dispose();
++  });
++
++  it("keeps only non-empty string details and cuts long text and details at their UTF-8 caps", async () => {
++    // "€" is 3 bytes, so neither cap falls on a code point boundary.
++    const longText = "€".repeat(3000);
++    const longDetails = "€".repeat(22_000);
++    const exactText = "a".repeat(8 * 1024);
++    const branch = [
++      noticeEntry("d1", { text: "string details", details: "{\n  \"a\": 1\n}" }),
++      noticeEntry("d2", { text: "empty details", details: "" }),
++      noticeEntry("d3", { text: "number details", details: 42 }),
++      noticeEntry("d4", { text: "object details", details: { a: 1 } }),
++      noticeEntry("d5", { text: longText, details: longDetails }),
++      noticeEntry("d6", { text: exactText }),
++    ];
++    const { service } = await onlineService(() => branch);
++
++    const page = await service.messages(sessionRef("session-1"));
++
++    expect(page.messages.slice(0, 4)).toEqual([
++      { role: "notice", customType: "llm-retry", level: "info", text: "string details", details: "{\n  \"a\": 1\n}", entryId: "d1", timestamp: TIME },
++      { role: "notice", customType: "llm-retry", level: "info", text: "empty details", entryId: "d2", timestamp: TIME },
++      { role: "notice", customType: "llm-retry", level: "info", text: "number details", entryId: "d3", timestamp: TIME },
++      { role: "notice", customType: "llm-retry", level: "info", text: "object details", entryId: "d4", timestamp: TIME },
++    ]);
++    expect(page.messages[4]).toEqual({
++      role: "notice",
++      customType: "llm-retry",
++      level: "info",
++      text: "€".repeat(2730),
++      textTruncated: true,
++      details: "€".repeat(21_845),
++      detailsTruncated: true,
++      entryId: "d5",
++      timestamp: TIME,
++    });
++    expect(page.messages[5]).toEqual({ role: "notice", customType: "llm-retry", level: "info", text: exactText, entryId: "d6", timestamp: TIME });
++    await service.dispose();
++  });
++
++  it("cuts details of about a megabyte at the same boundary as a short string", async () => {
++    const euros = "€".repeat(350_000);
++    const emoji = `a${"😀".repeat(300_000)}`;
++    const branch = [
++      noticeEntry("m1", { text: "euros", details: euros }),
++      noticeEntry("m2", { text: "emoji", details: emoji }),
++      noticeEntry("m3", { text: "short euros", details: "€".repeat(22_000) }),
++    ];
++    const { service } = await onlineService(() => branch);
++
++    const messages = (await service.messages(sessionRef("session-1"))).messages.map((message) => ({
++      details: isRecord(message) && typeof message["details"] === "string" ? message["details"] : undefined,
++      detailsTruncated: isRecord(message) ? message["detailsTruncated"] : undefined,
++    }));
++
++    expect(messages[0]?.details).toBe("€".repeat(21_845));
++    expect(messages[0]?.details).toBe(messages[2]?.details);
++    expect(messages[0]?.detailsTruncated).toBe(true);
++    expect(messages[1]?.details).toBe(`a${"😀".repeat(16_383)}`);
++    expect(Buffer.byteLength(messages[1]?.details ?? "")).toBe(65_533);
++    expect(messages[1]?.detailsTruncated).toBe(true);
++    await service.dispose();
++  });
++
++  it("publishes an appended notice as message.append placed before the streaming answer", async () => {
++    const { fake, service, published } = await onlineService(() => []);
++
++    fake.emit({ type: "entry_appended", entry: noticeEntry("live-1", { text: "idle notice" }) });
++    fake.emit({ type: "message_start", message: { role: "assistant", provider: "fake", model: "fake-model", content: [] } });
++    fake.emit({ type: "entry_appended", entry: noticeEntry("live-2", { text: "during answer", level: "warning" }) });
++    fake.emit({ type: "entry_appended", entry: { type: "custom", id: "plain", customType: "state", data: { notice: { text: "" } } } });
++    fake.emit({ type: "entry_appended", entry: noticeEntry("live-3", { text: "€".repeat(3000), details: "€".repeat(22_000) }) });
++
++    const events = published();
++    const streamId = streamIdOf(events);
++    expect(events.filter((event) => event.type === "message.append")).toEqual([
++      { type: "message.append", message: { role: "notice", customType: "llm-retry", level: "info", text: "idle notice", entryId: "live-1", timestamp: TIME } },
++      { type: "message.append", message: { role: "notice", customType: "llm-retry", level: "warning", text: "during answer", entryId: "live-2", timestamp: TIME, beforeStreamId: streamId } },
++      {
++        type: "message.append",
++        message: {
++          role: "notice",
++          customType: "llm-retry",
++          level: "info",
++          text: "€".repeat(2730),
++          textTruncated: true,
++          details: "€".repeat(21_845),
++          detailsTruncated: true,
++          entryId: "live-3",
++          timestamp: TIME,
++          beforeStreamId: streamId,
++        },
++      },
++    ]);
++    expect(events).toContainEqual({ type: "pi.event", eventType: "entry_appended" });
++    await service.dispose();
++  });
++
++  it("does not show entry appended in the activity line for a notice", async () => {
++    const { fake, service, events } = await onlineService(() => []);
++    const labels = () => events.globalEvents.flatMap((event) => event.type === "activity.update" ? [event.activity.label] : []);
++    fake.session.isStreaming = true;
++
++    fake.emit({ type: "entry_appended", entry: noticeEntry("a1", { text: "quiet" }) });
++    expect(labels()).not.toContain("entry appended");
++
++    fake.emit({ type: "entry_appended", entry: { type: "custom", id: "s1", customType: "state", data: { attempt: 1 } } });
++    expect(labels()).toContain("entry appended");
++    await service.dispose();
++  });
++
++  it("gives a client joining mid-answer the notice in history before the answer partial", async () => {
++    const branch: unknown[] = [userEntry("question")];
++    const { fake, service } = await onlineService(() => branch);
++    fake.session.isStreaming = true;
++    fake.emit({ type: "message_start", message: { role: "assistant", provider: "fake", model: "fake-model", content: [] } });
++    const entry = noticeEntry("j1", { text: "retrying", level: "warning" });
++    branch.push(entry);
++    fake.emit({ type: "entry_appended", entry });
++
++    const snapshot = await service.streamSnapshot(sessionRef("session-1"));
++
++    expect(snapshot.messagePage?.messages).toEqual([
++      { role: "user", content: [{ type: "text", text: "question" }] },
++      { role: "notice", customType: "llm-retry", level: "warning", text: "retrying", entryId: "j1", timestamp: TIME },
++    ]);
++    expect(snapshot.partial).not.toBeNull();
++    await service.dispose();
++  });
++});
+diff -ruN -x .git a/src/server/sessions/piSessionService.promptQueue.test.ts b/src/server/sessions/piSessionService.promptQueue.test.ts
+--- a/src/server/sessions/piSessionService.promptQueue.test.ts	2026-11-29 10:33:30.047188446 +0000
++++ b/src/server/sessions/piSessionService.promptQueue.test.ts	2026-11-29 14:23:56.998014760 +0000
+@@ -52,6 +52,9 @@
+ 
+     await service.prompt(sessionRef("echo-session"), "Build the thing");
+     expect(hub.sessionEvents.filter(({ event }) => event.type === "message.append")).toHaveLength(1);
++    expect(hub.sessionEvents.flatMap(({ event }) => event.type === "message.append" ? [event.message] : [])).toEqual([
++      { role: "user", content: "Build the thing", echo: true },
++    ]);
+ 
+     // The client optimistically renders command-forwarded prompts (e.g. /skill:*),
+     // so the server must not publish a second copy via message.append.
+diff -ruN -x .git a/src/server/sessions/piSessionService.spawnSubsession.test.ts b/src/server/sessions/piSessionService.spawnSubsession.test.ts
+--- a/src/server/sessions/piSessionService.spawnSubsession.test.ts	2026-11-29 10:33:30.179191690 +0000
++++ b/src/server/sessions/piSessionService.spawnSubsession.test.ts	2026-11-29 12:13:19.379686205 +0000
+@@ -1082,6 +1082,37 @@
+       await service.dispose();
+     });
+ 
++    it("keeps notice entries out of the subsession tools and the completion notice", async () => {
++      const { parent, child, service } = subsessionService({ allowed: true, cwd: "/workspace" });
++      const user = { type: "message", message: { role: "user", content: "go" } };
++      const answer = { type: "message", message: { role: "assistant", content: "child answer" } };
++      const notice = (id: string) => ({ type: "custom", id, customType: "llm-retry", timestamp: "2026-11-29T12:00:00.000Z", data: { notice: { text: `notice ${id}`, level: "warning", details: "details" } } });
++      let branch: unknown[] = [user, answer];
++      child.session.sessionManager.getBranch = () => branch;
++      await service.start("/workspace");
++      await service.spawnSubsession({ spawningCwd: "/workspace", parentSessionId: "parent-1", parentSessionFile: "/tmp/parent-1.jsonl", prompt: "go" });
++      const outputs = async () => [
++        await service.listSubsessions("parent-1", "/tmp/parent-1.jsonl"),
++        await service.checkSubsession("parent-1", "child-1", "/tmp/parent-1.jsonl"),
++        await service.readSubsession("parent-1", "child-1", {}, "/tmp/parent-1.jsonl"),
++      ];
++      const plain = await outputs();
++      branch = [user, notice("n1"), answer, notice("n2")];
++
++      expect(await outputs()).toEqual(plain);
++
++      child.session.isStreaming = true;
++      child.emit({ type: "agent_start" });
++      child.session.isStreaming = false;
++      child.emit({ type: "agent_end" });
++      await vi.waitFor(() => {
++        expect(parent.calls.sendCustomMessage).toHaveLength(1);
++      });
++      expect(parent.calls.sendCustomMessage[0]?.message.content).toContain("child answer");
++      expect(parent.calls.sendCustomMessage[0]?.message.content).not.toContain("notice n");
++      await service.dispose();
++    });
++
+     it("check_subsession and read_subsession refuse sessions that are not the caller's children", async () => {
+       const { service } = subsessionService({ allowed: true, cwd: "/workspace" });
+       await service.start("/workspace");
+diff -ruN -x .git a/src/server/sessions/piSessionService.toolInput.test.ts b/src/server/sessions/piSessionService.toolInput.test.ts
+--- a/src/server/sessions/piSessionService.toolInput.test.ts	2026-11-29 10:33:30.207192378 +0000
++++ b/src/server/sessions/piSessionService.toolInput.test.ts	2026-11-29 14:23:56.998014760 +0000
+@@ -322,7 +322,7 @@
+     branch.push({ type: "message", message: { role: "user", content: "hello" } });
+     const after = await service.streamSnapshot(sessionRef("session-1"));
+ 
+-    expect(before.messagePage?.messages).toEqual([{ role: "user", content: "hello" }]);
++    expect(before.messagePage?.messages).toEqual([{ role: "user", content: "hello", echo: true }]);
+     expect(after.messagePage?.messages).toEqual([{ role: "user", content: "hello" }]);
+     release();
+     await running;
+diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/sessions/piSessionService.ts
+--- a/src/server/sessions/piSessionService.ts	2026-11-29 10:33:30.211192477 +0000
++++ b/src/server/sessions/piSessionService.ts	2026-11-29 14:25:30.932244900 +0000
+@@ -31,6 +31,7 @@
+ import type { ClientArchiveSessionsResponse, ClientCommand, ClientCommandResult, ClientMessagePage, ClientSession, ClientSessionCleanupExecuteResponse, ClientSessionCleanupPreviewResponse, ClientSessionModel, ClientSessionModelCatalogEntry, ClientSessionStatus, ClientSessionTreeForkRequest, ClientSessionTreeForkResult, ClientSessionTreeNavigateRequest, ClientSessionTreeNavigateResult, ClientThinkingLevel, SessionRunningShell, SessionRunningTool, SessionStreamSnapshot, SessionUiEvent } from "../types.js";
+ import { projectBrowserMessage, projectBrowserMessageResponse } from "../browserMessageProjection.js";
+ import { pageMessagesAtSafeBoundary } from "./messagePaging.js";
++import { sessionNoticeMessage } from "./sessionNoticeEntry.js";
+ import { PublishedAssistantStream } from "./publishedAssistantStream.js";
+ import type { SessionEventHub } from "../realtime/sessionEventHub.js";
+ import { BUILTIN_COMMANDS } from "./builtinCommands.js";
+@@ -1228,7 +1229,7 @@
+   /** User `!` commands per runtime still running or finished but not yet in history, replayed by `streamSnapshot`. */
+   private readonly runningShells = new WeakMap<PiAgentSession, SessionRunningShell[]>();
+   /** User messages echoed before the SDK appends them; join snapshots keep them until then. */
+-  private readonly pendingPromptEchoes = new WeakMap<PiAgentSession, { userIndex: number; message: ReturnType<typeof userMessage> }[]>();
++  private readonly pendingPromptEchoes = new WeakMap<PiAgentSession, { userIndex: number; message: ReturnType<typeof userMessage> & { echo: true } }[]>();
+   /** The answer being streamed, as its published events built it: the join snapshot's `partial`. */
+   private readonly publishedAssistantPartials = new WeakMap<PiAgentSession, PublishedAssistantStream>();
+   private readonly assistantStreamIds = new WeakMap<PiAgentSession, string>();
+@@ -2364,7 +2365,7 @@
+ 
+   async messages(ref: PiSessionRef, page?: { before?: number; limit?: number }): Promise<ClientMessagePage> {
+     const session = await this.getOrOpen(ref);
+-    return pageMessagesAtSafeBoundary(historyMessagesFromEntries(await this.readableSessionBranch(ref, session)), page);
++    return pageMessagesAtSafeBoundary(historyMessagesFromEntries(await this.readableSessionBranch(ref, session), { notices: true }), page);
+   }
+ 
+   async status(ref: PiSessionRef): Promise<ClientSessionStatus> {
+@@ -2416,7 +2417,7 @@
+       if (!current()) continue;
+       // No await below: history, watermark and replay records form one version.
+       this.pruneRecordedShells(session);
+-      const messages = historyMessagesFromEntries(branch);
++      const messages = historyMessagesFromEntries(branch, { notices: true });
+       const userCount = messages.filter((message) => isRecord(message) && message["role"] === "user").length;
+       const echoes = (this.pendingPromptEchoes.get(session) ?? []).filter((echo) => echo.userIndex >= userCount);
+       messages.push(...echoes.map((echo) => echo.message));
+@@ -2635,7 +2636,7 @@
+     const echoes = this.pendingPromptEchoes.get(session) ?? [];
+     const userCount = historyMessagesFromEntries(session.sessionManager.getBranch()).filter((message) => isRecord(message) && message["role"] === "user").length;
+     const echo = behavior === undefined && echoUserMessage
+-      ? { userIndex: Math.max(userCount, ...echoes.map((pending) => pending.userIndex + 1)), message: userMessage(text, images) }
++      ? { userIndex: Math.max(userCount, ...echoes.map((pending) => pending.userIndex + 1)), message: { ...userMessage(text, images), echo: true as const } }
+       : undefined;
+     if (echo !== undefined) {
+       // SDK input hooks may await before appending the user message. Keep the
+@@ -4462,6 +4463,8 @@
+     }
+     if (eventType === "bash_execution_start") { publish("running bash", "active"); return; }
+     if (eventType === "bash_execution_end") { publish("bash complete", "idle"); return; }
++    // A notice entry shows as a chat card, so the activity line keeps its previous label.
++    if (eventType === "entry_appended" && sessionNoticeMessage(getProperty(event, "entry")) !== undefined) return;
+     if (this.hasActiveWork(session)) publish(eventType.replaceAll("_", " "), "active");
+   }
+ 
+@@ -5043,7 +5046,8 @@
+ /**
+  * Build the optimistic user message echoed to clients. When images are present
+  * we mirror pi's content-array shape (`[{type:"text"}, {type:"image"}, ...]`) so
+- * the local echo matches what pi persists in the session branch.
++ * the local echo matches what pi persists in the session branch. Callers mark
++ * the echo with `echo: true`, so clients tell it from a prompt that has none.
+  */
+ function userMessage(text: string, images: ImageContent[]): { role: "user"; content: string | (ImageContent | { type: "text"; text: string })[] } {
+   if (images.length === 0) return userTextMessage(text);
+@@ -5151,7 +5155,11 @@
+   return historyMessagesFromEntries(session.sessionManager.getBranch());
+ }
+ 
+-function historyMessagesFromEntries(entries: readonly unknown[]): unknown[] {
++/**
++ * The chat history of a branch. Notice entries are only for the browser
++ * transcript (`notices: true`); model-facing readers never get them.
++ */
++function historyMessagesFromEntries(entries: readonly unknown[], options: { notices?: boolean } = {}): unknown[] {
+   const messages: unknown[] = [];
+   // Pi records the initial level at session creation and every later change, so
+   // walking the branch yields the level in effect for each assistant message.
+@@ -5163,6 +5171,10 @@
+       const level = getString(entry, "thinkingLevel");
+       if (level !== undefined) thinkingLevel = level;
+     }
++    else if (entry["type"] === "custom" && options.notices === true) {
++      const notice = sessionNoticeMessage(entry);
++      if (notice !== undefined) messages.push(notice);
++    }
+     else if (entry["type"] === "custom_message" && entry["display"] === true) messages.push({ role: "custom", content: entry["content"], customType: entry["customType"], details: entry["details"], ...entryTimestamp(entry) });
+     else if (entry["type"] === "compaction") messages.push({ role: "system", source: "compaction", content: `Compacted history:\n\n${stringValue(entry["summary"])}`, ...entryTimestamp(entry), ...entryUsage(entry) });
+     else if (entry["type"] === "branch_summary") messages.push({ role: "system", source: "branch_summary", content: `Branch summary:\n\n${stringValue(entry["summary"])}`, ...entryTimestamp(entry), ...entryUsage(entry) });
+@@ -5282,6 +5294,11 @@
+       ),
+     };
+   }
++  if (eventType === "entry_appended") {
++    const notice = sessionNoticeMessage(getProperty(event, "entry"));
++    // Pi writes an answer after the entries appended while it streams, so the card goes before that answer.
++    if (notice !== undefined) return { type: "message.append", message: streamId === undefined ? notice : { ...notice, beforeStreamId: streamId } };
++  }
+   return { type: "pi.event", eventType: eventType ?? "unknown" };
+ }
+ 
+diff -ruN -x .git a/src/server/sessions/sessionNoticeEntry.ts b/src/server/sessions/sessionNoticeEntry.ts
+--- a/src/server/sessions/sessionNoticeEntry.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessions/sessionNoticeEntry.ts	2026-11-29 14:24:13.926416219 +0000
+@@ -0,0 +1,58 @@
++import { SESSION_NOTICE_DETAILS_BYTES, SESSION_NOTICE_TEXT_BYTES, type SessionNoticeLevel, type SessionNoticeMessage } from "../../shared/sessionNotice.js";
++
++const NOTICE_LEVELS: readonly SessionNoticeLevel[] = ["info", "warning", "error"];
++
++/**
++ * The chat line of a `custom` session entry that an extension marked as a notice
++ * with `data.notice.text`, or undefined for any other entry. Only the browser
++ * transcript uses it: pi keeps `custom` entries out of the model context, and
++ * subsession tools must not see them either.
++ */
++export function sessionNoticeMessage(entry: unknown): SessionNoticeMessage | undefined {
++  if (!isRecord(entry) || entry["type"] !== "custom") return undefined;
++  const data = entry["data"];
++  const notice = isRecord(data) ? data["notice"] : undefined;
++  if (!isRecord(notice)) return undefined;
++  const rawText = notice["text"];
++  if (typeof rawText !== "string" || rawText === "") return undefined;
++  const rawLevel = notice["level"];
++  const rawDetails = notice["details"];
++  const text = truncateNoticeString(rawText, SESSION_NOTICE_TEXT_BYTES);
++  const details = typeof rawDetails === "string" && rawDetails !== ""
++    ? truncateNoticeString(rawDetails, SESSION_NOTICE_DETAILS_BYTES)
++    : undefined;
++  const entryId = nonEmptyString(entry["id"]);
++  const timestamp = nonEmptyString(entry["timestamp"]);
++  return {
++    role: "notice",
++    customType: nonEmptyString(entry["customType"]) ?? "",
++    level: NOTICE_LEVELS.find((level) => level === rawLevel) ?? "info",
++    text: text.message,
++    ...(text.truncated ? { textTruncated: true } : {}),
++    ...(details === undefined ? {} : { details: details.message }),
++    ...(details?.truncated === true ? { detailsTruncated: true } : {}),
++    ...(entryId === undefined ? {} : { entryId }),
++    ...(timestamp === undefined ? {} : { timestamp }),
++  };
++}
++
++/**
++ * Cuts a string to `maxBytes` of UTF-8 on a code point boundary, like the tray
++ * does. This runs on every history build, so the work is bounded by the limit
++ * and not by the length of the string: nothing is encoded per code point and a
++ * string that cannot exceed the limit is not encoded at all.
++ */
++function truncateNoticeString(message: string, maxBytes: number): { message: string; truncated: boolean } {
++  // A UTF-16 unit takes at most three bytes in UTF-8.
++  if (message.length * 3 <= maxBytes) return { message, truncated: false };
++  const { read } = new TextEncoder().encodeInto(message, new Uint8Array(maxBytes));
++  return read === message.length ? { message, truncated: false } : { message: message.slice(0, read), truncated: true };
++}
++
++function nonEmptyString(value: unknown): string | undefined {
++  return typeof value === "string" && value !== "" ? value : undefined;
++}
++
++function isRecord(value: unknown): value is Record<string, unknown> {
++  return typeof value === "object" && value !== null && !Array.isArray(value);
++}
+diff -ruN -x .git a/src/shared/sessionNotice.ts b/src/shared/sessionNotice.ts
+--- a/src/shared/sessionNotice.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/shared/sessionNotice.ts	2026-11-29 12:13:19.219681976 +0000
+@@ -0,0 +1,23 @@
++/** UTF-8 byte caps of a notice entry's text and details in the chat, cut at a code point boundary. */
++export const SESSION_NOTICE_TEXT_BYTES = 8 * 1024;
++export const SESSION_NOTICE_DETAILS_BYTES = 64 * 1024;
++
++export type SessionNoticeLevel = "info" | "warning" | "error";
++
++/**
++ * A pi `custom` session entry with a valid `data.notice`, as history pages and
++ * live `message.append` events carry it. The flags mark a cut text or details.
++ */
++export interface SessionNoticeMessage {
++  role: "notice";
++  customType: string;
++  level: SessionNoticeLevel;
++  text: string;
++  textTruncated?: boolean;
++  details?: string;
++  detailsTruncated?: boolean;
++  entryId?: string;
++  timestamp?: string;
++  /** Live only: the answer streaming when the entry was appended; the session file stores the entry before it. */
++  beforeStreamId?: string;
++}
