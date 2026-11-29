@@ -1,15 +1,6 @@
---- a/package.json
-+++ b/package.json
-@@ -90,6 +90,7 @@
-     "@fastify/compress": "^9.0.0",
-     "@fastify/static": "^10.1.2",
-     "@fastify/websocket": "^11.3.0",
-+    "@lezer/highlight": "^1.2.3",
-     "@xterm/addon-fit": "^0.11.0",
-     "@xterm/xterm": "^6.0.0",
-     "diff": "^9.0.0",
---- a/package-lock.json
-+++ b/package-lock.json
+diff -ruN -x .git a/package-lock.json b/package-lock.json
+--- a/package-lock.json	2026-11-28 12:06:47.432453888 +0000
++++ b/package-lock.json	2026-11-28 12:06:48.244473935 +0000
 @@ -25,6 +25,7 @@
          "@fastify/compress": "^9.0.0",
          "@fastify/static": "^10.1.2",
@@ -18,463 +9,66 @@
          "@xterm/addon-fit": "^0.11.0",
          "@xterm/xterm": "^6.0.0",
          "diff": "^9.0.0",
---- a/src/client/src/components/ToolExecutionView.ts
-+++ b/src/client/src/components/ToolExecutionView.ts
-@@ -1,15 +1,55 @@
- import { LitElement, css, html } from "lit";
- import { customElement, property, state } from "lit/decorators.js";
- import { writeClipboardText } from "../clipboard";
-+import { toolArgsCardVisible, toolContentCardVisible } from "../chatDisclosureModes";
-+import type { CodeHighlightLine } from "../codeHighlight";
-+import { languageForPath } from "../codeLanguage";
-+import type { CodeLanguage } from "../codeLanguage";
- import type { ToolExecutionPart } from "./shared";
+diff -ruN -x .git a/package.json b/package.json
+--- a/package.json	2026-11-28 12:06:47.436453987 +0000
++++ b/package.json	2026-11-28 12:06:48.244473935 +0000
+@@ -90,6 +90,7 @@
+     "@fastify/compress": "^9.0.0",
+     "@fastify/static": "^10.1.2",
+     "@fastify/websocket": "^11.3.0",
++    "@lezer/highlight": "^1.2.3",
+     "@xterm/addon-fit": "^0.11.0",
+     "@xterm/xterm": "^6.0.0",
+     "diff": "^9.0.0",
+diff -ruN -x .git a/src/client/src/chatDisclosureModes.ts b/src/client/src/chatDisclosureModes.ts
+--- a/src/client/src/chatDisclosureModes.ts	2026-11-28 12:06:48.148471565 +0000
++++ b/src/client/src/chatDisclosureModes.ts	2026-11-28 20:35:03.027319017 +0000
+@@ -1,6 +1,7 @@
+ import type { PiWebDisclosureConfig, PiWebDisclosureMode, PiWebGroupDisclosureMode } from "./api";
+ import type { ChatGroup } from "./chatGroups";
+ import type { ChatPart, ToolExecutionPart } from "./components/shared";
++import { liveEditInputDiff } from "./editInputDiff";
  
- const MAX_COLLAPSED_DIFF_LINES = 180;
-+let codeHighlightModulePromise: Promise<typeof import("../codeHighlight")> | undefined;
+ export type PiWebPartDisclosureKind = Exclude<keyof PiWebDisclosureConfig, "eventsGroup">;
  
- interface ToolTarget {
-   label: "Command" | "File" | "Input";
-   text: string;
+@@ -42,9 +43,10 @@
+   return [path, getString(part.args, "command"), part.summary].some((text) => text !== undefined && text !== "");
  }
  
-+type ToolScroller = "details" | "args" | "content" | "diff" | "result";
-+
-+interface ToolScrollerState {
-+  pinned: boolean;
-+  initialized: boolean;
-+}
-+
-+interface InputCardOptions {
-+  scroller: "args" | "content";
-+  label: string;
-+  text: string;
-+  copyText: string;
-+  language: CodeLanguage | undefined;
-+  numbered: boolean;
-+  open: boolean;
-+  showFull: boolean;
-+  copied: boolean;
-+  live: boolean;
-+  fullLabel: string;
-+  copyLabel: string;
-+  onToggle: (event: Event) => void;
-+  onCopy: (value: string) => Promise<void>;
-+  onShowAll: () => void;
-+}
-+
-+const TOOL_SCROLLERS: ToolScroller[] = ["details", "args", "content", "diff", "result"];
-+const TOOL_SCROLLER_SELECTORS: Record<ToolScroller, string> = {
-+  details: ".text-body .detail-target-value",
-+  args: '[data-scroller="args"]',
-+  content: '[data-scroller="content"]',
-+  diff: ".diff-details .diff",
-+  result: ".result-body .detail-result pre",
-+};
-+const MAX_LIVE_HIGHLIGHT_TEXT_LENGTH = 65_536;
-+
- @customElement("tool-execution-view")
- export class ToolExecutionView extends LitElement {
-   @property({ attribute: false }) execution: ToolExecutionPart | undefined;
-@@ -19,7 +59,173 @@
-   @property({ attribute: false }) argsOpen = false;
-   @property({ attribute: false }) contentOpen = true;
-   @state() private showFullDiff = false;
-+  @state() private showFullArgs = false;
-+  @state() private showFullContent = false;
-   @state() private copied = false;
-+  @state() private copiedArgs = false;
-+  @state() private copiedContent = false;
-+  private codeHighlightModule: typeof import("../codeHighlight") | undefined;
-+  private codeHighlightLoadStarted = false;
-+  private scrollerListenersAttached = false;
-+  private callIdentityToolCallId: string | undefined;
-+  private callIdentityToolName: string | undefined;
-+  private callIdentityStatus: ToolExecutionPart["status"] | undefined;
-+  private pendingInputScrollRestore: { scroller: "args" | "content"; scrollTop: number } | undefined;
-+  private sawLiveExecution = false;
-+  private readonly scrollerStates: Record<ToolScroller, ToolScrollerState> = {
-+    details: { pinned: true, initialized: false },
-+    args: { pinned: true, initialized: false },
-+    content: { pinned: true, initialized: false },
-+    diff: { pinned: true, initialized: false },
-+    result: { pinned: true, initialized: false },
-+  };
-+
-+  override connectedCallback(): void {
-+    super.connectedCallback();
-+    this.attachScrollerListeners();
-+  }
-+
-+  override willUpdate(changed: Map<PropertyKey, unknown>): void {
-+    if (changed.has("execution")) this.syncCallIdentity(this.execution);
-+  }
-+
-+  override updated(): void {
-+    this.attachScrollerListeners();
-+    const execution = this.execution;
-+    if (execution === undefined) return;
-+    const live = isLiveExecution(execution);
-+    const wasLive = this.sawLiveExecution;
-+    if (live) this.sawLiveExecution = true;
-+    for (const scroller of TOOL_SCROLLERS) {
-+      const element = this.findScroller(scroller);
-+      if (element === undefined || !this.isScrollerOpen(element)) continue;
-+      const state = this.scrollerStates[scroller];
-+      if (!state.initialized) {
-+        this.scrollScrollerToBottom(scroller, element);
-+        continue;
-+      }
-+      if (state.pinned && (live || wasLive)) this.scrollScrollerToBottom(scroller, element);
-+    }
-+    this.restorePendingInputScroll();
-+    if (!live && wasLive) this.sawLiveExecution = false;
-+  }
-+
-+  override disconnectedCallback(): void {
-+    this.detachScrollerListeners();
-+    super.disconnectedCallback();
-+  }
-+
-+  private attachScrollerListeners(): void {
-+    if (this.scrollerListenersAttached) return;
-+    this.renderRoot.addEventListener("scroll", this.onScrollerScroll, true);
-+    this.renderRoot.addEventListener("toggle", this.onScrollerToggle, true);
-+    this.scrollerListenersAttached = true;
-+  }
-+
-+  private detachScrollerListeners(): void {
-+    if (!this.scrollerListenersAttached) return;
-+    this.renderRoot.removeEventListener("scroll", this.onScrollerScroll, true);
-+    this.renderRoot.removeEventListener("toggle", this.onScrollerToggle, true);
-+    this.scrollerListenersAttached = false;
-+  }
-+
-+  private syncCallIdentity(execution: ToolExecutionPart | undefined): void {
-+    if (execution === undefined) {
-+      if (this.callIdentityStatus !== undefined) this.resetPerCallState();
-+      this.callIdentityToolCallId = undefined;
-+      this.callIdentityToolName = undefined;
-+      this.callIdentityStatus = undefined;
-+      return;
-+    }
-+    const toolCallId = execution.toolCallId === "" ? undefined : execution.toolCallId;
-+    const previousStatus = this.callIdentityStatus;
-+    const returnedToLive = (previousStatus === "success" || previousStatus === "error")
-+      && isLiveExecution(execution);
-+    const identityChanged = previousStatus === undefined
-+      || this.callIdentityToolCallId !== toolCallId
-+      || (toolCallId === undefined
-+        && (this.callIdentityToolName !== execution.toolName || returnedToLive));
-+    if (identityChanged) this.resetPerCallState();
-+    this.callIdentityToolCallId = toolCallId;
-+    this.callIdentityToolName = execution.toolName;
-+    this.callIdentityStatus = execution.status;
-+  }
-+
-+  private resetPerCallState(): void {
-+    for (const scroller of TOOL_SCROLLERS) {
-+      this.scrollerStates[scroller].pinned = true;
-+      this.scrollerStates[scroller].initialized = false;
-+    }
-+    this.sawLiveExecution = false;
-+    this.showFullArgs = false;
-+    this.showFullContent = false;
-+    this.pendingInputScrollRestore = undefined;
-+    this.copiedArgs = false;
-+    this.copiedContent = false;
-+  }
-+
-+  private readonly onScrollerScroll = (event: Event): void => {
-+    const target = event.target;
-+    if (!(target instanceof HTMLElement)) return;
-+    for (const scroller of TOOL_SCROLLERS) {
-+      if (!target.matches(TOOL_SCROLLER_SELECTORS[scroller])) continue;
-+      const distanceFromBottom = target.scrollHeight - target.clientHeight - target.scrollTop;
-+      this.scrollerStates[scroller].pinned = distanceFromBottom <= 4;
-+      return;
-+    }
-+  };
-+
-+  private readonly onScrollerToggle = (event: Event): void => {
-+    const details = event.target;
-+    if (!(details instanceof HTMLDetailsElement)) return;
-+    let scroller: ToolScroller | undefined;
-+    if (details.matches(".text-body")) scroller = "details";
-+    else if (details.matches(".input-card") && details.querySelector('[data-scroller="args"]') !== null) scroller = "args";
-+    else if (details.matches(".input-card") && details.querySelector('[data-scroller="content"]') !== null) scroller = "content";
-+    else if (details.matches(".diff-details")) scroller = "diff";
-+    else if (details.matches(".result-body")) {
-+      scroller = "result";
-+      this.resultOpen = details.open;
-+    }
-+    if (scroller === undefined || !details.open) return;
-+    const element = this.findScroller(scroller);
-+    if (element === undefined) return;
-+    this.scrollerStates[scroller].pinned = true;
-+    if (!this.scrollScrollerToBottom(scroller, element)) this.requestUpdate();
-+  };
-+
-+  private findScroller(scroller: ToolScroller): HTMLElement | undefined {
-+    return this.renderRoot.querySelector<HTMLElement>(TOOL_SCROLLER_SELECTORS[scroller]) ?? undefined;
-+  }
-+
-+  private isScrollerOpen(element: HTMLElement): boolean {
-+    return element.closest("details")?.open === true;
-+  }
-+
-+  private scrollScrollerToBottom(scroller: ToolScroller, element: HTMLElement): boolean {
-+    if (element.clientHeight <= 0) return false;
-+    element.scrollTop = element.scrollHeight;
-+    this.scrollerStates[scroller].initialized = true;
-+    return true;
-+  }
-+
-+  private showAllInput(scroller: "args" | "content"): void {
-+    const element = this.findScroller(scroller);
-+    if (element !== undefined) {
-+      this.pendingInputScrollRestore = { scroller, scrollTop: element.scrollTop };
-+    }
-+    if (scroller === "args") this.showFullArgs = true;
-+    else this.showFullContent = true;
-+  }
-+
-+  private restorePendingInputScroll(): void {
-+    const pending = this.pendingInputScrollRestore;
-+    if (pending === undefined) return;
-+    const element = this.findScroller(pending.scroller);
-+    if (element === undefined || element.clientHeight <= 0) return;
-+    element.scrollTop = pending.scrollTop;
-+    this.pendingInputScrollRestore = undefined;
-+  }
- 
-   override render() {
-     const execution = this.execution;
-@@ -52,6 +258,8 @@
- 
-         ${previewMismatch ? html`<p class="notice">Applied diff differs from the preview.</p>` : null}
-         ${this.renderTargetBody(target)}
-+        ${this.renderArgsBody(execution)}
-+        ${this.renderContentBody(execution)}
-         ${visibleDiff === undefined ? null : this.renderDiffBody(visibleDiff, actualDiff === undefined ? "Preview diff" : "Applied diff")}
-         ${this.renderResultBody(previewError ?? execution.resultText, execution.status === "error" || previewError !== undefined)}
-       </section>
-@@ -84,6 +292,152 @@
-     `;
-   }
- 
-+  private renderArgsBody(execution: ToolExecutionPart) {
-+    if (!toolArgsCardVisible(execution)) return null;
-+    let serialized: unknown;
-+    try {
-+      serialized = JSON.stringify(execution.args, null, 2);
-+    } catch {
-+      return null;
-+    }
-+    if (typeof serialized !== "string") return null;
-+    const text = serialized;
-+    return this.renderInputCard({
-+      scroller: "args",
-+      label: "Arguments",
-+      text,
-+      copyText: text,
-+      language: "json",
-+      numbered: false,
-+      open: this.argsOpen,
-+      showFull: isLiveExecution(execution) || this.showFullArgs,
-+      copied: this.copiedArgs,
-+      live: isLiveExecution(execution),
-+      fullLabel: "Full JSON",
-+      copyLabel: "Copy JSON",
-+      onToggle: (event) => { this.onInputToggle("args", event); },
-+      onCopy: (value) => this.copyInput("args", value),
-+      onShowAll: () => { this.showAllInput("args"); },
-+    });
-+  }
-+
-+  private renderContentBody(execution: ToolExecutionPart) {
-+    if (!toolContentCardVisible(execution)) return null;
-+    const text = getString(execution.args, "content");
-+    if (text === undefined) return null;
-+    const displayText = text.endsWith("\n") ? text.slice(0, -1) : text;
-+    const language = languageForPath(pathFromArgs(execution.args));
-+    return this.renderInputCard({
-+      scroller: "content",
-+      label: "Written content",
-+      text: displayText,
-+      copyText: text,
-+      language,
-+      numbered: true,
-+      open: this.contentOpen,
-+      showFull: isLiveExecution(execution) || this.showFullContent,
-+      copied: this.copiedContent,
-+      live: isLiveExecution(execution),
-+      fullLabel: "Full content",
-+      copyLabel: "Copy content",
-+      onToggle: (event) => { this.onInputToggle("content", event); },
-+      onCopy: (value) => this.copyInput("content", value),
-+      onShowAll: () => { this.showAllInput("content"); },
-+    });
-+  }
-+
-+  private renderInputCard(options: InputCardOptions) {
-+    const {
-+      scroller,
-+      label,
-+      text,
-+      copyText,
-+      language,
-+      numbered,
-+      open,
-+      showFull,
-+      copied,
-+      live,
-+      fullLabel,
-+      copyLabel,
-+      onToggle,
-+      onCopy,
-+      onShowAll,
-+    } = options;
-+    const lines = text.split("\n");
-+    const truncated = !showFull && lines.length > MAX_COLLAPSED_DIFF_LINES;
-+    const visibleLines = truncated ? lines.slice(0, MAX_COLLAPSED_DIFF_LINES) : lines;
-+    return html`
-+      <details class="input-card" ?open=${open} @toggle=${onToggle}>
-+        <summary>
-+          <span>${label}</span>
-+          <small>${String(lines.length)} ${lines.length === 1 ? "line" : "lines"}</small>
-+        </summary>
-+        <div class="diff-toolbar">
-+          <span>${truncated ? `Showing ${String(visibleLines.length)} of ${String(lines.length)} lines` : fullLabel}</span>
-+          <button type="button" @click=${() => { void onCopy(copyText); }}>${copied ? "Copied" : copyLabel}</button>
-+        </div>
-+        <pre class="input-card-pre" data-scroller=${scroller} aria-label=${label}>${this.renderCodeLines(visibleLines, language, numbered, live, text.length)}</pre>
-+        ${truncated ? html`
-+          <button class="show-more" type="button" @click=${onShowAll}>
-+            Show all ${String(lines.length)} lines
-+          </button>
-+        ` : null}
-+      </details>
-+    `;
-+  }
-+
-+  private renderCodeLines(
-+    lines: string[],
-+    language: CodeLanguage | undefined,
-+    numbered: boolean,
-+    live: boolean,
-+    textLength: number,
-+  ) {
-+    const shouldHighlight = language !== undefined
-+      && (!live || textLength <= MAX_LIVE_HIGHLIGHT_TEXT_LENGTH);
-+    if (shouldHighlight && this.codeHighlightModule === undefined) this.loadCodeHighlightModule();
-+    const highlightedLines: CodeHighlightLine[] = !shouldHighlight || this.codeHighlightModule === undefined
-+      ? lines.map((text) => text === "" ? [] : [{ text }])
-+      : this.codeHighlightModule.highlightCode(lines.join("\n"), language, { cache: !live });
-+    if (shouldHighlight && this.codeHighlightModule !== undefined) {
-+      const root = this.renderRoot;
-+      if (root instanceof ShadowRoot) this.codeHighlightModule.installCodeHighlightStyles(root);
-+    }
-+    const lineCount = highlightedLines.length;
-+    const lineNumberDigits = String(lineCount).length;
-+    const lineNumberStyle = numbered ? `--line-number-width: ${String(lineNumberDigits)}ch` : "";
-+    return html`<code class=${numbered ? "input-code numbered" : "input-code"} style=${lineNumberStyle}>${highlightedLines.map((line, index) => html`<span class="code-line">${numbered ? html`<span class="line-number" aria-hidden="true">${String(index + 1)}</span>` : null}<span class="line-content">${line.map((segment) => segment.className === undefined ? segment.text : html`<span class=${segment.className}>${segment.text}</span>`)}</span></span>`)}</code>`;
-+  }
-+
-+  private loadCodeHighlightModule(): void {
-+    if (this.codeHighlightLoadStarted) return;
-+    this.codeHighlightLoadStarted = true;
-+    codeHighlightModulePromise ??= import("../codeHighlight");
-+    void codeHighlightModulePromise.then((module) => {
-+      this.codeHighlightModule = module;
-+      if (this.isConnected) this.requestUpdate();
-+    }).catch(() => { return; });
-+  }
-+
-+  private onInputToggle(kind: "args" | "content", event: Event): void {
-+    const details = event.currentTarget;
-+    if (!(details instanceof HTMLDetailsElement)) return;
-+    if (kind === "args") this.argsOpen = details.open;
-+    else this.contentOpen = details.open;
-+  }
-+
-+  private async copyInput(kind: "args" | "content", text: string): Promise<void> {
-+    const copied = await writeClipboardText(text);
-+    if (kind === "args") this.copiedArgs = copied;
-+    else this.copiedContent = copied;
-+    if (!copied) return;
-+    window.setTimeout(() => {
-+      if (kind === "args") this.copiedArgs = false;
-+      else this.copiedContent = false;
-+    }, 1200);
-+  }
-+
-   private renderResultBody(text: string | undefined, isError: boolean) {
-     if (text === undefined || text === "") return null;
-     return html`
-@@ -176,9 +530,25 @@
-     .diff .added { background: color-mix(in srgb, var(--pi-success) 12%, transparent); }
-     .diff .removed { background: color-mix(in srgb, var(--pi-danger) 12%, transparent); }
-     .show-more { justify-self: start; }
-+    .input-card { min-width: 0; max-width: 100%; border-top: 1px solid var(--pi-border-muted); padding-top: 6px; }
-+    .input-card > summary { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; color: var(--pi-muted); cursor: pointer; }
-+    .input-card > summary span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-+    .input-card > summary small { flex: 0 0 auto; color: var(--pi-dim); }
-+    .input-card-pre { box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0; max-height: 50vh; max-height: 50dvh; margin: 6px 0 0; overflow-x: auto; overflow-y: auto; border: 1px solid var(--pi-border-muted); border-radius: 7px; background: var(--pi-bg); padding: 8px; color: var(--pi-text); font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre; }
-+    .input-code { display: block; width: max-content; min-width: 100%; font: inherit; }
-+    .code-line { display: flex; min-height: 1.45em; white-space: pre; }
-+    .line-content { flex: 0 0 auto; white-space: pre; }
-+    .line-number { box-sizing: border-box; flex: 0 0 var(--line-number-width); width: var(--line-number-width); margin-right: 1em; color: var(--pi-dim); text-align: right; user-select: none; -webkit-user-select: none; }
-+    .tool-card .text-body .detail-target-value { max-height: 50vh; max-height: 50dvh; overflow-y: auto; }
-+    .tool-card .result-body .detail-result pre { max-height: 50vh; max-height: 50dvh; overflow-y: auto; }
-+    .tool-card .diff { max-height: 50vh; max-height: 50dvh; overflow-y: auto; }
-   `;
+-/** Whether the tool execution can render an Applied diff or Preview diff card. */
++/** Whether the tool execution can render an Applied diff, Preview diff or live Edit input card. */
+ export function toolDiffCardVisible(part: ToolExecutionPart): boolean {
+-  return getString(part.details, "diff") !== undefined || part.preview?.diff !== undefined;
++  return getString(part.details, "diff") !== undefined || part.preview?.diff !== undefined
++    || liveEditInputDiff(part) !== undefined;
  }
  
-+function isLiveExecution(execution: ToolExecutionPart): boolean {
-+  return execution.status === "pending" || execution.status === "running";
+ /** Whether the tool execution can render a Result card with its result or live preview error. */
+diff -ruN -x .git a/src/client/src/chatScrollPosition.ts b/src/client/src/chatScrollPosition.ts
+--- a/src/client/src/chatScrollPosition.ts	2026-11-28 12:06:47.472454876 +0000
++++ b/src/client/src/chatScrollPosition.ts	2026-11-28 12:06:48.248474034 +0000
+@@ -179,6 +179,18 @@
+   return distanceFromScrollBottom(scroller) < threshold;
+ }
+ 
++export function hasScrollableAncestorInEventPath(eventPath: readonly EventTarget[], boundary: Element): boolean {
++  for (const target of eventPath) {
++    if (target === boundary) return false;
++    if (!(target instanceof HTMLElement)) continue;
++    const overflowY = getComputedStyle(target).overflowY;
++    if ((overflowY === "auto" || overflowY === "scroll")
++      && target.scrollHeight > target.clientHeight + 1
++      && target.scrollTop > 0) return true;
++  }
++  return false;
 +}
 +
- function toolTarget(execution: ToolExecutionPart, path: string | undefined): ToolTarget | undefined {
-   if (path !== undefined && path !== "") return { label: "File", text: path };
-   const command = getString(execution.args, "command");
---- a/src/client/src/components/shared.ts
-+++ b/src/client/src/components/shared.ts
-@@ -462,6 +462,7 @@
-   .summary { color: var(--pi-muted); margin-left: 6px; }
-   .part:is(details) { border-top: 1px solid var(--pi-border); padding-top: 8px; }
-   .part > formatted-text { display: block; max-width: 100%; min-width: 0; overflow: visible; }
-+  details.part.tool-result > formatted-text { display: block; max-height: 50vh; max-height: 50dvh; overflow-y: auto; }
-   .skill-invocation, .skill-read { border: 1px solid var(--pi-border); border-radius: 8px; background: var(--pi-surface); padding: 8px 10px; }
-   .skill-invocation > summary, .skill-read > strong { color: var(--pi-purple); }
-   .skill-invocation > small, .skill-read > small { display: block; margin: 6px 0 0; color: var(--pi-muted); }
---- a/src/client/src/codeLanguage.ts
-+++ b/src/client/src/codeLanguage.ts
-@@ -0,0 +1,22 @@
-+export type CodeLanguage = "typescript" | "javascript" | "json" | "markdown" | "css" | "html" | "python" | "rust" | "go";
-+
-+export function languageForPath(path: string | undefined): CodeLanguage | undefined {
-+  if (path === undefined) return undefined;
-+  const ext = path.split(".").pop()?.toLowerCase();
-+  const languages: Record<string, CodeLanguage | undefined> = {
-+    ts: "typescript",
-+    tsx: "typescript",
-+    js: "javascript",
-+    jsx: "javascript",
-+    json: "json",
-+    md: "markdown",
-+    markdown: "markdown",
-+    css: "css",
-+    htm: "html",
-+    html: "html",
-+    py: "python",
-+    rs: "rust",
-+    go: "go",
-+  };
-+  return ext === undefined ? undefined : languages[ext];
-+}
---- a/src/client/src/codeHighlight.ts
-+++ b/src/client/src/codeHighlight.ts
+ export function captureScrollPosition(scroller: ChatScrollViewport, anchor: ChatScrollElement): ChatAnchorScrollPosition {
+   const chatTop = scroller.getBoundingClientRect().top;
+   return {
+diff -ruN -x .git a/src/client/src/codeHighlight.ts b/src/client/src/codeHighlight.ts
+--- a/src/client/src/codeHighlight.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/client/src/codeHighlight.ts	2026-11-28 12:06:48.248474034 +0000
 @@ -0,0 +1,123 @@
 +import { css as cssLang } from "@codemirror/lang-css";
 +import { go } from "@codemirror/lang-go";
@@ -599,8 +193,35 @@
 +function plainCodeLines(text: string): CodeHighlightLine[] {
 +  return text.split("\n").map((line) => line === "" ? [] : [{ text: line }]);
 +}
---- a/src/client/src/components/ChatView.ts
-+++ b/src/client/src/components/ChatView.ts
+diff -ruN -x .git a/src/client/src/codeLanguage.ts b/src/client/src/codeLanguage.ts
+--- a/src/client/src/codeLanguage.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/client/src/codeLanguage.ts	2026-11-28 12:06:48.248474034 +0000
+@@ -0,0 +1,22 @@
++export type CodeLanguage = "typescript" | "javascript" | "json" | "markdown" | "css" | "html" | "python" | "rust" | "go";
++
++export function languageForPath(path: string | undefined): CodeLanguage | undefined {
++  if (path === undefined) return undefined;
++  const ext = path.split(".").pop()?.toLowerCase();
++  const languages: Record<string, CodeLanguage | undefined> = {
++    ts: "typescript",
++    tsx: "typescript",
++    js: "javascript",
++    jsx: "javascript",
++    json: "json",
++    md: "markdown",
++    markdown: "markdown",
++    css: "css",
++    htm: "html",
++    html: "html",
++    py: "python",
++    rs: "rust",
++    go: "go",
++  };
++  return ext === undefined ? undefined : languages[ext];
++}
+diff -ruN -x .git a/src/client/src/components/ChatView.ts b/src/client/src/components/ChatView.ts
+--- a/src/client/src/components/ChatView.ts	2026-11-28 12:06:48.148471565 +0000
++++ b/src/client/src/components/ChatView.ts	2026-11-28 12:06:48.248474034 +0000
 @@ -7,7 +7,7 @@
  import { writeClipboardText } from "../clipboard";
  import { capturePrependScrollAnchor, PREPEND_RESTORE_SETTLE_FRAMES, restorePrependScrollAnchor, type PrependScrollAnchor } from "../chatScrollAnchoring";
@@ -863,24 +484,759 @@
          this.suppressScrollSave = false;
          this.suppressLoadMoreRequests = false;
        });
---- a/src/client/src/chatScrollPosition.ts
-+++ b/src/client/src/chatScrollPosition.ts
-@@ -179,6 +179,18 @@
-   return distanceFromScrollBottom(scroller) < threshold;
- }
- 
-+export function hasScrollableAncestorInEventPath(eventPath: readonly EventTarget[], boundary: Element): boolean {
-+  for (const target of eventPath) {
-+    if (target === boundary) return false;
-+    if (!(target instanceof HTMLElement)) continue;
-+    const overflowY = getComputedStyle(target).overflowY;
-+    if ((overflowY === "auto" || overflowY === "scroll")
-+      && target.scrollHeight > target.clientHeight + 1
-+      && target.scrollTop > 0) return true;
-+  }
-+  return false;
+diff -ruN -x .git a/src/client/src/components/ToolExecutionView.test.ts b/src/client/src/components/ToolExecutionView.test.ts
+--- a/src/client/src/components/ToolExecutionView.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/client/src/components/ToolExecutionView.test.ts	2026-11-28 21:22:31.834258744 +0000
+@@ -0,0 +1,130 @@
++// @vitest-environment happy-dom
++import { afterEach, describe, expect, it } from "vitest";
++import { ToolExecutionView } from "./ToolExecutionView";
++import type { ToolExecutionPart } from "./shared";
++
++const ARGS = { path: "notes.md", edits: [{ oldText: "---\nold", newText: "new" }] };
++const DIFF = " 1 ---\n-2 old\n+2 new";
++const APPLIED_DIFF = " 1 ---\n-2 old\n+2 newer\n 3 tail";
++const PREVIEW_ERROR = "Could not find the exact text in notes.md.";
++
++afterEach(() => {
++  document.body.replaceChildren();
++  localStorage.clear();
++});
++
++function editPart(overrides: Partial<ToolExecutionPart> = {}): ToolExecutionPart {
++  return { type: "toolExecution", toolName: "edit", toolCallId: "edit-1", summary: "notes.md", status: "pending", args: ARGS, ...overrides };
 +}
 +
- export function captureScrollPosition(scroller: ChatScrollViewport, anchor: ChatScrollElement): ChatAnchorScrollPosition {
-   const chatTop = scroller.getBoundingClientRect().top;
-   return {
++async function settle(view: ToolExecutionView): Promise<void> {
++  await view.updateComplete;
++  await view.updateComplete;
++}
++
++async function mount(execution: ToolExecutionPart): Promise<ToolExecutionView> {
++  const view = new ToolExecutionView();
++  view.execution = execution;
++  document.body.append(view);
++  await settle(view);
++  return view;
++}
++
++async function update(view: ToolExecutionView, execution: ToolExecutionPart): Promise<void> {
++  view.execution = execution;
++  await settle(view);
++}
++
++function root(view: ToolExecutionView): ShadowRoot {
++  const shadow = view.shadowRoot;
++  if (shadow === null) throw new Error("tool-execution-view has no shadow root");
++  return shadow;
++}
++
++function textOf(node: Node | null): string {
++  return node?.textContent ?? "";
++}
++
++function diffSections(view: ToolExecutionView): Element[] {
++  return Array.from(root(view).querySelectorAll(".diff-details"));
++}
++
++function diffLabel(view: ToolExecutionView): string {
++  return textOf(root(view).querySelector(".diff-details > summary > span"));
++}
++
++function diffLines(view: ToolExecutionView): string[] {
++  return Array.from(root(view).querySelectorAll(".diff-content > span"), (span) => textOf(span));
++}
++
++function diffClasses(view: ToolExecutionView): string[] {
++  return Array.from(root(view).querySelectorAll(".diff-content > span"), (span) => span.className);
++}
++
++describe("ToolExecutionView edit input", () => {
++  it("replaces the live edit input with the preview and then the applied diff in one card", async () => {
++    const view = await mount(editPart());
++    expect(diffSections(view)).toHaveLength(1);
++    expect(diffLabel(view)).toBe("Edit input");
++    expect(diffLines(view)).toEqual(["@@ edit 1 @@", "----", "-old", "+new"]);
++    expect(diffClasses(view)).toEqual(["hunk", "removed", "removed", "added"]);
++    expect(root(view).querySelector(".diff-stats")).toBeNull();
++
++    await update(view, editPart({ status: "running" }));
++    expect(diffLabel(view)).toBe("Edit input");
++
++    const editedArgs = { path: "notes.md", edits: [{ oldText: "old", newText: "new" }, { oldText: "two\nlines", newText: "2" }] };
++    await update(view, editPart({ status: "running", args: editedArgs }));
++    expect(diffSections(view)).toHaveLength(1);
++    expect(diffLabel(view)).toBe("Edit input");
++    expect(diffLines(view)).toEqual(["@@ edit 1 @@", "-old", "+new", "@@ edit 2 @@", "-two", "-lines", "+2"]);
++    expect(diffClasses(view)).toEqual(["hunk", "removed", "added", "hunk", "removed", "removed", "added"]);
++
++    await update(view, editPart({ status: "running", preview: { diff: DIFF } }));
++    expect(diffSections(view)).toHaveLength(1);
++    expect(diffLabel(view)).toBe("Preview diff");
++    expect(diffLines(view)).toEqual(DIFF.split("\n"));
++    expect(textOf(root(view).querySelector(".diff-stats"))).toBe("+1/-1");
++
++    await update(view, editPart({ status: "success", preview: { diff: DIFF }, details: { diff: DIFF } }));
++    expect(diffSections(view)).toHaveLength(1);
++    expect(diffLabel(view)).toBe("Applied diff");
++    expect(diffLines(view)).toEqual(DIFF.split("\n"));
++
++    await update(view, editPart({ status: "success", preview: { diff: DIFF }, details: { diff: APPLIED_DIFF } }));
++    expect(diffSections(view)).toHaveLength(1);
++    expect(diffLabel(view)).toBe("Applied diff");
++    expect(diffLines(view)).toEqual(APPLIED_DIFF.split("\n"));
++    expect(diffLines(view)).not.toEqual(DIFF.split("\n"));
++    expect(document.body.querySelectorAll("tool-execution-view")).toHaveLength(1);
++  });
++
++  it("shows every line of a live edit input but keeps the limit of a preview diff", async () => {
++    const newText = Array.from({ length: 200 }, (_, index) => `line ${String(index + 1)}`).join("\n");
++    const args = { path: "notes.md", edits: [{ oldText: "old", newText }] };
++    const view = await mount(editPart({ args }));
++    expect(diffLabel(view)).toBe("Edit input");
++    expect(diffLines(view)).toHaveLength(202);
++    expect(root(view).querySelector(".diff-details .show-more")).toBeNull();
++    expect(textOf(root(view).querySelector(".diff-toolbar > span"))).toBe("Full diff");
++
++    const longDiff = ["-1 old", ...newText.split("\n").map((line, index) => `+${String(index + 1)} ${line}`)].join("\n");
++    await update(view, editPart({ args, status: "running", preview: { diff: longDiff } }));
++    expect(diffLabel(view)).toBe("Preview diff");
++    expect(diffLines(view)).toHaveLength(180);
++    expect(root(view).querySelector(".diff-details .show-more")).not.toBeNull();
++  });
++
++  it("drops the edit input for a preview error and a call that ends without a diff", async () => {
++    const view = await mount(editPart({ status: "running" }));
++    expect(diffLabel(view)).toBe("Edit input");
++
++    await update(view, editPart({ status: "running", preview: { error: PREVIEW_ERROR } }));
++    expect(diffSections(view)).toHaveLength(0);
++    expect(textOf(root(view).querySelector(".result-body .detail-result pre"))).toBe(PREVIEW_ERROR);
++
++    await update(view, editPart({ status: "error", resultText: PREVIEW_ERROR }));
++    expect(diffSections(view)).toHaveLength(0);
++    expect(textOf(root(view).querySelector(".result-body .detail-result pre"))).toBe(PREVIEW_ERROR);
++  });
++});
+diff -ruN -x .git a/src/client/src/components/ToolExecutionView.ts b/src/client/src/components/ToolExecutionView.ts
+--- a/src/client/src/components/ToolExecutionView.ts	2026-11-28 12:06:48.148471565 +0000
++++ b/src/client/src/components/ToolExecutionView.ts	2026-11-28 20:35:03.039319284 +0000
+@@ -1,15 +1,56 @@
+ import { LitElement, css, html } from "lit";
++import { editInputLineClass, liveEditInputDiff } from "../editInputDiff";
+ import { customElement, property, state } from "lit/decorators.js";
+ import { writeClipboardText } from "../clipboard";
++import { toolArgsCardVisible, toolContentCardVisible } from "../chatDisclosureModes";
++import type { CodeHighlightLine } from "../codeHighlight";
++import { languageForPath } from "../codeLanguage";
++import type { CodeLanguage } from "../codeLanguage";
+ import type { ToolExecutionPart } from "./shared";
+ 
+ const MAX_COLLAPSED_DIFF_LINES = 180;
++let codeHighlightModulePromise: Promise<typeof import("../codeHighlight")> | undefined;
+ 
+ interface ToolTarget {
+   label: "Command" | "File" | "Input";
+   text: string;
+ }
+ 
++type ToolScroller = "details" | "args" | "content" | "diff" | "result";
++
++interface ToolScrollerState {
++  pinned: boolean;
++  initialized: boolean;
++}
++
++interface InputCardOptions {
++  scroller: "args" | "content";
++  label: string;
++  text: string;
++  copyText: string;
++  language: CodeLanguage | undefined;
++  numbered: boolean;
++  open: boolean;
++  showFull: boolean;
++  copied: boolean;
++  live: boolean;
++  fullLabel: string;
++  copyLabel: string;
++  onToggle: (event: Event) => void;
++  onCopy: (value: string) => Promise<void>;
++  onShowAll: () => void;
++}
++
++const TOOL_SCROLLERS: ToolScroller[] = ["details", "args", "content", "diff", "result"];
++const TOOL_SCROLLER_SELECTORS: Record<ToolScroller, string> = {
++  details: ".text-body .detail-target-value",
++  args: '[data-scroller="args"]',
++  content: '[data-scroller="content"]',
++  diff: ".diff-details .diff",
++  result: ".result-body .detail-result pre",
++};
++const MAX_LIVE_HIGHLIGHT_TEXT_LENGTH = 65_536;
++
+ @customElement("tool-execution-view")
+ export class ToolExecutionView extends LitElement {
+   @property({ attribute: false }) execution: ToolExecutionPart | undefined;
+@@ -19,7 +60,173 @@
+   @property({ attribute: false }) argsOpen = false;
+   @property({ attribute: false }) contentOpen = true;
+   @state() private showFullDiff = false;
++  @state() private showFullArgs = false;
++  @state() private showFullContent = false;
+   @state() private copied = false;
++  @state() private copiedArgs = false;
++  @state() private copiedContent = false;
++  private codeHighlightModule: typeof import("../codeHighlight") | undefined;
++  private codeHighlightLoadStarted = false;
++  private scrollerListenersAttached = false;
++  private callIdentityToolCallId: string | undefined;
++  private callIdentityToolName: string | undefined;
++  private callIdentityStatus: ToolExecutionPart["status"] | undefined;
++  private pendingInputScrollRestore: { scroller: "args" | "content"; scrollTop: number } | undefined;
++  private sawLiveExecution = false;
++  private readonly scrollerStates: Record<ToolScroller, ToolScrollerState> = {
++    details: { pinned: true, initialized: false },
++    args: { pinned: true, initialized: false },
++    content: { pinned: true, initialized: false },
++    diff: { pinned: true, initialized: false },
++    result: { pinned: true, initialized: false },
++  };
++
++  override connectedCallback(): void {
++    super.connectedCallback();
++    this.attachScrollerListeners();
++  }
++
++  override willUpdate(changed: Map<PropertyKey, unknown>): void {
++    if (changed.has("execution")) this.syncCallIdentity(this.execution);
++  }
++
++  override updated(): void {
++    this.attachScrollerListeners();
++    const execution = this.execution;
++    if (execution === undefined) return;
++    const live = isLiveExecution(execution);
++    const wasLive = this.sawLiveExecution;
++    if (live) this.sawLiveExecution = true;
++    for (const scroller of TOOL_SCROLLERS) {
++      const element = this.findScroller(scroller);
++      if (element === undefined || !this.isScrollerOpen(element)) continue;
++      const state = this.scrollerStates[scroller];
++      if (!state.initialized) {
++        this.scrollScrollerToBottom(scroller, element);
++        continue;
++      }
++      if (state.pinned && (live || wasLive)) this.scrollScrollerToBottom(scroller, element);
++    }
++    this.restorePendingInputScroll();
++    if (!live && wasLive) this.sawLiveExecution = false;
++  }
++
++  override disconnectedCallback(): void {
++    this.detachScrollerListeners();
++    super.disconnectedCallback();
++  }
++
++  private attachScrollerListeners(): void {
++    if (this.scrollerListenersAttached) return;
++    this.renderRoot.addEventListener("scroll", this.onScrollerScroll, true);
++    this.renderRoot.addEventListener("toggle", this.onScrollerToggle, true);
++    this.scrollerListenersAttached = true;
++  }
++
++  private detachScrollerListeners(): void {
++    if (!this.scrollerListenersAttached) return;
++    this.renderRoot.removeEventListener("scroll", this.onScrollerScroll, true);
++    this.renderRoot.removeEventListener("toggle", this.onScrollerToggle, true);
++    this.scrollerListenersAttached = false;
++  }
++
++  private syncCallIdentity(execution: ToolExecutionPart | undefined): void {
++    if (execution === undefined) {
++      if (this.callIdentityStatus !== undefined) this.resetPerCallState();
++      this.callIdentityToolCallId = undefined;
++      this.callIdentityToolName = undefined;
++      this.callIdentityStatus = undefined;
++      return;
++    }
++    const toolCallId = execution.toolCallId === "" ? undefined : execution.toolCallId;
++    const previousStatus = this.callIdentityStatus;
++    const returnedToLive = (previousStatus === "success" || previousStatus === "error")
++      && isLiveExecution(execution);
++    const identityChanged = previousStatus === undefined
++      || this.callIdentityToolCallId !== toolCallId
++      || (toolCallId === undefined
++        && (this.callIdentityToolName !== execution.toolName || returnedToLive));
++    if (identityChanged) this.resetPerCallState();
++    this.callIdentityToolCallId = toolCallId;
++    this.callIdentityToolName = execution.toolName;
++    this.callIdentityStatus = execution.status;
++  }
++
++  private resetPerCallState(): void {
++    for (const scroller of TOOL_SCROLLERS) {
++      this.scrollerStates[scroller].pinned = true;
++      this.scrollerStates[scroller].initialized = false;
++    }
++    this.sawLiveExecution = false;
++    this.showFullArgs = false;
++    this.showFullContent = false;
++    this.pendingInputScrollRestore = undefined;
++    this.copiedArgs = false;
++    this.copiedContent = false;
++  }
++
++  private readonly onScrollerScroll = (event: Event): void => {
++    const target = event.target;
++    if (!(target instanceof HTMLElement)) return;
++    for (const scroller of TOOL_SCROLLERS) {
++      if (!target.matches(TOOL_SCROLLER_SELECTORS[scroller])) continue;
++      const distanceFromBottom = target.scrollHeight - target.clientHeight - target.scrollTop;
++      this.scrollerStates[scroller].pinned = distanceFromBottom <= 4;
++      return;
++    }
++  };
++
++  private readonly onScrollerToggle = (event: Event): void => {
++    const details = event.target;
++    if (!(details instanceof HTMLDetailsElement)) return;
++    let scroller: ToolScroller | undefined;
++    if (details.matches(".text-body")) scroller = "details";
++    else if (details.matches(".input-card") && details.querySelector('[data-scroller="args"]') !== null) scroller = "args";
++    else if (details.matches(".input-card") && details.querySelector('[data-scroller="content"]') !== null) scroller = "content";
++    else if (details.matches(".diff-details")) scroller = "diff";
++    else if (details.matches(".result-body")) {
++      scroller = "result";
++      this.resultOpen = details.open;
++    }
++    if (scroller === undefined || !details.open) return;
++    const element = this.findScroller(scroller);
++    if (element === undefined) return;
++    this.scrollerStates[scroller].pinned = true;
++    if (!this.scrollScrollerToBottom(scroller, element)) this.requestUpdate();
++  };
++
++  private findScroller(scroller: ToolScroller): HTMLElement | undefined {
++    return this.renderRoot.querySelector<HTMLElement>(TOOL_SCROLLER_SELECTORS[scroller]) ?? undefined;
++  }
++
++  private isScrollerOpen(element: HTMLElement): boolean {
++    return element.closest("details")?.open === true;
++  }
++
++  private scrollScrollerToBottom(scroller: ToolScroller, element: HTMLElement): boolean {
++    if (element.clientHeight <= 0) return false;
++    element.scrollTop = element.scrollHeight;
++    this.scrollerStates[scroller].initialized = true;
++    return true;
++  }
++
++  private showAllInput(scroller: "args" | "content"): void {
++    const element = this.findScroller(scroller);
++    if (element !== undefined) {
++      this.pendingInputScrollRestore = { scroller, scrollTop: element.scrollTop };
++    }
++    if (scroller === "args") this.showFullArgs = true;
++    else this.showFullContent = true;
++  }
++
++  private restorePendingInputScroll(): void {
++    const pending = this.pendingInputScrollRestore;
++    if (pending === undefined) return;
++    const element = this.findScroller(pending.scroller);
++    if (element === undefined || element.clientHeight <= 0) return;
++    element.scrollTop = pending.scrollTop;
++    this.pendingInputScrollRestore = undefined;
++  }
+ 
+   override render() {
+     const execution = this.execution;
+@@ -52,7 +259,9 @@
+ 
+         ${previewMismatch ? html`<p class="notice">Applied diff differs from the preview.</p>` : null}
+         ${this.renderTargetBody(target)}
+-        ${visibleDiff === undefined ? null : this.renderDiffBody(visibleDiff, actualDiff === undefined ? "Preview diff" : "Applied diff")}
++        ${this.renderArgsBody(execution)}
++        ${this.renderContentBody(execution)}
++        ${visibleDiff === undefined ? this.renderEditInputBody(execution) : this.renderDiffBody(visibleDiff, actualDiff === undefined ? "Preview diff" : "Applied diff", false)}
+         ${this.renderResultBody(previewError ?? execution.resultText, execution.status === "error" || previewError !== undefined)}
+       </section>
+     `;
+@@ -84,6 +293,152 @@
+     `;
+   }
+ 
++  private renderArgsBody(execution: ToolExecutionPart) {
++    if (!toolArgsCardVisible(execution)) return null;
++    let serialized: unknown;
++    try {
++      serialized = JSON.stringify(execution.args, null, 2);
++    } catch {
++      return null;
++    }
++    if (typeof serialized !== "string") return null;
++    const text = serialized;
++    return this.renderInputCard({
++      scroller: "args",
++      label: "Arguments",
++      text,
++      copyText: text,
++      language: "json",
++      numbered: false,
++      open: this.argsOpen,
++      showFull: isLiveExecution(execution) || this.showFullArgs,
++      copied: this.copiedArgs,
++      live: isLiveExecution(execution),
++      fullLabel: "Full JSON",
++      copyLabel: "Copy JSON",
++      onToggle: (event) => { this.onInputToggle("args", event); },
++      onCopy: (value) => this.copyInput("args", value),
++      onShowAll: () => { this.showAllInput("args"); },
++    });
++  }
++
++  private renderContentBody(execution: ToolExecutionPart) {
++    if (!toolContentCardVisible(execution)) return null;
++    const text = getString(execution.args, "content");
++    if (text === undefined) return null;
++    const displayText = text.endsWith("\n") ? text.slice(0, -1) : text;
++    const language = languageForPath(pathFromArgs(execution.args));
++    return this.renderInputCard({
++      scroller: "content",
++      label: "Written content",
++      text: displayText,
++      copyText: text,
++      language,
++      numbered: true,
++      open: this.contentOpen,
++      showFull: isLiveExecution(execution) || this.showFullContent,
++      copied: this.copiedContent,
++      live: isLiveExecution(execution),
++      fullLabel: "Full content",
++      copyLabel: "Copy content",
++      onToggle: (event) => { this.onInputToggle("content", event); },
++      onCopy: (value) => this.copyInput("content", value),
++      onShowAll: () => { this.showAllInput("content"); },
++    });
++  }
++
++  private renderInputCard(options: InputCardOptions) {
++    const {
++      scroller,
++      label,
++      text,
++      copyText,
++      language,
++      numbered,
++      open,
++      showFull,
++      copied,
++      live,
++      fullLabel,
++      copyLabel,
++      onToggle,
++      onCopy,
++      onShowAll,
++    } = options;
++    const lines = text.split("\n");
++    const truncated = !showFull && lines.length > MAX_COLLAPSED_DIFF_LINES;
++    const visibleLines = truncated ? lines.slice(0, MAX_COLLAPSED_DIFF_LINES) : lines;
++    return html`
++      <details class="input-card" ?open=${open} @toggle=${onToggle}>
++        <summary>
++          <span>${label}</span>
++          <small>${String(lines.length)} ${lines.length === 1 ? "line" : "lines"}</small>
++        </summary>
++        <div class="diff-toolbar">
++          <span>${truncated ? `Showing ${String(visibleLines.length)} of ${String(lines.length)} lines` : fullLabel}</span>
++          <button type="button" @click=${() => { void onCopy(copyText); }}>${copied ? "Copied" : copyLabel}</button>
++        </div>
++        <pre class="input-card-pre" data-scroller=${scroller} aria-label=${label}>${this.renderCodeLines(visibleLines, language, numbered, live, text.length)}</pre>
++        ${truncated ? html`
++          <button class="show-more" type="button" @click=${onShowAll}>
++            Show all ${String(lines.length)} lines
++          </button>
++        ` : null}
++      </details>
++    `;
++  }
++
++  private renderCodeLines(
++    lines: string[],
++    language: CodeLanguage | undefined,
++    numbered: boolean,
++    live: boolean,
++    textLength: number,
++  ) {
++    const shouldHighlight = language !== undefined
++      && (!live || textLength <= MAX_LIVE_HIGHLIGHT_TEXT_LENGTH);
++    if (shouldHighlight && this.codeHighlightModule === undefined) this.loadCodeHighlightModule();
++    const highlightedLines: CodeHighlightLine[] = !shouldHighlight || this.codeHighlightModule === undefined
++      ? lines.map((text) => text === "" ? [] : [{ text }])
++      : this.codeHighlightModule.highlightCode(lines.join("\n"), language, { cache: !live });
++    if (shouldHighlight && this.codeHighlightModule !== undefined) {
++      const root = this.renderRoot;
++      if (root instanceof ShadowRoot) this.codeHighlightModule.installCodeHighlightStyles(root);
++    }
++    const lineCount = highlightedLines.length;
++    const lineNumberDigits = String(lineCount).length;
++    const lineNumberStyle = numbered ? `--line-number-width: ${String(lineNumberDigits)}ch` : "";
++    return html`<code class=${numbered ? "input-code numbered" : "input-code"} style=${lineNumberStyle}>${highlightedLines.map((line, index) => html`<span class="code-line">${numbered ? html`<span class="line-number" aria-hidden="true">${String(index + 1)}</span>` : null}<span class="line-content">${line.map((segment) => segment.className === undefined ? segment.text : html`<span class=${segment.className}>${segment.text}</span>`)}</span></span>`)}</code>`;
++  }
++
++  private loadCodeHighlightModule(): void {
++    if (this.codeHighlightLoadStarted) return;
++    this.codeHighlightLoadStarted = true;
++    codeHighlightModulePromise ??= import("../codeHighlight");
++    void codeHighlightModulePromise.then((module) => {
++      this.codeHighlightModule = module;
++      if (this.isConnected) this.requestUpdate();
++    }).catch(() => { return; });
++  }
++
++  private onInputToggle(kind: "args" | "content", event: Event): void {
++    const details = event.currentTarget;
++    if (!(details instanceof HTMLDetailsElement)) return;
++    if (kind === "args") this.argsOpen = details.open;
++    else this.contentOpen = details.open;
++  }
++
++  private async copyInput(kind: "args" | "content", text: string): Promise<void> {
++    const copied = await writeClipboardText(text);
++    if (kind === "args") this.copiedArgs = copied;
++    else this.copiedContent = copied;
++    if (!copied) return;
++    window.setTimeout(() => {
++      if (kind === "args") this.copiedArgs = false;
++      else this.copiedContent = false;
++    }, 1200);
++  }
++
+   private renderResultBody(text: string | undefined, isError: boolean) {
+     if (text === undefined || text === "") return null;
+     return html`
+@@ -94,10 +449,11 @@
+     `;
+   }
+ 
+-  private renderDiffBody(diff: string, label: string) {
++  private renderDiffBody(diff: string, label: string, editInput: boolean) {
+     const lines = diff.split("\n");
+-    const truncated = !this.showFullDiff && lines.length > MAX_COLLAPSED_DIFF_LINES;
++    const truncated = !editInput && !this.showFullDiff && lines.length > MAX_COLLAPSED_DIFF_LINES;
+     const visibleLines = truncated ? lines.slice(0, MAX_COLLAPSED_DIFF_LINES) : lines;
++    const diffLineClass = editInput ? editInputLineClass : unifiedDiffLineClass;
+     return html`
+       <details class="diff-details" ?open=${this.diffOpen} @toggle=${(event: Event) => { this.onDiffToggle(event); }}>
+         <summary>
+@@ -118,6 +474,11 @@
+     `;
+   }
+ 
++  private renderEditInputBody(execution: ToolExecutionPart) {
++    const text = liveEditInputDiff(execution);
++    return text === undefined ? null : this.renderDiffBody(text, "Edit input", true);
++  }
++
+   private onDiffToggle(event: Event): void {
+     const details = event.currentTarget;
+     if (details instanceof HTMLDetailsElement) this.diffOpen = details.open;
+@@ -176,9 +537,25 @@
+     .diff .added { background: color-mix(in srgb, var(--pi-success) 12%, transparent); }
+     .diff .removed { background: color-mix(in srgb, var(--pi-danger) 12%, transparent); }
+     .show-more { justify-self: start; }
++    .input-card { min-width: 0; max-width: 100%; border-top: 1px solid var(--pi-border-muted); padding-top: 6px; }
++    .input-card > summary { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; color: var(--pi-muted); cursor: pointer; }
++    .input-card > summary span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
++    .input-card > summary small { flex: 0 0 auto; color: var(--pi-dim); }
++    .input-card-pre { box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0; max-height: 50vh; max-height: 50dvh; margin: 6px 0 0; overflow-x: auto; overflow-y: auto; border: 1px solid var(--pi-border-muted); border-radius: 7px; background: var(--pi-bg); padding: 8px; color: var(--pi-text); font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre; }
++    .input-code { display: block; width: max-content; min-width: 100%; font: inherit; }
++    .code-line { display: flex; min-height: 1.45em; white-space: pre; }
++    .line-content { flex: 0 0 auto; white-space: pre; }
++    .line-number { box-sizing: border-box; flex: 0 0 var(--line-number-width); width: var(--line-number-width); margin-right: 1em; color: var(--pi-dim); text-align: right; user-select: none; -webkit-user-select: none; }
++    .tool-card .text-body .detail-target-value { max-height: 50vh; max-height: 50dvh; overflow-y: auto; }
++    .tool-card .result-body .detail-result pre { max-height: 50vh; max-height: 50dvh; overflow-y: auto; }
++    .tool-card .diff { max-height: 50vh; max-height: 50dvh; overflow-y: auto; }
+   `;
+ }
+ 
++function isLiveExecution(execution: ToolExecutionPart): boolean {
++  return execution.status === "pending" || execution.status === "running";
++}
++
+ function toolTarget(execution: ToolExecutionPart, path: string | undefined): ToolTarget | undefined {
+   if (path !== undefined && path !== "") return { label: "File", text: path };
+   const command = getString(execution.args, "command");
+@@ -213,7 +590,7 @@
+   return { added, removed };
+ }
+ 
+-function diffLineClass(line: string): string {
++function unifiedDiffLineClass(line: string): string {
+   if (isAddedDiffLine(line)) return "added";
+   if (isRemovedDiffLine(line)) return "removed";
+   if (line.startsWith("@@")) return "hunk";
+diff -ruN -x .git a/src/client/src/components/shared.ts b/src/client/src/components/shared.ts
+--- a/src/client/src/components/shared.ts	2026-11-28 12:06:47.512455863 +0000
++++ b/src/client/src/components/shared.ts	2026-11-28 12:06:48.248474034 +0000
+@@ -462,6 +462,7 @@
+   .summary { color: var(--pi-muted); margin-left: 6px; }
+   .part:is(details) { border-top: 1px solid var(--pi-border); padding-top: 8px; }
+   .part > formatted-text { display: block; max-width: 100%; min-width: 0; overflow: visible; }
++  details.part.tool-result > formatted-text { display: block; max-height: 50vh; max-height: 50dvh; overflow-y: auto; }
+   .skill-invocation, .skill-read { border: 1px solid var(--pi-border); border-radius: 8px; background: var(--pi-surface); padding: 8px 10px; }
+   .skill-invocation > summary, .skill-read > strong { color: var(--pi-purple); }
+   .skill-invocation > small, .skill-read > small { display: block; margin: 6px 0 0; color: var(--pi-muted); }
+diff -ruN -x .git a/src/client/src/editInputDiff.test.ts b/src/client/src/editInputDiff.test.ts
+--- a/src/client/src/editInputDiff.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/client/src/editInputDiff.test.ts	2026-11-28 20:34:55.311147224 +0000
+@@ -0,0 +1,93 @@
++import { describe, expect, it } from "vitest";
++import { toolDiffCardVisible } from "./chatDisclosureModes";
++import type { ToolExecutionPart } from "./components/shared";
++import { editInputDiff, editInputLineClass, liveEditInputDiff } from "./editInputDiff";
++
++const ARGS = { path: "notes.md", edits: [{ oldText: "a", newText: "b" }] };
++
++function editPart(overrides: Partial<ToolExecutionPart> = {}): ToolExecutionPart {
++  return { type: "toolExecution", toolName: "edit", summary: "notes.md", status: "pending", args: ARGS, ...overrides };
++}
++
++describe("editInputDiff", () => {
++  it("numbers several edits and prefixes their old and new lines", () => {
++    const args = { path: "notes.md", edits: [{ oldText: "one\ntwo", newText: "uno" }, { oldText: "three", newText: "tres\ncuatro" }] };
++    expect(editInputDiff(args)).toBe("@@ edit 1 @@\n-one\n-two\n+uno\n@@ edit 2 @@\n-three\n+tres\n+cuatro");
++  });
++
++  it("drops one trailing line break and gives no lines for empty text", () => {
++    const args = { edits: [{ oldText: "a\n", newText: "" }, { oldText: "\n", newText: "b\n\n" }] };
++    expect(editInputDiff(args)).toBe("@@ edit 1 @@\n-a\n@@ edit 2 @@\n-\n+b\n+");
++  });
++
++  it("keeps partial arguments renderable", () => {
++    const args = { edits: [{ oldText: "a" }, {}, { oldText: 1, newText: null }, "x", null, ["y"], { newText: "z" }] };
++    expect(editInputDiff(args)).toBe("@@ edit 1 @@\n-a\n@@ edit 2 @@\n@@ edit 3 @@\n@@ edit 7 @@\n+z");
++    expect(editInputDiff({ path: "notes.md" })).toBeUndefined();
++    expect(editInputDiff(undefined)).toBeUndefined();
++    expect(editInputDiff(null)).toBeUndefined();
++    expect(editInputDiff("{\"edits\":[]}")).toBeUndefined();
++    expect(editInputDiff(["x"])).toBeUndefined();
++  });
++
++  it("gives no body for an empty edits array", () => {
++    expect(editInputDiff({ edits: [] })).toBeUndefined();
++    expect(editInputDiff({ edits: [], oldText: "a", newText: "b" })).toBeUndefined();
++    expect(editInputDiff({ edits: [1, "x", null] })).toBeUndefined();
++  });
++
++  it("supports the single oldText/newText form", () => {
++    expect(editInputDiff({ path: "notes.md", oldText: "a", newText: "b" })).toBe("@@ edit 1 @@\n-a\n+b");
++    expect(editInputDiff({ oldText: "a" })).toBe("@@ edit 1 @@\n-a");
++    expect(editInputDiff({ edits: "[]", newText: "b" })).toBe("@@ edit 1 @@\n+b");
++    expect(editInputDiff({ oldText: 1, newText: null })).toBeUndefined();
++  });
++
++  it("keeps every line of a very long text", () => {
++    const oldText = "x\n".repeat(300_000);
++    const diff = editInputDiff({ edits: [{ oldText, newText: "y" }] });
++    expect(diff?.split("\n")).toHaveLength(300_002);
++  });
++
++  it("prefixes diff-looking text without changing it", () => {
++    expect(editInputDiff({ edits: [{ oldText: "---\n+++ b", newText: "@@ x" }] })).toBe("@@ edit 1 @@\n----\n-+++ b\n+@@ x");
++  });
++});
++
++describe("editInputLineClass", () => {
++  it("classifies by the first character only", () => {
++    const lines = ["@@ edit 1 @@", "----", "-+++ b", "+@@ x", "+++", "plain"];
++    expect(lines.map((line) => editInputLineClass(line))).toEqual(["hunk", "removed", "removed", "added", "added", "context"]);
++  });
++});
++
++describe("liveEditInputDiff", () => {
++  it("shows the edit input of a live edit call without a preview or applied diff", () => {
++    expect(liveEditInputDiff(editPart())).toBe("@@ edit 1 @@\n-a\n+b");
++    expect(liveEditInputDiff(editPart({ status: "running" }))).toBe("@@ edit 1 @@\n-a\n+b");
++    expect(liveEditInputDiff(editPart({ status: "running", preview: {} }))).toBe("@@ edit 1 @@\n-a\n+b");
++    expect(liveEditInputDiff(editPart({ status: "running", preview: { error: "" } }))).toBe("@@ edit 1 @@\n-a\n+b");
++    expect(liveEditInputDiff(editPart({ status: "running", details: { preview: { diff: "x" } } }))).toBe("@@ edit 1 @@\n-a\n+b");
++  });
++
++  it("gives way to a preview, a preview error, an applied diff or a finished call", () => {
++    expect(liveEditInputDiff(editPart({ status: "running", preview: { diff: "" } }))).toBeUndefined();
++    expect(liveEditInputDiff(editPart({ status: "running", preview: { error: "Could not find the text" } }))).toBeUndefined();
++    expect(liveEditInputDiff(editPart({ status: "running", details: { diff: "-a\n+b" } }))).toBeUndefined();
++    expect(liveEditInputDiff(editPart({ status: "success" }))).toBeUndefined();
++    expect(liveEditInputDiff(editPart({ status: "error" }))).toBeUndefined();
++    expect(liveEditInputDiff(editPart({ toolName: "write" }))).toBeUndefined();
++  });
++});
++
++describe("toolDiffCardVisible", () => {
++  it("counts a live edit input as a diff card only while it is shown", () => {
++    expect(toolDiffCardVisible(editPart())).toBe(true);
++    expect(toolDiffCardVisible(editPart({ status: "running" }))).toBe(true);
++    expect(toolDiffCardVisible(editPart({ args: { path: "notes.md" } }))).toBe(false);
++    expect(toolDiffCardVisible(editPart({ status: "running", preview: { error: "Could not find the text" } }))).toBe(false);
++    expect(toolDiffCardVisible(editPart({ status: "error" }))).toBe(false);
++    expect(toolDiffCardVisible(editPart({ toolName: "write" }))).toBe(false);
++    expect(toolDiffCardVisible(editPart({ status: "success", details: { diff: "-a\n+b" } }))).toBe(true);
++  });
++});
+diff -ruN -x .git a/src/client/src/editInputDiff.ts b/src/client/src/editInputDiff.ts
+--- a/src/client/src/editInputDiff.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/client/src/editInputDiff.ts	2026-11-28 20:34:55.311147224 +0000
+@@ -0,0 +1,51 @@
++import type { ToolExecutionPart } from "./components/shared";
++
++/** The `Edit input` body of a live edit card, shown until a preview, preview error or applied diff replaces it. */
++export function liveEditInputDiff(part: ToolExecutionPart): string | undefined {
++  if (part.toolName !== "edit" || (part.status !== "pending" && part.status !== "running")) return undefined;
++  if (typeof getProperty(part.details, "diff") === "string" || part.preview?.diff !== undefined) return undefined;
++  if (part.preview?.error !== undefined && part.preview.error !== "") return undefined;
++  return editInputDiff(part.args);
++}
++
++/** Edit arguments as `@@ edit N @@` headers with `-` oldText and `+` newText lines, without file line numbers or context. */
++export function editInputDiff(args: unknown): string | undefined {
++  const edits = getProperty(args, "edits");
++  const items: readonly unknown[] = Array.isArray(edits) ? edits : singleEditItems(args);
++  const lines: string[] = [];
++  for (const [index, item] of items.entries()) {
++    if (!isPlainRecord(item)) continue;
++    lines.push(`@@ edit ${String(index + 1)} @@`);
++    appendPrefixedLines(lines, getProperty(item, "oldText"), "-");
++    appendPrefixedLines(lines, getProperty(item, "newText"), "+");
++  }
++  return lines.length === 0 ? undefined : lines.join("\n");
++}
++
++/** Classifies by the first character only, so edited text that starts with `--` or `++` is not taken for a file header. */
++export function editInputLineClass(line: string): string {
++  if (line.startsWith("@@")) return "hunk";
++  if (line.startsWith("-")) return "removed";
++  if (line.startsWith("+")) return "added";
++  return "context";
++}
++
++function singleEditItems(args: unknown): unknown[] {
++  const hasText = typeof getProperty(args, "oldText") === "string" || typeof getProperty(args, "newText") === "string";
++  return hasText ? [args] : [];
++}
++
++/** Pushes line by line, because spreading a text of hundreds of thousands of lines into one call overflows the stack. */
++function appendPrefixedLines(lines: string[], value: unknown, prefix: "-" | "+"): void {
++  if (typeof value !== "string" || value === "") return;
++  const text = value.endsWith("\n") ? value.slice(0, -1) : value;
++  for (const line of text.split("\n")) lines.push(`${prefix}${line}`);
++}
++
++function isPlainRecord(value: unknown): value is Record<string, unknown> {
++  return typeof value === "object" && value !== null && !Array.isArray(value);
++}
++
++function getProperty(value: unknown, key: string): unknown {
++  return isPlainRecord(value) ? value[key] : undefined;
++}

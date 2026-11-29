@@ -1,6 +1,6 @@
 diff -ruN -x .git a/src/client/src/components/FormattedText.ts b/src/client/src/components/FormattedText.ts
---- a/src/client/src/components/FormattedText.ts	2026-10-24 21:47:56.333357516 +0000
-+++ b/src/client/src/components/FormattedText.ts	2026-10-24 21:48:24.438083574 +0000
+--- a/src/client/src/components/FormattedText.ts	2026-11-28 20:35:16.787625968 +0000
++++ b/src/client/src/components/FormattedText.ts	2026-11-28 20:35:17.043631685 +0000
 @@ -4,27 +4,113 @@
  import { writeClipboardText } from "../clipboard";
  import { toSafeMarkdownHtml } from "../formatting/markdown";
@@ -211,9 +211,9 @@ diff -ruN -x .git a/src/client/src/components/FormattedText.ts b/src/client/src/
 +  button.setAttribute("aria-pressed", String(wrapped));
 +}
 diff -ruN -x .git a/src/client/src/components/ToolExecutionView.ts b/src/client/src/components/ToolExecutionView.ts
---- a/src/client/src/components/ToolExecutionView.ts	2026-10-24 21:47:56.321357206 +0000
-+++ b/src/client/src/components/ToolExecutionView.ts	2026-10-24 21:47:56.561363412 +0000
-@@ -2,6 +2,7 @@
+--- a/src/client/src/components/ToolExecutionView.ts	2026-11-28 20:35:16.779625790 +0000
++++ b/src/client/src/components/ToolExecutionView.ts	2026-11-28 20:35:17.047631775 +0000
+@@ -3,6 +3,7 @@
  import { customElement, property, state } from "lit/decorators.js";
  import { writeClipboardText } from "../clipboard";
  import { toolArgsCardVisible, toolContentCardVisible } from "../chatDisclosureModes";
@@ -221,7 +221,7 @@ diff -ruN -x .git a/src/client/src/components/ToolExecutionView.ts b/src/client/
  import type { CodeHighlightLine } from "../codeHighlight";
  import { languageForPath } from "../codeLanguage";
  import type { CodeLanguage } from "../codeLanguage";
-@@ -48,6 +49,20 @@
+@@ -49,6 +50,20 @@
    diff: ".diff-details .diff",
    result: ".result-body .detail-result pre",
  };
@@ -242,7 +242,7 @@ diff -ruN -x .git a/src/client/src/components/ToolExecutionView.ts b/src/client/
  const MAX_LIVE_HIGHLIGHT_TEXT_LENGTH = 65_536;
  
  @customElement("tool-execution-view")
-@@ -64,6 +79,11 @@
+@@ -65,6 +80,11 @@
    @state() private copied = false;
    @state() private copiedArgs = false;
    @state() private copiedContent = false;
@@ -254,7 +254,7 @@ diff -ruN -x .git a/src/client/src/components/ToolExecutionView.ts b/src/client/
    private codeHighlightModule: typeof import("../codeHighlight") | undefined;
    private codeHighlightLoadStarted = false;
    private scrollerListenersAttached = false;
-@@ -72,6 +92,7 @@
+@@ -73,6 +93,7 @@
    private callIdentityStatus: ToolExecutionPart["status"] | undefined;
    private pendingInputScrollRestore: { scroller: "args" | "content"; scrollTop: number } | undefined;
    private sawLiveExecution = false;
@@ -262,7 +262,7 @@ diff -ruN -x .git a/src/client/src/components/ToolExecutionView.ts b/src/client/
    private readonly scrollerStates: Record<ToolScroller, ToolScrollerState> = {
      details: { pinned: true, initialized: false },
      args: { pinned: true, initialized: false },
-@@ -106,6 +127,7 @@
+@@ -107,6 +128,7 @@
        }
        if (state.pinned && (live || wasLive)) this.scrollScrollerToBottom(scroller, element);
      }
@@ -270,7 +270,7 @@ diff -ruN -x .git a/src/client/src/components/ToolExecutionView.ts b/src/client/
      this.restorePendingInputScroll();
      if (!live && wasLive) this.sawLiveExecution = false;
    }
-@@ -162,6 +184,15 @@
+@@ -163,6 +185,15 @@
      this.pendingInputScrollRestore = undefined;
      this.copiedArgs = false;
      this.copiedContent = false;
@@ -286,7 +286,7 @@ diff -ruN -x .git a/src/client/src/components/ToolExecutionView.ts b/src/client/
    }
  
    private readonly onScrollerScroll = (event: Event): void => {
-@@ -227,6 +258,69 @@
+@@ -228,6 +259,69 @@
      this.pendingInputScrollRestore = undefined;
    }
  
@@ -356,7 +356,7 @@ diff -ruN -x .git a/src/client/src/components/ToolExecutionView.ts b/src/client/
    override render() {
      const execution = this.execution;
      if (execution === undefined) return null;
-@@ -277,7 +371,7 @@
+@@ -278,7 +372,7 @@
      return html`
        <div class="detail-target">
          <span class="detail-label">${target.label}</span>
@@ -365,7 +365,7 @@ diff -ruN -x .git a/src/client/src/components/ToolExecutionView.ts b/src/client/
        </div>
      `;
    }
-@@ -286,7 +380,7 @@
+@@ -287,7 +381,7 @@
      if (target === undefined) return null;
      return html`
        <details class="text-body" ?open=${this.detailsOpen}>
@@ -374,7 +374,7 @@ diff -ruN -x .git a/src/client/src/components/ToolExecutionView.ts b/src/client/
          ${this.renderExpandedTarget(target)}
        </details>
      `;
-@@ -375,9 +469,10 @@
+@@ -376,9 +470,10 @@
          </summary>
          <div class="diff-toolbar">
            <span>${truncated ? `Showing ${String(visibleLines.length)} of ${String(lines.length)} lines` : fullLabel}</span>
@@ -386,7 +386,7 @@ diff -ruN -x .git a/src/client/src/components/ToolExecutionView.ts b/src/client/
          ${truncated ? html`
            <button class="show-more" type="button" @click=${onShowAll}>
              Show all ${String(lines.length)} lines
-@@ -442,8 +537,8 @@
+@@ -443,8 +538,8 @@
      if (text === undefined || text === "") return null;
      return html`
        <details class="result-body" ?open=${this.resultOpen || isError}>
@@ -397,7 +397,7 @@ diff -ruN -x .git a/src/client/src/components/ToolExecutionView.ts b/src/client/
        </details>
      `;
    }
-@@ -460,9 +555,10 @@
+@@ -462,9 +557,10 @@
          </summary>
          <div class="diff-toolbar">
            <span>${truncated ? `Showing ${String(visibleLines.length)} of ${String(lines.length)} lines` : "Full diff"}</span>
@@ -409,7 +409,7 @@ diff -ruN -x .git a/src/client/src/components/ToolExecutionView.ts b/src/client/
          ${truncated ? html`
            <button class="show-more" type="button" @click=${() => { this.showFullDiff = true; }}>
              Show all ${String(lines.length)} diff lines
-@@ -542,6 +638,16 @@
+@@ -549,6 +645,16 @@
      .tool-card .text-body .detail-target-value { max-height: 50vh; max-height: 50dvh; overflow-y: auto; }
      .tool-card .result-body .detail-result pre { max-height: 50vh; max-height: 50dvh; overflow-y: auto; }
      .tool-card .diff { max-height: 50vh; max-height: 50dvh; overflow-y: auto; }
@@ -427,8 +427,8 @@ diff -ruN -x .git a/src/client/src/components/ToolExecutionView.ts b/src/client/
  }
  
 diff -ruN -x .git a/src/client/src/components/shared.ts b/src/client/src/components/shared.ts
---- a/src/client/src/components/shared.ts	2026-10-24 21:47:56.349357930 +0000
-+++ b/src/client/src/components/shared.ts	2026-10-24 21:47:56.565363515 +0000
+--- a/src/client/src/components/shared.ts	2026-11-28 20:35:16.803626325 +0000
++++ b/src/client/src/components/shared.ts	2026-11-28 20:35:17.047631775 +0000
 @@ -468,6 +468,7 @@
    .part:is(details) { border-top: 1px solid var(--pi-border); padding-top: 8px; }
    .part > formatted-text { display: block; max-width: 100%; min-width: 0; overflow: visible; }
@@ -457,7 +457,7 @@ diff -ruN -x .git a/src/client/src/components/shared.ts b/src/client/src/compone
    h1, h2, h3, h4 { margin: 14px 0 8px; line-height: 1.2; }
 diff -ruN -x .git a/src/client/src/formatting/wrapAnchor.ts b/src/client/src/formatting/wrapAnchor.ts
 --- a/src/client/src/formatting/wrapAnchor.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/client/src/formatting/wrapAnchor.ts	2026-10-24 21:47:56.565363515 +0000
++++ b/src/client/src/formatting/wrapAnchor.ts	2026-11-28 20:35:17.047631775 +0000
 @@ -0,0 +1,105 @@
 +export interface WrapAnchor {
 +  line: boolean;
