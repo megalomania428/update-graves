@@ -1,0 +1,11 @@
+# Keep the existing exception for the public Claude OAuth beta feature flag.
+prefilter = '''
+matchesAny((attributes["path"] ?? ""), [
+  `\.patch$`,
+  `harness/pi-dev/extensions/aoauth-fingerprint-.*\.ts`,
+])
+'''
+filter = '''matchesAny(finding["secret"], [`oauth-2025-04-20`])'''
+
+[extend]
+useDefault = true
