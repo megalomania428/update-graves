@@ -1,0 +1,1683 @@
+diff -ruN -x .git a/knip.json b/knip.json
+--- a/knip.json	2026-11-30 13:02:11.855368993 +0000
++++ b/knip.json	2026-11-30 20:16:09.581473476 +0000
+@@ -2,6 +2,7 @@
+   "$schema": "https://unpkg.com/knip@5/schema.json",
+   "entry": [
+     "src/cli.ts",
++    "src/server/sessionArchiveCli/index.ts",
+     "src/plugin-api.ts",
+     "src/server-plugin-api.ts",
+     "extensions/pi-web.ts",
+diff -ruN -x .git a/package-lock.json b/package-lock.json
+--- a/package-lock.json	2026-11-30 13:02:12.643388186 +0000
++++ b/package-lock.json	2026-11-30 20:16:09.597473881 +0000
+@@ -39,6 +39,7 @@
+       },
+       "bin": {
+         "pi-web": "dist/cli.js",
++        "pi-web-archive": "dist/server/sessionArchiveCli/index.js",
+         "pi-web-server": "dist/server/index.js",
+         "pi-web-sessiond": "dist/server/sessiond.js"
+       },
+diff -ruN -x .git a/package.json b/package.json
+--- a/package.json	2026-11-30 13:02:12.647388284 +0000
++++ b/package.json	2026-11-30 20:16:09.581473476 +0000
+@@ -25,6 +25,7 @@
+   },
+   "bin": {
+     "pi-web": "dist/cli.js",
++    "pi-web-archive": "dist/server/sessionArchiveCli/index.js",
+     "pi-web-server": "dist/server/index.js",
+     "pi-web-sessiond": "dist/server/sessiond.js"
+   },
+diff -ruN -x .git a/src/server/sessionArchiveCli/converter.test.ts b/src/server/sessionArchiveCli/converter.test.ts
+--- a/src/server/sessionArchiveCli/converter.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessionArchiveCli/converter.test.ts	2026-11-30 20:17:43.427858452 +0000
+@@ -0,0 +1,99 @@
++import { describe, expect, it } from "vitest";
++import { Converter, Counts, Progress, ReadError } from "./converter.js";
++import type { Options } from "./options.js";
++
++const OPTIONS: Options = {
++  dataDir: "/nonexistent/pi-web-archive-data",
++  mode: "forward",
++  dryRun: false,
++  naming: { pi: "pi", model: undefined, limit: undefined, timeout: 120 },
++  opencode: undefined,
++  fixMtime: false,
++};
++
++function converter(options: Partial<Options> = {}): {
++  converter: Converter;
++  lines: string[];
++} {
++  const lines: string[] = [];
++  return {
++    converter: new Converter({ ...OPTIONS, ...options }, (line) => lines.push(line)),
++    lines,
++  };
++}
++
++describe("Counts", () => {
++  it("lists the counters sorted by name as Python sorts its Counter", () => {
++    const counts = new Counts();
++    counts.add("warnings");
++    counts.add("Zeta", 2);
++    counts.add("archived");
++    counts.add("warnings");
++    expect(counts.get("warnings")).toBe(2);
++    expect(counts.get("unknown")).toBe(0);
++    expect(counts.items()).toEqual(["Zeta: 2", "archived: 1", "warnings: 2"]);
++  });
++});
++
++describe("Progress", () => {
++  it("shows the processed count with the counters at most every 5 seconds", () => {
++    const counts = new Counts();
++    const lines: string[] = [];
++    let now = 100;
++    const progress = new Progress(
++      counts,
++      (line) => lines.push(line),
++      () => now,
++    );
++    progress.start(3);
++    counts.add("archived");
++    progress.step();
++    now = 104.9;
++    progress.step();
++    now = 105.1;
++    progress.step();
++    progress.start(undefined);
++    now = 111;
++    progress.step();
++    expect(lines).toEqual(["processed 3/3, archived: 1", "processed 1, archived: 1"]);
++  });
++});
++
++describe("Converter", () => {
++  it("reports problems and warnings and counts them", () => {
++    const { converter: run, lines } = converter({ dryRun: true });
++    run.problem("broken");
++    run.warning("odd");
++    run.warnPrefix("a.jsonl", "b.jsonl");
++    run.report();
++    expect(lines).toEqual([
++      "problem: broken",
++      "warning: odd",
++      "warning: a.jsonl is a strict prefix of b.jsonl, both files are kept",
++      "problems: 1, warnings: 2",
++    ]);
++    expect(run.past("moved", "move")).toBe("would move");
++    expect(converter().converter.past("moved", "move")).toBe("moved");
++  });
++
++  it("turns only unreadable files into problems", () => {
++    const { converter: run, lines } = converter();
++    run.unreadable("the session", () => {
++      throw new ReadError("/a.jsonl", "Permission denied");
++    });
++    expect(lines).toEqual([
++      "problem: cannot read /a.jsonl: Permission denied, the session left as is",
++    ]);
++    expect(() => {
++      run.unreadable("the session", () => {
++        throw new Error("disk full");
++      });
++    }).toThrow("disk full");
++  });
++
++  it("names sessions only when it changes files", () => {
++    expect(converter().converter.namer).toBeDefined();
++    expect(converter({ dryRun: true }).converter.namer).toBeUndefined();
++    expect(converter({ naming: undefined }).converter.namer).toBeUndefined();
++  });
++});
+diff -ruN -x .git a/src/server/sessionArchiveCli/converter.ts b/src/server/sessionArchiveCli/converter.ts
+--- a/src/server/sessionArchiveCli/converter.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessionArchiveCli/converter.ts	2026-11-30 20:17:03.338838868 +0000
+@@ -0,0 +1,138 @@
++import { readdirSync } from "node:fs";
++import { join } from "node:path";
++import { isNodeErrorWithCode } from "../workspaces/pathSafety.js";
++import { compareText } from "./json.js";
++import { Namer } from "./namer.js";
++import type { Options } from "./options.js";
++
++const TREE_DIR_NAME = "archived-projects";
++const PROGRESS_SECONDS = 5;
++
++// Every line of the command goes to stdout, as say() of the Python converter.
++export type Say = (message: string) => void;
++
++export class Counts {
++  private readonly values = new Map<string, number>();
++
++  add(key: string, by = 1): void {
++    this.values.set(key, this.get(key) + by);
++  }
++
++  get(key: string): number {
++    return this.values.get(key) ?? 0;
++  }
++
++  // "key: value" items sorted by key, as Python sorts the items of its Counter.
++  items(): string[] {
++    const keys = [...this.values.keys()].sort(compareText);
++    return keys.map((key) => `${key}: ${String(this.get(key))}`);
++  }
++}
++
++// A line with the processed count and the counters so far, once in a while.
++export class Progress {
++  total: number | undefined;
++  done = 0;
++  private shown: number;
++
++  constructor(
++    private readonly counts: Counts,
++    private readonly say: Say,
++    private readonly clock: () => number = () => performance.now() / 1000,
++  ) {
++    this.shown = clock();
++  }
++
++  start(total: number | undefined): void {
++    this.total = total;
++    this.done = 0;
++    this.shown = this.clock();
++  }
++
++  step(): void {
++    this.done += 1;
++    this.show();
++  }
++
++  show(): void {
++    const now = this.clock();
++    if (now - this.shown < PROGRESS_SECONDS) return;
++    this.shown = now;
++    const total = this.total === undefined ? "" : `/${String(this.total)}`;
++    const counts = this.counts.items().map((item) => `, ${item}`);
++    this.say(`processed ${String(this.done)}${total}${counts.join("")}`);
++  }
++}
++
++// A session file that cannot be opened or read; its session is reported, not changed.
++export class ReadError extends Error {
++  constructor(readonly path: string, readonly reason: string) {
++    super(`cannot read ${path}: ${reason}`);
++  }
++}
++
++export class Converter {
++  readonly counts = new Counts();
++  readonly treeRoot: string;
++  readonly namer: Namer | undefined;
++  readonly progress: Progress;
++
++  constructor(readonly options: Options, private readonly say: Say) {
++    this.treeRoot = join(options.dataDir, TREE_DIR_NAME);
++    const { naming, dryRun } = options;
++    this.namer = naming === undefined || dryRun ? undefined : new Namer(naming, say);
++    this.progress = new Progress(this.counts, say);
++  }
++
++  run(): void {
++    // Until its step ports a mode, a data dir without entries is all it handles,
++    // where Python has nothing to do as well.
++    const mode = this.options.mode;
++    if (mode !== "opencode" && hasNoEntries(this.options.dataDir)) return;
++    throw new Error(`not implemented yet: ${mode}`);
++  }
++
++  report(): void {
++    const line = this.counts.items().join(", ");
++    this.say(line === "" ? "nothing to do" : line);
++  }
++
++  past(done: string, would: string): string {
++    return this.options.dryRun ? `would ${would}` : done;
++  }
++
++  problem(message: string): void {
++    this.say(`problem: ${message}`);
++    this.counts.add("problems");
++  }
++
++  warning(message: string): void {
++    this.say(`warning: ${message}`);
++    this.counts.add("warnings");
++  }
++
++  // A file that cannot be read is a problem of its session, the others go on; write
++  // and move errors are not caught here.
++  unreadable(left: string, action: () => void): void {
++    try {
++      action();
++    } catch (error) {
++      if (!(error instanceof ReadError)) throw error;
++      this.problem(`cannot read ${error.path}: ${error.reason}, ${left} left as is`);
++    }
++  }
++
++  warnPrefix(shorter: string, longer: string): void {
++    // An unfinished copy or an older version that pi may still be writing: only reported.
++    this.warning(`${shorter} is a strict prefix of ${longer}, both files are kept`);
++  }
++}
++
++function hasNoEntries(directory: string): boolean {
++  try {
++    return readdirSync(directory).length === 0;
++  } catch (error) {
++    if (isNodeErrorWithCode(error, "ENOENT")) return true;
++    throw error;
++  }
++}
+diff -ruN -x .git a/src/server/sessionArchiveCli/fixtures/json.jsonl b/src/server/sessionArchiveCli/fixtures/json.jsonl
+--- a/src/server/sessionArchiveCli/fixtures/json.jsonl	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessionArchiveCli/fixtures/json.jsonl	2026-11-30 20:17:58.222912517 +0000
+@@ -0,0 +1,62 @@
++{"args": [5], "fn": "whole", "result": 5}
++{"args": [-3], "fn": "whole", "result": -3}
++{"args": [0], "fn": "whole", "result": 0}
++{"args": [true], "fn": "whole", "result": 0}
++{"args": [false], "fn": "whole", "result": 0}
++{"args": [1.5], "fn": "whole", "result": 0}
++{"args": ["5"], "fn": "whole", "result": 0}
++{"args": [null], "fn": "whole", "result": 0}
++{"args": [[]], "fn": "whole", "result": 0}
++{"args": [{}], "fn": "whole", "result": 0}
++{"args": [{"a": 1}], "fn": "object_of", "result": {"a": 1}}
++{"args": [[1]], "fn": "object_of", "result": {}}
++{"args": ["x"], "fn": "object_of", "result": {}}
++{"args": [null], "fn": "object_of", "result": {}}
++{"args": ["a\ud800b"], "fn": "without_surrogates", "result": "a\ufffdb"}
++{"args": [{"k\udc00": ["\ud83d", "\ud83d\ude00", 1]}], "fn": "without_surrogates", "result": {"k\ufffd": ["\ufffd", "\ud83d\ude00", 1]}}
++{"args": [5], "fn": "without_surrogates", "result": 5}
++{"args": [null], "fn": "without_surrogates", "result": null}
++{"args": ["{\"a\": 1}"], "fn": "load_object", "result": {"a": 1}}
++{"args": [" {\"a\": [1, 2]} "], "fn": "load_object", "result": {"a": [1, 2]}}
++{"args": ["[1]"], "fn": "load_object", "result": {}}
++{"args": ["not json"], "fn": "load_object", "result": {}}
++{"args": ["{\"t\": \"\\ud800x\"}"], "fn": "load_object", "result": {"t": "\ufffdx"}}
++{"args": [5], "fn": "load_object", "result": {}}
++{"args": [{"$bytes": "616263"}], "fn": "decode_text", "result": "abc"}
++{"args": [{"$bytes": "ff"}], "fn": "decode_text", "result": "\ufffd"}
++{"args": [{"$bytes": "618062"}], "fn": "decode_text", "result": "a\ufffdb"}
++{"args": [{"$bytes": "e282"}], "fn": "decode_text", "result": "\ufffd"}
++{"args": [{"$bytes": "efbbbf78"}], "fn": "decode_text", "result": "\ufeffx"}
++{"args": [{"$bytes": "d182d0b5d181d182"}], "fn": "decode_text", "result": "\u0442\u0435\u0441\u0442"}
++{"args": [{"a": [1, {"b": 2}], "c": null}, ["a", 1, "b"]], "fn": "get_path", "result": 2}
++{"args": [{"a": [1, {"b": 2}], "c": null}, ["a", 5]], "fn": "get_path", "result": {"$missing": true}}
++{"args": [{"a": [1, {"b": 2}], "c": null}, ["a", -1]], "fn": "get_path", "result": {"$missing": true}}
++{"args": [{"a": [1, {"b": 2}], "c": null}, ["a", "b"]], "fn": "get_path", "result": {"$missing": true}}
++{"args": [{"a": [1, {"b": 2}], "c": null}, ["c"]], "fn": "get_path", "result": null}
++{"args": [{"a": [1, {"b": 2}], "c": null}, ["d"]], "fn": "get_path", "result": {"$missing": true}}
++{"args": [{"a": [1, {"b": 2}], "c": null}, []], "fn": "get_path", "result": {"a": [1, {"b": 2}], "c": null}}
++{"args": [[1], [0]], "fn": "get_path", "result": 1}
++{"args": [{"0": 1}, [0]], "fn": "get_path", "result": {"$missing": true}}
++{"args": [{}, ["a", "b"], 1], "fn": "put_path", "result": {"a": {"b": 1}}}
++{"args": [{}, ["a", 2, "b"], "x"], "fn": "put_path", "result": {"a": [null, null, {"b": "x"}]}}
++{"args": [{"a": [null]}, ["a", 0], 5], "fn": "put_path", "result": {"a": [5]}}
++{"args": [{"a": [1]}, ["a", 0, "b"], 1], "error": "TypeError", "fn": "put_path"}
++{"args": [{"a": "text"}, ["a", "b"], 1], "error": "TypeError", "fn": "put_path"}
++{"args": [{"a": {}}, ["a", 0], 1], "error": "TypeError", "fn": "put_path"}
++{"args": [{"a": []}, ["a", "k"], 1], "error": "TypeError", "fn": "put_path"}
++{"args": [{"a": {"b": 1, "c": 2}}, ["a", "b"]], "fn": "drop_path", "result": {"a": {"c": 2}}}
++{"args": [{"a": 1}, ["x", "y"]], "fn": "drop_path", "result": {"a": 1}}
++{"args": [{"a": [1]}, ["a", 0]], "fn": "drop_path", "result": {"a": [1]}}
++{"args": [1, 1], "fn": "same_json", "result": true}
++{"args": [1, true], "fn": "same_json", "result": false}
++{"args": [{"a": 1, "b": [1, 2]}, {"a": 1, "b": [1, 2]}], "fn": "same_json", "result": true}
++{"args": ["1", 1], "fn": "same_json", "result": false}
++{"args": ["a", "a"], "fn": "same_json", "result": true}
++{"args": [null, null], "fn": "same_json", "result": true}
++{"args": [[1, 2], [2, 1]], "fn": "same_json", "result": false}
++{"args": [{"a": null}, {}], "fn": "same_json", "result": false}
++{"args": [{"error": {"data": {"responseHeaders": {"Set-Cookie": "a=1", "etag": "x"}}}}], "fn": "without_cookies", "result": {"error": {"data": {"responseHeaders": {"etag": "x"}}}}}
++{"args": [{"error": {"data": {"responseHeaders": {"SET-COOKIE": "b", "etag": "x", "set-cookie": "a"}}}}], "fn": "without_cookies", "result": {"error": {"data": {"responseHeaders": {"etag": "x"}}}}}
++{"args": [{"error": {"data": {"responseHeaders": ["x"]}}}], "fn": "without_cookies", "result": {"error": {"data": {"responseHeaders": ["x"]}}}}
++{"args": [{"error": {"data": {"responseHeaders": {"etag": "x"}}}}], "fn": "without_cookies", "result": {"error": {"data": {"responseHeaders": {"etag": "x"}}}}}
++{"args": [{}], "fn": "without_cookies", "result": {}}
+diff -ruN -x .git a/src/server/sessionArchiveCli/fixtures/time.jsonl b/src/server/sessionArchiveCli/fixtures/time.jsonl
+--- a/src/server/sessionArchiveCli/fixtures/time.jsonl	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessionArchiveCli/fixtures/time.jsonl	2026-11-30 20:17:58.222912517 +0000
+@@ -0,0 +1,38 @@
++{"args": [0], "fn": "iso_ms", "result": "1970-01-01T00:00:00.000Z"}
++{"args": [-1], "fn": "iso_ms", "result": "1969-12-31T23:59:59.999Z"}
++{"args": [-1000], "fn": "iso_ms", "result": "1969-12-31T23:59:59.000Z"}
++{"args": [1760000000123], "fn": "iso_ms", "result": "2025-10-09T08:53:20.123Z"}
++{"args": [951782400000], "fn": "iso_ms", "result": "2000-02-29T00:00:00.000Z"}
++{"args": [253402300799999], "fn": "iso_ms", "result": "9999-12-31T23:59:59.999Z"}
++{"args": [-62135596800000], "fn": "iso_ms", "result": "1-01-01T00:00:00.000Z"}
++{"args": [-62135596800001], "error": "ValueError", "fn": "iso_ms"}
++{"args": [253402300800000], "error": "ValueError", "fn": "iso_ms"}
++{"args": ["2026-01-02T03:04:05.678Z"], "fn": "parse_iso_ms", "result": 1767323045678}
++{"args": ["2026-01-02T03:04:05.001Z"], "fn": "parse_iso_ms", "result": 1767323045001}
++{"args": ["2024-02-29T00:00:00.000Z"], "fn": "parse_iso_ms", "result": 1709164800000}
++{"args": ["2000-02-29T12:00:00.000Z"], "fn": "parse_iso_ms", "result": 951825600000}
++{"args": ["2026-02-29T00:00:00.000Z"], "fn": "parse_iso_ms", "result": null}
++{"args": ["1900-02-29T00:00:00.000Z"], "fn": "parse_iso_ms", "result": null}
++{"args": ["2026-04-31T00:00:00.000Z"], "fn": "parse_iso_ms", "result": null}
++{"args": ["2026-13-01T00:00:00.000Z"], "fn": "parse_iso_ms", "result": null}
++{"args": ["2026-00-01T00:00:00.000Z"], "fn": "parse_iso_ms", "result": null}
++{"args": ["2026-01-00T00:00:00.000Z"], "fn": "parse_iso_ms", "result": null}
++{"args": ["2026-01-02T24:00:00.000Z"], "fn": "parse_iso_ms", "result": null}
++{"args": ["2026-01-02T03:60:00.000Z"], "fn": "parse_iso_ms", "result": null}
++{"args": ["2026-01-02T03:04:60.000Z"], "fn": "parse_iso_ms", "result": null}
++{"args": ["0001-01-01T00:00:00.000Z"], "fn": "parse_iso_ms", "result": -62135596800000}
++{"args": ["0000-01-01T00:00:00.000Z"], "fn": "parse_iso_ms", "result": null}
++{"args": ["9999-12-31T23:59:59.999Z"], "fn": "parse_iso_ms", "result": 253402300799999}
++{"args": ["1969-12-31T23:59:59.999Z"], "fn": "parse_iso_ms", "result": -1}
++{"args": ["1970-01-01T00:00:00.000Z"], "fn": "parse_iso_ms", "result": 0}
++{"args": [""], "fn": "parse_iso_ms", "result": null}
++{"args": ["not a time"], "fn": "parse_iso_ms", "result": null}
++{"args": [null], "fn": "parse_iso_ms", "result": null}
++{"args": [1760000000000], "fn": "parse_iso_ms", "result": null}
++{"args": [null, "2026-01-02T03:04:05.000Z"], "fn": "later_stamp", "result": "2026-01-02T03:04:05.000Z"}
++{"args": ["2026-01-02T03:04:05.000Z", null], "fn": "later_stamp", "result": "2026-01-02T03:04:05.000Z"}
++{"args": [null, null], "fn": "later_stamp", "result": null}
++{"args": ["2026-01-02T03:04:05.000Z", "2026-01-02T03:04:04.999Z"], "fn": "later_stamp", "result": "2026-01-02T03:04:05.000Z"}
++{"args": ["2026-01-02T03:04:05.000Z", "2026-01-02T03:04:05.001Z"], "fn": "later_stamp", "result": "2026-01-02T03:04:05.001Z"}
++{"args": ["not a time", "2026-01-02T03:04:05.000Z"], "fn": "later_stamp", "result": "2026-01-02T03:04:05.000Z"}
++{"args": ["2026-01-02T03:04:05.000Z", "not a time"], "fn": "later_stamp", "result": "2026-01-02T03:04:05.000Z"}
+diff -ruN -x .git a/src/server/sessionArchiveCli/fixtures.testSupport.ts b/src/server/sessionArchiveCli/fixtures.testSupport.ts
+--- a/src/server/sessionArchiveCli/fixtures.testSupport.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessionArchiveCli/fixtures.testSupport.ts	2026-11-30 20:17:03.342838969 +0000
+@@ -0,0 +1,48 @@
++import { readFileSync } from "node:fs";
++import { isObject, MISSING } from "./json.js";
++
++// One call of a Python function with its result, as tests/archive-golden/fixtures.py
++// of the recipe wrote it: "error" names the exception the call raised.
++export interface Fixture {
++  readonly fn: string;
++  readonly args: unknown[];
++  readonly result: unknown;
++  readonly error: string | undefined;
++}
++
++export function readFixtures(name: string): Fixture[] {
++  const text = readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8");
++  return text
++    .split("\n")
++    .filter((line) => line !== "")
++    .map((line) => {
++      const value = decode(JSON.parse(line));
++      if (
++        !isObject(value) ||
++        typeof value["fn"] !== "string" ||
++        !Array.isArray(value["args"])
++      ) {
++        throw new Error(`bad fixture line in ${name}: ${line}`);
++      }
++      const error = value["error"];
++      return {
++        fn: value["fn"],
++        args: value["args"],
++        result: value["result"],
++        error: typeof error === "string" ? error : undefined,
++      };
++    });
++}
++
++// Values JSON cannot hold are tagged: {"$missing": true} for MISSING and
++// {"$bytes": "<hex>"} for bytes.
++function decode(value: unknown): unknown {
++  if (Array.isArray(value)) return value.map((item) => decode(item));
++  if (!isObject(value)) return value;
++  if (value["$missing"] === true) return MISSING;
++  const bytes = value["$bytes"];
++  if (typeof bytes === "string") return Uint8Array.from(Buffer.from(bytes, "hex"));
++  return Object.fromEntries(
++    Object.entries(value).map(([key, item]) => [key, decode(item)]),
++  );
++}
+diff -ruN -x .git a/src/server/sessionArchiveCli/index.ts b/src/server/sessionArchiveCli/index.ts
+--- a/src/server/sessionArchiveCli/index.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessionArchiveCli/index.ts	2026-11-30 22:20:29.081515519 +0000
+@@ -0,0 +1,9 @@
++#!/usr/bin/env node
++import { runCli } from "./main.js";
++
++process.exitCode = await runCli(process.argv.slice(2), {
++  env: process.env,
++  cwd: process.cwd(),
++  stdout: process.stdout,
++  stderr: process.stderr,
++});
+diff -ruN -x .git a/src/server/sessionArchiveCli/json.test.ts b/src/server/sessionArchiveCli/json.test.ts
+--- a/src/server/sessionArchiveCli/json.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessionArchiveCli/json.test.ts	2026-11-30 20:17:43.435858655 +0000
+@@ -0,0 +1,56 @@
++import { describe, expect, it } from "vitest";
++import { readFixtures } from "./fixtures.testSupport.js";
++import {
++  decodeText,
++  dropPath,
++  getPath,
++  loadObject,
++  objectOf,
++  putPath,
++  sameJson,
++  whole,
++  withoutCookies,
++  withoutSurrogates,
++} from "./json.js";
++
++// Functions that change their first argument: the fixture result is that argument
++// after the call.
++const MUTATING: Record<string, (...args: never[]) => void> = {
++  put_path: putPath,
++  drop_path: dropPath,
++};
++const FUNCTIONS: Record<string, (...args: never[]) => unknown> = {
++  whole,
++  object_of: objectOf,
++  without_surrogates: withoutSurrogates,
++  load_object: loadObject,
++  decode_text: decodeText,
++  get_path: getPath,
++  same_json: sameJson,
++  without_cookies: withoutCookies,
++};
++
++describe("JSON helpers", () => {
++  it.each(readFixtures("json.jsonl"))("$fn matches Python for $args", (fixture) => {
++    const mutating = MUTATING[fixture.fn];
++    const fn = mutating ?? FUNCTIONS[fixture.fn];
++    if (fn === undefined) throw new Error(`no function for ${fixture.fn}`);
++    const args = structuredClone(fixture.args);
++    const call = (): unknown => Reflect.apply(fn, undefined, args);
++    if (fixture.error !== undefined) {
++      expect(call).toThrow(TypeError);
++      return;
++    }
++    const result = call();
++    expect(mutating === undefined ? result : args[0]).toEqual(fixture.result);
++  });
++
++  it("leaves the data without cookies unchanged", () => {
++    const data = {
++      error: { data: { responseHeaders: { "Set-Cookie": "a=1", etag: "x" } } },
++    };
++    const cleaned = withoutCookies(data);
++    expect(cleaned).toEqual({ error: { data: { responseHeaders: { etag: "x" } } } });
++    expect(data.error.data.responseHeaders["Set-Cookie"]).toBe("a=1");
++  });
++});
+diff -ruN -x .git a/src/server/sessionArchiveCli/json.ts b/src/server/sessionArchiveCli/json.ts
+--- a/src/server/sessionArchiveCli/json.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessionArchiveCli/json.ts	2026-11-30 20:17:03.342838969 +0000
+@@ -0,0 +1,144 @@
++// JSON helpers of the Python converter. JavaScript has no integer type apart from
++// number, so an integral float counts as an integer here, unlike in Python.
++export const LONE_SURROGATE = /[\uD800-\uDFFF]/gu;
++const REPLACEMENT_CHARACTER = "\uFFFD";
++const SET_COOKIE = "set-cookie";
++const COOKIE_HEADERS = ["error", "data", "responseHeaders"];
++
++export const MISSING = Symbol("missing");
++
++export type JsonPath = readonly (string | number)[];
++
++export function isObject(value: unknown): value is Record<string, unknown> {
++  return typeof value === "object" && value !== null && !Array.isArray(value);
++}
++
++function isList(value: unknown): value is unknown[] {
++  return Array.isArray(value);
++}
++
++// Strings in the order of Python, by UTF-16 units, which is the same for the ASCII keys
++// of counters and records.
++export function compareText(first: string, second: string): number {
++  return first === second ? 0 : first < second ? -1 : 1;
++}
++
++function isIndex(key: string | number): key is number {
++  return typeof key === "number" && Number.isInteger(key) && key >= 0;
++}
++
++export function whole(value: unknown): number {
++  return typeof value === "number" && Number.isInteger(value) ? value : 0;
++}
++
++export function objectOf(value: unknown): Record<string, unknown> {
++  return isObject(value) ? value : {};
++}
++
++export function withoutSurrogates(value: unknown): unknown {
++  // A lone surrogate of a cut text in the database becomes a replacement character.
++  if (typeof value === "string") return cleanText(value);
++  if (isList(value)) return value.map((item) => withoutSurrogates(item));
++  if (isObject(value)) {
++    const entries = Object.entries(value).map(([key, item]): [string, unknown] => [
++      cleanText(key),
++      withoutSurrogates(item),
++    ]);
++    return Object.fromEntries(entries);
++  }
++  return value;
++}
++
++function cleanText(text: string): string {
++  return text.replace(LONE_SURROGATE, REPLACEMENT_CHARACTER);
++}
++
++export function loadObject(text: unknown): Record<string, unknown> {
++  if (typeof text !== "string") return {};
++  try {
++    return objectOf(withoutSurrogates(JSON.parse(text)));
++  } catch {
++    return {};
++  }
++}
++
++export function decodeText(raw: Uint8Array): string {
++  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(raw);
++}
++
++export function getPath(root: unknown, path: JsonPath): unknown {
++  // The value at a path of object keys and list indexes, or MISSING.
++  let current = root;
++  for (const key of path) {
++    if (typeof key === "string" && isObject(current) && Object.hasOwn(current, key)) {
++      current = current[key];
++    } else if (isIndex(key) && isList(current) && key < current.length) {
++      current = current[key];
++    } else {
++      return MISSING;
++    }
++  }
++  return current;
++}
++
++function childOf(container: unknown, key: string | number, fresh: unknown): unknown {
++  if (isObject(container) && typeof key === "string") {
++    if (!Object.hasOwn(container, key)) container[key] = fresh;
++    return container[key];
++  }
++  if (isList(container) && isIndex(key)) {
++    while (container.length <= key) container.push(null);
++    if (container[key] === null) container[key] = fresh;
++    return container[key];
++  }
++  throw new TypeError(`cannot follow ${String(key)} in a JSON path`);
++}
++
++export function putPath(root: object, path: JsonPath, value: unknown): void {
++  // Sets the value at a path, creating the missing objects and lists on the way.
++  let current: unknown = root;
++  for (const [index, key] of path.slice(0, -1).entries()) {
++    current = childOf(current, key, typeof path[index + 1] === "number" ? [] : {});
++  }
++  const last = path.at(-1);
++  if (isObject(current) && typeof last === "string") {
++    current[last] = value;
++    return;
++  }
++  if (isList(current) && last !== undefined && isIndex(last)) {
++    while (current.length <= last) current.push(null);
++    current[last] = value;
++    return;
++  }
++  throw new TypeError(`cannot set ${String(last)} in a JSON path`);
++}
++
++export function dropPath(root: unknown, path: JsonPath): void {
++  const holder = getPath(root, path.slice(0, -1));
++  const key = path.at(-1);
++  if (isObject(holder) && typeof key === "string") Reflect.deleteProperty(holder, key);
++}
++
++export function sameJson(first: unknown, second: unknown): boolean {
++  // Equal as JSON, and a string equals only a string.
++  if (typeof first === "string" || typeof second === "string") return first === second;
++  return canonicalJson(first) === canonicalJson(second);
++}
++
++function canonicalJson(value: unknown): string | undefined {
++  return JSON.stringify(value, (_key: string, item: unknown): unknown => {
++    if (!isObject(item)) return item;
++    return Object.fromEntries(Object.entries(item).sort(([a], [b]) => compareText(a, b)));
++  });
++}
++
++export function withoutCookies(data: Record<string, unknown>): Record<string, unknown> {
++  // The cookies an API error response set are not kept.
++  const headers = getPath(data, COOKIE_HEADERS);
++  if (!isObject(headers)) return data;
++  const cookies = Object.keys(headers).filter((key) => key.toLowerCase() === SET_COOKIE);
++  if (cookies.length === 0) return data;
++  const cleaned = structuredClone(data);
++  for (const key of cookies) dropPath(cleaned, [...COOKIE_HEADERS, key]);
++  return cleaned;
++}
+diff -ruN -x .git a/src/server/sessionArchiveCli/main.test.ts b/src/server/sessionArchiveCli/main.test.ts
+--- a/src/server/sessionArchiveCli/main.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessionArchiveCli/main.test.ts	2026-11-30 22:53:13.239076825 +0000
+@@ -0,0 +1,222 @@
++import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { Writable } from "node:stream";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { SESSIOND_OWNER_MARKER_FILENAME } from "../sessiond/sessiondStateOwnership.js";
++import { Converter } from "./converter.js";
++import { main, runCli, type CliIo } from "./main.js";
++import { HELP, USAGE } from "./options.js";
++
++const DEAD_PID = 2 ** 30;
++
++let root: string;
++let dataDir: string;
++
++beforeEach(async () => {
++  root = await mkdtemp(join(tmpdir(), "pi-web-archive-main-test-"));
++  dataDir = join(root, "data");
++});
++
++afterEach(async () => {
++  vi.restoreAllMocks();
++  await rm(root, { recursive: true, force: true });
++});
++
++class Sink extends Writable {
++  text = "";
++
++  override _write(chunk: Buffer, _encoding: string, done: () => void): void {
++    this.text += chunk.toString("utf8");
++    done();
++  }
++}
++
++// What the write to a pipe gives when its reader has closed it.
++class ClosedPipe extends Writable {
++  override _write(_chunk: Buffer, _encoding: string, done: (error: Error) => void): void {
++    done(Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
++  }
++}
++
++async function run(
++  ...argv: string[]
++): Promise<{ code: number; stdout: string; stderr: string }> {
++  const stdout = new Sink();
++  const stderr = new Sink();
++  const code = await main(argv, { env: {}, cwd: root, stdout, stderr });
++  return { code, stdout: stdout.text, stderr: stderr.text };
++}
++
++async function writeMarker(pid: number | string): Promise<void> {
++  await mkdir(dataDir, { recursive: true });
++  const record = {
++    pid,
++    startedAt: "2026-01-01T00:00:00.000Z",
++    endpoint: join(dataDir, "sessiond.sock"),
++  };
++  await writeFile(
++    join(dataDir, SESSIOND_OWNER_MARKER_FILENAME),
++    `${JSON.stringify(record)}\n`,
++    "utf8",
++  );
++}
++
++describe("pi-web-archive", () => {
++  it("prints the help to stdout with exit code 0", async () => {
++    expect(await run("--bogus", "-h")).toEqual({ code: 0, stdout: HELP, stderr: "" });
++  });
++
++  it("prints the usage and the error to stderr with exit code 2", async () => {
++    const result = await run("--reverse", "--repair");
++    expect(result.code).toBe(2);
++    expect(result.stdout).toBe("");
++    expect(result.stderr.startsWith(`${USAGE}pi-web-archive: error: `)).toBe(true);
++  });
++
++  it.each([
++    [[]],
++    [["--reverse"]],
++    [["--repair", "--fix-mtime", "--dry-run"]],
++    [["--name-unnamed", "--pi", "/nonexistent/pi"]],
++  ])("has nothing to do without a data dir or with an empty one: %j", async (argv) => {
++    expect(await run(...argv, "--data-dir", dataDir)).toEqual({
++      code: 0,
++      stdout: "nothing to do\n",
++      stderr: "",
++    });
++    await expect(stat(dataDir)).rejects.toThrow();
++    await mkdir(dataDir);
++    expect(await run(...argv, "--data-dir", dataDir)).toEqual({
++      code: 0,
++      stdout: "nothing to do\n",
++      stderr: "",
++    });
++  });
++
++  it.each([
++    [[], "forward"],
++    [["--reverse"], "reverse"],
++    [["--repair"], "repair"],
++  ])("does not convert a data dir with entries yet: %j", async (argv, mode) => {
++    await mkdir(dataDir);
++    await writeFile(join(dataDir, "projects.json"), "[]\n", "utf8");
++    expect(await run(...argv, "--data-dir", dataDir)).toEqual({
++      code: 2,
++      stdout: `error: not implemented yet: ${mode}\nnothing to do\n`,
++      stderr: "",
++    });
++  });
++
++  it("does not import from opencode yet, even into a missing data dir", async () => {
++    expect(
++      await run("--opencode", join(root, "opencode.db"), "--data-dir", dataDir),
++    ).toEqual({
++      code: 2,
++      stdout: "error: not implemented yet: opencode\nnothing to do\n",
++      stderr: "",
++    });
++  });
++
++  it("refuses to run beside the session daemon, also with --dry-run", async () => {
++    await writeMarker(process.pid);
++    const pid = String(process.pid);
++    const daemon = `PI WEB session daemon ${pid} is running for ${dataDir}`;
++    expect(await run("--dry-run", "--data-dir", dataDir)).toEqual({
++      code: 2,
++      stdout: `error: ${daemon}, stop it first\nnothing to do\n`,
++      stderr: "",
++    });
++  });
++
++  it.each([[DEAD_PID], ["not a pid"]])(
++    "takes a marker of a gone daemon or an invalid one for stale: %j",
++    async (pid) => {
++      await writeMarker(pid);
++      const result = await run("--data-dir", dataDir);
++      expect(result).toEqual({
++        code: 2,
++        stdout: "error: not implemented yet: forward\nnothing to do\n",
++        stderr: "",
++      });
++    },
++  );
++
++  it("exits with code 1 when the run leaves a problem", async () => {
++    await mkdir(dataDir);
++    vi.spyOn(Converter.prototype, "run").mockImplementation(function (
++      this: Converter,
++    ) {
++      this.problem("a session is left as is");
++    });
++    expect(await run("--data-dir", dataDir)).toEqual({
++      code: 1,
++      stdout: "problem: a session is left as is\nproblems: 1\n",
++      stderr: "",
++    });
++  });
++
++  it("stops with exit code 2 when the marker cannot be read", async () => {
++    const markerPath = join(dataDir, SESSIOND_OWNER_MARKER_FILENAME);
++    await mkdir(markerPath, { recursive: true });
++    const message = await readFile(markerPath, "utf8").then(
++      () => {
++        throw new Error("the marker path must not be readable");
++      },
++      (error: unknown) => (error instanceof Error ? error.message : ""),
++    );
++    expect(await run("--data-dir", dataDir)).toEqual({
++      code: 2,
++      stdout: `error: ${message}\nnothing to do\n`,
++      stderr: "",
++    });
++  });
++});
++
++describe("pi-web-archive with a closed pipe", () => {
++  // Runs in the data dir, with the converter leaving a problem when asked to.
++  const RUNS: [string, boolean, number][] = [
++    ["--help", false, 0],
++    ["--bogus", false, 2],
++    ["", false, 0],
++    ["", true, 1],
++  ];
++
++  async function runIn(
++    flag: string,
++    problem: boolean,
++    streams: Pick<CliIo, "stdout" | "stderr">,
++  ): Promise<number> {
++    await mkdir(dataDir);
++    if (problem) {
++      vi.spyOn(Converter.prototype, "run").mockImplementation(function (
++        this: Converter,
++      ) {
++        this.problem("a session is left as is");
++      });
++    }
++    const argv = flag === "" ? ["--data-dir", dataDir] : [flag];
++    return runCli(argv, { env: {}, cwd: root, ...streams });
++  }
++
++  it.each(RUNS)("keeps the exit code on open streams: %j %j", async (...run) => {
++    const [flag, problem, code] = run;
++    const stdout = new Sink();
++    const stderr = new Sink();
++    expect(await runIn(flag, problem, { stdout, stderr })).toBe(code);
++    expect(stdout.text + stderr.text).not.toBe("");
++  });
++
++  it.each(RUNS)("exits with code 2 when stdout is closed: %j %j", async (...run) => {
++    const [flag, problem] = run;
++    const stderr = new Sink();
++    expect(await runIn(flag, problem, { stdout: new ClosedPipe(), stderr })).toBe(2);
++    expect(stderr.text).not.toMatch(/EPIPE|^\s+at /mu);
++  });
++
++  it("exits with code 2 when stderr is closed", async () => {
++    const stdout = new Sink();
++    expect(await runIn("--bogus", false, { stdout, stderr: new ClosedPipe() })).toBe(2);
++    expect(stdout.text).toBe("");
++  });
++});
+diff -ruN -x .git a/src/server/sessionArchiveCli/main.ts b/src/server/sessionArchiveCli/main.ts
+--- a/src/server/sessionArchiveCli/main.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessionArchiveCli/main.ts	2026-11-30 22:22:48.865033075 +0000
+@@ -0,0 +1,71 @@
++import { join } from "node:path";
++import { setImmediate } from "node:timers/promises";
++import {
++  isOwnershipRecordAlive,
++  readOwnershipRecord,
++  SESSIOND_OWNER_MARKER_FILENAME,
++} from "../sessiond/sessiondStateOwnership.js";
++import { Converter, type Say } from "./converter.js";
++import { HELP, parseOptions, USAGE, UsageError, type Options } from "./options.js";
++
++export interface CliIo {
++  readonly env: NodeJS.ProcessEnv;
++  readonly cwd: string;
++  readonly stdout: NodeJS.WritableStream;
++  readonly stderr: NodeJS.WritableStream;
++}
++
++// A reader that closed the pipe gives EPIPE as an "error" event, which unhandled ends
++// the process with a trace and code 1, the code of problems; here it is code 2.
++export async function runCli(argv: readonly string[], io: CliIo): Promise<number> {
++  const errors: unknown[] = [];
++  for (const stream of [io.stdout, io.stderr]) {
++    stream.on("error", (error: unknown) => errors.push(error));
++  }
++  const code = await main(argv, io);
++  // The event of a failed write comes after the write, not with it.
++  await setImmediate();
++  return errors.length > 0 ? 2 : code;
++}
++
++// Exit codes as in Python: 0 – done, 1 – problems left something unconverted,
++// 2 – a bad command line or an error that stopped the run.
++export async function main(argv: readonly string[], io: CliIo): Promise<number> {
++  let options: Options | "help";
++  try {
++    options = parseOptions(argv, io.env, io.cwd);
++  } catch (error) {
++    if (!(error instanceof UsageError)) throw error;
++    io.stderr.write(`${USAGE}pi-web-archive: error: ${error.message}\n`);
++    return 2;
++  }
++  if (options === "help") {
++    io.stdout.write(HELP);
++    return 0;
++  }
++  const say: Say = (message) => {
++    io.stdout.write(`${message}\n`);
++  };
++  const converter = new Converter(options, say);
++  try {
++    await refuseRunningDaemon(options.dataDir);
++    converter.run();
++  } catch (error) {
++    if (!(error instanceof Error)) throw error;
++    say(`error: ${error.message}`);
++    converter.report();
++    return 2;
++  }
++  converter.report();
++  return converter.counts.get("problems") > 0 ? 1 : 0;
++}
++
++// The session daemon owns the data dir while it runs, as its ownership marker says.
++async function refuseRunningDaemon(dataDir: string): Promise<void> {
++  const owner = await readOwnershipRecord(join(dataDir, SESSIOND_OWNER_MARKER_FILENAME));
++  if (owner === undefined || owner === "invalid" || !isOwnershipRecordAlive(owner)) {
++    return;
++  }
++  const daemon = `PI WEB session daemon ${String(owner.pid)}`;
++  throw new Error(`${daemon} is running for ${dataDir}, stop it first`);
++}
+diff -ruN -x .git a/src/server/sessionArchiveCli/namer.test.ts b/src/server/sessionArchiveCli/namer.test.ts
+--- a/src/server/sessionArchiveCli/namer.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessionArchiveCli/namer.test.ts	2026-11-30 20:17:43.431858554 +0000
+@@ -0,0 +1,114 @@
++import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { afterEach, beforeEach, describe, expect, it } from "vitest";
++import { Namer } from "./namer.js";
++import type { NamingOptions } from "./options.js";
++
++let dir: string;
++
++beforeEach(async () => {
++  dir = await mkdtemp(join(tmpdir(), "pi-web-archive-namer-test-"));
++});
++
++afterEach(async () => {
++  await rm(dir, { recursive: true, force: true });
++});
++
++// A fake pi: records its arguments and input, then runs the given shell body.
++async function fakePi(body: string): Promise<string> {
++  const path = join(dir, "pi");
++  const record = `printf '%s\\n' "$@" >"${dir}/args"\ncat >"${dir}/input"`;
++  const script = `#!/bin/sh\n${record}\n${body}\n`;
++  await writeFile(path, script, "utf8");
++  await chmod(path, 0o755);
++  return path;
++}
++
++function namer(options: Partial<NamingOptions>): { namer: Namer; lines: string[] } {
++  const lines: string[] = [];
++  const naming: NamingOptions = {
++    pi: "pi",
++    model: undefined,
++    limit: undefined,
++    timeout: 120,
++    ...options,
++  };
++  return { namer: new Namer(naming, (line) => lines.push(line)), lines };
++}
++
++describe.skipIf(process.platform === "win32")("Namer", () => {
++  it("names a session from the first output of pi", async () => {
++    const pi = await fakePi(`printf ' \\n\\034A title\\r\\nfrom pi\\n'`);
++    const { namer: run, lines } = namer({ pi, model: "provider/model" });
++    expect(
++      run.nameFor({ path: "/archive/s.jsonl", firstUserText: "Fix the build" }),
++    ).toBe("A title from pi");
++    expect(lines).toEqual(["naming s.jsonl\u2026"]);
++    const args = (await readFile(join(dir, "args"), "utf8")).split("\n");
++    expect(args.slice(0, 6)).toEqual([
++      "-p",
++      "--no-session",
++      "--no-tools",
++      "--no-extensions",
++      "--no-skills",
++      "--no-context-files",
++    ]);
++    expect(args.slice(-3)).toEqual(["--model", "provider/model", ""]);
++    expect(await readFile(join(dir, "input"), "utf8")).toBe(
++      "Create a 2-6 word title for this request:\n\nFix the build",
++    );
++  });
++
++  it("cuts the input and the name by code points", async () => {
++    const pi = await fakePi(`printf '%s' '${"\u{1f600}".repeat(70)}'`);
++    const { namer: run } = namer({ pi });
++    expect(
++      run.nameFor({ path: "s.jsonl", firstUserText: "\u{1f600}".repeat(4001) }),
++    ).toBe("\u{1f600}".repeat(60));
++    expect(await readFile(join(dir, "input"), "utf8")).toMatch(
++      /^Create[^]*\u{1f600}{4000}\u2026$/u,
++    );
++  });
++
++  it("writes each lone surrogate of the text as a question mark", async () => {
++    const { namer: run } = namer({ pi: await fakePi("echo Title") });
++    // High and low ones at both ends, in a row and on both sides of a pair, which stays.
++    const texts: [string, string][] = [
++      ["\ud800a\udc00\udc00b\ud800\ud800\u{1f600}\ude00c\udc00", "?a??b??\u{1f600}?c?"],
++      ["\udc00a\u{1f600}\ud83d", "?a\u{1f600}?"],
++    ];
++    for (const [text, sent] of texts) {
++      expect(run.nameFor({ path: "s.jsonl", firstUserText: text })).toBe("Title");
++      expect(await readFile(join(dir, "input"), "utf8")).toBe(
++        `Create a 2-6 word title for this request:\n\n${sent}`,
++      );
++    }
++  });
++
++  it("leaves a session unnamed without text, over the limit or on errors", async () => {
++    const pi = await fakePi("exit 3");
++    const { namer: run, lines } = namer({ pi, limit: 1 });
++    expect(run.nameFor({ path: "a.jsonl", firstUserText: undefined })).toBeUndefined();
++    expect(run.nameFor({ path: "a.jsonl", firstUserText: "text" })).toBeUndefined();
++    expect(run.nameFor({ path: "b.jsonl", firstUserText: "text" })).toBeUndefined();
++    expect(run.used).toBe(1);
++    expect(lines).toEqual([
++      "naming a.jsonl\u2026",
++      "naming a.jsonl failed: pi exited with 3",
++    ]);
++  });
++
++  it("reports a missing pi and a pi that runs too long", async () => {
++    const missing = namer({ pi: join(dir, "missing") });
++    expect(
++      missing.namer.nameFor({ path: "a.jsonl", firstUserText: "text" }),
++    ).toBeUndefined();
++    expect(missing.lines[1]).toMatch(/^naming a\.jsonl failed: .*ENOENT/u);
++    const slow = namer({ pi: await fakePi("exec sleep 5"), timeout: 0.2 });
++    expect(
++      slow.namer.nameFor({ path: "a.jsonl", firstUserText: "text" }),
++    ).toBeUndefined();
++    expect(slow.lines[1]).toMatch(/^naming a\.jsonl failed: .*ETIMEDOUT/u);
++  });
++});
+diff -ruN -x .git a/src/server/sessionArchiveCli/namer.ts b/src/server/sessionArchiveCli/namer.ts
+--- a/src/server/sessionArchiveCli/namer.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessionArchiveCli/namer.ts	2026-11-30 20:17:03.342838969 +0000
+@@ -0,0 +1,80 @@
++import { spawnSync, type SpawnSyncReturns } from "node:child_process";
++import { basename } from "node:path";
++import type { Say } from "./converter.js";
++import { decodeText, LONE_SURROGATE } from "./json.js";
++import { pythonStrip, type NamingOptions } from "./options.js";
++
++const NAME_SYSTEM_PROMPT =
++  "Generate a concise title for a coding-agent chat session. " +
++  "Return only the title, with no quotes or punctuation wrapper.";
++const NAME_USER_PROMPT = "Create a 2-6 word title for this request:\n\n";
++const NAME_INPUT_LIMIT = 4000;
++const NAME_LENGTH_LIMIT = 60;
++const ELLIPSIS = "\u2026";
++const LINE_BREAKS = /[\r\n]+/gu;
++
++export interface NamedSession {
++  readonly path: string;
++  readonly firstUserText: string | undefined;
++}
++
++// Names unnamed sessions from their first user message with pi -p.
++export class Namer {
++  used = 0;
++
++  constructor(private readonly options: NamingOptions, private readonly say: Say) {}
++
++  nameFor(session: NamedSession): string | undefined {
++    const { limit, model } = this.options;
++    let text = session.firstUserText;
++    const exhausted = limit !== undefined && this.used >= limit;
++    if (text === undefined || text === "" || exhausted) return undefined;
++    this.used += 1;
++    // Python counts code points, not UTF-16 units.
++    const chars = Array.from(text);
++    if (chars.length > NAME_INPUT_LIMIT) {
++      text = chars.slice(0, NAME_INPUT_LIMIT).join("") + ELLIPSIS;
++    }
++    const file = basename(session.path);
++    this.say(`naming ${file}${ELLIPSIS}`);
++    const args = ["-p", "--no-session", "--no-tools", "--no-extensions", "--no-skills"];
++    args.push("--no-context-files", "--system-prompt", NAME_SYSTEM_PROMPT);
++    if (model !== undefined && model !== "") args.push("--model", model);
++    const timeout = timeoutMs(this.options.timeout);
++    let result: SpawnSyncReturns<Buffer>;
++    try {
++      result = spawnSync(this.options.pi, args, {
++        // A string input would be encoded with the encoding of the output, "buffer";
++        // errors="replace" of Python writes a lone surrogate as "?".
++        input: Buffer.from((NAME_USER_PROMPT + text).replace(LONE_SURROGATE, "?")),
++        encoding: "buffer",
++        killSignal: "SIGKILL",
++        maxBuffer: Number.POSITIVE_INFINITY,
++        ...(timeout === undefined ? {} : { timeout }),
++      });
++    } catch (error) {
++      const reason = error instanceof Error ? error.message : String(error);
++      this.say(`naming ${file} failed: ${reason}`);
++      return undefined;
++    }
++    if (result.error !== undefined) {
++      this.say(`naming ${file} failed: ${result.error.message}`);
++      return undefined;
++    }
++    if (result.status !== 0) {
++      const code = result.signal ?? String(result.status);
++      this.say(`naming ${file} failed: pi exited with ${code}`);
++      return undefined;
++    }
++    const output = pythonStrip(decodeText(result.stdout).replace(LINE_BREAKS, " "));
++    const name = pythonStrip(Array.from(output).slice(0, NAME_LENGTH_LIMIT).join(""));
++    return name === "" ? undefined : name;
++  }
++}
++
++// Seconds of --name-timeout as subprocess.run takes them: an infinite or NaN timeout
++// never expires, and a zero or negative one expires at once.
++function timeoutMs(seconds: number): number | undefined {
++  if (!Number.isFinite(seconds)) return undefined;
++  return Math.max(1, Math.ceil(seconds * 1000));
++}
+diff -ruN -x .git a/src/server/sessionArchiveCli/options.test.ts b/src/server/sessionArchiveCli/options.test.ts
+--- a/src/server/sessionArchiveCli/options.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessionArchiveCli/options.test.ts	2026-11-30 22:22:48.861032975 +0000
+@@ -0,0 +1,153 @@
++import { homedir, tmpdir } from "node:os";
++import { join, resolve } from "node:path";
++import { describe, expect, it } from "vitest";
++import { parseOptions, pythonStrip, UsageError } from "./options.js";
++
++const CWD = join(tmpdir(), "work");
++
++function parse(
++  argv: string[],
++  env: NodeJS.ProcessEnv = {},
++): ReturnType<typeof parseOptions> {
++  return parseOptions(argv, env, CWD);
++}
++
++describe("parseOptions", () => {
++  it("defaults to the forward mode in the PI WEB data dir", () => {
++    expect(parse([])).toEqual({
++      dataDir: join(homedir(), ".pi-web"),
++      mode: "forward",
++      dryRun: false,
++      naming: undefined,
++      opencode: undefined,
++      fixMtime: false,
++    });
++    expect(parse([], { PI_WEB_DATA_DIR: "data" })).toMatchObject({
++      dataDir: resolve(CWD, "data"),
++    });
++    expect(parse(["--data-dir="])).toMatchObject({ dataDir: CWD });
++  });
++
++  it.each([
++    [["--reverse", "--reverse", "--dry-run"], { mode: "reverse", dryRun: true }],
++    [["--repair", "--fix-mtime"], { mode: "repair", fixMtime: true }],
++    [
++      ["--opencode", "db", "--opencode=other.db"],
++      { mode: "opencode", opencode: resolve(CWD, "other.db") },
++    ],
++    [["--data-dir", "-a b"], { dataDir: resolve(CWD, "-a b") }],
++    [["--data-dir", "--dry b"], { dataDir: resolve(CWD, "--dry b") }],
++  ])("reads %j", (argv, expected) => {
++    expect(parse(argv)).toMatchObject(expected);
++  });
++
++  it.each(["-5", "-5.5", "-.5", "-5\n", "-\u0665", "-\u0665.\u0665", "-.\u0661"])(
++    "takes the negative number %j for a value, not for an option",
++    (dir) => {
++      expect(parse(["--data-dir", dir])).toMatchObject({ dataDir: resolve(CWD, dir) });
++    },
++  );
++
++  it("reads the naming flags with Python defaults", () => {
++    expect(parse(["--name-unnamed"])).toMatchObject({
++      naming: { pi: "pi", model: undefined, limit: undefined, timeout: 120 },
++    });
++    const argv = [
++      "--opencode",
++      "db",
++      "--name-unnamed",
++      "--pi",
++      "/bin/pi",
++      "--model=",
++      "--name-limit",
++      "-5",
++    ];
++    expect(parse([...argv, "--name-timeout", " 1e3 "])).toMatchObject({
++      naming: { pi: "/bin/pi", model: undefined, limit: -5, timeout: 1000 },
++    });
++    expect(
++      parse([
++        "--name-unnamed",
++        "--name-limit",
++        "5\u0085",
++        "--name-timeout",
++        "\u20022\u2028",
++      ]),
++    ).toMatchObject({
++      naming: { limit: 5, timeout: 2 },
++    });
++  });
++
++  it.each([
++    [["-h"]],
++    [["--help", "--reverse", "--repair"]],
++    [["--bogus", "-h"]],
++    [["-hx"]],
++    [["-hhx=1"]],
++    [["-xh", "-h"]],
++    [["-xh=1", "-h"]],
++    [["-h", "-xh"]],
++    [["-xx", "-xh", "-h"]],
++    [["--data-dir", "d", "-h", "x"]],
++  ])("gives help for %j", (argv) => {
++    expect(parse(argv)).toBe("help");
++  });
++
++  it.each([
++    [["--bogus"]],
++    [["stray"]],
++    [["-x"]],
++    [["--"]],
++    [["--", "--reverse"]],
++    [["--rev"]],
++    [["--data-dir"]],
++    [["--data-dir", "--reverse"]],
++    [["--data-dir", "-x"]],
++    [["--data-dir", "-x\u0665"]],
++    [["--data-dir", "-\u0665x"]],
++    [["--data-dir", "-\u0665."]],
++    [["--data-dir", "-h 1"]],
++    [["--data-dir", "-= 1"]],
++    [["--data-dir", "--= 1"]],
++    [["--data-dir", "--dry=a b"]],
++    [["--dry-run=1"]],
++    [["--help=1"]],
++    [["-h="]],
++    [["-h-"]],
++    [["-hh="]],
++    [["-hh=x"]],
++    [["-h--reverse"]],
++    [["-xh"]],
++    [["--reverse", "-xh"]],
++    [["-xh", "--reverse", "--repair"]],
++    [["--fix-mtime", "-h=1"]],
++    [["--name-limit", "x", "-h"]],
++    [["--name-limit", "1.5"]],
++    [["--name-limit", "1_000"]],
++    [["--name-limit", "\u0665"]],
++    [["--name-limit", "\ufeff5"]],
++    [["--name-limit", "\u001c5"]],
++    [["--name-timeout", "soon"]],
++    [["--name-timeout", "inf"]],
++    [["--name-limit", "inf"]],
++    [["--name-limit", "nan"]],
++    [["--name-timeout", "\u0665"]],
++    [["--name-timeout", "1_000"]],
++    [["--name-timeout", "nan"]],
++    [["--reverse", "--repair"]],
++    [["--repair", "--opencode", "db"]],
++    [["--fix-mtime"]],
++    [["--reverse", "--fix-mtime"]],
++    [["--repair", "--name-unnamed"]],
++    [["--reverse", "--name-unnamed"]],
++  ])("rejects %j", (argv) => {
++    expect(() => parse(argv)).toThrow(UsageError);
++  });
++});
++
++describe("pythonStrip", () => {
++  it("strips the whitespace of Python, not of JavaScript", () => {
++    expect(pythonStrip("\u001c\u0085 name\u00a0\u2028")).toBe("name");
++    expect(pythonStrip("\ufeffname")).toBe("\ufeffname");
++  });
++});
+diff -ruN -x .git a/src/server/sessionArchiveCli/options.ts b/src/server/sessionArchiveCli/options.ts
+--- a/src/server/sessionArchiveCli/options.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessionArchiveCli/options.ts	2026-11-30 22:19:57.400712911 +0000
+@@ -0,0 +1,218 @@
++import { resolve } from "node:path";
++import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
++import { piWebDataDir } from "../../config.js";
++
++// Flags and exit codes of convert-session-archive.py; the messages are our own.
++export const USAGE =
++  "usage: pi-web-archive [-h] [--reverse | --repair | --opencode DB] [--data-dir DIR]\n" +
++  "  [--dry-run] [--fix-mtime] [--name-unnamed] [--pi PI] [--model MODEL]\n" +
++  "  [--name-limit N] [--name-timeout SECONDS]\n";
++export const HELP = `${USAGE}
++Convert the PI WEB session archive between archived-sessions.json and the
++archived-projects/ tree, repair the tree or import opencode sessions. Stop PI WEB first.
++
++  -h, --help              show this help
++  --reverse               convert archived-projects/ back to archived-sessions.json
++  --repair                put the files and records of archived-projects/ in place
++  --opencode DB           import or update the sessions of an opencode.db
++  --data-dir DIR          default: $PI_WEB_DATA_DIR or ~/.pi-web
++  --dry-run               report without changes
++  --fix-mtime             --repair: move a session file mtime back to its last entry
++  --name-unnamed          forward and --opencode: name unnamed sessions with pi -p
++  --pi, --model           pi executable (default: pi) and its --model for naming
++  --name-limit N          name at most N sessions
++  --name-timeout SECONDS  seconds per pi call, default: 120
++`;
++
++const OPTIONS: ParseArgsOptionsConfig = {
++  help: { type: "boolean", short: "h" },
++  reverse: { type: "boolean" },
++  repair: { type: "boolean" },
++  opencode: { type: "string" },
++  "data-dir": { type: "string" },
++  "dry-run": { type: "boolean" },
++  "fix-mtime": { type: "boolean" },
++  "name-unnamed": { type: "boolean" },
++  pi: { type: "string" },
++  model: { type: "string" },
++  "name-limit": { type: "string" },
++  "name-timeout": { type: "string" },
++};
++const MODES = new Set(["reverse", "repair", "opencode"]);
++// Values argparse takes for a negative number rather than an option: its \d is any
++// decimal digit of Unicode and its $ also stops before a final newline.
++const NEGATIVE_NUMBER = /^-\p{Nd}+\n?$|^-\p{Nd}*\.\p{Nd}+\n?$/u;
++const OPTION_STRINGS = ["-h", ...Object.keys(OPTIONS).map((name) => `--${name}`)];
++// int() and float() of Python skip the whitespace of str.strip() but U+001C-U+001F.
++const SPACE =
++  String.raw`[\t-\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]`;
++const NUMBER_SPACE = new RegExp(`^${SPACE}+|${SPACE}+$`, "gu");
++// The numbers int() and float() of Python read in the forms a person types.
++const INTEGER = /^[+-]?\d+$/u;
++const FLOAT = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/iu;
++
++export type Mode = "forward" | "reverse" | "repair" | "opencode";
++
++export interface NamingOptions {
++  readonly pi: string;
++  readonly model: string | undefined;
++  readonly limit: number | undefined;
++  readonly timeout: number;
++}
++
++export interface Options {
++  readonly dataDir: string;
++  readonly mode: Mode;
++  readonly dryRun: boolean;
++  readonly naming: NamingOptions | undefined;
++  readonly opencode: string | undefined;
++  readonly fixMtime: boolean;
++}
++
++// A bad command line: usage and the message go to stderr, exit code 2.
++export class UsageError extends Error {}
++
++export function parseOptions(
++  argv: readonly string[],
++  env: NodeJS.ProcessEnv,
++  cwd: string,
++): Options | "help" {
++  const { tokens } = parseArgs({
++    args: [...argv],
++    options: OPTIONS,
++    strict: false,
++    allowPositionals: true,
++    tokens: true,
++  });
++  const flags = new Set<string>();
++  const values = new Map<string, string>();
++  const extras: string[] = [];
++  let modeOption: string | undefined;
++  // Python reports a bad option when it reads it and unknown arguments at the end,
++  // so -h wins over the arguments it does not know but not over earlier errors.
++  for (const token of tokens) {
++    if (token.kind !== "option") {
++      extras.push(token.kind === "positional" ? token.value : "--");
++      continue;
++    }
++    const { name, rawName, value, inlineValue } = token;
++    const spec = Object.hasOwn(OPTIONS, name) ? OPTIONS[name] : undefined;
++    if (spec === undefined) {
++      extras.push(rawName);
++      continue;
++    }
++    if (spec.type === "boolean" && inlineValue === true) {
++      throw new UsageError(`${rawName} takes no value`);
++    }
++    if (name === "help") {
++      // argparse reads a group of short options letter by letter: an unknown letter
++      // ends it and "=" or "-" after -h is an error. A group not led by -h is one
++      // unknown argument, already counted at its first letter.
++      const raw = argv[token.index] ?? "";
++      if (raw.startsWith("--") || /^-h+(?:[^=h-]|$)/u.test(raw)) return "help";
++      if (!raw.startsWith("-h")) continue;
++      throw new UsageError(`${raw} is not a valid group of short options`);
++    }
++    // parseArgs takes any next argument for a value, argparse not one like an option.
++    const missing = value === undefined || (!inlineValue && isOptionLike(value));
++    if (spec.type === "string" && missing) {
++      throw new UsageError(`${rawName} needs a value`);
++    }
++    checkNumber(name, value);
++    if (MODES.has(name)) {
++      if (modeOption !== undefined && modeOption !== name) {
++        throw new UsageError(`--${name} cannot be used with --${modeOption}`);
++      }
++      modeOption = name;
++    }
++    if (value === undefined) flags.add(name);
++    else values.set(name, value);
++  }
++  if (extras.length > 0) {
++    throw new UsageError(`unknown arguments: ${extras.join(" ")}`);
++  }
++  return optionsOf(flags, values, env, cwd);
++}
++
++function optionsOf(
++  flags: ReadonlySet<string>,
++  values: ReadonlyMap<string, string>,
++  env: NodeJS.ProcessEnv,
++  cwd: string,
++): Options {
++  const opencode = values.get("opencode");
++  let mode: Mode = flags.has("reverse") ? "reverse" : "forward";
++  if (flags.has("repair")) mode = "repair";
++  if (opencode !== undefined) mode = "opencode";
++  const nameUnnamed = flags.has("name-unnamed");
++  if (nameUnnamed && mode !== "forward" && mode !== "opencode") {
++    throw new UsageError("--name-unnamed works only in the forward and --opencode modes");
++  }
++  const fixMtime = flags.has("fix-mtime");
++  if (fixMtime && mode !== "repair") {
++    throw new UsageError("--fix-mtime works only with --repair");
++  }
++  const limit = values.get("name-limit");
++  const timeout = values.get("name-timeout");
++  const model = values.get("model");
++  const naming: NamingOptions | undefined = nameUnnamed
++    ? {
++        pi: values.get("pi") ?? "pi",
++        model: model === "" ? undefined : model,
++        limit: limit === undefined ? undefined : Number(numberText(limit)),
++        timeout: timeout === undefined ? 120 : Number(numberText(timeout)),
++      }
++    : undefined;
++  const dataDir = values.get("data-dir");
++  return {
++    dataDir: dataDir === undefined ? piWebDataDir(env, cwd) : resolve(cwd, dataDir),
++    mode,
++    dryRun: flags.has("dry-run"),
++    naming,
++    opencode: opencode === undefined ? undefined : resolve(cwd, opencode),
++    fixMtime,
++  };
++}
++
++// argparse treats a dash-led argument as an option, never as a value, when an option
++// starts with its part before "=" or, for one dash, is its first two characters, even
++// with a space; any other one only when it is no lone dash or negative number and has
++// no space.
++function isOptionLike(arg: string): boolean {
++  if (!arg.startsWith("-") || arg === "-") return false;
++  const head = arg.split("=", 1)[0] ?? arg;
++  const short = arg.startsWith("--") ? undefined : arg.slice(0, 2);
++  if (OPTION_STRINGS.some((option) => option.startsWith(head) || option === short)) {
++    return true;
++  }
++  return !NEGATIVE_NUMBER.test(arg) && !arg.includes(" ");
++}
++
++function checkNumber(name: string, value: string | undefined): void {
++  if (value === undefined) return;
++  if (name === "name-limit" && !INTEGER.test(numberText(value))) {
++    throw new UsageError(`--name-limit needs an integer, not '${value}'`);
++  }
++  if (name === "name-timeout" && !FLOAT.test(numberText(value))) {
++    throw new UsageError(`--name-timeout needs a number of seconds, not '${value}'`);
++  }
++}
++
++function numberText(value: string): string {
++  return value.replace(NUMBER_SPACE, "");
++}
++
++// str.strip() of Python, whose whitespace differs from the one of String.trim().
++export function pythonStrip(text: string): string {
++  let start = 0;
++  let end = text.length;
++  while (start < end && isPythonSpace(text.charCodeAt(start))) start += 1;
++  while (end > start && isPythonSpace(text.charCodeAt(end - 1))) end -= 1;
++  return text.slice(start, end);
++}
++
++function isPythonSpace(code: number): boolean {
++  if ((code >= 0x09 && code <= 0x0d) || (code >= 0x1c && code <= 0x20)) return true;
++  if (code >= 0x2000 && code <= 0x200a) return true;
++  return [0x85, 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000].includes(code);
++}
+diff -ruN -x .git a/src/server/sessionArchiveCli/time.test.ts b/src/server/sessionArchiveCli/time.test.ts
+--- a/src/server/sessionArchiveCli/time.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessionArchiveCli/time.test.ts	2026-11-30 22:21:37.755248174 +0000
+@@ -0,0 +1,55 @@
++import { mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { afterEach, describe, expect, it } from "vitest";
++import { readFixtures } from "./fixtures.testSupport.js";
++import { isoMs, laterStamp, mtimeIso, nowIso, parseIsoMs } from "./time.js";
++
++const FUNCTIONS: Record<string, (...args: never[]) => unknown> = {
++  iso_ms: isoMs,
++  parse_iso_ms: parseIsoMs,
++  later_stamp: laterStamp,
++};
++
++let dir: string | undefined;
++
++afterEach(async () => {
++  if (dir !== undefined) await rm(dir, { recursive: true, force: true });
++  dir = undefined;
++});
++
++describe("time helpers", () => {
++  it.each(readFixtures("time.jsonl"))("$fn matches Python for $args", (fixture) => {
++    const fn = FUNCTIONS[fixture.fn];
++    if (fn === undefined) throw new Error(`no function for ${fixture.fn}`);
++    const call = (): unknown =>
++      Reflect.apply(fn, undefined, fixture.args.map(fromPython));
++    if (fixture.error === undefined) expect(call()).toEqual(fromPython(fixture.result));
++    else expect(call).toThrow(RangeError);
++  });
++
++  it.each([
++    "2026-01-02 03:04:05.678Z",
++    "2026-01-02T03:04:05Z",
++    "2026-01-02T03:04:05.678+00:00",
++    "2026-01-02T03:04:05.678123Z",
++    "2026-01-02T03:04:05.678z",
++    "2026-01-02T03:04:05.67Z",
++  ])("reads no time from the other form %j", (stamp) => {
++    expect(parseIsoMs(stamp)).toBeUndefined();
++  });
++
++  it("formats the mtime of a file and the current time", async () => {
++    dir = await mkdtemp(join(tmpdir(), "pi-web-archive-time-test-"));
++    const path = join(dir, "session.jsonl");
++    await writeFile(path, "", "utf8");
++    await utimes(path, 1_760_000_000.5, 1_760_000_000.5);
++    expect(mtimeIso(path)).toBe("2025-10-09T08:53:20.500Z");
++    expect(nowIso()).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u);
++  });
++});
++
++// None of Python is undefined here.
++function fromPython(value: unknown): unknown {
++  return value === null ? undefined : value;
++}
+diff -ruN -x .git a/src/server/sessionArchiveCli/time.ts b/src/server/sessionArchiveCli/time.ts
+--- a/src/server/sessionArchiveCli/time.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessionArchiveCli/time.ts	2026-11-30 20:17:03.342838969 +0000
+@@ -0,0 +1,67 @@
++import { statSync } from "node:fs";
++
++// Times as the Python converter writes and reads them. parseIsoMs reads only the
++// form toISOString() of pi, pi-web and opencode and iso_ms() of the converter write;
++// the other forms datetime.fromisoformat accepts are a difference of the environment
++// and give undefined.
++const NS_PER_MS = 1_000_000n;
++const ISO_STAMP = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{3})Z$/u;
++
++export function isoMs(momentMs: number): string {
++  const moment = new Date(momentMs);
++  const year = moment.getUTCFullYear();
++  if (!(year >= 1 && year <= 9999)) {
++    throw new RangeError(`year ${String(year)} is out of range`);
++  }
++  // strftime("%Y") of Python does not pad years before 1000, toISOString() does.
++  return `${String(year)}${moment.toISOString().slice(4)}`;
++}
++
++export function nowIso(): string {
++  return isoMs(Date.now());
++}
++
++export function mtimeIso(path: string): string {
++  const ns = statSync(path, { bigint: true }).mtimeNs;
++  const ms = ns / NS_PER_MS - (ns % NS_PER_MS < 0n ? 1n : 0n);
++  return isoMs(Number(ms));
++}
++
++export function parseIsoMs(value: unknown): number | undefined {
++  if (typeof value !== "string") return undefined;
++  const match = ISO_STAMP.exec(value);
++  if (match === null) return undefined;
++  const [y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0, ms = 0] = match.slice(1).map(Number);
++  if (y < 1 || mo < 1 || mo > 12 || d < 1 || d > daysInMonth(y, mo)) return undefined;
++  if (h > 23 || mi > 59 || s > 59) return undefined;
++  // Whole milliseconds of four-digit years are exact in a double, and so is
++  // round(timestamp() * 1000) of Python for them.
++  return ((daysFromCivil(y, mo, d) * 24 + h) * 60 + mi) * 60_000 + s * 1000 + ms;
++}
++
++export function laterStamp(current?: string, stamp?: string): string | undefined {
++  // The later of two entry times: a file gets the time of its latest entry.
++  const moment = parseIsoMs(stamp);
++  if (moment === undefined) return current;
++  const known = parseIsoMs(current);
++  return known === undefined || moment >= known ? stamp : current;
++}
++
++function daysInMonth(year: number, month: number): number {
++  if (month === 2) {
++    return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0 ? 29 : 28;
++  }
++  return [4, 6, 9, 11].includes(month) ? 30 : 31;
++}
++
++// Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's algorithm);
++// Date.UTC maps the years 0-99 to 1900-1999.
++function daysFromCivil(year: number, month: number, day: number): number {
++  const shifted = month <= 2 ? year - 1 : year;
++  const era = Math.floor(shifted / 400);
++  const yearOfEra = shifted - era * 400;
++  const dayOfYear = Math.floor((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + day - 1;
++  const leapDays = Math.floor(yearOfEra / 4) - Math.floor(yearOfEra / 100);
++  const dayOfEra = yearOfEra * 365 + leapDays + dayOfYear;
++  return era * 146_097 + dayOfEra - 719_468;
++}
+diff -ruN -x .git a/src/server/sessiond/sessiondStateOwnership.ts b/src/server/sessiond/sessiondStateOwnership.ts
+--- a/src/server/sessiond/sessiondStateOwnership.ts	2026-11-30 13:02:12.003372598 +0000
++++ b/src/server/sessiond/sessiondStateOwnership.ts	2026-11-30 20:16:09.585473578 +0000
+@@ -244,7 +244,7 @@
+   }
+ }
+ 
+-async function readOwnershipRecord(markerPath: string): Promise<SessiondStateOwnershipRecord | "invalid" | undefined> {
++export async function readOwnershipRecord(markerPath: string): Promise<SessiondStateOwnershipRecord | "invalid" | undefined> {
+   let content: string;
+   try {
+     content = await readFile(markerPath, "utf8");
