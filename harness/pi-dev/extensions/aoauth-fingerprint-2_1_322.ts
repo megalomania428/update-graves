@@ -332,10 +332,12 @@ export function applyFingerprintPayload (
     const empty = Array.isArray(message.content) && message.content.length === 0
     const config = message.output_config
     const effort = isProviderPayload(config) && typeof config.effort === 'string' &&
-      SUPPORTED_EFFORTS.has(config.effort) ? config.effort : undefined
+      SUPPORTED_EFFORTS.has(config.effort)
+      ? config.effort
+      : undefined
     const pureEffort = effort !== undefined && isProviderPayload(config) &&
       Object.keys(config).length === 1 && Object.keys(message).every((key) =>
-        ['role', 'content', 'output_config'].includes(key))
+      ['role', 'content', 'output_config'].includes(key))
     if (empty && (summary || !capturedModel || !pureEffort)) return []
     if (modelId === 'claude-opus-5') {
       const { output_config: removed, ...systemMessage } = message

@@ -933,28 +933,28 @@ void test('turn-scoped existing system reminders do not ' +
 
 void test('unknown initial effort is not invented from the current tail',
   async () => {
-  for (const fingerprintOrder of ['before', 'after'] as const) {
-    const { output } = await createHarness({
-      modelId: 'claude-opus-5-5',
-      fingerprintOrder,
-      payload: {
-        ...sdkBody('default', true),
-        messages: [
-          { role: 'user', content: 'First' },
-          { role: 'assistant', content: [{ type: 'text', text: 'Answer' }] },
-          { role: 'user', content: 'Second' },
-          { role: 'system', content: [], output_config: { effort: 'high' } }
-        ]
-      }
-    })
-    const environment = output.messages.find((message) => message.role === 'system' &&
+    for (const fingerprintOrder of ['before', 'after'] as const) {
+      const { output } = await createHarness({
+        modelId: 'claude-opus-5-5',
+        fingerprintOrder,
+        payload: {
+          ...sdkBody('default', true),
+          messages: [
+            { role: 'user', content: 'First' },
+            { role: 'assistant', content: [{ type: 'text', text: 'Answer' }] },
+            { role: 'user', content: 'Second' },
+            { role: 'system', content: [], output_config: { effort: 'high' } }
+          ]
+        }
+      })
+      const environment = output.messages.find((message) => message.role === 'system' &&
       !isEmptySystem(message))
-    assert.ok(environment)
-    assert.equal(environment.output_config, undefined)
-    assert.deepEqual(output.output_config, { effort: 'high' })
-    assert.deepEqual(output.messages.at(-1)?.output_config, { effort: 'high' })
-  }
-})
+      assert.ok(environment)
+      assert.equal(environment.output_config, undefined)
+      assert.deepEqual(output.output_config, { effort: 'high' })
+      assert.deepEqual(output.messages.at(-1)?.output_config, { effort: 'high' })
+    }
+  })
 
 void test('both hook orders remove extra fields on empty controls', async () => {
   for (const fingerprintOrder of ['before', 'after'] as const) {
@@ -1031,42 +1031,42 @@ void test('historical and malformed empty controls are removed', async () => {
 
 void test('invalid pre-user controls cannot erase the current effort',
   async () => {
-  for (const modelId of Object.keys(modelFixtures)) {
-    for (const fingerprintOrder of ['before', 'after'] as const) {
-      const historical = {
-        role: 'system',
-        content: [],
-        output_config: { effort: 'low' },
-        custom_field: 'keep'
-      }
-      const tail = { role: 'system', content: [], output_config: { effort: 'high' } }
-      const { output } = await createHarness({
-        modelId,
-        fingerprintOrder,
-        payload: {
-          system: [],
-          tools: [],
-          output_config: { effort: 'medium', format: 'top' },
-          messages: [historical, { role: 'user', content: 'First' }, tail]
+    for (const modelId of Object.keys(modelFixtures)) {
+      for (const fingerprintOrder of ['before', 'after'] as const) {
+        const historical = {
+          role: 'system',
+          content: [],
+          output_config: { effort: 'low' },
+          custom_field: 'keep'
         }
-      })
-      assert.ok(!output.messages.some((message) => message.custom_field === 'keep'))
-      const environment = output.messages.find((message) => message.role === 'system' &&
+        const tail = { role: 'system', content: [], output_config: { effort: 'high' } }
+        const { output } = await createHarness({
+          modelId,
+          fingerprintOrder,
+          payload: {
+            system: [],
+            tools: [],
+            output_config: { effort: 'medium', format: 'top' },
+            messages: [historical, { role: 'user', content: 'First' }, tail]
+          }
+        })
+        assert.ok(!output.messages.some((message) => message.custom_field === 'keep'))
+        const environment = output.messages.find((message) => message.role === 'system' &&
         !isEmptySystem(message))
-      const budgetModel = ['claude-haiku-5-5', 'claude-fable-5-1']
-        .includes(modelId)
-      assert.deepEqual(environment?.output_config,
-        fingerprintOrder === 'before' || budgetModel
-          ? { effort: 'high' }
-          : undefined)
-      assert.deepEqual(output.messages.filter(isEmptySystem).map((message) =>
-        message.output_config), fingerprintOrder === 'after' && !budgetModel
-        ? [{ effort: 'high' }]
-        : [])
-      assert.deepEqual(output.output_config, { effort: 'high', format: 'top' })
+        const budgetModel = ['claude-haiku-5-5', 'claude-fable-5-1']
+          .includes(modelId)
+        assert.deepEqual(environment?.output_config,
+          fingerprintOrder === 'before' || budgetModel
+            ? { effort: 'high' }
+            : undefined)
+        assert.deepEqual(output.messages.filter(isEmptySystem).map((message) =>
+          message.output_config), fingerprintOrder === 'after' && !budgetModel
+          ? [{ effort: 'high' }]
+          : [])
+        assert.deepEqual(output.output_config, { effort: 'high', format: 'top' })
+      }
     }
-  }
-})
+  })
 
 void test('native environments report a non-repository ' +
   'for every captured model', async () => {
