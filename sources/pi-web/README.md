@@ -1,7 +1,7 @@
 # `@raven428/pi-web`
 
 <!-- markdownlint-disable MD013 -->
-<!-- cspell:ignore enum jmfederico patchset subkey subsession toolArgs toolContent subsessions cwds virtualkeyboardpolicy Σtotal unrepaired rebind -->
+<!-- cspell:ignore enum jmfederico patchset subkey subsession toolArgs toolContent subsessions cwds virtualkeyboardpolicy Σtotal unrepaired rebind selftest -->
 
 Patched build of [pi-web](https://github.com/jmfederico/pi-web), distributed as the `@raven428/pi-web` npm tarball in [GitHub Releases](https://github.com/megalomania428/update-graves/releases). The upstream ref and the patch number live in `build.yaml`: `ref: v1.202609.0` with `patch: 13` and `patch_width: 3` sets the package version to `1.202609.0-p012`. Pull requests and manual builds use `1.202609.0-p013.dev.<run>.<attempt>` and the shared `v999` draft.
 
@@ -17,6 +17,15 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
 
 ## List of patches
 
+- `917-session-archive-cli` – wire the `pi-web-archive` command into pi-web: the `bin` entry, `knip.json` and the exports of existing modules; the code of the command is the fork `archive-cli/`, see below
+  - it takes the flags of the script by their full names and numbers only as plain ASCII decimals, so abbreviations, `1_000`, `inf` or `٥` give exit code 2, and its error messages are its own
+  - it reads times only in the form `2026-01-02T03:04:05.678Z` that pi, pi-web, opencode and the script write and takes other stamps as missing
+  - it reads JSON by the rules of Node, so `NaN` or `Infinity` make a file unreadable and `1.0` counts as the integer `1`
+    - an object keeps its keys that are integers, such as `"1"`, before the others, where the script keeps the order of writing
+  - it refuses to run while the session daemon of the data dir runs, also with `--dry-run`
+    - the daemon counts as running by the pid in its marker, so one in another pid namespace, such as a container with the same data dir, is not seen
+  - past that check, `--opencode` stops with `error: not implemented yet: opencode` and exit code 2, also for a missing data dir
+  - the other modes have nothing to do in a missing or empty data dir and stop with `not implemented yet` otherwise
 - `001-composer-send-binding` – backport of upstream `77c4f529` and `5275ca4d`: chat composer send bindings in Settings → Keyboard replace the Enter-key preference, app shortcuts accept single keys and sequences, and the keyboard send action while the agent is running is configurable; the send buttons keep working as before
   - `shortcuts.composer.send.desktop` – one key combination, `mod` means Ctrl/⌘, `null` disables keyboard sending; unset falls back to the browser-local Enter preference, Enter by default
   - `shortcuts.composer.send.mobile` – the same for touch or narrow screens (coarse pointer or viewport up to 760px); unset falls back to the browser-local Enter preference, Shift+Enter by default
@@ -109,6 +118,22 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
 `--data-dir` defaults to `PI_WEB_DATA_DIR` or `~/.pi-web`. Every run can be repeated, and an interrupted run, including one cut by a power loss, is first repeated as is: a run stopped by an error or Ctrl+C keeps the records of the files it has already moved, and `--repair` after it picks up a file moved right before the stop. `--dry-run` only reports; the exit code is 1 when a problem left a file or record unconverted or unrepaired or a session with messages not imported, while warnings keep both files and leave it 0. Every 5 seconds or so, between sessions, records and opencode messages, a run prints `processed N/TOTAL` with the counters so far, without the total in `--repair`, and `--name-unnamed` prints `naming <file>…` before every pi call.
 
 The tests of the script in `tests/test_convert_session_archive.py` run in `scripts/build.sh` before `npm ci` and a failing test fails the build; run them by hand from the repository root with `python3 -B -m unittest discover -s sources/pi-web/tests -p 'test_*.py' -v`.
+
+The golden test in `tests/archive-golden/` checks `pi-web-archive` of `017-session-archive-cli` against the script. `run.py` runs a command on every case of `cases/` and compares its exit code, final counters and file tree with `expected.json`, captured from the script; JSON numbers count by their exact value. `deviations/` lists the agreed differences, each with a `summary`, and is empty for now.
+
+`scripts/build.sh` runs `selftest.py` before `npm ci` and the golden test on the built command after `npm run build`. A new case goes into the `CASES` of a step module, from which `cases.py` writes its `case.json`, and `python3 -B sources/pi-web/tests/archive-golden/run.py --capture -- python3 "${PWD}/sources/pi-web/scripts/convert-session-archive.py"` captures the missing `expected.json`.
+
+`fixtures.py <dir>` writes the results of the script functions the command ports as JSONL fixtures for its vitest tests, kept in `archive-cli/src/server/sessionArchiveCli/fixtures/`.
+
+The cases, the fixture writers and the deviations are split by step so that parallel steps touch different files: `steps/s<step>_<name>.py` holds the `CASES` and `FIXTURES` of a step, and `deviations/<step>-<name>.json` its agreed deviations, such as `s01_scaffold.py` and `01-scaffold.json`. `cases.py`, `fixtures.py` and `run.py` read all of them in the order of names, and a repeated case, fixture file or deviation is an error.
+
+### The fork `archive-cli/`
+
+`archive-cli/` holds the code of `pi-web-archive` as plain files at their upstream paths, `archive-cli/src/server/sessionArchiveCli/…`, with its vitest tests and fixtures. The step that ports the command into a patch replaces the fork with it.
+
+`scripts/archive-cli-overlay.sh <upstream dir>` copies the fork into the patched upstream tree, and `scripts/build.sh` runs it before the tests and `npm ci`. It exits with code 1 and lists the files when a target file already exists, since the fork never overwrites upstream.
+
+The linters of this repository skip the fork as a whole, through `FILTER_REGEX_EXCLUDE` of MegaLinter and `.lintignore`: it imports pi-web modules that this repository lacks, and `tsc`, `eslint` and `knip` of pi-web check it inside the patched upstream.
 
 ## Export to LibreChat: `pi2lc`
 
