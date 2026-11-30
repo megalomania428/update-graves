@@ -358,7 +358,7 @@ void test('move preserves fingerprint-owned billing for every model', async () =
   }
 })
 
-void test('both hook orders preserve historical and current effort', async () => {
+void test('both hooks preserve historical effort changes', async () => {
   for (const modelId of Object.keys(modelFixtures)) {
     for (const fingerprintOrder of ['before', 'after'] as const) {
       const { output } = await createHarness({
@@ -511,6 +511,36 @@ function assertCacheValid (payload: Payload): void {
 function isEmptySystem (message: Message): boolean {
   return message.role === 'system' && Array.isArray(message.content) &&
     message.content.length === 0
+}
+function withoutEmptyAndRepeatedEffort (messages: Message[]): Message[] {
+  let previousEffort: unknown
+  return messages.flatMap((message) => {
+    if (message.role !== 'system') return [message]
+    const config = message.output_config
+    const effort = isRecord(config) ? config.effort : undefined
+    if (isEmptySystem(message)) {
+      if (typeof effort !== 'string' || !['low', 'medium', 'high', 'xhigh', 'max']
+        .includes(effort) || !isRecord(config) || Object.keys(config).length !== 1 ||
+        Object.keys(message).some((key) =>
+          !['role', 'content', 'output_config'].includes(key)) ||
+        effort === previousEffort) return []
+      previousEffort = effort
+      return [message]
+    }
+    if (typeof effort !== 'string' || !isRecord(config)) return [message]
+    if (effort !== previousEffort) {
+      previousEffort = effort
+      return [message]
+    }
+    const { effort: duplicate, ...remainingConfig } = config
+    void duplicate
+    if (Object.keys(remainingConfig).length > 0) {
+      return [{ ...message, output_config: remainingConfig }]
+    }
+    const { output_config: redundant, ...remainingMessage } = message
+    void redundant
+    return [remainingMessage]
+  })
 }
 function assertSystemPlacement (messages: Message[]): void {
   const meaningful = messages.filter((message) =>
@@ -901,7 +931,8 @@ void test('turn-scoped existing system reminders do not ' +
   assert.ok(output.system.some((block) => block.text?.startsWith(environmentPrefix)))
 })
 
-void test('unknown historical effort is not guessed from the current tail', async () => {
+void test('unknown initial effort is not invented from the current tail',
+  async () => {
   for (const fingerprintOrder of ['before', 'after'] as const) {
     const { output } = await createHarness({
       modelId: 'claude-opus-5-5',
@@ -920,11 +951,12 @@ void test('unknown historical effort is not guessed from the current tail', asyn
       !isEmptySystem(message))
     assert.ok(environment)
     assert.equal(environment.output_config, undefined)
+    assert.deepEqual(output.output_config, { effort: 'high' })
     assert.deepEqual(output.messages.at(-1)?.output_config, { effort: 'high' })
   }
 })
 
-void test('both hook orders retain extra per-message controls', async () => {
+void test('both hook orders remove extra fields on empty controls', async () => {
   for (const fingerprintOrder of ['before', 'after'] as const) {
     const initial = {
       role: 'system',
@@ -952,13 +984,13 @@ void test('both hook orders retain extra per-message controls', async () => {
       }
     })
     assert.deepEqual(output.output_config, { effort: 'high', format: 'top' })
-    assert.ok(output.messages.some((message) =>
-      JSON.stringify(message) === JSON.stringify(initial)))
-    assert.deepEqual(output.messages.at(-1), tail)
+    assert.ok(!output.messages.some(isEmptySystem))
+    assert.ok(!output.messages.some((message) =>
+      message.custom_field === 'initial' || message.custom_field === 'tail'))
   }
 })
 
-void test('historical controls and malformed or extended tails survive', async () => {
+void test('historical and malformed empty controls are removed', async () => {
   for (const modelId of Object.keys(modelFixtures)) {
     for (const fingerprintOrder of ['before', 'after'] as const) {
       for (const tail of [
@@ -986,9 +1018,9 @@ void test('historical controls and malformed or extended tails survive', async (
             messages: [{ role: 'user', content: 'First' }, initial, tail]
           }
         })
-        assert.ok(output.messages.some((message) => JSON.stringify(message) ===
-          JSON.stringify(initial)))
-        assert.deepEqual(output.messages.at(-1), tail)
+        assert.ok(!output.messages.some(isEmptySystem))
+        assert.ok(!output.messages.some((message) =>
+          message.extra === 'history' || message.extra === 'keep'))
         assert.deepEqual(output.output_config, {
           effort: tail.output_config.effort === 'high' ? 'high' : 'medium', format: 'top'
         })
@@ -997,7 +1029,8 @@ void test('historical controls and malformed or extended tails survive', async (
   }
 })
 
-void test('controls before the first user keep the current effort tail', async () => {
+void test('invalid pre-user controls cannot erase the current effort',
+  async () => {
   for (const modelId of Object.keys(modelFixtures)) {
     for (const fingerprintOrder of ['before', 'after'] as const) {
       const historical = {
@@ -1017,11 +1050,19 @@ void test('controls before the first user keep the current effort tail', async (
           messages: [historical, { role: 'user', content: 'First' }, tail]
         }
       })
-      assert.deepEqual(output.messages[0], historical)
-      assert.deepEqual(output.messages.at(-1), tail)
+      assert.ok(!output.messages.some((message) => message.custom_field === 'keep'))
       const environment = output.messages.find((message) => message.role === 'system' &&
         !isEmptySystem(message))
-      assert.equal(environment?.output_config, undefined)
+      const budgetModel = ['claude-haiku-5-5', 'claude-fable-5-1']
+        .includes(modelId)
+      assert.deepEqual(environment?.output_config,
+        fingerprintOrder === 'before' || budgetModel
+          ? { effort: 'high' }
+          : undefined)
+      assert.deepEqual(output.messages.filter(isEmptySystem).map((message) =>
+        message.output_config), fingerprintOrder === 'after' && !budgetModel
+        ? [{ effort: 'high' }]
+        : [])
       assert.deepEqual(output.output_config, { effort: 'high', format: 'top' })
     }
   }
@@ -1537,7 +1578,8 @@ for (const modelId of Object.keys(modelFixtures)) {
         text: 'Followup',
         cache_control: longCache
       })
-      assert.deepEqual(output.messages.at(-1)?.output_config, { effort: 'high' })
+      assert.deepEqual(output.messages.filter(isEmptySystem).map((message) =>
+        message.output_config), [{ effort: 'high' }])
       assert.deepEqual(output.output_config, { effort: 'high', format: 'keep-top' })
     })
     void test(`R2W2 SDK tool result marker ${modelId} ${order}`, async () => {
@@ -1559,10 +1601,12 @@ for (const modelId of Object.keys(modelFixtures)) {
         ...original.content[1],
         cache_control: longCache
       })
-      assert.deepEqual(output.messages.at(-1)?.output_config, { effort: 'high' })
+      assert.deepEqual(output.messages.filter(isEmptySystem).map((message) =>
+        message.output_config), [{ effort: 'high' }])
       const environment = output.messages.find((message) => message.role === 'system' &&
         !isEmptySystem(message))
       assert.deepEqual(environment?.output_config, { effort: 'low' })
+      assert.deepEqual(output.output_config, { effort: 'high', format: 'keep-top' })
     })
     void test(`R2W2 deferred custom marker remains ${modelId} ${order}`, async () => {
       const payload = toolLoop(longCache, { type: 'ephemeral', ttl: '5m' })
@@ -1674,9 +1718,10 @@ for (const modelId of Object.keys(modelFixtures)) {
         assertRequestShape(output)
         assert.deepEqual(output.messages.find((message) =>
           message.clear_at === 'next_user_message'), scoped)
-        assert.ok(output.messages.some((message) => JSON.stringify(message) ===
-          JSON.stringify(historical)))
-        assert.deepEqual(output.messages.at(-1), tail)
+        assert.ok(!output.messages.some(isEmptySystem))
+        assert.ok(!output.messages.some((message) =>
+          message.custom_field === 'keep-history' ||
+          message.custom_field === 'keep-tail'))
         assert.deepEqual(output.output_config, { effort: 'high', format: 'keep-top' })
         const visible = visibleContent(output)
         assert.ok(visible.includes('You have been invoked in the following environment:'),
@@ -1742,9 +1787,10 @@ for (const modelId of Object.keys(modelFixtures)) {
         assertRequestShape(output)
         assert.deepEqual(output.messages.find((message) =>
           message.clear_at === 'next_user_message'), scoped)
-        assert.ok(output.messages.some((message) => JSON.stringify(message) ===
-          JSON.stringify(historical)))
-        assert.deepEqual(output.messages.at(-1), tail)
+        assert.ok(!output.messages.some(isEmptySystem))
+        assert.ok(!output.messages.some((message) =>
+          message.custom_field === 'keep-history' ||
+          message.custom_field === 'keep-tail'))
         assert.deepEqual(output.output_config, { effort: 'high', format: 'keep-top' })
         assert.deepEqual(output.cache_control, payload.cache_control)
         assert.deepEqual(cacheMarkers(output), expired
@@ -1957,6 +2003,8 @@ async function assertAutomaticHistory (
       isEmptySystem(message)).map((message) => message.output_config)
     assert.deepEqual(controls, [{ effort: 'low' }, { effort: 'medium' },
       { effort: 'high' }].slice(0, turn + 1))
+    assert.deepEqual(bodies[turn].output_config,
+      { effort: ['low', 'medium', 'high'][turn] })
     if (fullBudget) {
       assert.equal(cacheMarkers(bodies[turn]).length, 5)
       const tools = bodies[turn].tools
@@ -2090,7 +2138,8 @@ for (const modelId of Object.keys(modelFixtures)) {
               payload
             })
             assertRequestShape(output)
-            assert.deepEqual(output.messages.slice(1), messages.slice(1))
+            assert.deepEqual(output.messages.slice(1),
+              withoutEmptyAndRepeatedEffort(messages.slice(1)))
             assert.deepEqual(output.cache_control, payload.cache_control)
             assert.deepEqual(payload, original)
             assert.equal(output.system.filter((block) =>
@@ -2127,7 +2176,8 @@ for (const modelId of Object.keys(modelFixtures)) {
             payload
           })
           assertRequestShape(output)
-          assert.deepEqual(output.messages.slice(1), messages.slice(1))
+          assert.deepEqual(output.messages.slice(1),
+            withoutEmptyAndRepeatedEffort(messages.slice(1)))
           assert.equal(output.system.filter((block) =>
             block.text?.startsWith(environmentPrefix)).length, 1)
         })
@@ -2148,7 +2198,8 @@ for (const modelId of Object.keys(modelFixtures)) {
         payload: { system: [], tools: [], messages }
       })
       assertRequestShape(output)
-      assert.deepEqual(output.messages.slice(-5), messages.slice(-5))
+      assert.deepEqual(output.messages.slice(-5),
+        withoutEmptyAndRepeatedEffort(messages.slice(-5)))
     })
     for (const later of [false, true]) {
       void test(`R3WARN2 invalid section before user later=${String(later)} ` +
@@ -2728,6 +2779,8 @@ for (const modelId of Object.keys(modelFixtures)) {
           !isEmptySystem(message))
         assert.ok(environment)
         assert.deepEqual(environment.output_config, { effort: 'low' })
+        assert.deepEqual(output.output_config, { effort: 'low' })
+        assert.ok(!output.messages.some(isEmptySystem))
       })
     void test('R4WARN4 nullable inline automatic target ' +
       `${modelId} ${order}`, async () => {

@@ -276,10 +276,7 @@ export function applyFingerprintPayload (
     : undefined
   const effort = tailConfig?.effort
   const effortTail = typeof effort === 'string' && SUPPORTED_EFFORTS.has(effort)
-  const plainEffortTail = effortTail && Object.keys(tailConfig ?? {}).length === 1 &&
-    isProviderPayload(tail) && Object.keys(tail).every((key) =>
-    ['role', 'content', 'output_config'].includes(key))
-  if (capturedModel && effortTail) {
+  if (effortTail) {
     outputConfig = {
       ...(isProviderPayload(outputConfig) ? outputConfig : {}), effort
     }
@@ -305,28 +302,61 @@ export function applyFingerprintPayload (
     : withFeatureBetas(
       baseBetas, { ...payload, thinking: normalizedThinking }
     )
-  const hasAssistantHistory = providerMessages?.some((message) =>
-    isProviderPayload(message) && message.role === 'assistant') ?? false
-  const hasHistoricalControls = providerMessages?.slice(0, -1).some((message) =>
-    isProviderPayload(message) && message.role === 'system' &&
-    isProviderPayload(message.output_config)) ?? false
-  const messages = providerMessages !== undefined && capturedModel
-    ? providerMessages.slice(0, summary && plainEffortTail && !hasAssistantHistory &&
-      !hasHistoricalControls
-      ? -1
-      : undefined)
-    : normalizeControls && providerMessages !== undefined
-      ? providerMessages
-        .filter((message) => !isProviderPayload(message) ||
-          message.role !== 'system' || !Array.isArray(message.content) ||
-          message.content.length > 0)
-        .map((message) => {
-          if (!isProviderPayload(message) || message.role !== 'system') return message
-          const { output_config: outputConfig, ...systemMessage } = message
-          void outputConfig
-          return systemMessage
-        })
-      : payload.messages
+  const budgetTailEffort = !summary &&
+    ['claude-haiku-5-5', 'claude-fable-5-1'].includes(modelId) &&
+    typeof effort === 'string' && SUPPORTED_EFFORTS.has(effort) &&
+    isProviderPayload(tail) && Object.keys(tailConfig ?? {}).length === 1 &&
+    Object.keys(tail).every((key) => ['role', 'content', 'output_config'].includes(key))
+    ? effort
+    : undefined
+  let previousEffort: string | undefined
+  // Preserve native Effort transitions and their tests in every version update.
+  // A repeated current control is redundant; a historical change is not.
+  const messages = providerMessages?.flatMap((message, index) => {
+    if (!isProviderPayload(message) || message.role !== 'system') return [message]
+    const beforeBudget = providerMessages[index - 1]
+    if (budgetTailEffort !== undefined && index === providerMessages.length - 2 &&
+      isProviderPayload(beforeBudget) && beforeBudget.role === 'user' &&
+      message.output_config === undefined && budgetTailEffort !== previousEffort) {
+      const budgetText = typeof message.content === 'string'
+        ? message.content
+        : Array.isArray(message.content)
+          ? message.content.filter(isSystemTextBlock).map((block) => block.text)
+            .join('\n')
+          : ''
+      if (/<total_tokens>\d+ tokens left<\/total_tokens>/u.test(budgetText)) {
+        previousEffort = budgetTailEffort
+        return [{ ...message, output_config: { effort: budgetTailEffort } }]
+      }
+    }
+    const empty = Array.isArray(message.content) && message.content.length === 0
+    const config = message.output_config
+    const effort = isProviderPayload(config) && typeof config.effort === 'string' &&
+      SUPPORTED_EFFORTS.has(config.effort) ? config.effort : undefined
+    const pureEffort = effort !== undefined && isProviderPayload(config) &&
+      Object.keys(config).length === 1 && Object.keys(message).every((key) =>
+        ['role', 'content', 'output_config'].includes(key))
+    if (empty && (summary || !capturedModel || !pureEffort)) return []
+    if (modelId === 'claude-opus-5') {
+      const { output_config: removed, ...systemMessage } = message
+      void removed
+      return [systemMessage]
+    }
+    if (effort === undefined || !isProviderPayload(config)) return [message]
+    if (effort !== previousEffort) {
+      previousEffort = effort
+      return [message]
+    }
+    if (empty) return []
+    const { effort: duplicate, ...remaining } = config
+    void duplicate
+    if (Object.keys(remaining).length > 0) {
+      return [{ ...message, output_config: remaining }]
+    }
+    const { output_config: redundant, ...systemMessage } = message
+    void redundant
+    return [systemMessage]
+  })
   return {
     ...payload,
     ...(betas === undefined ? {} : { betas }),

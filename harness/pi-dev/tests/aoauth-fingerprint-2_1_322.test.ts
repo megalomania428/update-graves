@@ -31,6 +31,7 @@ import fingerprintFactory, {
 import ordinary from './fixtures/ordinary-322.json'
 import interactive from './fixtures/interactive-322.json'
 import legacy from './fixtures/legacy-322.json'
+import nativeEffort from './fixtures/native-effort-322.json'
 import promptConfig from '../reminders/cc-2_1_322-p1/move.json'
 import compactContext, {
   COMPACTION_CANCELLED, EXTENSION_CANCELLED
@@ -650,9 +651,17 @@ export async function runTests (
         const input = structuredClone(ordinary.payload)
         const payloadEvent = { payload: input }
         const output: unknown = await payloadHook(payloadEvent as never, h.ctx)
-        assert.deepEqual(output, fixture.result)
+        const expected = {
+          ...fixture.result,
+          messages: interactive.cases.some((entry) => entry.id === fixture.id)
+            ? fixture.result.messages
+            : fixture.result.messages.filter((message) =>
+              message.role !== 'system' || !Array.isArray(message.content) ||
+              message.content.length > 0)
+        }
+        assert.deepEqual(output, expected)
         assert.deepEqual(input, ordinary.payload)
-        assert.deepEqual(applyFingerprintPayload(input, fixture.id), fixture.result)
+        assert.deepEqual(applyFingerprintPayload(input, fixture.id), expected)
       }
       assert.equal(
         buildHashFor('2.1.322', 'The real synthetic prompt for regression.'), '7c0'
@@ -685,8 +694,145 @@ export async function runTests (
         assertBilling(result, payload.messages?.[0]?.content ?? '')
       }
     })
-  await test('captured controls retain selected effort, caller management and ' +
-    'nonempty system reminders without mutating inputs', async () => {
+  await test('six native models retain four-turn effort history and current output',
+    async (t) => {
+      const nativeCases = nativeEffort.cases as Array<{
+        model: string
+        turns: Array<{
+          effort: string
+          messages: ProviderPayload[]
+          controls: Array<{ index: number, effort: string, empty: boolean }>
+          bodySha256: string
+        }>
+      }>
+      assert.equal(nativeCases.length, 6)
+      for (const { model: modelId, turns } of nativeCases) {
+        assert.deepEqual(turns.map((turn) => turn.effort), [
+          'high', 'high', 'medium', 'medium'
+        ], modelId)
+        for (const [index, turn] of turns.entries()) {
+          await t.test(`${modelId} turn ${index + 1}`, () => {
+            assert.match(turn.bodySha256, /^[a-f0-9]{64}$/u)
+            const appended = index > 1 && modelId !== 'claude-opus-5'
+            const budget = ['claude-haiku-5-5', 'claude-fable-5-1']
+              .includes(modelId)
+            const expectedControls = modelId === 'claude-opus-5' ? [] : [
+              { index: 1, effort: 'high', empty: false },
+              ...(appended ? [{ index: budget ? 7 : 6,
+                effort: 'medium', empty: !budget }] : [])
+            ]
+            assert.deepEqual(turn.controls, expectedControls, modelId)
+            const controls = turn.messages.flatMap((message, messageIndex) => {
+              if (!isRecord(message.output_config)) return []
+              return [{
+                index: messageIndex,
+                effort: message.output_config.effort,
+                empty: Array.isArray(message.content) && message.content.length === 0
+              }]
+            })
+            assert.deepEqual(controls, expectedControls)
+            const input = {
+              output_config: { effort: turn.effort },
+              messages: structuredClone(turn.messages)
+            }
+            const unchanged = applyFingerprintPayload(input, modelId)
+            assert.deepEqual(unchanged.messages, turn.messages, 'Native replay')
+            const repeated = applyFingerprintPayload({
+              ...input,
+              messages: [...input.messages,
+                { role: 'system', content: [],
+                  output_config: { effort: turn.effort } }]
+            }, modelId)
+            assert.deepEqual(repeated.messages, turn.messages, 'Duplicate current tail')
+            assert.deepEqual(repeated.output_config, { effort: turn.effort })
+            assert.deepEqual(input.messages, turn.messages)
+          })
+        }
+      }
+    })
+  await test('Haiku and Fable 5.1 fold changed effort into a current budget reminder',
+    async () => {
+      for (const id of ['claude-haiku-5-5', 'claude-fable-5-1']) {
+        for (const content of [
+          '<total_tokens>15000000 tokens left</total_tokens>',
+          [{ type: 'text', text: '<total_tokens>15000000 tokens left</total_tokens>',
+            cache_control: { type: 'ephemeral', ttl: '1h' } }]
+        ]) {
+          const budget = { role: 'system', content }
+          const tail = { role: 'system', content: [],
+            output_config: { effort: 'medium' } }
+          const input = {
+            output_config: { effort: 'high' },
+            messages: [
+              { role: 'user', content: 'First' },
+              { role: 'system', content: '# Environment\nYou have been invoked offline',
+                output_config: { effort: 'high' } },
+              { role: 'assistant', content: 'Answer' },
+              { role: 'user', content: 'Second' }, budget, tail
+            ]
+          }
+          const original = structuredClone(input)
+          const result = applyFingerprintPayload(input, id)
+          assert.deepEqual(result.messages, [
+            ...input.messages.slice(0, -2),
+            { ...budget, output_config: { effort: 'medium' } }
+          ])
+          assert.deepEqual(result.output_config, { effort: 'medium' })
+          assert.deepEqual(input, original)
+          assert.deepEqual(applyFingerprintPayload(result, id), result)
+          const repeated = applyFingerprintPayload({
+            ...input, messages: [...input.messages.slice(0, -1),
+              { ...tail, output_config: { effort: 'high' } }]
+          }, id)
+          assert.deepEqual(repeated.messages, input.messages.slice(0, -1))
+        }
+      }
+    })
+  await test('budget folding requires the matching model, turn and pure effort',
+    async () => {
+      const user = { role: 'user', content: 'First' }
+      const environment = { role: 'system', content: '# Environment',
+        output_config: { effort: 'high' } }
+      const assistant = { role: 'assistant', content: 'Answer' }
+      const current = { role: 'user', content: 'Second' }
+      const budget = { role: 'system', content: [
+        { type: 'text', text: '<total_tokens>15000000 tokens left</total_tokens>' }
+      ] }
+      const tail = { role: 'system', content: [], output_config: {
+        effort: 'medium'
+      } }
+      for (const id of ['claude-opus-5-5', 'claude-sonnet-5-5',
+        'claude-fable-5-2']) {
+        const result = applyFingerprintPayload({
+          messages: [user, environment, assistant, current, budget, tail]
+        }, id)
+        assert.deepEqual(result.messages, [user, environment, assistant, current,
+          budget, tail], id)
+      }
+      for (const id of ['claude-haiku-5-5', 'claude-fable-5-1']) {
+        const plain = { role: 'system', content: 'Unrelated reminder' }
+        const untagged = applyFingerprintPayload({
+          messages: [user, environment, assistant, current, plain, tail]
+        }, id)
+        assert.deepEqual(untagged.messages, [user, environment, assistant, current,
+          plain, tail])
+        const extended = { ...tail,
+          output_config: { effort: 'medium', format: 'message-only' } }
+        const malformed = applyFingerprintPayload({
+          messages: [user, environment, assistant, current, budget, extended]
+        }, id)
+        assert.deepEqual(malformed.messages, [user, environment, assistant, current,
+          budget])
+        assert.deepEqual(malformed.output_config, { effort: 'medium' })
+        const replayed = applyFingerprintPayload({
+          messages: [user, environment, budget, assistant, current, tail]
+        }, id)
+        assert.deepEqual(replayed.messages, [user, environment, budget, assistant,
+          current, tail])
+      }
+    })
+  await test('captured controls retain initial effort before native reminder placement',
+    async () => {
     for (const captured of interactive.cases) {
       for (const effort of ['low', 'medium', 'high', 'max']) {
         const management = { edits: [{ type: 'caller-edit', keep: 2 }] }
@@ -720,7 +866,8 @@ export async function runTests (
       }
     }
   })
-  await test('current per-turn effort survives assistant history', async () => {
+  await test('historical effort changes survive while repeated tails do not',
+    async () => {
     const observed = interactive.effortChange
     const recorded = applyFingerprintPayload({
       output_config: observed.initial,
@@ -732,8 +879,13 @@ export async function runTests (
         observed.tail
       ]
     }, observed.model)
-    assert.ok(Array.isArray(recorded.messages))
-    assert.deepEqual(recorded.messages.at(-1), observed.tail)
+    assert.deepEqual(recorded.messages, [
+      { role: 'user', content: 'An initial request' },
+      { role: 'system', content: [], output_config: observed.initial },
+      { role: 'assistant', content: 'An earlier answer' },
+      { role: 'user', content: 'A follow-up request' },
+      observed.tail
+    ])
     assert.deepEqual(recorded.output_config, observed.current)
     for (const captured of interactive.cases) {
       for (const [previous, current] of [
@@ -755,7 +907,10 @@ export async function runTests (
         const original = structuredClone(input)
         const result = applyFingerprintPayload(input, captured.id)
         const expectedOutput = { effort: current, format: 'caller-format' }
-        assert.deepEqual(result.messages, input.messages)
+        assert.deepEqual(result.messages, [
+          user, input.messages[1], input.messages[2], input.messages[3],
+          ...(previous === current ? [] : [tail])
+        ])
         assert.deepEqual(result.output_config, expectedOutput)
         assert.deepEqual(input, original)
         const summary = applyFingerprintPayload({ ...input, messages: [user, tail] },
@@ -765,7 +920,7 @@ export async function runTests (
       }
     }
   })
-  await test('historical controls retain the current tail without assistant history',
+  await test('valid historical changes survive while malformed controls are removed',
     async () => {
       for (const captured of interactive.cases) {
         for (const control of [
@@ -783,7 +938,14 @@ export async function runTests (
           }
           const original = structuredClone(input)
           const result = applyFingerprintPayload(input, captured.id)
-          assert.deepEqual(result.messages, original.messages)
+          assert.deepEqual(result.messages, [
+            input.messages[0],
+            ...(typeof control.content === 'string' ||
+              ('output_config' in control && 'effort' in control.output_config)
+                ? [control]
+                : []),
+            input.messages[2], input.messages[3]
+          ])
           assert.deepEqual(result.output_config, {
             effort: 'high', format: 'caller-format'
           })
@@ -791,7 +953,7 @@ export async function runTests (
         }
       }
     })
-  await test('extra controls and malformed tails keep their original message scope',
+  await test('extra controls and malformed empty tails are removed for every model',
     async () => {
       const cases: Array<{ tail: ProviderPayload, effort?: string }> = [
         {
@@ -824,19 +986,120 @@ export async function runTests (
         },
         { tail: { role: 'system', content: [], output_config: [] } }
       ]
-      for (const captured of interactive.cases) {
+      for (const id of [
+        ...interactive.cases.map((captured) => captured.id),
+        'claude-opus-5', 'claude-sonnet-5', 'unknown-model'
+      ]) {
         for (const { tail, effort } of cases) {
           const input = {
             output_config: { effort: 'low', format: 'caller-format' },
             messages: [{ role: 'user', content: 'A request' }, tail]
           }
           const original = structuredClone(input)
-          const result = applyFingerprintPayload(input, captured.id)
-          assert.deepEqual(result.messages, original.messages)
+          const result = applyFingerprintPayload(input, id)
+          assert.deepEqual(result.messages, original.messages.slice(0, -1))
           assert.deepEqual(result.output_config, {
             ...input.output_config, ...(effort === undefined ? {} : { effort })
           })
           assert.deepEqual(input, original)
+        }
+      }
+    })
+  await test('non-Opus system effort is kept only when it changes', async () => {
+    for (const id of [
+      ...interactive.cases.filter((entry) => entry.id !== 'claude-opus-5-5')
+        .map((entry) => entry.id),
+      'claude-sonnet-5', 'unknown-model'
+    ]) {
+      const first = { role: 'system', content: 'First rules',
+        output_config: { effort: 'low' } }
+      const repeated = { role: 'system', content: [{ type: 'text', text: 'More rules' }],
+        output_config: { effort: 'low', format: 'retained' } }
+      const changed = { role: 'system', content: 'Later rules',
+        output_config: { effort: 'high' } }
+      const input = {
+        output_config: { effort: 'low', format: 'top-level' },
+        messages: [
+          { role: 'user', content: 'First request' }, first,
+          { role: 'system', content: [], output_config: { effort: 'low' } },
+          repeated, { role: 'assistant', content: 'First answer' },
+          { role: 'user', content: 'Second request' }, changed,
+          { role: 'system', content: 'Same effort',
+            output_config: { effort: 'high' } },
+          { role: 'system', content: [], output_config: { effort: 'medium' } },
+          { role: 'system', content: [], output_config: { effort: 'high' } }
+        ]
+      }
+      const original = structuredClone(input)
+      const result = applyFingerprintPayload(input, id)
+      assert.deepEqual(input, original)
+      assert.deepEqual(result.output_config, { effort: 'high', format: 'top-level' })
+      assert.deepEqual(result.messages, [
+        input.messages[0], first,
+        { ...repeated, output_config: { format: 'retained' } },
+        input.messages[4], input.messages[5], changed,
+        { role: 'system', content: 'Same effort' },
+        ...(interactive.cases.some((entry) => entry.id === id)
+          ? input.messages.slice(-2)
+          : [])
+      ], id)
+      assert.deepEqual(applyFingerprintPayload(result, id), result)
+    }
+    const unknown = applyFingerprintPayload({
+      messages: [{ role: 'user', content: 'Only request' },
+        { role: 'system', content: [], output_config: { effort: 'max' } }]
+    }, 'unknown-model')
+    assert.deepEqual(unknown.messages, [{ role: 'user', content: 'Only request' }])
+    assert.deepEqual(unknown.output_config, { effort: 'max' })
+  })
+  await test('Opus 5 has no message effort; Opus 5.5 retains historical changes',
+    async () => {
+      for (const id of ['claude-opus-5', 'claude-opus-5-5']) {
+        const environment = {
+          role: 'system', content: '# Environment\nYou have been invoked offline',
+          output_config: { effort: 'high', format: 'environment-format' }
+        }
+        const tail = { role: 'system', content: [], output_config: {
+          effort: 'medium'
+        } }
+        const input = {
+          output_config: { effort: 'high', format: 'top-level' },
+          messages: [
+            { role: 'user', content: 'First request' }, environment,
+            { role: 'system', content: [], output_config: { effort: 'high' } },
+            { role: 'assistant', content: 'First answer' },
+            { role: 'user', content: 'Second request' }, tail
+          ]
+        }
+        const original = structuredClone(input)
+        const result = applyFingerprintPayload(input, id)
+        assert.deepEqual(input, original)
+        assert.deepEqual(result.output_config, {
+          effort: 'medium', format: 'top-level'
+        })
+        const isOpus5 = id === 'claude-opus-5'
+        assert.deepEqual(result.messages, [
+          input.messages[0],
+          isOpus5 ? { role: 'system', content: environment.content } : environment,
+          input.messages[3], input.messages[4],
+          ...(isOpus5 ? [] : [tail])
+        ])
+        assert.deepEqual(applyFingerprintPayload(result, id), result)
+        for (const content of [
+          [{ type: 'text', text: environment.content,
+            cache_control: { type: 'ephemeral' } }],
+          [{ type: 'text', text: `<system-reminder>\n${environment.content}` }]
+        ]) {
+          const blocks = { ...environment, content }
+          const resultWithBlocks = applyFingerprintPayload({
+            messages: [input.messages[0], blocks, tail]
+          }, id)
+          assert.deepEqual(resultWithBlocks.messages, [
+            input.messages[0],
+            isOpus5 ? { role: 'system', content } : blocks,
+            ...(isOpus5 ? [] : [tail])
+          ])
+          assert.deepEqual(resultWithBlocks.output_config, { effort: 'medium' })
         }
       }
     })
@@ -2606,11 +2869,9 @@ export async function runTests (
         const payload = { messages, thinking, output_config: { effort: 'medium' } }
         const result = applyFingerprintPayload(payload, id)
         assert.deepEqual(result.betas, betas, id)
-        assert.deepEqual(result.output_config, payload.output_config, id)
+        assert.deepEqual(result.output_config, { effort: 'high' }, id)
         assert.equal(result.context_management, undefined, id)
-        assert.deepEqual(result.messages, id === 'claude-opus-5'
-          ? messages.slice(0, 1)
-          : messages, id)
+        assert.deepEqual(result.messages, messages.slice(0, 1), id)
         assert.deepEqual(result.thinking, id === 'claude-opus-5'
           ? { type: 'adaptive' }
           : thinking, id)
@@ -2715,8 +2976,8 @@ export async function runTests (
     } finally {
       delete overrides.compact
     }
-    assert.equal(applyFingerprintPayload(managed, 'claude-sonnet-5').messages,
-      managed.messages)
+    assert.deepEqual(applyFingerprintPayload(managed, 'claude-sonnet-5').messages,
+      managed.messages.slice(0, 1))
   })
   await test('HTTP retries reuse body/header callbacks ' +
     'while assistant attempts re-authenticate',
