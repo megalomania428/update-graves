@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+# Golden test of pi-web-archive: runs a command on every case of cases/ and compares
+# its exit code, final counters and file tree with the ones convert-session-archive.py
+# gave, which --capture stores in expected.json.
+
+# cspell:ignore nosec mkdtemp rglob lstat readlink IMODE ISDIR ISLNK ISREG
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import operator
+import os
+import re
+import shutil
+import stat
+import subprocess  # ruff: ignore[suspicious-subprocess-import]  # nosec B404
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+  from collections.abc import Sequence
+
+HERE = Path(__file__).resolve().parent
+CASE_NAME = 'case.json'
+EXPECTED_NAME = 'expected.json'
+# Every input file gets this mtime, so a file the command leaves alone keeps it.
+INPUT_NS = 1_700_000_000_000_000_000
+# fs.utimes of Node takes seconds as a double and loses the nanoseconds.
+MTIME_TOLERANCE_NS = 1_000
+# An mtime this close to the run is the time of the run, not a value to compare.
+NOW_WINDOW_NS = 2_000_000_000
+TIMEOUT_SECONDS = 300
+UMASK = 0o022
+ROOT_MARK = '<root>'
+# Written in case.json for the case root, which is a new directory on every run.
+ROOT_SLOT = '{root}'
+# Strings and numbers of JSON text: the layout of a file is its text with every number
+# turned into 0, while the parsed value holds each number by its exact decimal value.
+JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?')
+NOTHING_TO_DO = 'nothing to do'
+DEVIATION_KEYS = frozenset(('exit', 'counts', 'tree'))
+ENTRY_KEYS = frozenset(('case', 'summary', 'user_answer', 'expected'))
+PASSED = 0
+FAILED = 1
+BROKEN = 2
+
+Result = dict[str, object]
+
+
+class CaseError(Exception):
+  pass
+
+
+def say(text: str) -> None:
+  sys.stdout.write(f'{text}\n')
+
+
+def load_json(path: Path) -> object:
+  try:
+    return json.loads(path.read_text(encoding='utf-8'))
+  except (OSError, ValueError) as error:
+    message = f'cannot read {path}: {error}'
+    raise CaseError(message) from error
+
+
+def string_list(value: object, what: str) -> list[str]:
+  if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+    message = f'{what} is not a list of strings'
+    raise CaseError(message)
+  return [str(item) for item in value]
+
+
+def string_map(value: object, what: str) -> dict[str, str]:
+  if not isinstance(value, dict) or not all(
+    isinstance(key, str) and isinstance(item, str) for key, item in value.items()
+  ):
+    message = f'{what} is not an object of strings'
+    raise CaseError(message)
+  return {
+    str(key): str(item)
+    for key, item in value.items()
+  }
+
+
+def inside(root: Path, relative: str) -> Path:
+  path = Path(relative)
+  if path.is_absolute() or '..' in path.parts or not path.parts:
+    message = f'{relative!r} is not a relative path inside the case root'
+    raise CaseError(message)
+  return root / path
+
+
+def build(root: Path, case: dict[str, object]) -> None:
+  (root / 'home').mkdir()
+  for relative in string_list(case.get('dirs', []), 'dirs'):
+    inside(root, relative).mkdir(parents=True, exist_ok=True)
+  for relative, text in string_map(case.get('files', {}), 'files').items():
+    path = inside(root, relative)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding='utf-8', newline='')
+    os.utime(path, ns=(INPUT_NS, INPUT_NS))
+
+
+def counts_of(stdout: str) -> dict[str, int] | None:
+  # The last line of a run is its report: the counters or "nothing to do".
+  lines = stdout.splitlines()
+  last = lines[-1] if lines else ''
+  if last == NOTHING_TO_DO:
+    return {}
+  counts: dict[str, int] = {}
+  for item in last.split(', '):
+    key, separator, value = item.rpartition(': ')
+    if not separator or not key or not (value.isascii() and value.isdigit()):
+      return None
+    counts[key] = int(value)
+  return counts
+
+
+def mtime_of(ns: int, started: int, ended: int) -> int | str:
+  if abs(ns - INPUT_NS) <= MTIME_TOLERANCE_NS:
+    return '<input>'
+  if started - NOW_WINDOW_NS <= ns <= ended + NOW_WINDOW_NS:
+    return '<now>'
+  return ns
+
+
+def content_of(path: Path, root: str) -> dict[str, object]:
+  raw = path.read_bytes()
+  try:
+    text = raw.decode('utf-8')
+  except UnicodeDecodeError:
+    return {
+      'base64': base64.b64encode(raw).decode('ascii'),
+    }
+  text = text.replace(root, ROOT_MARK)
+  try:
+    if path.suffix == '.json':
+      return {
+        'json': parse(text),
+        'layout': layout_of(text),
+      }
+    if path.suffix == '.jsonl':
+      # splitlines() would also cut at U+2028 and others JSON keeps raw in strings;
+      # the layout keeps the blank lines.
+      lines = [parse(line) for line in text.split('\n') if line.strip()]
+      return {
+        'jsonl': lines,
+        'layout': layout_of(text),
+      }
+  except ValueError:
+    pass
+  return {
+    'text': text,
+  }
+
+
+def parse(text: str) -> object:
+  # NaN and Infinity stay names: the layout tells them from strings with these names.
+  # An object is a list of its pairs, so a repeated key keeps every value.
+  return json.loads(
+    text,
+    parse_int=number,
+    parse_float=number,
+    parse_constant=str,
+    object_pairs_hook=pairs_of,
+  )
+
+
+def pairs_of(pairs: list[tuple[str, object]]) -> list[list[object]]:
+  return [[key, value] for key, value in pairs]
+
+
+def number(text: str) -> str:
+  # Digits without zeros at the ends and the exponent, with no float or decimal context
+  # that would round: 5e-05 and 0.00005, 1e400 and 1 with 400 zeros are equal.
+  sign = '-' if text.startswith('-') else ''
+  mantissa, _, power = text.removeprefix('-').lower().partition('e')
+  whole, _, fraction = mantissa.partition('.')
+  digits = (whole + fraction).lstrip('0')
+  significant = digits.rstrip('0')
+  if not significant:
+    return '0'
+  exponent = int(power or '0') - len(fraction) + len(digits) - len(significant)
+  return f'{sign}{significant}e{exponent}'
+
+
+def layout_of(text: str) -> str:
+  # Whitespace, key order, escapes and the final newline count, numbers count by value.
+  return JSON_TOKEN.sub(lambda token: token[0] if token[0][0] == '"' else '0', text)
+
+
+def snapshot(root: Path, started: int, ended: int) -> dict[str, Result]:
+  tree: dict[str, Result] = {}
+  inodes: dict[tuple[int, int], list[str]] = {}
+  for path in sorted(root.rglob('*')):
+    name = path.relative_to(root).as_posix()
+    info = path.lstat()
+    entry: Result = {
+      'mode': f'{stat.S_IMODE(info.st_mode):04o}',
+    }
+    if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+      inodes.setdefault((info.st_dev, info.st_ino), []).append(name)
+    if stat.S_ISLNK(info.st_mode):
+      entry['kind'] = 'link'
+      entry['target'] = os.readlink(path).replace(str(root), ROOT_MARK)
+    elif stat.S_ISDIR(info.st_mode):
+      entry['kind'] = 'dir'
+    elif stat.S_ISREG(info.st_mode):
+      entry['kind'] = 'file'
+      entry['mtime'] = mtime_of(info.st_mtime_ns, started, ended)
+      entry['content'] = content_of(path, str(root))
+    else:
+      entry['kind'] = 'other'
+    tree[name] = entry
+  # Hard links of a file inside the tree; a copy with the same bytes and times has none.
+  for group in inodes.values():
+    for linked in group:
+      tree[linked]['links'] = [other for other in group if other != linked]
+  return tree
+
+
+def run_case(case_dir: Path, program: Sequence[str]) -> Result:
+  case = load_json(case_dir / CASE_NAME)
+  if not isinstance(case, dict):
+    message = f'{case_dir / CASE_NAME} is not an object'
+    raise CaseError(message)
+  root = Path(tempfile.mkdtemp(prefix='archive-golden-'))
+  try:
+    build(root, case)
+    env = {
+      'PATH': os.environ.get('PATH', os.defpath),
+      'HOME': str(root / 'home'),
+      'LANG': 'C.UTF-8',
+    }
+    for key, value in string_map(case.get('env', {}), 'env').items():
+      env[key] = value.replace(ROOT_SLOT, str(root))
+    args = string_list(case.get('args'), 'args')
+    args = [arg.replace(ROOT_SLOT, str(root)) for arg in args]
+    started = time.time_ns()
+    try:
+      result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+        [*program, *args],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        timeout=TIMEOUT_SECONDS,
+        check=False,
+      )  # nosec B603
+    except (OSError, subprocess.TimeoutExpired) as error:
+      message = f'cannot run {case_dir.name}: {error}'
+      raise CaseError(message) from error
+    ended = time.time_ns()
+    return {
+      'exit': result.returncode,
+      'counts': counts_of(result.stdout.decode('utf-8', 'replace')),
+      'tree': snapshot(root, started, ended),
+    }
+  finally:
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def same_mtime(first: object, second: object) -> bool:
+  if isinstance(first, int) and isinstance(second, int):
+    return abs(first - second) <= MTIME_TOLERANCE_NS
+  return first == second
+
+
+def tree_of(result: Result) -> dict[str, Result]:
+  tree = result.get('tree')
+  if not isinstance(tree, dict):
+    message = 'the result has no tree'
+    raise CaseError(message)
+  return tree
+
+
+def differences(expected: Result, actual: Result) -> list[str]:
+  found = [
+    f'{key}: expected {expected.get(key)!r}, got {actual.get(key)!r}'
+    for key in ('exit', 'counts') if expected.get(key) != actual.get(key)
+  ]
+  wanted, got = tree_of(expected), tree_of(actual)
+  for path in sorted(wanted.keys() | got.keys()):
+    if path not in got:
+      found.append(f'{path}: missing')
+      continue
+    if path not in wanted:
+      found.append(f'{path}: unexpected')
+      continue
+    for field in sorted(wanted[path].keys() | got[path].keys()):
+      first, second = wanted[path].get(field), got[path].get(field)
+      if not (same_mtime if field == 'mtime' else operator.eq)(first, second):
+        found.append(f'{path}: {field} expected {first!r}, got {second!r}')
+  return found
+
+
+def load_deviations(path: Path, cases: dict[str, Path]) -> dict[str, Result]:
+  # Agreed differences from Python: per case, the expected values that replace the
+  # captured ones; a tree entry of null means the path must not exist. user_answer
+  # quotes the answer that agreed a Python bug; differences of the environment have none.
+  entries = load_json(path)
+  if not isinstance(entries, list):
+    message = f'{path} is not a list'
+    raise CaseError(message)
+  deviations: dict[str, Result] = {}
+  for entry in entries:
+    if not isinstance(entry, dict) or not isinstance(entry.get('summary'), str):
+      message = f'{path}: every deviation needs a summary'
+      raise CaseError(message)
+    if not isinstance(entry.get('user_answer', ''), str):
+      message = f'{path}: user_answer is not a string'
+      raise CaseError(message)
+    if entry.keys() - ENTRY_KEYS:
+      message = f'{path}: a deviation has keys beyond {sorted(ENTRY_KEYS)}'
+      raise CaseError(message)
+    name, expected = entry.get('case'), entry.get('expected')
+    if not isinstance(name, str) or name not in cases or not isinstance(expected, dict):
+      message = f'{path}: {name!r} is no known case with an expected object'
+      raise CaseError(message)
+    if expected.keys() - DEVIATION_KEYS:
+      message = f'{path}: {name!r} expects more than {sorted(DEVIATION_KEYS)}'
+      raise CaseError(message)
+    if name in deviations:
+      message = f'{path}: {name!r} has more than one deviation'
+      raise CaseError(message)
+    deviations[name] = expected
+  return deviations
+
+
+def with_deviation(expected: Result, deviation: Result) -> Result:
+  merged = dict(expected)
+  tree = dict(tree_of(expected))
+  for key, value in deviation.items():
+    if key != 'tree':
+      merged[key] = value
+      continue
+    for path, entry in string_keys(value).items():
+      if entry is None:
+        tree.pop(path, None)
+      elif isinstance(entry, dict):
+        tree[path] = entry
+      else:
+        message = f'the deviation of {path} is neither null nor an object'
+        raise CaseError(message)
+  merged['tree'] = tree
+  return merged
+
+
+def string_keys(value: object) -> dict[str, object]:
+  if not isinstance(value, dict):
+    message = 'a deviation tree is not an object'
+    raise CaseError(message)
+  return {
+    str(key): item
+    for key, item in value.items()
+  }
+
+
+def write_json(path: Path, value: object) -> None:
+  # ASCII escapes keep the lone surrogates JSON text of a session may hold.
+  text = json.dumps(value, indent=2, sort_keys=True)
+  path.write_text(f'{text}\n', encoding='utf-8')
+
+
+def check_case(case_dir: Path, program: Sequence[str], deviation: Result | None) -> bool:
+  expected_path = case_dir / EXPECTED_NAME
+  expected = load_json(expected_path)
+  if not isinstance(expected, dict):
+    message = f'{expected_path} is not an object'
+    raise CaseError(message)
+  if deviation is not None:
+    expected = with_deviation(expected, deviation)
+  found = differences(expected, run_case(case_dir, program))
+  say(f'{"FAIL" if found else "ok"} {case_dir.name}')
+  for line in found:
+    say(f'  {line}')
+  return not found
+
+
+def capture_case(case_dir: Path, program: Sequence[str]) -> bool:
+  # Two runs must agree, else the case depends on something the runner does not fix.
+  first = run_case(case_dir, program)
+  found = differences(first, run_case(case_dir, program))
+  if found:
+    say(f'FAIL {case_dir.name}: two runs differ')
+    for line in found:
+      say(f'  {line}')
+    return False
+  write_json(case_dir / EXPECTED_NAME, first)
+  say(f'captured {case_dir.name}')
+  return True
+
+
+def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
+  parser = argparse.ArgumentParser(description='Golden test of pi-web-archive.')
+  parser.add_argument(
+    '--capture',
+    action='store_true',
+    help='write the missing expected.json files, the others are checked',
+  )
+  parser.add_argument('--deviations', action='store_true', help='apply the registry')
+  parser.add_argument('--case', action='append', default=[], help='run only this case')
+  parser.add_argument('--cases', type=Path, default=HERE / 'cases', help='case directory')
+  parser.add_argument(
+    '--registry',
+    type=Path,
+    default=HERE / 'deviations.json',
+    help='registry of deviations',
+  )
+  parser.add_argument('program', nargs='+', help='command to test, with absolute paths')
+  return parser.parse_args(argv)
+
+
+def case_dirs(options: argparse.Namespace) -> dict[str, Path]:
+  found = options.cases.glob(f'*/{CASE_NAME}')
+  cases = {
+    path.parent.name: path.parent
+    for path in found
+  }
+  unknown = [name for name in options.case if name not in cases]
+  if not cases or unknown:
+    message = f'no cases to run in {options.cases}, unknown: {unknown}'
+    raise CaseError(message)
+  return cases
+
+
+def run_cases(options: argparse.Namespace) -> list[bool]:
+  cases = case_dirs(options)
+  selected = sorted(options.case) if options.case else sorted(cases)
+  deviations = load_deviations(options.registry, cases) if options.deviations else {}
+  passed = []
+  for name in selected:
+    case_dir = cases[name]
+    if options.capture and not (case_dir / EXPECTED_NAME).exists():
+      passed.append(capture_case(case_dir, options.program))
+    else:
+      passed.append(check_case(case_dir, options.program, deviations.get(name)))
+  return passed
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+  options = parse_args(argv)
+  os.umask(UMASK)
+  # A JSON number may have an exponent longer than the 4300 digits int() takes.
+  sys.set_int_max_str_digits(0)
+  try:
+    passed = run_cases(options)
+  except (CaseError, OSError, ValueError) as error:
+    say(f'error: {error}')
+    return BROKEN
+  say(f'{passed.count(True)} passed, {passed.count(False)} failed')
+  return PASSED if all(passed) else FAILED
+
+
+if __name__ == '__main__':
+  sys.exit(main())
