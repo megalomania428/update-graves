@@ -1,5 +1,6 @@
---- a/src/client/src/askDrafts.ts
-+++ b/src/client/src/askDrafts.ts
+diff -ruN -x .git a/src/client/src/askDrafts.ts b/src/client/src/askDrafts.ts
+--- a/src/client/src/askDrafts.ts	2026-12-01 13:33:18.703834090 +0000
++++ b/src/client/src/askDrafts.ts	2026-12-01 13:33:19.847861977 +0000
 @@ -8,12 +8,22 @@
  export interface AskDraftAnswer {
    values: string[];
@@ -153,8 +154,9 @@
  }
  
  /**
---- a/src/client/src/components/AskUserCard.ts
-+++ b/src/client/src/components/AskUserCard.ts
+diff -ruN -x .git a/src/client/src/components/AskUserCard.ts b/src/client/src/components/AskUserCard.ts
+--- a/src/client/src/components/AskUserCard.ts	2026-12-01 13:33:18.707834187 +0000
++++ b/src/client/src/components/AskUserCard.ts	2026-12-01 13:33:19.851862075 +0000
 @@ -1,6 +1,7 @@
  import { LitElement, css, html, type PropertyValues, type TemplateResult } from "lit";
  import { customElement, property, state } from "lit/decorators.js";
@@ -336,8 +338,9 @@
      @container (max-width: 580px) {
        fieldset.question { padding: 0 12px 14px; }
        .record-question { padding: 14px 12px; }
---- a/src/client/src/components/FormattedText.ts
-+++ b/src/client/src/components/FormattedText.ts
+diff -ruN -x .git a/src/client/src/components/FormattedText.ts b/src/client/src/components/FormattedText.ts
+--- a/src/client/src/components/FormattedText.ts	2026-12-01 13:33:18.715834382 +0000
++++ b/src/client/src/components/FormattedText.ts	2026-12-01 13:33:19.851862075 +0000
 @@ -3,6 +3,7 @@
  import { unsafeHTML } from "lit/directives/unsafe-html.js";
  import { writeClipboardText } from "../clipboard";
@@ -355,20 +358,22 @@
    }
  
    override updated(): void {
---- a/src/client/src/formatting/inlineCodeSelection.ts
-+++ b/src/client/src/formatting/inlineCodeSelection.ts
+diff -ruN -x .git a/src/client/src/formatting/inlineCodeSelection.ts b/src/client/src/formatting/inlineCodeSelection.ts
+--- a/src/client/src/formatting/inlineCodeSelection.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/client/src/formatting/inlineCodeSelection.ts	2026-12-01 13:34:09.457072020 +0000
 @@ -0,0 +1,9 @@
 +// Select the whole inline code span; code blocks keep the native word selection.
 +export function selectInlineCodeOnDoubleClick(event: MouseEvent): void {
 +  if (!(event.target instanceof Element)) return;
 +  const code = event.target.closest("code");
-+  if (code === null || code.closest("pre") !== null) return;
++  if (code?.closest("pre") !== null) return;
 +  const selection = window.getSelection();
 +  if (selection === null) return;
 +  selection.setBaseAndExtent(code, 0, code, code.childNodes.length);
 +}
---- a/src/client/src/formatting/markdown.ts
-+++ b/src/client/src/formatting/markdown.ts
+diff -ruN -x .git a/src/client/src/formatting/markdown.ts b/src/client/src/formatting/markdown.ts
+--- a/src/client/src/formatting/markdown.ts	2026-12-01 13:33:18.759835455 +0000
++++ b/src/client/src/formatting/markdown.ts	2026-12-01 13:33:19.851862075 +0000
 @@ -5,6 +5,7 @@
  
  const MAX_MARKDOWN_CACHE_ENTRIES = 300;
@@ -397,8 +402,9 @@
  
  function escapeHtml(text: string): string {
    return text
---- a/src/client/src/main.ts
-+++ b/src/client/src/main.ts
+diff -ruN -x .git a/src/client/src/main.ts b/src/client/src/main.ts
+--- a/src/client/src/main.ts	2026-12-01 13:33:18.763835553 +0000
++++ b/src/client/src/main.ts	2026-12-01 13:33:19.851862075 +0000
 @@ -1 +1,4 @@
 +import { sweepAskDrafts } from "./askDrafts";
  import "./components/PiWebApp";
