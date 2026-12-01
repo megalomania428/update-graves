@@ -119,7 +119,7 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
 
 The tests of the script in `tests/test_convert_session_archive.py` run in `scripts/build.sh` before `npm ci` and a failing test fails the build; run them by hand from the repository root with `python3 -B -m unittest discover -s sources/pi-web/tests -p 'test_*.py' -v`.
 
-The golden test in `tests/archive-golden/` checks `pi-web-archive` of `017-session-archive-cli` against the script. `run.py` runs a command on every case of `cases/` and compares its exit code, final counters and file tree with `expected.json`, captured from the script; JSON numbers count by their exact value. `deviations/` lists the agreed differences, each with a `summary`, and is empty for now.
+The golden test in `tests/archive-golden/` checks `pi-web-archive` of `917-session-archive-cli` against the script. `run.py` runs a command on every case of `cases/` and compares its exit code, final counters and file tree with `expected.json`, captured from the script; JSON numbers count by their exact value. `deviations/` lists the agreed differences, each with a `summary`, and is empty for now.
 
 `scripts/build.sh` runs `selftest.py` before `npm ci` and the golden test on the built command after `npm run build`. A new case goes into the `CASES` of a step module, from which `cases.py` writes its `case.json`, and `python3 -B sources/pi-web/tests/archive-golden/run.py --capture -- python3 "${PWD}/sources/pi-web/scripts/convert-session-archive.py"` captures the missing `expected.json`.
 
