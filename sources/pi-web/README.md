@@ -1,16 +1,16 @@
 # `@raven428/pi-web`
 
 <!-- markdownlint-disable MD013 -->
-<!-- cspell:ignore enum jmfederico patchset subkey subsession toolArgs toolContent subsessions cwds virtualkeyboardpolicy Σtotal unrepaired -->
+<!-- cspell:ignore enum jmfederico patchset subkey subsession toolArgs toolContent subsessions cwds virtualkeyboardpolicy Σtotal unrepaired rebind -->
 
-Patched build of [pi-web](https://github.com/jmfederico/pi-web), distributed as the `@raven428/pi-web` npm tarball in [GitHub Releases](https://github.com/megalomania428/update-graves/releases). The upstream ref and the patch number live in `build.yaml`: `ref: v1.202609.0` with `patch: 12` and `patch_width: 3` sets the package version to `1.202609.0-p012`. Pull requests and manual builds use `1.202609.0-p012.dev.<run>.<attempt>` and the shared `v999` draft.
+Patched build of [pi-web](https://github.com/jmfederico/pi-web), distributed as the `@raven428/pi-web` npm tarball in [GitHub Releases](https://github.com/megalomania428/update-graves/releases). The upstream ref and the patch number live in `build.yaml`: `ref: v1.202609.0` with `patch: 13` and `patch_width: 3` sets the package version to `1.202609.0-p012`. Pull requests and manual builds use `1.202609.0-p013.dev.<run>.<attempt>` and the shared `v999` draft.
 
 `pi2lc` has its own semver in `pi2lc/package.json`, starting at `0.1.0` and independent of the pi-web version: every change under `pi2lc/` raises it, and its release asset is `pi2lc-<version>.tgz`. Pull requests and manual builds use `<version>-dev.<run>.<attempt>`.
 
 Installation: `npm i -g <asset .tgz URL>`. For example:
 
 ```bash
-npm i -g 'https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p012/pi-web-1_202609_0-p012.tgz'
+npm i -g 'https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p013/pi-web-1_202609_0-p013.tgz'
 ```
 
 The package requires Node.js >=22.19.0 and is not a standalone executable. Native dependencies such as `node-pty` can require build tools on the installation machine.
@@ -88,6 +88,13 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
   - a notice appended while an answer streams goes before that answer, where the session file stores it, also when a client joins mid-answer; the activity line shows no `entry appended` for notices
   - other `custom` entries stay hidden; subsession tools and completion notices ignore notices; the client history cache key moves to v4
   - `messageCount` of the status and of the session list does not count notices, while the notice lines are part of the history pages, so `Showing messages N–M of T` and the conversation scale count them
+- `017-session-rebind` – keep `/fork`, `/clone` and the `/tree` fork working after `/reload` in the same session
+  - the session switch handler takes the notification generation from where `/reload` stores it, not from a stale copy
+  - the runtime moves to the new session before any step that can fail: events, the new id, the old id dropped
+  - a notification handover that fails to begin or to commit logs a warning, the fork goes on, and the new session keeps a notification inbox
+  - other failures still fail the fork and close the runtime: a fork with a file reopens from it with extensions bound, a fork without a file is dropped, the original id reopens its own file and is left idle
+  - opening the original id during a switch (a request, a subsession tool or a completion notice) waits for it up to 15 seconds; parallel opens of one session file share one environment, so the fork keeps its notifications
+  - a failed `/tree` fork reports the error to the original id
 
 ## Session archive conversion
 
