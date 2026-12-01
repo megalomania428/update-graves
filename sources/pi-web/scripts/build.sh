@@ -30,6 +30,8 @@ done
   mv -v "${GRAVES_OUT_DIR}/${tarball}" "${GRAVES_OUT_DIR}/pi2lc-${pi2lc_version}.tgz"
 )
 npm ci --include=dev
+# Patched sources must pass the upstream lint, which npm test and typecheck skip.
+npm run lint
 # Run the whole upstream suite on the patched sources before the package metadata
 # changes, so a failing test stops the build before anything is built.
 npm test
