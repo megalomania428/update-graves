@@ -149,7 +149,7 @@ def rewrite(path: Path, old: str, new: str) -> None:
 
 
 def runner(cases: Path, *args: str | Path) -> subprocess.CompletedProcess[str]:
-  registry = cases.parent / 'deviations.json'
+  registry = cases.parent / 'deviations'
   command = (sys.executable, '-B', RUNNER, '--cases', cases, '--registry', registry)
   return run(*command, *args)
 
@@ -187,7 +187,9 @@ def selftest() -> bool:
       },
     }
     (cases / CASE / 'case.json').write_text(json.dumps(case), encoding='utf-8')
-    (root / 'deviations.json').write_text('[]\n', encoding='utf-8')
+    (root / 'deviations').mkdir()
+    first = root / 'deviations' / 'a.json'
+    first.write_text('[]\n', encoding='utf-8')
     python = (sys.executable, '-B', str(SCRIPT))
     results = [
       check('capture', runner(cases, '--capture', '--', *python), 0, 'captured keep'),
@@ -203,14 +205,19 @@ def selftest() -> bool:
         'exit': 1,
       },
     }]
-    (root / 'deviations.json').write_text(json.dumps(deviation), encoding='utf-8')
+    first.write_text(json.dumps(deviation), encoding='utf-8')
     result = runner(cases, '--deviations', '--', *broken('exit'), *python)
     results.append(check('deviation', result, 0, 'ok keep'))
     result = runner(cases, '--', *broken('exit'), *python)
     results.append(check('no deviation', result, 1, 'exit:'))
-    (root / 'deviations.json').write_text(json.dumps(deviation * 2), encoding='utf-8')
+    first.write_text(json.dumps(deviation * 2), encoding='utf-8')
     result = runner(cases, '--deviations', '--', *python)
     results.append(check('repeated deviation', result, 2, 'more than one deviation'))
+    first.write_text(json.dumps(deviation), encoding='utf-8')
+    (root / 'deviations' / 'b.json').write_text(json.dumps(deviation), encoding='utf-8')
+    result = runner(cases, '--deviations', '--', *python)
+    results.append(check('deviation in two files', result, 2, 'more than one deviation'))
+    (root / 'deviations' / 'b.json').unlink()
     typo = dict(deviation[0], extra='typo')
     extra = dict(deviation[0], expected={
       'exit': 1,
@@ -220,7 +227,7 @@ def selftest() -> bool:
       ('deviation with an extra key', typo, 'a deviation has keys beyond'),
       ('deviation expecting more', extra, 'expects more than'),
     ):
-      (root / 'deviations.json').write_text(json.dumps([entry]), encoding='utf-8')
+      first.write_text(json.dumps([entry]), encoding='utf-8')
       result = runner(cases, '--deviations', '--', *python)
       results.append(check(name, result, 2, text))
     for kind in SAME:

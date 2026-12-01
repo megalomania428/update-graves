@@ -297,15 +297,26 @@ def differences(expected: Result, actual: Result) -> list[str]:
   return found
 
 
-def load_deviations(path: Path, cases: dict[str, Path]) -> dict[str, Result]:
-  # Agreed differences from Python: per case, the expected values that replace the
-  # captured ones; a tree entry of null means the path must not exist. user_answer
-  # quotes the answer that agreed a Python bug; differences of the environment have none.
+def load_deviations(directory: Path, cases: dict[str, Path]) -> dict[str, Result]:
+  # Agreed differences from Python, a file of the directory per step: per case, the
+  # expected values that replace the captured ones; a tree entry of null means the path
+  # must not exist. user_answer quotes the answer that agreed a Python bug; differences
+  # of the environment have none.
+  deviations: dict[str, Result] = {}
+  for path in sorted(directory.glob('*.json')):
+    read_deviations(path, cases, deviations)
+  return deviations
+
+
+def read_deviations(
+  path: Path,
+  cases: dict[str, Path],
+  deviations: dict[str, Result],
+) -> None:
   entries = load_json(path)
   if not isinstance(entries, list):
     message = f'{path} is not a list'
     raise CaseError(message)
-  deviations: dict[str, Result] = {}
   for entry in entries:
     if not isinstance(entry, dict) or not isinstance(entry.get('summary'), str):
       message = f'{path}: every deviation needs a summary'
@@ -327,7 +338,6 @@ def load_deviations(path: Path, cases: dict[str, Path]) -> dict[str, Result]:
       message = f'{path}: {name!r} has more than one deviation'
       raise CaseError(message)
     deviations[name] = expected
-  return deviations
 
 
 def with_deviation(expected: Result, deviation: Result) -> Result:
@@ -407,8 +417,8 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
   parser.add_argument(
     '--registry',
     type=Path,
-    default=HERE / 'deviations.json',
-    help='registry of deviations',
+    default=HERE / 'deviations',
+    help='directory of the registry of deviations',
   )
   parser.add_argument('program', nargs='+', help='command to test, with absolute paths')
   return parser.parse_args(argv)
