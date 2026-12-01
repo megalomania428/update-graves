@@ -1,0 +1,62 @@
+{"args": [5], "fn": "whole", "result": 5}
+{"args": [-3], "fn": "whole", "result": -3}
+{"args": [0], "fn": "whole", "result": 0}
+{"args": [true], "fn": "whole", "result": 0}
+{"args": [false], "fn": "whole", "result": 0}
+{"args": [1.5], "fn": "whole", "result": 0}
+{"args": ["5"], "fn": "whole", "result": 0}
+{"args": [null], "fn": "whole", "result": 0}
+{"args": [[]], "fn": "whole", "result": 0}
+{"args": [{}], "fn": "whole", "result": 0}
+{"args": [{"a": 1}], "fn": "object_of", "result": {"a": 1}}
+{"args": [[1]], "fn": "object_of", "result": {}}
+{"args": ["x"], "fn": "object_of", "result": {}}
+{"args": [null], "fn": "object_of", "result": {}}
+{"args": ["a\ud800b"], "fn": "without_surrogates", "result": "a\ufffdb"}
+{"args": [{"k\udc00": ["\ud83d", "\ud83d\ude00", 1]}], "fn": "without_surrogates", "result": {"k\ufffd": ["\ufffd", "\ud83d\ude00", 1]}}
+{"args": [5], "fn": "without_surrogates", "result": 5}
+{"args": [null], "fn": "without_surrogates", "result": null}
+{"args": ["{\"a\": 1}"], "fn": "load_object", "result": {"a": 1}}
+{"args": [" {\"a\": [1, 2]} "], "fn": "load_object", "result": {"a": [1, 2]}}
+{"args": ["[1]"], "fn": "load_object", "result": {}}
+{"args": ["not json"], "fn": "load_object", "result": {}}
+{"args": ["{\"t\": \"\\ud800x\"}"], "fn": "load_object", "result": {"t": "\ufffdx"}}
+{"args": [5], "fn": "load_object", "result": {}}
+{"args": [{"$bytes": "616263"}], "fn": "decode_text", "result": "abc"}
+{"args": [{"$bytes": "ff"}], "fn": "decode_text", "result": "\ufffd"}
+{"args": [{"$bytes": "618062"}], "fn": "decode_text", "result": "a\ufffdb"}
+{"args": [{"$bytes": "e282"}], "fn": "decode_text", "result": "\ufffd"}
+{"args": [{"$bytes": "efbbbf78"}], "fn": "decode_text", "result": "\ufeffx"}
+{"args": [{"$bytes": "d182d0b5d181d182"}], "fn": "decode_text", "result": "\u0442\u0435\u0441\u0442"}
+{"args": [{"a": [1, {"b": 2}], "c": null}, ["a", 1, "b"]], "fn": "get_path", "result": 2}
+{"args": [{"a": [1, {"b": 2}], "c": null}, ["a", 5]], "fn": "get_path", "result": {"$missing": true}}
+{"args": [{"a": [1, {"b": 2}], "c": null}, ["a", -1]], "fn": "get_path", "result": {"$missing": true}}
+{"args": [{"a": [1, {"b": 2}], "c": null}, ["a", "b"]], "fn": "get_path", "result": {"$missing": true}}
+{"args": [{"a": [1, {"b": 2}], "c": null}, ["c"]], "fn": "get_path", "result": null}
+{"args": [{"a": [1, {"b": 2}], "c": null}, ["d"]], "fn": "get_path", "result": {"$missing": true}}
+{"args": [{"a": [1, {"b": 2}], "c": null}, []], "fn": "get_path", "result": {"a": [1, {"b": 2}], "c": null}}
+{"args": [[1], [0]], "fn": "get_path", "result": 1}
+{"args": [{"0": 1}, [0]], "fn": "get_path", "result": {"$missing": true}}
+{"args": [{}, ["a", "b"], 1], "fn": "put_path", "result": {"a": {"b": 1}}}
+{"args": [{}, ["a", 2, "b"], "x"], "fn": "put_path", "result": {"a": [null, null, {"b": "x"}]}}
+{"args": [{"a": [null]}, ["a", 0], 5], "fn": "put_path", "result": {"a": [5]}}
+{"args": [{"a": [1]}, ["a", 0, "b"], 1], "error": "TypeError", "fn": "put_path"}
+{"args": [{"a": "text"}, ["a", "b"], 1], "error": "TypeError", "fn": "put_path"}
+{"args": [{"a": {}}, ["a", 0], 1], "error": "TypeError", "fn": "put_path"}
+{"args": [{"a": []}, ["a", "k"], 1], "error": "TypeError", "fn": "put_path"}
+{"args": [{"a": {"b": 1, "c": 2}}, ["a", "b"]], "fn": "drop_path", "result": {"a": {"c": 2}}}
+{"args": [{"a": 1}, ["x", "y"]], "fn": "drop_path", "result": {"a": 1}}
+{"args": [{"a": [1]}, ["a", 0]], "fn": "drop_path", "result": {"a": [1]}}
+{"args": [1, 1], "fn": "same_json", "result": true}
+{"args": [1, true], "fn": "same_json", "result": false}
+{"args": [{"a": 1, "b": [1, 2]}, {"a": 1, "b": [1, 2]}], "fn": "same_json", "result": true}
+{"args": ["1", 1], "fn": "same_json", "result": false}
+{"args": ["a", "a"], "fn": "same_json", "result": true}
+{"args": [null, null], "fn": "same_json", "result": true}
+{"args": [[1, 2], [2, 1]], "fn": "same_json", "result": false}
+{"args": [{"a": null}, {}], "fn": "same_json", "result": false}
+{"args": [{"error": {"data": {"responseHeaders": {"Set-Cookie": "a=1", "etag": "x"}}}}], "fn": "without_cookies", "result": {"error": {"data": {"responseHeaders": {"etag": "x"}}}}}
+{"args": [{"error": {"data": {"responseHeaders": {"SET-COOKIE": "b", "etag": "x", "set-cookie": "a"}}}}], "fn": "without_cookies", "result": {"error": {"data": {"responseHeaders": {"etag": "x"}}}}}
+{"args": [{"error": {"data": {"responseHeaders": ["x"]}}}], "fn": "without_cookies", "result": {"error": {"data": {"responseHeaders": ["x"]}}}}
+{"args": [{"error": {"data": {"responseHeaders": {"etag": "x"}}}}], "fn": "without_cookies", "result": {"error": {"data": {"responseHeaders": {"etag": "x"}}}}}
+{"args": [{}], "fn": "without_cookies", "result": {}}
