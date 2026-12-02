@@ -17,7 +17,7 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
 
 ## List of patches
 
-- `917-session-archive-cli` – wire the `pi-web-archive` command into pi-web: the `bin` entry, `knip.json`, the exports of existing modules and `@opencode-ai/sdk` as a dev dependency for its types; the code of the command is the fork `archive-cli/`, see below
+- `archive-cli/` – the full copy of upstream that carries `pi-web-archive` in place of the patch `917-session-archive-cli` until the command is ported, see below
   - it takes the flags of the script by their full names and numbers only as plain ASCII decimals, so abbreviations, `1_000`, `inf` or `٥` give exit code 2, and its error messages are its own
   - it reads times only in the form `2026-01-02T03:04:05.678Z` that pi, pi-web, opencode and the script write and takes other stamps as missing
   - it reads JSON by the rules of Node, so `NaN` or `Infinity` make a file unreadable and `1.0` counts as the integer `1`
@@ -119,21 +119,23 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
 
 The tests of the script in `tests/test_convert_session_archive.py` run in `scripts/build.sh` before `npm ci` and a failing test fails the build; run them by hand from the repository root with `python3 -B -m unittest discover -s sources/pi-web/tests -p 'test_*.py' -v`.
 
-The golden test in `tests/archive-golden/` checks `pi-web-archive` of `917-session-archive-cli` against the script. `run.py` runs a command on every case of `cases/` and compares its exit code, final counters and file tree with `expected.json`, captured from the script; JSON numbers count by their exact value. `deviations/` lists the agreed differences, each with a `summary`, and is empty for now.
+The golden test in `tests/archive-golden/` checks `pi-web-archive` of the copy `archive-cli/` against the script. `run.py` runs a command on every case of `cases/` and compares its exit code, final counters and file tree with `expected.json`, captured from the script; JSON numbers count by their exact value. `deviations/` lists the agreed differences, each with a `summary`, and is empty for now.
 
-`scripts/build.sh` runs `selftest.py` before `npm ci` and the golden test on the built command after `npm run build`. A new case goes into the `CASES` of a step module, from which `cases.py` writes its `case.json`, and `python3 -B sources/pi-web/tests/archive-golden/run.py --capture -- python3 "${PWD}/sources/pi-web/scripts/convert-session-archive.py"` captures the missing `expected.json`.
+`scripts/build.sh` runs `selftest.py` before `npm ci`, and `scripts/archive-cli-check.sh` runs the golden test on the built command. A new case goes into the `CASES` of a step module, from which `cases.py` writes its `case.json`, and `python3 -B sources/pi-web/tests/archive-golden/run.py --capture -- python3 "${PWD}/sources/pi-web/scripts/convert-session-archive.py"` captures the missing `expected.json`.
 
 `fixtures.py <dir>` writes the results of the script functions the command ports as JSONL fixtures for its vitest tests, kept in `archive-cli/src/server/sessionArchiveCli/fixtures/`.
 
 The cases, the fixture writers and the deviations are split by step so that parallel steps touch different files: `steps/s<step>_<name>.py` holds the `CASES` and `FIXTURES` of a step, and `deviations/<step>-<name>.json` its agreed deviations, such as `s01_scaffold.py` and `01-scaffold.json`. `cases.py`, `fixtures.py` and `run.py` read all of them in the order of names, and a repeated case, fixture file or deviation is an error.
 
-### The fork `archive-cli/`
+### The copy `archive-cli/`
 
-`archive-cli/` holds the code of `pi-web-archive` as plain files at their upstream paths, `archive-cli/src/server/sessionArchiveCli/…`, with its vitest tests and fixtures. The step that ports the command into a patch replaces the fork with it.
+`archive-cli/` is upstream `v1.202609.0` without `.git` with the patches `001`–`017` of this recipe and the former patch `917-session-archive-cli` applied, and the code of `pi-web-archive` in `src/server/sessionArchiveCli/` with its vitest tests and fixtures. The steps of the port change any of its files directly, and `scripts/build.sh` builds pi-web without the command until then.
 
-`scripts/archive-cli-overlay.sh <upstream dir>` copies the fork into the patched upstream tree, and `scripts/build.sh` runs it before the tests and `npm ci`. It exits with code 1 and lists the files when a target file already exists, since the fork never overwrites upstream.
+The last step of the port makes the patch `917-session-archive-cli` of the copy with one `diff -ruN` against upstream with the patches, removes the copy and returns the command to `scripts/build.sh`.
 
-The linters of this repository skip the fork as a whole, through `FILTER_REGEX_EXCLUDE` of MegaLinter and `.lintignore`: it imports pi-web modules that this repository lacks, and `tsc`, `eslint` and `knip` of pi-web check it inside the patched upstream.
+`scripts/archive-cli-check.sh <dir>` checks a copy of `archive-cli/` and refuses with code 2 when the copy lies inside a git work tree, so that `node_modules` and `dist` never land in a repository. It runs `npm ci --include=dev`, `npm run verify` without the git config of the user, `npm run build`, `selftest.py` and the golden test on the built command, and stops at the first error with its code.
+
+The file linters of MegaLinter and `check-dir.sh` skip the copy through `FILTER_REGEX_EXCLUDE` and `.lintignore`. The MegaLinter linters that scan the whole project skip it only where they found something in it and their configs can exclude a directory; one that cannot stays red. `tsc`, `eslint` and `knip` of pi-web check the copy only when `scripts/archive-cli-check.sh` runs, which CI does not do.
 
 ## Export to LibreChat: `pi2lc`
 

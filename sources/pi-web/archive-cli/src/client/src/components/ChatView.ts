@@ -1,0 +1,1667 @@
+import { LitElement, html } from "lit";
+import { customElement, property, query, state } from "lit/decorators.js";
+import { repeat } from "lit/directives/repeat.js";
+import { ChatDisclosureController } from "../chatDisclosure";
+import { chatCardKey, chatCardOpen, eventsGroupDisclosureMode, groupDisclosureOpen, lastDisclosureCards, lastEventsGroupIndex, type PiWebPartDisclosureKind } from "../chatDisclosureModes";
+import { chatGroupPartLabel, DEFAULT_EVENTS_GROUP_LIMIT, groupChatMessages, summarizeChatGroup, type ChatGroup } from "../chatGroups";
+import { chatGroupMetaSegments, chatMessageMetaSegments, chatMetaFirstIndexes, chatToolAnswerHeaderIndexes, chatTurnDurations, metaSegmentsText, type MetaSegment } from "../chatMeta";
+import { chatMessageClassName, chatMessageLabel, NOTICE_DETAILS_TRUNCATED_LABEL, NOTICE_TEXT_TRUNCATED_LABEL } from "../chatNotice";
+import { writeClipboardText } from "../clipboard";
+import { capturePrependScrollAnchor, PREPEND_RESTORE_SETTLE_FRAMES, restorePrependScrollAnchor, type PrependScrollAnchor } from "../chatScrollAnchoring";
+import { shouldRequestEarlierMessages } from "../chatHistoryLoading";
+import { ChatScrollController, distanceFromScrollBottom, findFirstVisibleArticle, hasScrollableAncestorInEventPath, isNearScrollBottom, type ChatAnchorScrollPosition, type ChatScrollRestoreResult } from "../chatScrollPosition";
+import type { AskUserSubmission, PendingAskUser, PendingExtensionDialog, PiWebDisclosureConfig, QueuedSessionMessage, SessionActivity, SessionStatus, SessionWarningSeverity } from "../api";
+import type { ClosedExtensionDialog } from "../appState";
+import {
+  notificationAnnouncementLabel,
+  notificationDismissLabel,
+  notificationFocusTargetAfterDismiss,
+  notificationInboxOverflowLabel,
+  notificationInboxTotalCount,
+  notificationMessageTruncationLabel,
+  notificationSeverityLabel,
+  notificationTargetKey,
+  notificationTrayHeading,
+  notificationTrayIsCollapsed,
+  setNotificationTrayCollapsed,
+  type NotificationFocusTarget,
+  type SelectedSessionNotificationView,
+  type SessionNotificationTarget,
+} from "../sessionNotifications";
+import type { ChatLine, ChatPart } from "./shared";
+import type { FormattedText } from "./FormattedText";
+import { chatStyles, renderMetaSegments, renderSessionWarningIcon } from "./shared";
+import "./AskUserCard";
+import "./ExtensionDialogCard";
+import type { ExtensionDialogAnswerCallback, ExtensionDialogCancelCallback, ExtensionDialogDismissCallback } from "./ExtensionDialogCard";
+import { registerRenderedModal, type RenderedModalRegistration } from "./modalLayerRegistry";
+import "./ConversationMeter";
+import "./FormattedText";
+import "./ToolExecutionView";
+
+const notificationTimestampFormatter = new Intl.DateTimeFormat(undefined, { timeStyle: "short" });
+
+function renderNotificationDisclosureIcon(collapsed: boolean) {
+  return html`
+    <svg class=${`notification-icon notification-disclosure-icon${collapsed ? "" : " expanded"}`} viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+      <path d="m9 18 6-6-6-6"></path>
+    </svg>
+  `;
+}
+
+function renderNotificationCloseIcon() {
+  return html`
+    <svg class="notification-icon notification-close-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+      <path d="M6 6l12 12"></path>
+      <path d="M18 6 6 18"></path>
+    </svg>
+  `;
+}
+
+function isSessionNotificationTarget(value: unknown): value is SessionNotificationTarget {
+  return typeof value === "object"
+    && value !== null
+    && typeof Reflect.get(value, "machineId") === "string"
+    && typeof Reflect.get(value, "cwd") === "string"
+    && typeof Reflect.get(value, "sessionId") === "string";
+}
+
+function clampPercent(value: number): number {
+  return clampNumber(value, 0, 100);
+}
+
+function clampNumber(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.min(max, Math.max(min, value));
+}
+
+interface PendingNotificationFocus {
+  chatKey: string;
+  focusTarget: NotificationFocusTarget;
+}
+
+export interface QueuedMessageSection {
+  source: "client" | "server";
+  heading: string;
+  detail: string;
+  messages: QueuedSessionMessage[];
+}
+
+export function chatQueuedMessageSections(clientQueued: QueuedSessionMessage[], serverQueued: QueuedSessionMessage[]): QueuedMessageSection[] {
+  return [
+    clientQueued.length === 0 ? undefined : { source: "client", heading: "Queued until session starts", detail: "Will send once the backend session is ready", messages: clientQueued },
+    serverQueued.length === 0 ? undefined : { source: "server", heading: "Queued messages", detail: `${String(serverQueued.length)} pending`, messages: serverQueued },
+  ].filter((section): section is QueuedMessageSection => section !== undefined);
+}
+
+export type ChatImagePart = Extract<ChatPart, { type: "image" }>;
+
+/** Derive the `<img>` source URL and alt text for a rendered image part. */
+export function chatImagePartSource(part: ChatImagePart): { src: string; alt: string } {
+  return { src: `data:${part.mimeType};base64,${part.data}`, alt: "attached image" };
+}
+
+/** The message-header label used when a tool message renders as an image output. */
+export function chatToolOutputLabel(toolName?: string): string {
+  return toolName === undefined || toolName === "" ? "tool output" : `${toolName} output`;
+}
+
+/** The stable scroll-anchor/render key for a top-level message at `index`. */
+export function chatMessageAnchorKey(index: number): string {
+  return `m:${String(index)}`;
+}
+
+/** The stable scroll-anchor/render key for a collapsed event group starting at `startIndex`. */
+export function chatGroupAnchorKey(startIndex: number): string {
+  return `g:${String(startIndex)}`;
+}
+
+/** The stable scroll-anchor key for an event inside a group at `index`. */
+export function chatEventAnchorKey(index: number): string {
+  return `e:${String(index)}`;
+}
+
+/** The stable scroll-marker id emitted before an event group ending at `endIndex`. */
+export function chatGroupScrollMarkerId(endIndex: number): string {
+  return `g:${String(endIndex)}`;
+}
+
+export interface ChatScrollButtonsVisibility {
+  up: boolean;
+  down: boolean;
+}
+
+/** Visibility of the scroll-to-top/scroll-to-bottom buttons, reserving their layout slot when hidden. */
+export function chatScrollButtonsState(options: { pinnedToBottom: boolean; atTop: boolean; atBottom: boolean }): ChatScrollButtonsVisibility {
+  return {
+    up: !options.atTop,
+    down: !options.pinnedToBottom && !options.atBottom,
+  };
+}
+
+/** The CSS class list for an event-group `<details>`, distinguishing the live tail. */
+export function chatMessageGroupClassName(isLiveTail: boolean): string {
+  return isLiveTail ? "msg event-group live" : "msg event-group";
+}
+
+/** The disclosure summary label for an event group, distinguishing the live tail. */
+export function chatMessageGroupLabel(isLiveTail: boolean): string {
+  return isLiveTail ? "live events" : "events";
+}
+
+export interface StickyChunkTransition {
+  chunkKey: string;
+  part?: number;
+  partCount?: number;
+  wasDefaultOpen: boolean;
+  isDefaultOpen: boolean;
+}
+
+/**
+ * The sticky chunk keys that keep a limit-split chunk open after it stops being the
+ * default-open last-of-series chunk, until the user scrolls back to the bottom.
+ */
+export function nextStickyChunkKeys(options: { previousSticky: ReadonlySet<string>; pinnedToBottom: boolean; transitions: readonly StickyChunkTransition[] }): ReadonlySet<string> {
+  if (options.pinnedToBottom) return options.previousSticky.size === 0 ? options.previousSticky : new Set();
+  let next: Set<string> | undefined;
+  for (const transition of options.transitions) {
+    if (!transition.wasDefaultOpen || transition.isDefaultOpen) continue;
+    if (transition.part === undefined || transition.partCount === undefined || transition.part >= transition.partCount) continue;
+    if (options.previousSticky.has(transition.chunkKey)) continue;
+    next ??= new Set(options.previousSticky);
+    next.add(transition.chunkKey);
+  }
+  return next ?? options.previousSticky;
+}
+
+/** Whether a queued-message section shows the server clear-queue action. */
+export function chatQueuedSectionShowsClearAction(section: QueuedMessageSection, hasClearHandler: boolean): boolean {
+  return section.source === "server" && hasClearHandler;
+}
+
+/** A rendered session-warning row derived from live status warnings. */
+export interface ChatSessionWarningRow {
+  severity: SessionWarningSeverity;
+  severityClass: string;
+  message: string;
+  source?: string;
+  path?: string;
+  dismissId?: string;
+}
+
+/** Derive one severity-tagged warning row per live status warning, in order. */
+export function chatSessionWarningRows(status: SessionStatus | undefined): ChatSessionWarningRow[] {
+  return (status?.warnings ?? []).map((warning) => ({
+    severity: warning.severity,
+    severityClass: `session-warning ${warning.severity}`,
+    message: warning.message,
+    ...(warning.source === undefined ? {} : { source: warning.source }),
+    ...(warning.path === undefined ? {} : { path: warning.path }),
+    ...(warning.dismiss === undefined ? {} : { dismissId: warning.dismiss.id }),
+  }));
+}
+
+export function chatMessageMetadataLabel(message: ChatLine, turnDurationMs?: number): string {
+  const segments = chatMessageMetaSegments(message, turnDurationMs);
+  return segments.length === 0 ? "No Pi message metadata available" : metaSegmentsText(segments);
+}
+
+@customElement("chat-view")
+export class ChatView extends LitElement {
+  @property({ attribute: false }) messages: ChatLine[] = [];
+  @property() sessionId = "";
+  @property({ type: Number }) messageStart = 0;
+  @property({ type: Number }) messageEnd = 0;
+  @property({ type: Number }) messageTotal = 0;
+  @property({ type: Boolean }) hasMore = false;
+  @property({ type: Boolean }) loadingMore = false;
+  @property({ type: Boolean }) isSendingPrompt = false;
+  @property({ type: Boolean }) isCompacting = false;
+  @property({ type: Number }) pendingMessageCount = 0;
+  @property({ attribute: false }) clientQueuedMessages: QueuedSessionMessage[] = [];
+  @property({ attribute: false }) status?: SessionStatus;
+  @property({ attribute: false }) activity?: SessionActivity;
+  @property({ attribute: false }) pendingAsk?: PendingAskUser;
+  @property({ attribute: false }) askDraftSessionId = "";
+  @property({ attribute: false }) onSubmitAsk?: (askId: string, submission: AskUserSubmission) => void | Promise<void>;
+  @property({ attribute: false }) pendingDialogs: PendingExtensionDialog[] = [];
+  @property({ attribute: false }) closedDialogs: ClosedExtensionDialog[] = [];
+  @property({ attribute: false }) onAnswerDialog?: ExtensionDialogAnswerCallback;
+  @property({ attribute: false }) onCancelDialog?: ExtensionDialogCancelCallback;
+  @property({ attribute: false }) onDismissClosedDialog?: ExtensionDialogDismissCallback;
+  @property({ attribute: false }) notificationInbox?: SelectedSessionNotificationView;
+  @property({ attribute: false }) onClearServerQueue?: () => void;
+  @property({ attribute: false }) onDismissWarning?: (dismissId: string) => void;
+  @property({ attribute: false }) onDismissNotification?: (notificationId: string) => void;
+  @property({ attribute: false }) onDismissAllNotifications?: () => void;
+  @property({ type: Boolean }) warningsVisible = true;
+  @property({ attribute: false }) onToggleWarnings?: () => void;
+  @property({ attribute: false }) onLoadMore?: () => void;
+  @property({ attribute: false }) disclosureModes: PiWebDisclosureConfig = {};
+  @property({ attribute: false }) eventsGroupLimit = DEFAULT_EVENTS_GROUP_LIMIT;
+  @query(".chat") private chat?: HTMLDivElement;
+  @query("dialog.image-zoom") private imageZoomDialog?: HTMLDialogElement;
+  @state() private pinnedToBottom = true;
+  @state() private scrollEdges: { atTop: boolean; atBottom: boolean } = { atTop: true, atBottom: true };
+  @state() private zoomedImage: { src: string; alt: string } | undefined = undefined;
+  @state() private expandedMetaKey: string | undefined;
+  @state() private copiedMessageKey: string | undefined;
+  @state() private currentConversationIndex: number | undefined;
+  @state() private collapsedNotificationTargetKeys: ReadonlySet<string> = new Set();
+  @state() private retainedEmptyNotificationTrayTargetKey: string | undefined;
+  private pendingNotificationFocus: PendingNotificationFocus | undefined;
+  private imageZoomModalRegistration: RenderedModalRegistration | undefined;
+  private readonly disclosures = new ChatDisclosureController();
+  private readonly scrollController = new ChatScrollController();
+  private suppressScrollSave = false;
+  private suppressLoadMoreRequests = false;
+  private loadMoreCheckFrame: number | undefined;
+  private scrollToBottomFrame: number | undefined;
+  private scrollToOpenAskFrame: number | undefined;
+  private scrollToOpenDialogFrame: number | undefined;
+  private conversationRailFrame: number | undefined;
+  private groupedMessagesInput?: ChatLine[];
+  private groupedMessagesStart = 0;
+  private groupedMessagesLimit = DEFAULT_EVENTS_GROUP_LIMIT;
+  private groupedMessagesCache: ChatGroup[] = [];
+  private stickyChunkKeys: ReadonlySet<string> = new Set();
+  private previousDefaultOpenChunkKeys: ReadonlySet<string> = new Set();
+  private lastDisclosureCardsCache = new Map<PiWebPartDisclosureKind, string>();
+  private readonly messageMetaCache = new WeakMap<ChatLine, { label: string; segments: MetaSegment[] }>();
+  private turnDurationsCache = new Map<number, number>();
+  private toolAnswerHeaders = new Set<number>();
+  private metaFirstIndexes = new Map<NonNullable<ChatLine["meta"]>, number>();
+  /** Turn totals of final answers shown only as a group line (no text): their header is in the group body. */
+  private groupTurnDurations = new Map<number, number>();
+  private readonly messageCopyTextCache = new WeakMap<ChatLine, string>();
+  private lastScrollTop = 0;
+  private lastClientHeight = 0;
+  private touchStartY: number | undefined;
+  private pendingScrollRestoreSessionId: string | undefined;
+  private pendingScrollRestorePosition: ChatAnchorScrollPosition | undefined;
+  private restoreScrollFrame: number | undefined;
+  private prependRestoreToken = 0;
+  private chatResizeObserver: ResizeObserver | undefined;
+  private readonly observedChatChildren = new Set<Element>();
+  private readonly observedChatChildHeights = new Map<Element, number>();
+  private toolResultToggleListenerAttached = false;
+  private readonly initializedToolResultScrolls = new WeakSet<FormattedText>();
+  private readonly pendingToolResultScrolls = new WeakSet<FormattedText>();
+  private suppressResizeObserverUntilNextFrame = false;
+  private resizeObserverResumeFrame: number | undefined;
+  @state() private loadMoreRequested = false;
+  private readonly onChatResize = (entries: ResizeObserverEntry[]): void => {
+    let contentGrew = false;
+    for (const entry of entries) {
+      const element = entry.target;
+      const previousHeight = this.observedChatChildHeights.get(element);
+      const currentHeight = element.getBoundingClientRect().height;
+      this.observedChatChildHeights.set(element, currentHeight);
+      if (previousHeight !== undefined && currentHeight > previousHeight) contentGrew = true;
+    }
+    if (contentGrew && this.pinnedToBottom && !this.isResizeObserverScrollSuppressed()) {
+      this.scrollToBottom();
+    }
+  };
+  private readonly onStandaloneToolResultToggle = (event: Event): void => {
+    const details = event.target;
+    if (!(details instanceof HTMLDetailsElement)
+      || !details.matches("details.part.tool-result")
+      || !details.open) return;
+    const formattedText = details.querySelector<FormattedText>("formatted-text");
+    if (formattedText !== null) this.scheduleToolResultScroll(formattedText, true);
+  };
+  private readonly onViewportResize = () => {
+    if (this.pinnedToBottom) this.scrollToBottom();
+    else this.lastClientHeight = this.chat?.clientHeight ?? 0;
+  };
+  private readonly onImageLoad = (): void => {
+    if (this.pinnedToBottom) this.scrollToBottom();
+  };
+  private readonly onScrollToTopClick = (): void => {
+    this.scrollToTop();
+  };
+  private readonly onScrollToBottomClick = (): void => {
+    this.pinnedToBottom = true;
+    this.scrollToBottom();
+  };
+  private readonly openImageZoom = (src: string, alt: string): void => {
+    this.zoomedImage = { src, alt };
+  };
+  private readonly closeImageZoom = (): void => {
+    if (this.zoomedImage !== undefined) this.zoomedImage = undefined;
+  };
+  private readonly onImageZoomDialogClick = (event: MouseEvent): void => {
+    if (event.target === this.imageZoomDialog) this.closeImageZoom();
+  };
+  private readonly onPageHide = () => {
+    this.saveScrollPosition();
+  };
+  private readonly handleClearServerQueue = (): void => {
+    this.onClearServerQueue?.();
+  };
+  private readonly handleToggleWarnings = (): void => {
+    this.onToggleWarnings?.();
+  };
+
+  override connectedCallback(): void {
+    super.connectedCallback();
+    window.addEventListener("resize", this.onViewportResize);
+    window.addEventListener("pagehide", this.onPageHide);
+    window.visualViewport?.addEventListener("resize", this.onViewportResize);
+    this.attachToolResultToggleListener();
+    this.ensureChatResizeObserver();
+    this.syncChatResizeObserver();
+  }
+
+  protected override firstUpdated(): void {
+    this.lastClientHeight = this.chat?.clientHeight ?? 0;
+  }
+
+  override disconnectedCallback(): void {
+    this.saveScrollPosition();
+    this.scrollController.dispose();
+    this.releaseImageZoomModal();
+    this.detachToolResultToggleListener();
+    this.chatResizeObserver?.disconnect();
+    this.chatResizeObserver = undefined;
+    this.observedChatChildren.clear();
+    this.observedChatChildHeights.clear();
+    if (this.resizeObserverResumeFrame !== undefined) {
+      cancelAnimationFrame(this.resizeObserverResumeFrame);
+      this.resizeObserverResumeFrame = undefined;
+      this.suppressResizeObserverUntilNextFrame = false;
+    }
+    this.prependRestoreToken += 1;
+    if (this.restoreScrollFrame !== undefined) cancelAnimationFrame(this.restoreScrollFrame);
+    if (this.loadMoreCheckFrame !== undefined) cancelAnimationFrame(this.loadMoreCheckFrame);
+    if (this.scrollToBottomFrame !== undefined) cancelAnimationFrame(this.scrollToBottomFrame);
+    if (this.scrollToOpenAskFrame !== undefined) {
+      cancelAnimationFrame(this.scrollToOpenAskFrame);
+      this.scrollToOpenAskFrame = undefined;
+    }
+    if (this.scrollToOpenDialogFrame !== undefined) {
+      cancelAnimationFrame(this.scrollToOpenDialogFrame);
+      this.scrollToOpenDialogFrame = undefined;
+    }
+    if (this.conversationRailFrame !== undefined) cancelAnimationFrame(this.conversationRailFrame);
+    window.removeEventListener("resize", this.onViewportResize);
+    window.removeEventListener("pagehide", this.onPageHide);
+    window.visualViewport?.removeEventListener("resize", this.onViewportResize);
+    super.disconnectedCallback();
+  }
+
+  private savePreviousSessionScrollPosition(previousSessionId: unknown): void {
+    if (typeof previousSessionId !== "string" || previousSessionId === "" || previousSessionId === this.sessionId) return;
+    this.saveScrollPosition(previousSessionId);
+  }
+
+  private prepareSessionUiState(): void {
+    this.disclosures.syncSession(this.sessionId);
+    this.pendingNotificationFocus = undefined;
+    this.retainedEmptyNotificationTrayTargetKey = undefined;
+    this.scrollController.clearScheduledSave();
+    this.suppressScrollSave = false;
+    this.suppressLoadMoreRequests = false;
+    this.pendingScrollRestoreSessionId = undefined;
+    this.pendingScrollRestorePosition = undefined;
+    this.prependRestoreToken += 1;
+    if (this.restoreScrollFrame !== undefined) {
+      cancelAnimationFrame(this.restoreScrollFrame);
+      this.restoreScrollFrame = undefined;
+    }
+    if (this.scrollToOpenAskFrame !== undefined) {
+      cancelAnimationFrame(this.scrollToOpenAskFrame);
+      this.scrollToOpenAskFrame = undefined;
+    }
+    if (this.scrollToOpenDialogFrame !== undefined) {
+      cancelAnimationFrame(this.scrollToOpenDialogFrame);
+      this.scrollToOpenDialogFrame = undefined;
+    }
+    this.stickyChunkKeys = new Set();
+    this.previousDefaultOpenChunkKeys = new Set();
+  }
+
+  protected override willUpdate(changed: Map<string, unknown>): void {
+    if (changed.has("sessionId")) {
+      this.savePreviousSessionScrollPosition(changed.get("sessionId"));
+      this.prepareSessionUiState();
+    } else if (changed.has("notificationInbox") && this.notificationTargetChanged(changed.get("notificationInbox"))) {
+      this.pendingNotificationFocus = undefined;
+      this.retainedEmptyNotificationTrayTargetKey = undefined;
+    }
+    this.updateStickyChunkKeys();
+  }
+
+  protected override update(changed: Map<string, unknown>): void {
+    const prependAnchor = this.isPrependingMessages(changed) ? this.capturePrependScrollAnchor() : undefined;
+    super.update(changed);
+    if (prependAnchor !== undefined) this.restorePrependScrollAnchor(prependAnchor);
+  }
+
+  protected override updated(changed: Map<string, unknown>): void {
+    if (changed.has("loadingMore") && !this.loadingMore) this.loadMoreRequested = false;
+    if (changed.has("hasMore") && !this.hasMore) this.loadMoreRequested = false;
+    if (changed.has("sessionId")) this.restoreScrollPosition();
+    const openedAsk = changed.has("pendingAsk") && this.isNewPendingAsk(changed.get("pendingAsk"));
+    const openedDialog = changed.has("pendingDialogs") && this.isNewOpenDialog(changed.get("pendingDialogs"));
+    // The form uses the transcript scroller. Start a new long form at question
+    // one rather than applying the usual live-tail scroll and landing at its end.
+    if (!changed.has("sessionId") && openedAsk && this.pinnedToBottom) this.scrollToOpenAsk();
+    else if (!changed.has("sessionId") && openedDialog && this.pinnedToBottom) this.scrollToOpenDialog();
+    else if (!changed.has("sessionId") && (changed.has("messages") || changed.has("pendingAsk") || changed.has("pendingDialogs") || changed.has("closedDialogs")) && this.pinnedToBottom) this.scrollToBottom();
+    if (changed.has("messages") || changed.has("messageStart") || changed.has("messageTotal") || changed.has("hasMore") || changed.has("loadingMore")) this.scheduleConversationRailUpdate();
+    if (changed.has("messages") || changed.has("messageStart") || changed.has("hasMore") || changed.has("loadingMore") || changed.has("pendingAsk") || changed.has("pendingDialogs") || changed.has("closedDialogs")) this.continuePendingScrollRestore();
+    if (changed.has("messages") || changed.has("hasMore") || changed.has("loadingMore")) this.requestLoadMoreIfNeeded();
+    if (changed.has("notificationInbox") && this.pendingNotificationFocus !== undefined) this.focusPendingNotificationTarget();
+    if (changed.has("zoomedImage")) this.syncImageZoomDialog();
+    this.attachToolResultToggleListener();
+    this.ensureChatResizeObserver();
+    this.syncChatResizeObserver();
+    this.syncOpenToolResultScrolls();
+    this.updateScrollEdges();
+  }
+
+  private syncImageZoomDialog(): void {
+    const dialog = this.imageZoomDialog;
+    if (dialog === undefined) return;
+    if (this.zoomedImage !== undefined) {
+      if (this.imageZoomModalRegistration === undefined) {
+        const registration = registerRenderedModal({
+          element: dialog,
+          nativeTopLayer: true,
+          focus: () => {
+            const close = this.renderRoot.querySelector<HTMLElement>(".image-zoom-close");
+            (close ?? dialog).focus();
+          },
+        });
+        this.imageZoomModalRegistration = registration;
+        try {
+          if (!dialog.open) dialog.showModal();
+        } catch (error) {
+          this.imageZoomModalRegistration = undefined;
+          registration.unregister();
+          throw error;
+        }
+      }
+      this.imageZoomModalRegistration.focus();
+      return;
+    }
+    if (dialog.open) dialog.close();
+    this.releaseImageZoomModal();
+  }
+
+  private releaseImageZoomModal(): void {
+    const registration = this.imageZoomModalRegistration;
+    this.imageZoomModalRegistration = undefined;
+    registration?.unregister();
+  }
+
+  private notificationTargetChanged(previous: unknown): boolean {
+    const currentInbox = this.notificationInbox;
+    if (!isSessionNotificationTarget(previous) || currentInbox === undefined) return previous !== currentInbox;
+    return notificationTargetKey(previous) !== notificationTargetKey(currentInbox);
+  }
+
+  override render() {
+    const groups = this.groupedMessages();
+    const lastGroupIndex = lastEventsGroupIndex(groups);
+    return html`
+      ${this.renderTopNotices()}
+      ${this.renderNotificationLiveRegions()}
+      <div class="chat-wrap">
+        ${this.renderConversationRail()}
+        <div class="chat" @scroll=${() => { this.onScroll(); }} @wheel=${(event: WheelEvent) => { this.onWheel(event); }} @touchstart=${(event: TouchEvent) => { this.onTouchStart(event); }} @touchmove=${(event: TouchEvent) => { this.onTouchMove(event); }}>
+          ${this.renderHistoryBoundary()}
+          ${repeat(
+            groups,
+            (group) => group.kind === "group" ? this.groupRenderKey(group.startIndex) : this.messageAnchorKey(group.index),
+            (group, index) => {
+              if (group.kind === "group") return this.renderMessageGroup(group.messages, group.startIndex, group.endIndex, this.groupDisclosureDefaultOpen(index, lastGroupIndex), this.isLiveTailGroup(groups, index), group.part, group.partCount);
+              if (group.kind === "tool-image") return this.renderToolImageOutput(group.message, group.index, group.toolName);
+              return this.renderMessage(group.message, group.index);
+            },
+          )}
+          ${this.renderQueuedMessages()}
+          ${this.renderSessionActivity()}
+          ${this.renderOpenAsk()}
+          ${this.renderExtensionDialogs()}
+        </div>
+        ${this.renderScrollButtons()}
+        ${this.renderActivityDock()}
+      </div>
+      ${this.renderImageZoom()}
+    `;
+  }
+
+  private renderTopNotices() {
+    const warnings = this.renderWarnings();
+    const notifications = this.renderNotificationTray();
+    if (warnings === null && notifications === null) return null;
+    return html`<div class="top-notices">${warnings}${notifications}</div>`;
+  }
+
+  private renderNotificationTray() {
+    const inbox = this.notificationInbox;
+    if (inbox?.sessionId !== this.sessionId) return null;
+    const chatKey = notificationTargetKey(inbox);
+    const hasPendingOverlay = inbox.pendingDismissedIds.size > 0 || inbox.dismissAllPending;
+    const retainsFocusTarget = this.retainedEmptyNotificationTrayTargetKey === chatKey;
+    const totalCount = notificationInboxTotalCount(inbox);
+    if (totalCount === 0 && !hasPendingOverlay && !retainsFocusTarget) return null;
+    const collapsed = notificationTrayIsCollapsed(this.collapsedNotificationTargetKeys, inbox);
+    const toggleLabel = collapsed ? "Expand notifications" : "Collapse notifications";
+    return html`
+      <section class=${`notification-tray${collapsed ? " collapsed" : ""}`} role="region" aria-labelledby="session-notifications-heading" @focusout=${(event: FocusEvent) => { this.releaseEmptyNotificationTray(event); }}>
+        <header class="notification-header" data-notification-focus="header" tabindex="-1">
+          <strong class="notification-heading" id="session-notifications-heading">${notificationTrayHeading(inbox)}</strong>
+          <div class="notification-header-actions">
+            <button
+              type="button"
+              class="notification-control notification-clear"
+              aria-label="Clear all notifications"
+              title="Clear all notifications"
+              ?disabled=${inbox.dismissAllPending || totalCount === 0 || this.onDismissAllNotifications === undefined}
+              @click=${() => { this.dismissAllNotifications(); }}
+            >Clear</button>
+            <button
+              type="button"
+              class="notification-control notification-toggle"
+              aria-label=${toggleLabel}
+              title=${toggleLabel}
+              aria-expanded=${String(!collapsed)}
+              aria-controls="session-notification-list"
+              @click=${() => { this.toggleNotificationTray(inbox, collapsed); }}
+            >${renderNotificationDisclosureIcon(collapsed)}</button>
+          </div>
+        </header>
+        <div class="notification-list" id="session-notification-list" ?hidden=${collapsed}>
+          ${inbox.discardedCount === 0 ? null : html`
+            <p class="notification-overflow">${notificationInboxOverflowLabel(inbox.discardedCount)}</p>
+          `}
+          ${inbox.notifications.map((notification) => {
+            const label = notificationSeverityLabel(notification.severity);
+            const truncationLabel = notificationMessageTruncationLabel(notification);
+            return html`
+              <article class=${`notification-row ${notification.severity}`} data-notification-id=${notification.id} tabindex="-1">
+                <div class="notification-metadata">
+                  <strong class="notification-severity">${label}</strong>
+                  <span aria-hidden="true">·</span>
+                  <time datetime=${notification.receivedAt}>${notificationTimestampFormatter.format(new Date(notification.receivedAt))}</time>
+                </div>
+                <p class="notification-message" dir="auto">${notification.message}</p>
+                ${truncationLabel === undefined ? null : html`<p class="notification-truncated">${truncationLabel}</p>`}
+                <button
+                  type="button"
+                  class="notification-row-dismiss"
+                  aria-label=${notificationDismissLabel(notification)}
+                  title="Dismiss notification"
+                  ?disabled=${inbox.pendingDismissedIds.has(notification.id) || inbox.dismissAllPending || this.onDismissNotification === undefined}
+                  @click=${() => { this.dismissNotification(notification.id); }}
+                >${renderNotificationCloseIcon()}</button>
+              </article>
+            `;
+          })}
+        </div>
+      </section>
+    `;
+  }
+
+  private renderNotificationLiveRegions() {
+    const announcements = this.notificationInbox?.sessionId === this.sessionId ? this.notificationInbox.announcements : [];
+    const polite = announcements.filter((announcement) => announcement.severity !== "error");
+    const assertive = announcements.filter((announcement) => announcement.severity === "error");
+    return html`
+      <div class="visually-hidden notification-live" aria-live="polite" aria-atomic="false">${repeat(polite, (announcement) => announcement.id, (announcement) => html`<span data-announcement-id=${announcement.id}>${notificationAnnouncementLabel(announcement)}</span>`)}</div>
+      <div class="visually-hidden notification-live" aria-live="assertive" aria-atomic="false">${repeat(assertive, (announcement) => announcement.id, (announcement) => html`<span data-announcement-id=${announcement.id}>${notificationAnnouncementLabel(announcement)}</span>`)}</div>
+    `;
+  }
+
+  private toggleNotificationTray(inbox: SelectedSessionNotificationView, collapsed: boolean): void {
+    this.collapsedNotificationTargetKeys = setNotificationTrayCollapsed(this.collapsedNotificationTargetKeys, inbox, !collapsed);
+  }
+
+  private dismissNotification(notificationId: string): void {
+    const inbox = this.notificationInbox;
+    if (inbox === undefined || this.onDismissNotification === undefined) return;
+    const focusTarget = notificationFocusTargetAfterDismiss(inbox.notifications, notificationId);
+    const chatKey = notificationTargetKey(inbox);
+    this.pendingNotificationFocus = { chatKey, focusTarget };
+    if (focusTarget.kind === "header") this.retainedEmptyNotificationTrayTargetKey = chatKey;
+    this.onDismissNotification(notificationId);
+  }
+
+  private dismissAllNotifications(): void {
+    const inbox = this.notificationInbox;
+    if (inbox === undefined || this.onDismissAllNotifications === undefined) return;
+    const chatKey = notificationTargetKey(inbox);
+    this.pendingNotificationFocus = { chatKey, focusTarget: { kind: "header" } };
+    this.retainedEmptyNotificationTrayTargetKey = chatKey;
+    this.onDismissAllNotifications();
+  }
+
+  private releaseEmptyNotificationTray(event: FocusEvent): void {
+    const tray = event.currentTarget;
+    const next = event.relatedTarget;
+    if (tray instanceof HTMLElement && next instanceof Node && tray.contains(next)) return;
+    // Removing the activated row can emit focusout before updated() moves focus.
+    if (this.pendingNotificationFocus !== undefined) return;
+    const inbox = this.notificationInbox;
+    if (inbox !== undefined
+      && this.retainedEmptyNotificationTrayTargetKey === notificationTargetKey(inbox)
+      && notificationInboxTotalCount(inbox) === 0) this.retainedEmptyNotificationTrayTargetKey = undefined;
+  }
+
+  private focusPendingNotificationTarget(): void {
+    const pending = this.pendingNotificationFocus;
+    this.pendingNotificationFocus = undefined;
+    const inbox = this.notificationInbox;
+    if (pending === undefined || inbox === undefined || notificationTargetKey(inbox) !== pending.chatKey) return;
+    const target = pending.focusTarget;
+    if (target.kind === "header") {
+      this.renderRoot.querySelector<HTMLElement>("[data-notification-focus='header']")?.focus();
+      return;
+    }
+    const row = Array.from(this.renderRoot.querySelectorAll<HTMLElement>("[data-notification-id]"))
+      .find((candidate) => candidate.dataset["notificationId"] === target.notificationId);
+    if (row !== undefined) {
+      row.focus();
+      return;
+    }
+    if (notificationInboxTotalCount(inbox) === 0) this.retainedEmptyNotificationTrayTargetKey = pending.chatKey;
+    this.renderRoot.querySelector<HTMLElement>("[data-notification-focus='header']")?.focus();
+  }
+
+  private renderWarnings() {
+    const rows = chatSessionWarningRows(this.status);
+    if (!this.warningsVisible || rows.length === 0) return null;
+    return html`
+      <aside class="session-warnings" role="alert" aria-live="polite">
+        ${this.onToggleWarnings === undefined ? null : html`
+          <div class="session-warnings-controls">
+            <button
+              type="button"
+              class="session-warnings-collapse"
+              title="Minimise warnings"
+              aria-label="Minimise warnings"
+              @click=${this.handleToggleWarnings}
+            >
+              <svg class="session-warnings-collapse-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path d="m18 15-6-6-6 6"></path>
+              </svg>
+              <span>Minimise</span>
+            </button>
+          </div>
+        `}
+        ${rows.map((row) => {
+          const dismissId = row.dismissId;
+          return html`
+          <div class=${row.severityClass}>
+            <div class="session-warning-head">
+              ${renderSessionWarningIcon(row.severity, "session-warning-icon")}
+              ${row.source === undefined ? null : html`<span class="session-warning-source">${row.source}</span>`}
+            </div>
+            <div class="session-warning-body">
+              <p class="session-warning-message">${row.message}</p>
+              ${row.path === undefined ? null : html`<p class="session-warning-path">${row.path}</p>`}
+            </div>
+            ${dismissId === undefined ? null : html`
+              <button
+                type="button"
+                class="session-warning-dismiss"
+                title="Don't show this warning again"
+                aria-label="Dismiss warning"
+                @click=${() => { this.onDismissWarning?.(dismissId); }}
+              >×</button>
+            `}
+          </div>
+        `;
+        })}
+      </aside>
+    `;
+  }
+
+  private renderImageZoom() {
+    return html`
+      <dialog class="image-zoom" @click=${this.onImageZoomDialogClick} @close=${this.closeImageZoom} @cancel=${this.closeImageZoom}>
+        ${this.zoomedImage === undefined ? null : html`
+          <button type="button" class="image-zoom-close" aria-label="Close image" @click=${this.closeImageZoom}>×</button>
+          <img class="image-zoom-full" src=${this.zoomedImage.src} alt=${this.zoomedImage.alt} />
+        `}
+      </dialog>
+    `;
+  }
+
+  private groupedMessages(): ChatGroup[] {
+    if (this.groupedMessagesInput === this.messages && this.groupedMessagesStart === this.messageStart && this.groupedMessagesLimit === this.eventsGroupLimit) return this.groupedMessagesCache;
+    this.groupedMessagesInput = this.messages;
+    this.groupedMessagesStart = this.messageStart;
+    this.groupedMessagesLimit = this.eventsGroupLimit;
+    this.groupedMessagesCache = groupChatMessages(this.messages, this.messageStart, this.eventsGroupLimit);
+    this.turnDurationsCache = chatTurnDurations(this.messages, this.messageStart);
+    this.toolAnswerHeaders = chatToolAnswerHeaderIndexes(this.messages, this.messageStart);
+    this.metaFirstIndexes = chatMetaFirstIndexes(this.messages, this.messageStart);
+    const messageIndexes = new Set(this.groupedMessagesCache.flatMap((group) => group.kind === "message" ? [group.index] : []));
+    this.groupTurnDurations = new Map([...this.turnDurationsCache].filter(([index]) => !messageIndexes.has(index)));
+    this.lastDisclosureCardsCache = lastDisclosureCards(this.groupedMessagesCache);
+    return this.groupedMessagesCache;
+  }
+
+  private isLiveTailGroup(groups: ChatGroup[], index: number): boolean {
+    return index === groups.length - 1 && this.isSessionLive();
+  }
+
+  private groupDisclosureDefaultOpen(index: number, lastGroupIndex: number): boolean {
+    return groupDisclosureOpen({
+      mode: eventsGroupDisclosureMode(this.disclosureModes),
+      isLastGroup: index === lastGroupIndex,
+      isSessionLive: this.isSessionLive(),
+    });
+  }
+
+  private updateStickyChunkKeys(): void {
+    const groups = this.groupedMessages();
+    const lastGroupIndex = lastEventsGroupIndex(groups);
+    const transitions: StickyChunkTransition[] = [];
+    groups.forEach((group, index) => {
+      if (group.kind !== "group") return;
+      const chunkKey = this.groupDisclosureKey(group.startIndex);
+      const isDefaultOpen = this.groupDisclosureDefaultOpen(index, lastGroupIndex);
+      transitions.push({
+        chunkKey,
+        isDefaultOpen,
+        wasDefaultOpen: this.previousDefaultOpenChunkKeys.has(chunkKey),
+        ...(group.part === undefined ? {} : { part: group.part }),
+        ...(group.partCount === undefined ? {} : { partCount: group.partCount }),
+      });
+    });
+    this.stickyChunkKeys = nextStickyChunkKeys({ previousSticky: this.stickyChunkKeys, pinnedToBottom: this.pinnedToBottom, transitions });
+    this.previousDefaultOpenChunkKeys = new Set(transitions.filter((transition) => transition.isDefaultOpen).map((transition) => transition.chunkKey));
+  }
+
+  private isSessionLive(): boolean {
+    return this.isSendingPrompt
+      || this.status?.isStreaming === true
+      || this.status?.isCompacting === true
+      || this.status?.isBashRunning === true
+      || this.activity?.phase === "active";
+  }
+
+  private lastCardKey(kind: PiWebPartDisclosureKind): string | undefined {
+    this.groupedMessages();
+    return this.lastDisclosureCardsCache.get(kind);
+  }
+
+  private partOpen(kind: PiWebPartDisclosureKind, cardKey: string, forceOpen = false): boolean {
+    return chatCardOpen({
+      config: this.disclosureModes,
+      kind,
+      isLastCard: this.lastCardKey(kind) === cardKey,
+      isSessionLive: this.isSessionLive(),
+      forceOpen,
+    });
+  }
+
+  private renderActivityDock() {
+    if (this.isSendingPrompt) {
+      return html`
+        <div class="activity-dock active" aria-live="polite">
+          <span class="dot"></span>
+          <span class="activity-text">Sending your message…</span>
+        </div>
+      `;
+    }
+    const state = this.activityState();
+    if (state === undefined) return null;
+    const active = state !== "idle" || this.activity?.phase === "active";
+    return html`
+      <div class=${active ? "activity-dock active" : "activity-dock"} aria-live="polite">
+        <span class="dot"></span>
+        <span class="activity-text">${this.activityText(state)}</span>
+      </div>
+    `;
+  }
+
+  private renderQueuedMessages() {
+    const serverQueued = this.status?.queuedMessages ?? [];
+    return html`${chatQueuedMessageSections(this.clientQueuedMessages, serverQueued).map((section) => this.renderQueuedMessageList(section))}`;
+  }
+
+  private renderQueuedMessageList(section: QueuedMessageSection) {
+    const canClear = chatQueuedSectionShowsClearAction(section, this.onClearServerQueue !== undefined);
+    return html`
+      <aside class="queued-messages" aria-live="polite">
+        <div class="queued-header">
+          <div class="queued-heading">
+            <strong>${section.heading}</strong>
+            <small>${section.detail}</small>
+          </div>
+          ${canClear ? html`
+            <button type="button" class="queued-clear-button" title="Clear queued messages without stopping active work" @click=${this.handleClearServerQueue}>Clear queue</button>
+          ` : null}
+        </div>
+        ${section.messages.map((message, index) => html`
+          <div class="queued-message">
+            <span class="queued-kind">${message.kind === "steer" ? "Steer" : "Follow-up"} ${String(index + 1)}</span>
+            <formatted-text .text=${message.text}></formatted-text>
+          </div>
+        `)}
+      </aside>
+    `;
+  }
+
+  private renderOpenAsk() {
+    if (this.pendingAsk === undefined) return null;
+    return html`
+      <ask-user-card
+        data-scroll-anchor-id=${`ask:${this.pendingAsk.askId}`}
+        .ask=${this.pendingAsk}
+        .draftSessionId=${this.askDraftSessionId}
+        .onSubmit=${this.onSubmitAsk}
+      ></ask-user-card>
+    `;
+  }
+
+  private renderExtensionDialogs() {
+    const open = this.pendingDialogs[0];
+    if (open === undefined && this.closedDialogs.length === 0) return null;
+    const queuedCount = this.pendingDialogs.length - 1;
+    return html`
+      ${repeat(
+        this.closedDialogs,
+        (closed) => closed.dialog.dialogId,
+        (closed) => html`
+          <extension-dialog-card
+            class="closed-dialog-card"
+            data-scroll-anchor-id=${`closed-dialog:${closed.dialog.dialogId}`}
+            .outcome=${closed}
+            .onDismiss=${this.onDismissClosedDialog}
+          ></extension-dialog-card>
+        `,
+      )}
+      ${open === undefined ? null : html`
+        <extension-dialog-card
+          class="open-dialog-card"
+          data-scroll-anchor-id=${`dialog:${open.dialogId}`}
+          .dialog=${open}
+          .onAnswer=${this.onAnswerDialog}
+          .onCancel=${this.onCancelDialog}
+        ></extension-dialog-card>
+        ${queuedCount > 0
+          ? html`<p class="queued-dialogs" role="status">${String(queuedCount)} more extension ${queuedCount === 1 ? "dialog" : "dialogs"} queued</p>`
+          : null}
+      `}
+    `;
+  }
+
+  private renderSessionActivity() {
+    if (!this.isCompacting) return null;
+    return html`
+      <aside class="session-activity compacting" aria-live="polite">
+        <strong>Compacting history…</strong>
+        <span>The agent is summarizing earlier context. New prompts will be queued until compaction finishes.</span>
+        ${this.pendingMessageCount > 0 ? html`<small>${this.pendingMessageCount} queued ${this.pendingMessageCount === 1 ? "message" : "messages"}</small>` : null}
+      </aside>
+    `;
+  }
+
+  private activityState(): string | undefined {
+    const status = this.status;
+    if (status === undefined) return this.activity?.label;
+    if (status.isCompacting) return "compacting";
+    if (status.isBashRunning) return "bash";
+    if (status.isStreaming) return "running";
+    if (status.pendingMessageCount > 0) return "queued";
+    return "idle";
+  }
+
+  private activityText(state: string): string {
+    const activity = this.activity;
+    if (activity === undefined) return state;
+    if (state !== "idle" && activity.phase === "idle") return state;
+    return activity.detail !== undefined && activity.detail !== "" ? `${activity.label}: ${activity.detail}` : activity.label;
+  }
+
+  private renderConversationRail() {
+    if (!this.messages.length || this.messageTotal <= 0) return null;
+    const total = this.conversationDisplayTotal();
+    const position = this.conversationPositionPercent(total);
+    const loadedPercent = this.hasMore ? clampPercent((this.messages.length / total) * 100) : 100;
+    return html`<conversation-meter .positionPercent=${position} .loadedPercent=${loadedPercent}></conversation-meter>`;
+  }
+
+  private renderScrollButtons() {
+    if (!this.messages.length) return null;
+    const visibility = chatScrollButtonsState({ pinnedToBottom: this.pinnedToBottom, ...this.scrollEdges });
+    return html`
+      <div class="scroll-buttons">
+        <button type="button" class=${visibility.up ? "scroll-button" : "scroll-button hidden"} ?disabled=${!visibility.up} tabindex=${visibility.up ? "0" : "-1"} aria-hidden=${String(!visibility.up)} aria-label="Scroll to top of loaded history" title="Scroll to top of loaded history" @click=${this.onScrollToTopClick}>⤒</button>
+        <button type="button" class=${visibility.down ? "scroll-button" : "scroll-button hidden"} ?disabled=${!visibility.down} tabindex=${visibility.down ? "0" : "-1"} aria-hidden=${String(!visibility.down)} aria-label="Scroll to latest message" title="Scroll to latest message" @click=${this.onScrollToBottomClick}>⤓</button>
+      </div>
+    `;
+  }
+
+  private conversationDisplayTotal(): number {
+    if (!this.hasMore && this.messageStart === 0) return Math.max(1, this.messages.length);
+    return Math.max(1, this.messageTotal, this.messageStart + this.messages.length);
+  }
+
+  private conversationPositionPercent(total = this.conversationDisplayTotal()): number {
+    if (total <= 1) return 100;
+    const fallbackIndex = this.pinnedToBottom ? this.messageStart + this.messages.length - 1 : this.messageStart;
+    const index = clampNumber(this.currentConversationIndex ?? fallbackIndex, 0, total - 1);
+    return clampPercent((index / (total - 1)) * 100);
+  }
+
+  private renderHistoryBoundary() {
+    const range = this.historyRangeLabel();
+    if (this.loadingMore) return html`<div class="history-boundary"><span>Loading earlier messages…</span>${range}</div>`;
+    if (this.hasMore) return html`
+      <div class="history-boundary">
+        <button type="button" class="history-load-button" ?disabled=${this.loadMoreRequested} @click=${() => { this.requestLoadMore(); }}>Load earlier messages</button>
+        <span>Scroll up to load earlier messages</span>
+        ${range}
+      </div>
+    `;
+    if (this.messages.length) return html`<div class="history-boundary"><span>Beginning of session</span>${range}</div>`;
+    return null;
+  }
+
+  private historyRangeLabel() {
+    if (!this.messages.length || this.messageTotal <= 0) return null;
+    const from = this.messageStart + 1;
+    const to = this.loadedRawMessageEnd();
+    const total = Math.max(this.messageTotal, to);
+    return html`<small>Showing messages ${from}–${to} of ${total}</small>`;
+  }
+
+  private loadedRawMessageEnd(): number {
+    return Math.max(this.messageEnd, this.messageStart + this.messages.length);
+  }
+
+  private renderMessage(message: ChatLine, index: number) {
+    const toolOnly = this.isToolExecutionOnlyMessage(message);
+    const askUserRecordOnly = this.isAskUserRecordOnlyMessage(message);
+    const shellClass = toolOnly ? "msg tool-execution-shell" : "msg ask-user-record-shell";
+    return html`
+      ${this.renderScrollMarker(this.messageScrollMarkerId(index))}
+      <article class=${toolOnly || askUserRecordOnly ? shellClass : chatMessageClassName(message)} data-index=${index} data-scroll-anchor-id=${this.messageAnchorKey(index)}>
+        ${toolOnly || askUserRecordOnly ? null : this.renderMessageHeader(message, String(index), chatMessageLabel(message), this.turnDurationsCache.get(index))}
+        ${message.parts.map((part, partIndex) => this.renderPart(part, message, index, partIndex))}
+      </article>
+    `;
+  }
+
+  private renderToolImageOutput(message: ChatLine, index: number, toolName?: string) {
+    const label = chatToolOutputLabel(toolName);
+    return html`
+      ${this.renderScrollMarker(this.messageScrollMarkerId(index))}
+      <article class="msg tool-image-output" data-index=${index} data-scroll-anchor-id=${this.messageAnchorKey(index)}>
+        ${this.renderMessageHeader(message, String(index), label)}
+        ${message.parts.map((part, partIndex) => this.renderPart(part, message, index, partIndex))}
+      </article>
+    `;
+  }
+
+  private isToolExecutionOnlyMessage(message: ChatLine): boolean {
+    return message.role === "tool" && message.parts.length > 0 && message.parts.every((part) => part.type === "toolExecution");
+  }
+
+  private isAskUserRecordOnlyMessage(message: ChatLine): boolean {
+    return message.parts.length > 0 && message.parts.every((part) => part.type === "askUserRecord");
+  }
+
+  private renderMessageGroup(messages: ChatLine[], startIndex: number, endIndex: number, defaultOpen: boolean, isLiveTail: boolean, part?: number, partCount?: number) {
+    const disclosureKey = this.groupDisclosureKey(startIndex);
+    const effectiveDefaultOpen = defaultOpen || this.stickyChunkKeys.has(disclosureKey);
+    const open = this.disclosures.isOpen(disclosureKey, effectiveDefaultOpen);
+    const partLabel = part === undefined || partCount === undefined || partCount <= 1 ? "" : `${chatGroupPartLabel(part, partCount)} · `;
+    return html`
+      ${this.renderScrollMarker(this.groupScrollMarkerId(endIndex))}
+      <details class=${chatMessageGroupClassName(isLiveTail)} data-index=${startIndex} data-scroll-anchor-id=${this.groupAnchorKey(startIndex)} ?open=${open} @toggle=${(event: Event) => { this.onGroupToggle(disclosureKey, event, effectiveDefaultOpen); }}>
+        <summary>
+          <b class="label">${chatMessageGroupLabel(isLiveTail)}</b>
+          <span>${partLabel}${summarizeChatGroup(messages)}</span>
+          ${this.renderGroupMeta(messages, startIndex, isLiveTail)}
+        </summary>
+        ${open ? this.renderMessageGroupBody(messages, startIndex) : null}
+      </details>
+    `;
+  }
+
+  private renderGroupMeta(messages: ChatLine[], startIndex: number, isLiveTail: boolean) {
+    const segments = chatGroupMetaSegments(messages, isLiveTail, startIndex, this.metaFirstIndexes);
+    return segments.length === 0 ? null : html`<small class="group-time">${renderMetaSegments(segments)}</small>`;
+  }
+
+  private renderMessageGroupBody(messages: ChatLine[], startIndex: number) {
+    return html`
+      <div class="group-body">
+        ${messages.map((message, offset) => {
+          const toolOnly = this.isToolExecutionOnlyMessage(message);
+          return html`
+            <section class=${toolOnly ? "group-msg tool-execution-shell" : `group-msg ${message.role}`} data-index=${startIndex + offset} data-scroll-anchor-id=${this.eventAnchorKey(startIndex + offset)}>
+              ${toolOnly && !this.toolAnswerHeaders.has(startIndex + offset) ? null : this.renderMessageHeader(message, `${String(startIndex)}:${String(offset)}`, toolOnly ? "assistant" : message.role, this.groupTurnDurations.get(startIndex + offset))}
+              ${message.parts.map((part, partIndex) => this.renderPart(part, message, startIndex + offset, partIndex))}
+            </section>
+          `;
+        })}
+      </div>
+    `;
+  }
+
+  private renderScrollMarker(markerId: string) {
+    return html`<span class="scroll-marker" data-marker-id=${markerId} aria-hidden="true"></span>`;
+  }
+
+  private renderMessageHeader(message: ChatLine, key: string, label: string = message.role, turnDurationMs?: number) {
+    const meta = this.messageMeta(message, turnDurationMs);
+    const expanded = this.expandedMetaKey === key;
+    return html`
+      <div class="msg-header">
+        <b class="label">${label}</b>
+        <div class="msg-header-trailing">
+          ${this.renderMessageActions(message, key)}
+          <span class=${expanded ? "msg-meta expanded" : "msg-meta"} role="button" tabindex="0" title=${meta.label} aria-label=${meta.label} aria-expanded=${String(expanded)} @click=${() => { this.expandedMetaKey = expanded ? undefined : key; }} @keydown=${(event: KeyboardEvent) => { this.onMetaKeydown(event, key, expanded); }}>${meta.segments.length === 0 ? meta.label : renderMetaSegments(meta.segments)}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  private renderMessageActions(message: ChatLine, key: string) {
+    if (!this.isCopyableMessage(message)) return null;
+    const copied = this.copiedMessageKey === key;
+    return html`
+      <div class="msg-actions" aria-label="Message actions">
+        <button type="button" class="msg-action" title=${copied ? "Copied" : "Copy message"} aria-label=${`${copied ? "Copied" : "Copy"} ${message.role} message`} @click=${(event: MouseEvent) => { void this.copyMessage(message, key, event); }}>
+          <span aria-hidden="true">${copied ? "✓" : "⧉"}</span>
+        </button>
+      </div>
+    `;
+  }
+
+  private onMetaKeydown(event: KeyboardEvent, key: string, expanded: boolean) {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    this.expandedMetaKey = expanded ? undefined : key;
+  }
+
+  private isCopyableMessage(message: ChatLine): boolean {
+    return (message.role === "user" || message.role === "assistant") && this.messageCopyText(message) !== "";
+  }
+
+  private messageCopyText(message: ChatLine): string {
+    const cached = this.messageCopyTextCache.get(message);
+    if (cached !== undefined) return cached;
+    const text = message.parts
+      .filter((part): part is Extract<ChatPart, { type: "text" }> => part.type === "text")
+      .map((part) => part.text.trim())
+      .filter((partText) => partText !== "")
+      .join("\n\n");
+    this.messageCopyTextCache.set(message, text);
+    return text;
+  }
+
+  private async copyMessage(message: ChatLine, key: string, event: MouseEvent): Promise<void> {
+    event.stopPropagation();
+    const copied = await writeClipboardText(this.messageCopyText(message));
+    if (!copied) return;
+    this.copiedMessageKey = key;
+    window.setTimeout(() => {
+      if (this.copiedMessageKey === key) this.copiedMessageKey = undefined;
+    }, 1200);
+  }
+
+
+  private messageMeta(message: ChatLine, turnDurationMs?: number): { label: string; segments: MetaSegment[] } {
+    const cached = this.messageMetaCache.get(message);
+    if (cached !== undefined) return cached;
+    const segments = chatMessageMetaSegments(message, turnDurationMs);
+    const meta = { label: segments.length === 0 ? "No Pi message metadata available" : metaSegmentsText(segments), segments };
+    this.messageMetaCache.set(message, meta);
+    return meta;
+  }
+
+  private renderPart(part: ChatPart, message: ChatLine | undefined, index: number, partIndex: number) {
+    const cardKey = chatCardKey(index, partIndex);
+    if (part.type === "text" && message?.role === "bash") return html`<pre class="part shell-output">${part.text}</pre>`;
+    if (part.type === "text") return html`<formatted-text class="part" .text=${part.text}></formatted-text>`;
+    if (part.type === "thinking") return html`<details class="part" ?open=${this.partOpen("thinking", cardKey)}><summary>thinking</summary><formatted-text .text=${part.text}></formatted-text></details>`;
+    if (part.type === "skillInvocation") return html`
+      <details class="part skill-invocation" ?open=${this.partOpen("skillInvocation", cardKey)}>
+        <summary><b>[skill]</b> ${part.name}</summary>
+        <small>${part.location}</small>
+        <formatted-text .text=${part.content}></formatted-text>
+      </details>
+    `;
+    if (part.type === "skillRead") return html`
+      <div class="part skill-read">
+        <strong>Loaded ${part.name}</strong>
+        <small>read ${part.path}</small>
+      </div>
+    `;
+    if (part.type === "askUserRecord") return html`
+      <ask-user-card
+        class="part"
+        .outcome=${part.outcome}
+        .draftSessionId=${this.askDraftSessionId}
+      ></ask-user-card>
+    `;
+    if (part.type === "image") {
+      const { src, alt } = chatImagePartSource(part);
+      return html`<img class="part chat-image" src=${src} alt=${alt} loading="lazy" role="button" tabindex="0" title="Click to enlarge" @load=${this.onImageLoad} @click=${() => { this.openImageZoom(src, alt); }} @keydown=${(event: KeyboardEvent) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); this.openImageZoom(src, alt); } }} />`;
+    }
+    if (part.type === "toolCall") return html`<div class="part tool-line">▶ ${part.toolName}<span class="summary">${part.summary}</span></div>`;
+    if (part.type === "toolExecution") return html`<tool-execution-view class="part" .execution=${part} .detailsOpen=${this.partOpen("toolDetails", cardKey)} .resultOpen=${this.partOpen("toolResult", cardKey)} .diffOpen=${this.partOpen("toolDiff", cardKey)} .argsOpen=${this.partOpen("toolArgs", cardKey)} .contentOpen=${this.partOpen("toolContent", cardKey)}></tool-execution-view>`;
+    if (part.type === "notice") return html`
+      <div class="part notice-body">
+        <span class="notice-level">${part.level}</span>
+        <div class="notice-text">${part.text}</div>
+      </div>
+      ${part.textTruncated === true ? html`<small class="part notice-truncated">${NOTICE_TEXT_TRUNCATED_LABEL}</small>` : null}
+      ${part.details === undefined ? null : html`
+        <details class="part notice-details">
+          <summary>details</summary>
+          <pre class="notice-details-body">${part.details}</pre>
+          ${part.detailsTruncated === true ? html`<small class="notice-truncated">${NOTICE_DETAILS_TRUNCATED_LABEL}</small>` : null}
+        </details>
+      `}
+    `;
+    if (part.type === "toolResult") return html`
+      <details class="part tool-result" ?open=${this.partOpen("toolResult", cardKey, part.isError)}>
+        <summary>${part.isError ? "✖" : "✓"} ${part.toolName} result</summary>
+        <formatted-text .text=${part.text}></formatted-text>
+      </details>
+    `;
+    return null;
+  }
+
+  private onGroupToggle(key: string, event: Event, defaultOpen: boolean) {
+    const details = event.currentTarget;
+    if (!(details instanceof HTMLDetailsElement)) return;
+    if (this.disclosures.applyToggle(key, details.open, defaultOpen)) this.requestUpdate();
+  }
+
+  private attachToolResultToggleListener(): void {
+    if (this.toolResultToggleListenerAttached) return;
+    this.renderRoot.addEventListener("toggle", this.onStandaloneToolResultToggle, true);
+    this.toolResultToggleListenerAttached = true;
+  }
+
+  private detachToolResultToggleListener(): void {
+    if (!this.toolResultToggleListenerAttached) return;
+    this.renderRoot.removeEventListener("toggle", this.onStandaloneToolResultToggle, true);
+    this.toolResultToggleListenerAttached = false;
+  }
+
+  private ensureChatResizeObserver(): void {
+    if (this.chatResizeObserver !== undefined || typeof ResizeObserver === "undefined") return;
+    this.chatResizeObserver = new ResizeObserver(this.onChatResize);
+  }
+
+  private syncChatResizeObserver(): void {
+    this.ensureChatResizeObserver();
+    const observer = this.chatResizeObserver;
+    const chat = this.chat;
+    if (observer === undefined || !chat) return;
+    const children = new Set(Array.from(chat.children));
+    for (const child of this.observedChatChildren) {
+      if (children.has(child)) continue;
+      observer.unobserve(child);
+      this.observedChatChildren.delete(child);
+      this.observedChatChildHeights.delete(child);
+    }
+    for (const child of children) {
+      if (this.observedChatChildren.has(child)) continue;
+      this.observedChatChildren.add(child);
+      this.observedChatChildHeights.set(child, child.getBoundingClientRect().height);
+      observer.observe(child);
+    }
+  }
+
+  private isResizeObserverScrollSuppressed(): boolean {
+    return this.restoreScrollFrame !== undefined
+      || this.pendingScrollRestoreSessionId !== undefined
+      || this.pendingScrollRestorePosition !== undefined
+      || this.suppressLoadMoreRequests
+      || this.scrollToOpenAskFrame !== undefined
+      || this.scrollToOpenDialogFrame !== undefined
+      || this.suppressResizeObserverUntilNextFrame;
+  }
+
+  private suspendResizeObserverForFrame(): void {
+    this.suppressResizeObserverUntilNextFrame = true;
+    if (this.resizeObserverResumeFrame !== undefined) cancelAnimationFrame(this.resizeObserverResumeFrame);
+    this.resizeObserverResumeFrame = requestAnimationFrame(() => {
+      this.resizeObserverResumeFrame = undefined;
+      this.suppressResizeObserverUntilNextFrame = false;
+    });
+  }
+
+  private syncOpenToolResultScrolls(): void {
+    const formattedTexts = this.renderRoot.querySelectorAll<FormattedText>(
+      "details.part.tool-result[open] > formatted-text",
+    );
+    for (const formattedText of formattedTexts) this.scheduleToolResultScroll(formattedText, false);
+  }
+
+  private scheduleToolResultScroll(formattedText: FormattedText, force: boolean): void {
+    if (!force && this.initializedToolResultScrolls.has(formattedText)) return;
+    if (this.pendingToolResultScrolls.has(formattedText)) return;
+    this.pendingToolResultScrolls.add(formattedText);
+    void formattedText.updateComplete.then(() => {
+      requestAnimationFrame(() => {
+        this.pendingToolResultScrolls.delete(formattedText);
+        if (!this.isConnected || !formattedText.isConnected) return;
+        const details = formattedText.parentElement;
+        if (!(details instanceof HTMLDetailsElement) || !details.open || formattedText.clientHeight <= 0) return;
+        formattedText.scrollTop = formattedText.scrollHeight;
+        this.initializedToolResultScrolls.add(formattedText);
+      });
+    });
+  }
+
+  private onScroll() {
+    this.requestLoadMoreIfNeeded();
+    this.updatePinnedToBottomFromScroll();
+    this.updateScrollEdges();
+    this.scheduleConversationRailUpdate();
+    if (!this.suppressScrollSave) this.scheduleScrollPositionSave();
+  }
+
+  private onWheel(event: WheelEvent) {
+    if (event.deltaY >= 0 || !this.canScrollUp()) return;
+    const chat = this.chat;
+    if (chat !== undefined && hasScrollableAncestorInEventPath(event.composedPath(), chat)) return;
+    this.pinnedToBottom = false;
+  }
+
+  private onTouchStart(event: TouchEvent) {
+    this.touchStartY = event.touches[0]?.clientY;
+  }
+
+  private onTouchMove(event: TouchEvent) {
+    const y = event.touches[0]?.clientY;
+    if (this.touchStartY === undefined || y === undefined || y <= this.touchStartY || !this.canScrollUp()) return;
+    const chat = this.chat;
+    if (chat !== undefined && hasScrollableAncestorInEventPath(event.composedPath(), chat)) return;
+    this.pinnedToBottom = false;
+  }
+
+  private updatePinnedToBottomFromScroll() {
+    const chat = this.chat;
+    if (!chat) return;
+    const heightChanged = this.didChatHeightChange();
+    const wasPinnedToBottom = this.pinnedToBottom;
+    const scrollingUp = chat.scrollTop < this.lastScrollTop;
+    if (heightChanged && wasPinnedToBottom) {
+      this.lastClientHeight = chat.clientHeight;
+      this.scrollToBottom();
+      return;
+    }
+    if (this.isAtBottom()) this.pinnedToBottom = true;
+    else if (scrollingUp) this.pinnedToBottom = false;
+    else if (wasPinnedToBottom) {
+      this.pinnedToBottom = true;
+      this.scrollToBottom();
+    } else this.pinnedToBottom = this.isNearBottom();
+    this.lastScrollTop = chat.scrollTop;
+    this.lastClientHeight = chat.clientHeight;
+  }
+
+  private didChatHeightChange(): boolean {
+    const chat = this.chat;
+    return chat !== undefined && this.lastClientHeight !== 0 && chat.clientHeight !== this.lastClientHeight;
+  }
+
+  private isPrependingMessages(changed: Map<string, unknown>): boolean {
+    const oldMessageStart = changed.get("messageStart");
+    return typeof oldMessageStart === "number" && this.messageStart < oldMessageStart;
+  }
+
+  private requestLoadMoreIfNeeded(): void {
+    if (this.loadMoreCheckFrame !== undefined) return;
+    this.loadMoreCheckFrame = requestAnimationFrame(() => {
+      this.loadMoreCheckFrame = undefined;
+      if (this.suppressLoadMoreRequests) return;
+      const chat = this.chat;
+      if (!chat) return;
+      if (shouldRequestEarlierMessages({
+        hasMore: this.hasMore,
+        loadingMore: this.loadingMore || this.loadMoreRequested,
+        canRequest: this.onLoadMore !== undefined,
+        scrollTop: chat.scrollTop,
+        scrollHeight: chat.scrollHeight,
+        clientHeight: chat.clientHeight,
+      })) this.requestLoadMore();
+    });
+  }
+
+  private requestLoadMore(): void {
+    if (this.loadMoreRequested) return;
+    if (!this.hasMore || this.loadingMore || this.onLoadMore === undefined) return;
+    this.loadMoreRequested = true;
+    this.onLoadMore();
+  }
+
+  private isNearBottom(): boolean {
+    const chat = this.chat;
+    if (!chat) return true;
+    return isNearScrollBottom(chat);
+  }
+
+  private isAtBottom(): boolean {
+    const chat = this.chat;
+    if (!chat) return true;
+    return distanceFromScrollBottom(chat) < 2;
+  }
+
+  private canScrollUp(): boolean {
+    const chat = this.chat;
+    return chat !== undefined && chat.scrollTop > 0;
+  }
+
+  private updateScrollEdges(): void {
+    const chat = this.chat;
+    if (!chat) return;
+    const atTop = chat.scrollTop <= 1;
+    const atBottom = this.isAtBottom();
+    if (atTop === this.scrollEdges.atTop && atBottom === this.scrollEdges.atBottom) return;
+    this.scrollEdges = { atTop, atBottom };
+  }
+
+  private scrollToTop(): void {
+    if (this.scrollToBottomFrame !== undefined) {
+      cancelAnimationFrame(this.scrollToBottomFrame);
+      this.scrollToBottomFrame = undefined;
+    }
+    const chat = this.chat;
+    if (!chat) return;
+    this.pinnedToBottom = false;
+    chat.scrollTop = 0;
+    this.syncScrollMetrics();
+    this.updateScrollEdges();
+  }
+
+  private scrollToBottom() {
+    if (this.scrollToBottomFrame !== undefined) return;
+    this.scrollToBottomFrame = requestAnimationFrame(() => {
+      this.scrollToBottomFrame = undefined;
+      const chat = this.chat;
+      if (!chat) return;
+      this.withSuppressedScrollSave(() => {
+        chat.scrollTop = chat.scrollHeight;
+        this.lastScrollTop = chat.scrollTop;
+        this.lastClientHeight = chat.clientHeight;
+      });
+    });
+  }
+
+  private isNewPendingAsk(previous: unknown): boolean {
+    return this.pendingAsk !== undefined
+      && (typeof previous !== "object" || previous === null || Reflect.get(previous, "askId") !== this.pendingAsk.askId);
+  }
+
+  private isNewOpenDialog(previous: unknown): boolean {
+    const oldest = this.pendingDialogs[0];
+    if (oldest === undefined) return false;
+    if (!Array.isArray(previous)) return true;
+    const previousOldest: unknown = previous[0];
+    return typeof previousOldest !== "object" || previousOldest === null || Reflect.get(previousOldest, "dialogId") !== oldest.dialogId;
+  }
+
+  private scrollToOpenAsk(): void {
+    if (this.scrollToOpenAskFrame !== undefined) return;
+    if (this.scrollToBottomFrame !== undefined) {
+      cancelAnimationFrame(this.scrollToBottomFrame);
+      this.scrollToBottomFrame = undefined;
+    }
+    this.scrollToOpenAskFrame = requestAnimationFrame(() => {
+      this.scrollToOpenAskFrame = undefined;
+      this.withSuppressedScrollSave(() => { this.alignOpenAskToTop(); });
+      this.suspendResizeObserverForFrame();
+    });
+  }
+
+  private alignOpenAskToTop(): boolean {
+    const chat = this.chat;
+    const card = this.renderRoot.querySelector<HTMLElement>(".chat > ask-user-card");
+    if (chat === undefined || card === null) return false;
+    chat.scrollTop += card.getBoundingClientRect().top - chat.getBoundingClientRect().top;
+    this.syncScrollMetrics();
+    this.pinnedToBottom = this.isNearBottom();
+    return true;
+  }
+
+  private scrollToOpenDialog(): void {
+    if (this.scrollToOpenDialogFrame !== undefined) return;
+    if (this.scrollToBottomFrame !== undefined) {
+      cancelAnimationFrame(this.scrollToBottomFrame);
+      this.scrollToBottomFrame = undefined;
+    }
+    this.scrollToOpenDialogFrame = requestAnimationFrame(() => {
+      this.scrollToOpenDialogFrame = undefined;
+      this.withSuppressedScrollSave(() => { this.alignOpenDialogToTop(); });
+      this.suspendResizeObserverForFrame();
+    });
+  }
+
+  private alignOpenDialogToTop(): boolean {
+    const chat = this.chat;
+    const card = this.renderRoot.querySelector<HTMLElement>(".chat > extension-dialog-card.open-dialog-card");
+    if (chat === undefined || card === null) return false;
+    chat.scrollTop += card.getBoundingClientRect().top - chat.getBoundingClientRect().top;
+    this.syncScrollMetrics();
+    this.pinnedToBottom = this.isNearBottom();
+    return true;
+  }
+
+  restoreScrollPosition() {
+    const sessionId = this.sessionId;
+    if (this.restoreScrollFrame !== undefined) cancelAnimationFrame(this.restoreScrollFrame);
+    this.restoreScrollFrame = requestAnimationFrame(() => {
+      this.restoreScrollFrame = undefined;
+      if (this.sessionId !== sessionId) return;
+      this.withSuppressedScrollSave(() => {
+        if (this.pendingAsk !== undefined && this.scrollController.readPosition(sessionId) === undefined && this.alignOpenAskToTop()) return;
+        if (this.pendingDialogs.length > 0 && this.scrollController.readPosition(sessionId) === undefined && this.alignOpenDialogToTop()) return;
+        const result = this.scrollController.restorePosition(sessionId, this.chat, this.scrollAnchorElements(), { fallbackToBottom: this.shouldFallbackToBottomForMissingAnchor() });
+        this.handleScrollRestoreResult(sessionId, result);
+      });
+      this.suspendResizeObserverForFrame();
+    });
+  }
+
+  private continuePendingScrollRestore(): void {
+    const sessionId = this.pendingScrollRestoreSessionId;
+    const position = this.pendingScrollRestorePosition;
+    if (sessionId === undefined || position === undefined || sessionId !== this.sessionId || this.restoreScrollFrame !== undefined) return;
+    this.restoreScrollFrame = requestAnimationFrame(() => {
+      this.restoreScrollFrame = undefined;
+      if (this.sessionId !== sessionId) return;
+      this.withSuppressedScrollSave(() => {
+        const result = this.scrollController.restoreExplicitPosition(position, this.chat, this.scrollAnchorElements(), { fallbackToBottom: this.shouldFallbackToBottomForMissingAnchor() });
+        this.handleScrollRestoreResult(sessionId, result);
+      });
+      this.suspendResizeObserverForFrame();
+    });
+  }
+
+  private handleScrollRestoreResult(sessionId: string, result: ChatScrollRestoreResult): void {
+    this.syncScrollMetrics();
+    if (result.status !== "missing") {
+      this.updatePinnedToBottomAfterRestore(result.status);
+      if (result.status === "restored" || result.status === "bottom") this.cancelPrependRestore();
+      this.pendingScrollRestoreSessionId = undefined;
+      this.pendingScrollRestorePosition = undefined;
+      return;
+    }
+
+    this.pinnedToBottom = false;
+    this.pendingScrollRestoreSessionId = sessionId;
+    this.pendingScrollRestorePosition = result.position;
+    const chat = this.chat;
+    if (chat === undefined || !this.hasMore || this.loadingMore) return;
+    chat.scrollTop = 0;
+    this.syncScrollMetrics();
+    this.requestLoadMore();
+  }
+
+  private shouldFallbackToBottomForMissingAnchor(): boolean {
+    // Only fall back to the bottom once the full history is loaded; while earlier
+    // pages can still load, a missing scroll anchor should keep retrying rather
+    // than jump the user to the bottom.
+    return !this.hasMore;
+  }
+
+  private updatePinnedToBottomAfterRestore(status: Exclude<ChatScrollRestoreResult["status"], "missing">): void {
+    if (status === "bottom") this.pinnedToBottom = true;
+    else if (status === "restored") this.pinnedToBottom = this.isNearBottom();
+  }
+
+  private syncScrollMetrics(): void {
+    const chat = this.chat;
+    if (chat === undefined) return;
+    this.lastScrollTop = chat.scrollTop;
+    this.lastClientHeight = chat.clientHeight;
+  }
+
+  private cancelPrependRestore(): void {
+    this.prependRestoreToken += 1;
+    this.suppressLoadMoreRequests = false;
+  }
+
+  capturePrependScrollAnchor(): PrependScrollAnchor | undefined {
+    const chat = this.chat;
+    if (!chat) return undefined;
+    return capturePrependScrollAnchor(chat, this.scrollMarkers());
+  }
+
+  restorePrependScrollAnchor(anchor: PrependScrollAnchor | undefined): void {
+    if (!this.chat || !anchor) return;
+    this.suppressLoadMoreRequests = true;
+    this.suppressScrollSave = true;
+    const token = this.prependRestoreToken + 1;
+    this.prependRestoreToken = token;
+    let frames = 0;
+    const settle = () => {
+      const chat = this.chat;
+      if (!chat || token !== this.prependRestoreToken) return;
+      restorePrependScrollAnchor(chat, anchor, anchor.markerId === undefined ? undefined : this.scrollMarkerAt(anchor.markerId));
+      this.lastScrollTop = chat.scrollTop;
+      frames += 1;
+      // Formatted markdown/code layout can settle after Lit's first render. Re-apply
+      // the marker anchor briefly so late height changes above the viewport do not
+      // move the user's reading position.
+      if (frames < PREPEND_RESTORE_SETTLE_FRAMES) {
+        requestAnimationFrame(settle);
+        return;
+      }
+      requestAnimationFrame(() => {
+        if (token !== this.prependRestoreToken) return;
+        this.suspendResizeObserverForFrame();
+        this.suppressScrollSave = false;
+        this.suppressLoadMoreRequests = false;
+      });
+    };
+    settle();
+  }
+
+  saveScrollPosition(sessionId = this.sessionId) {
+    if (!sessionId) return;
+    this.scrollController.savePosition(sessionId, this.chat, this.scrollAnchorElements());
+  }
+
+  private scheduleScrollPositionSave() {
+    const sessionId = this.sessionId;
+    this.scrollController.scheduleSave(sessionId, (scheduledSessionId) => {
+      if (this.sessionId === scheduledSessionId) this.saveScrollPosition(scheduledSessionId);
+    });
+  }
+
+  private scheduleConversationRailUpdate(): void {
+    if (this.conversationRailFrame !== undefined) return;
+    this.conversationRailFrame = requestAnimationFrame(() => {
+      this.conversationRailFrame = undefined;
+      this.updateConversationRailPosition();
+    });
+  }
+
+  private updateConversationRailPosition(): void {
+    if (!this.messages.length || this.messageTotal <= 0) {
+      this.currentConversationIndex = undefined;
+      return;
+    }
+    const total = this.conversationDisplayTotal();
+    const article = this.firstVisibleArticle();
+    const index = Number(article?.dataset["index"]);
+    if (Number.isFinite(index)) {
+      this.currentConversationIndex = clampNumber(index, 0, Math.max(0, total - 1));
+      return;
+    }
+    this.currentConversationIndex = clampNumber(this.pinnedToBottom ? this.messageStart + this.messages.length - 1 : this.messageStart, 0, Math.max(0, total - 1));
+  }
+
+  private scrollMarkers(): HTMLElement[] {
+    return Array.from(this.renderRoot.querySelectorAll<HTMLElement>(".scroll-marker"));
+  }
+
+  private scrollMarkerAt(markerId: string): HTMLElement | undefined {
+    return this.scrollMarkers().find((marker) => marker.dataset["markerId"] === markerId);
+  }
+
+  private firstVisibleArticle(): HTMLElement | undefined {
+    const chat = this.chat;
+    if (chat === undefined) return undefined;
+    const primaryArticles = Array.from(this.renderRoot.querySelectorAll<HTMLElement>("article.msg"));
+    return findFirstVisibleArticle(chat, primaryArticles) ?? findFirstVisibleArticle(chat, this.articles());
+  }
+
+  private articles(): HTMLElement[] {
+    return Array.from(this.renderRoot.querySelectorAll<HTMLElement>("article.msg, details.msg"));
+  }
+
+  private scrollAnchorElements(): HTMLElement[] {
+    return Array.from(this.renderRoot.querySelectorAll<HTMLElement>("[data-scroll-anchor-id]"));
+  }
+
+  private withSuppressedScrollSave(callback: () => void) {
+    this.suppressScrollSave = true;
+    callback();
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        this.suppressScrollSave = false;
+      });
+    });
+  }
+
+  private groupDisclosureKey(startIndex: number): string {
+    return `${this.sessionId}:group:${String(startIndex)}`;
+  }
+
+  private messageAnchorKey(index: number): string {
+    return chatMessageAnchorKey(index);
+  }
+
+  private groupRenderKey(startIndex: number): string {
+    return chatGroupAnchorKey(startIndex);
+  }
+
+  private groupAnchorKey(startIndex: number): string {
+    return chatGroupAnchorKey(startIndex);
+  }
+
+  private eventAnchorKey(index: number): string {
+    return chatEventAnchorKey(index);
+  }
+
+  private messageScrollMarkerId(index: number): string {
+    return chatMessageAnchorKey(index);
+  }
+
+  private groupScrollMarkerId(endIndex: number): string {
+    return chatGroupScrollMarkerId(endIndex);
+  }
+
+  static override styles = chatStyles;
+}

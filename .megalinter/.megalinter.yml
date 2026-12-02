@@ -1,10 +1,10 @@
 ---
-# cspell:ignore tstand
+# cspell:ignore ignorefile tstand
 EXTENDS: .megalinter-action.yml
 # The golden runner and case generator write these files with json.dumps.
 JSON_PRETTIER_FILTER_REGEX_EXCLUDE: sources/pi-web/tests/archive-golden/cases/
-# The fork of pi-web-archive imports pi-web modules that this repository lacks; tsc,
-# eslint and knip check it inside the patched upstream tree.
+# The full copy of pi-web upstream has its own checks, tsc, eslint and knip of pi-web,
+# run by sources/pi-web/scripts/archive-cli-check.sh on a copy of it, not by CI.
 FILTER_REGEX_EXCLUDE: sources/pi-web/archive-cli/
 TYPESCRIPT_STANDARD_PRE_COMMANDS:
   - command: |
@@ -42,3 +42,23 @@ TYPESCRIPT_STANDARD_PRE_COMMANDS:
     continue_if_failed: false
 TYPESCRIPT_STANDARD_CLI_EXECUTABLE:
   - /node-tstand/node_modules/.bin/ts-standard
+# osv-scanner, trivy, grype and ansible-lint skip the full pi-web copy by the keys
+# below, jscpd, devskim and betterleaks by their configs in .megalinter/; each of
+# the seven reported findings in the copy.
+REPOSITORY_OSV_SCANNER_ARGUMENTS:
+  - "--experimental-exclude=r:(^|/)sources/pi-web/archive-cli$"
+REPOSITORY_TRIVY_ARGUMENTS:
+  - "--no-progress"
+  - "--config=.trivy-config.yaml"
+  - "--ignorefile=.trivy-ignore.yaml"
+  - "--skip-dirs"
+  - "sources/pi-web/archive-cli"
+REPOSITORY_GRYPE_ARGUMENTS:
+  - "--exclude"
+  - "./sources/pi-web/archive-cli/**"
+ANSIBLE_ANSIBLE_LINT_ARGUMENTS:
+  - "-f"
+  - "pep8"
+  - "--force-color"
+  - "--exclude"
+  - "sources/pi-web/archive-cli"
