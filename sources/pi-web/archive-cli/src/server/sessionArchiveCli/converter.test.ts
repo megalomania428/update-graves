@@ -17,7 +17,12 @@ function converter(options: Partial<Options> = {}): {
 } {
   const lines: string[] = [];
   return {
-    converter: new Converter({ ...OPTIONS, ...options }, (line) => lines.push(line)),
+    converter: new Converter(
+      { ...OPTIONS, ...options },
+      (line) => lines.push(line),
+      {},
+      "/",
+    ),
     lines,
   };
 }

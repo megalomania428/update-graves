@@ -1,10 +1,10 @@
 import { statSync } from "node:fs";
+import { NS_PER_MS } from "./common.js";
 
 // Times as the Python converter writes and reads them. parseIsoMs reads only the
 // form toISOString() of pi, pi-web and opencode and iso_ms() of the converter write;
 // the other forms datetime.fromisoformat accepts are a difference of the environment
 // and give undefined.
-const NS_PER_MS = 1_000_000n;
 const ISO_STAMP = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{3})Z$/u;
 
 export function isoMs(momentMs: number): string {
