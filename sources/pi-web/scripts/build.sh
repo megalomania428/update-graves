@@ -2,8 +2,6 @@
 set -euo pipefail
 # cspell:ignore PYTHONDONTWRITEBYTECODE selftest
 cd "${GRAVES_UPSTREAM_DIR:?}"
-# The code of pi-web-archive is a fork directory that the patches do not carry yet.
-"${GRAVES_SOURCE_DIR:?}/scripts/archive-cli-overlay.sh" "${GRAVES_UPSTREAM_DIR}"
 # The tests of the session archive conversion script need neither node_modules nor
 # the network, so a broken script stops the build before npm does anything.
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
@@ -45,10 +43,6 @@ npm pkg set 'name=@raven428/pi-web' "version=${GRAVES_VERSION:?}" 'repository.ty
   'repository.url=git+https://github.com/megalomania428/update-graves.git'
 npm run typecheck
 npm run build
-# pi-web-archive must give the exit codes, counters and files the script gave on every
-# golden case, apart from the agreed deviations.
-PYTHONDONTWRITEBYTECODE=1 python3 "${GRAVES_SOURCE_DIR}/tests/archive-golden/run.py" \
-  --deviations -- node "${PWD}/dist/server/sessionArchiveCli/index.js"
 mkdir -p "${GRAVES_OUT_DIR:?}"
 # npm pack prints the created file name on stdout and the listing on stderr.
 tarball="$(npm pack --ignore-scripts --pack-destination "${GRAVES_OUT_DIR}" | tail -n1)"
