@@ -1,6 +1,7 @@
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { isNodeErrorWithCode } from "../workspaces/pathSafety.js";
+import type { Context } from "./common.js";
 import { compareText } from "./json.js";
 import { Namer } from "./namer.js";
 import type { Options } from "./options.js";
@@ -71,13 +72,18 @@ export class ReadError extends Error {
   }
 }
 
-export class Converter {
+export class Converter implements Context {
   readonly counts = new Counts();
   readonly treeRoot: string;
   readonly namer: Namer | undefined;
   readonly progress: Progress;
 
-  constructor(readonly options: Options, private readonly say: Say) {
+  constructor(
+    readonly options: Options,
+    readonly say: Say,
+    readonly env: NodeJS.ProcessEnv,
+    readonly cwd: string,
+  ) {
     this.treeRoot = join(options.dataDir, TREE_DIR_NAME);
     const { naming, dryRun } = options;
     this.namer = naming === undefined || dryRun ? undefined : new Namer(naming, say);

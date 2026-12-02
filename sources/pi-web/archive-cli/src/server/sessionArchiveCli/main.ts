@@ -46,7 +46,7 @@ export async function main(argv: readonly string[], io: CliIo): Promise<number> 
   const say: Say = (message) => {
     io.stdout.write(`${message}\n`);
   };
-  const converter = new Converter(options, say);
+  const converter = new Converter(options, say, io.env, io.cwd);
   try {
     await refuseRunningDaemon(options.dataDir);
     converter.run();

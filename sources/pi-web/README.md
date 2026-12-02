@@ -17,7 +17,7 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
 
 ## List of patches
 
-- `917-session-archive-cli` – wire the `pi-web-archive` command into pi-web: the `bin` entry, `knip.json` and the exports of existing modules; the code of the command is the fork `archive-cli/`, see below
+- `917-session-archive-cli` – wire the `pi-web-archive` command into pi-web: the `bin` entry, `knip.json`, the exports of existing modules and `@opencode-ai/sdk` as a dev dependency for its types; the code of the command is the fork `archive-cli/`, see below
   - it takes the flags of the script by their full names and numbers only as plain ASCII decimals, so abbreviations, `1_000`, `inf` or `٥` give exit code 2, and its error messages are its own
   - it reads times only in the form `2026-01-02T03:04:05.678Z` that pi, pi-web, opencode and the script write and takes other stamps as missing
   - it reads JSON by the rules of Node, so `NaN` or `Infinity` make a file unreadable and `1.0` counts as the integer `1`
