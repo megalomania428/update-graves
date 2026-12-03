@@ -5,14 +5,16 @@
 # owner back the access a case took away, so no run leaves junk in the temporary
 # directory. The modules of this directory are scripts, not a package.
 
+# cspell:ignore executescript
 # ruff: noqa: INP001
 from __future__ import annotations
 
 import os
 import shutil
+import sqlite3
 import stat
 import string
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -20,6 +22,8 @@ if TYPE_CHECKING:
   from collections.abc import Generator
 
 INPUT_NS = 1_700_000_000_000_000_000
+# The mtime the runner gives the files the history of a case wrote at the current time.
+HISTORY_NS = 1_710_000_000_000_000_000
 MTIME_TOLERANCE_NS = 1_000
 NOW_WINDOW_NS = 2_000_000_000
 ROOT_SLOT = '{root}'
@@ -31,6 +35,13 @@ FAKE_PI_MODE = '0755'
 MODE_DIGITS = 3
 # The fake waits long enough for the name timeout, not the runner timeout.
 FAKE_PI_STALL_SECONDS = 5
+# SQLite names its journals after the resolved file; a command could still leave one
+# next to a symlink, so those names are watched too.
+JOURNAL = '-journal'
+SIDECARS = (JOURNAL, '-wal', '-shm')
+# The two bytes of the SQLite header that tell the file format of a WAL database.
+WAL_MODE_OFFSET = 18
+WAL_MODE_BYTES = b'\x02\x02'
 
 
 class CaseError(Exception):
@@ -88,12 +99,12 @@ def mode_of(value: object) -> int:
 
 
 def time_of(value: object) -> int:
-  # A time close to INPUT_NS would reach the snapshot as `<input>`, not as a value.
-  if isinstance(value, int) and not isinstance(value, bool) and abs(
-    value - INPUT_NS,
-  ) > MTIME_TOLERANCE_NS:
+  # A time close to INPUT_NS or HISTORY_NS would reach the snapshot as a label.
+  if isinstance(value, int) and not isinstance(value, bool) and all(
+    abs(value - label) > MTIME_TOLERANCE_NS for label in (INPUT_NS, HISTORY_NS)
+  ):
     return int(value)
-  message = f'not a fixed time in nanoseconds apart from INPUT_NS: {value!r}'
+  message = f'not a fixed time in nanoseconds apart from the labels: {value!r}'
   raise CaseError(message)
 
 
@@ -116,27 +127,103 @@ def check_links(
     raise CaseError(message)
 
 
-def check_destinations(
+def check_journals(
+  databases: dict[Path, object], files: dict[Path, object], taken: set[Path],
+) -> None:
+  # The commit of the SQL deletes a `-journal` left in place. A regular `-wal` or `-shm`
+  # file of the case is fine, it is written after the database.
+  for name in databases:
+    for suffix in SIDECARS:
+      other = Path(f'{name}{suffix}')
+      if other in taken and (suffix == JOURNAL or other not in files):
+        message = f'{other} is a journal of the database {name}, no input'
+        raise CaseError(message)
+
+
+def check_destinations(  # noqa: PLR0913, PLR0917
   dirs: set[Path],
   files: set[Path],
+  regular: set[Path],
   marked: set[Path],
   modes: dict[Path, object],
   times: dict[Path, object],
 ) -> None:
+  # Only text files take {root}; text files and databases take a mode and a time.
   if marked - files:
     message = 'root_files is not a list of regular files of the case'
     raise CaseError(message)
-  if times.keys() - files:
+  if times.keys() - regular:
     message = 'mtime_ns is not a map of regular files of the case'
     raise CaseError(message)
-  if modes.keys() - (dirs | files):
+  if modes.keys() - (dirs | regular):
     # A link and its target share no metadata: only real files and directories.
     message = 'modes is not a map of directories or of original regular files'
     raise CaseError(message)
 
 
+def run_sql(path: Path, sql: str) -> None:
+  # The close after the commit leaves no journal next to the file.
+  try:
+    with closing(sqlite3.connect(path)) as connection:
+      connection.execute('PRAGMA synchronous=OFF')
+      connection.executescript(sql)
+      connection.commit()
+  except (sqlite3.Error, ValueError) as error:
+    message = f'cannot run the SQL of {path.name}: {error}'
+    raise CaseError(message) from error
+
+
+def check_rollback(path: Path, sidecars: list[Path]) -> None:
+  # In the WAL mode the commit of the SQL would replace the `-wal` and `-shm` files.
+  header = path.read_bytes()[WAL_MODE_OFFSET:WAL_MODE_OFFSET + 2]
+  if sidecars and header == WAL_MODE_BYTES:
+    message = f'{path.name} is in the WAL mode, its files {sidecars} would be lost'
+    raise CaseError(message)
+
+
+def write_file(
+  root: Path, name: Path, value: object, marked: set[Path], times: dict[Path, object],
+) -> None:
+  text = text_of(value, f'files[{name}]')
+  if name in marked:
+    text = text.replace(ROOT_SLOT, str(root))
+  path = root / name
+  path.write_text(text, encoding='utf-8', newline='')
+  ns = time_of(times[name]) if name in times else INPUT_NS
+  os.utime(path, ns=(ns, ns))
+
+
+def write_regular(
+  root: Path,
+  files: dict[Path, object],
+  databases: dict[Path, object],
+  marked: set[Path],
+  times: dict[Path, object],
+) -> None:
+  kept = {
+    name: [
+      other for suffix in SIDECARS[1:] if (other := Path(f'{name}{suffix}')) in files
+    ]
+    for name in databases
+  }
+  late = {other for others in kept.values() for other in others}
+  for name, value in files.items():
+    if name not in late:
+      write_file(root, name, value, marked, times)
+  for name, value in databases.items():
+    path = root / name
+    run_sql(path, text_of(value, f'databases[{name}]'))
+    check_rollback(path, kept[name])
+    ns = time_of(times[name]) if name in times else INPUT_NS
+    os.utime(path, ns=(ns, ns))
+  # SQLite deletes a non-empty `-wal` of a database it creates: these files go last.
+  for name in sorted(late):
+    write_file(root, name, files[name], marked, times)
+
+
 def build(root: Path, case: dict[str, object]) -> None:
   files = path_map(case, 'files')
+  databases = path_map(case, 'databases')
   hard = {
     path: relative_path(source) for path, source in path_map(case, 'hardlinks').items()
   }
@@ -145,23 +232,21 @@ def build(root: Path, case: dict[str, object]) -> None:
   modes = path_map(case, 'modes')
   times = path_map(case, 'mtime_ns')
   dirs = {Path('home'), *path_list(case, 'dirs')}
-  leaves = files.keys() | hard.keys() | soft.keys()
+  if files.keys() & databases.keys():
+    message = 'a path is both a file and a database of the case'
+    raise CaseError(message)
+  regular = files.keys() | databases.keys()
+  leaves = regular | hard.keys() | soft.keys()
   dirs.update(parent for name in dirs | leaves for parent in name.parents if parent.parts)
   if dirs & leaves:
     message = 'a directory of the case is also a file, a hard link or a symlink'
     raise CaseError(message)
-  check_links(set(files), hard, soft)
-  check_destinations(dirs, set(files), marked, modes, times)
+  check_links(regular, hard, soft)
+  check_journals(databases, files, dirs | leaves)
+  check_destinations(dirs, set(files), regular, marked, modes, times)
   for name in sorted(dirs, key=lambda path: (len(path.parts), str(path))):
     (root / name).mkdir()
-  for name, value in files.items():
-    text = text_of(value, f'files[{name}]')
-    if name in marked:
-      text = text.replace(ROOT_SLOT, str(root))
-    path = root / name
-    path.write_text(text, encoding='utf-8', newline='')
-    ns = time_of(times[name]) if name in times else INPUT_NS
-    os.utime(path, ns=(ns, ns))
+  write_regular(root, files, databases, marked, times)
   for name, source in hard.items():
     os.link(root / source, root / name)
   for name, target in soft.items():

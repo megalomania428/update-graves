@@ -22,7 +22,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 # MegaLinter runs pyright with no search path to the modules of this directory.
+from databases import (  # pyright: ignore[reportMissingImports]
+  DATABASE_MARK,
+  Databases,
+)
+from history import History  # pyright: ignore[reportMissingImports]
 from inputs import (  # pyright: ignore[reportMissingImports]
+  HISTORY_NS,
   INPUT_NS,
   MTIME_TOLERANCE_NS,
   NOW_WINDOW_NS,
@@ -59,10 +65,12 @@ DEVIATION_KEYS = frozenset(('exit', 'counts', 'tree'))
 # Every key of case.json that the runner or inputs.py reads; a typo must not be skipped.
 CASE_KEYS = frozenset((
   'args',
+  'databases',
   'dirs',
   'env',
   'files',
   'hardlinks',
+  'history',
   'migrated_indexes',
   'modes',
   'mtime_ns',
@@ -126,6 +134,8 @@ def counts_of(stdout: str) -> dict[str, int] | None:
 def mtime_of(ns: int, started: int, ended: int) -> int | str:
   if abs(ns - INPUT_NS) <= MTIME_TOLERANCE_NS:
     return '<input>'
+  if abs(ns - HISTORY_NS) <= MTIME_TOLERANCE_NS:
+    return '<history>'
   if started - NOW_WINDOW_NS <= ns <= ended + NOW_WINDOW_NS:
     return '<now>'
   return ns
@@ -201,7 +211,11 @@ def layout_of(text: str) -> str:
 
 
 def snapshot(
-  root: Path, started: int, ended: int, norms: Normalizations,
+  root: Path,
+  started: int,
+  ended: int,
+  norms: Normalizations,
+  databases: frozenset[str] = frozenset(),
 ) -> dict[str, Result]:
   tree: dict[str, Result] = {}
   inodes: dict[tuple[int, int], list[str]] = {}
@@ -221,7 +235,11 @@ def snapshot(
       elif stat.S_ISREG(info.st_mode):
         entry['kind'] = 'file'
         entry['mtime'] = mtime_of(info.st_mtime_ns, started, ended)
-        entry['content'] = content_of(path, root, stat.S_IMODE(info.st_mode), norms)
+        if name in databases:
+          # The bytes depend on the SQLite version; Databases.check proves them kept.
+          entry['content'] = {'database': DATABASE_MARK}
+        else:
+          entry['content'] = content_of(path, root, stat.S_IMODE(info.st_mode), norms)
       else:
         entry['kind'] = 'other'
       tree[name] = entry
@@ -248,7 +266,8 @@ def run_case(case_dir: Path, case: Result, program: Sequence[str]) -> Result:
   root = Path(tempfile.mkdtemp(prefix='archive-golden-'))
   try:
     build(root, case)
-    norms = Normalizations(root, case)
+    databases = Databases(root, case)
+    history = History(root, case, databases)
     env = {
       'PATH': os.environ.get('PATH', os.defpath),
       'HOME': str(root / 'home'),
@@ -258,6 +277,10 @@ def run_case(case_dir: Path, case: Result, program: Sequence[str]) -> Result:
       env[key] = value.replace(ROOT_SLOT, str(root))
     args = string_list(case.get('args'), 'args')
     args = [arg.replace(ROOT_SLOT, str(root)) for arg in args]
+    history.replay(env)
+    # After the history: what it made is an input of the compared call.
+    norms = Normalizations(root, case)
+    before = databases.state()
     started = time.time_ns()
     try:
       result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
@@ -272,6 +295,7 @@ def run_case(case_dir: Path, case: Result, program: Sequence[str]) -> Result:
       message = f'cannot run {case_dir.name}: {error}'
       raise CaseError(message) from error
     ended = time.time_ns()
+    databases.check(before, 'the command')
     for name, fixed in path_map(case, 'mtime_ns').items():
       ns = time_of(fixed)
       if started - NOW_WINDOW_NS - MTIME_TOLERANCE_NS <= ns <= (
@@ -282,7 +306,7 @@ def run_case(case_dir: Path, case: Result, program: Sequence[str]) -> Result:
     return {
       'exit': result.returncode,
       'counts': counts_of(result.stdout.decode('utf-8', 'replace')),
-      'tree': snapshot(root, started, ended, norms),
+      'tree': snapshot(root, started, ended, norms, databases.names),
     }
   finally:
     remove_tree(root)
