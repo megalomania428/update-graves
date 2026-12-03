@@ -26,6 +26,7 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
   - in tool calls and files of opencode it takes `0.0.0-…` versions of preview builds for ones whose `read` counts lines from 1, reads `data:` and `;base64` of a data URL in any case and sizes base64 data by its decoded bytes
   - an interrupted tool call of opencode with part of its output in `metadata.output` gives a result with that output, an empty line and the error, as pi does for an aborted `bash`, where the script gives only the error
   - it splits an `apply_patch` of opencode on several files at the headers opencode reads: from the start of a line, with or without a space after the colon; the script also takes indented ones and needs the space
+  - it gives a reply of opencode that a content filter of the provider stopped, `finish: "content-filter"` without an error, the stop reason `error` and the error message `Provider finish_reason: content-filter`, as pi does, where the script gives the stop reason `stop`
   - it refuses to run while the session daemon of the data dir runs, also with `--dry-run`
     - the daemon counts as running by the pid in its marker, so one in another pid namespace, such as a container with the same data dir, is not seen
   - past that check, `--opencode` stops with `error: not implemented yet: opencode` and exit code 2, also for a missing data dir
