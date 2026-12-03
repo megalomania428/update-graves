@@ -4,6 +4,7 @@ import {
   decodeText,
   dropPath,
   getPath,
+  isObject,
   loadObject,
   objectOf,
   putPath,
@@ -52,5 +53,41 @@ describe("JSON helpers", () => {
     const cleaned = withoutCookies(data);
     expect(cleaned).toEqual({ error: { data: { responseHeaders: { etag: "x" } } } });
     expect(data.error.data.responseHeaders["Set-Cookie"]).toBe("a=1");
+  });
+
+  it("writes a key named __proto__ as a key", () => {
+    // Tool inputs of opencode may hold such a key, and a plain assignment would set the
+    // prototype instead.
+    const end: Record<string, unknown> = {};
+    putPath(end, ["__proto__"], 1);
+    expect(JSON.stringify(end)).toBe('{"__proto__":1}');
+    expect(Object.getPrototypeOf(end)).toBe(Object.prototype);
+    const middle: Record<string, unknown> = {};
+    putPath(middle, ["a", "__proto__", "b"], 2);
+    expect(JSON.stringify(middle)).toBe('{"a":{"__proto__":{"b":2}}}');
+    expect(Object.getPrototypeOf(middle["a"])).toBe(Object.prototype);
+    // An own key of that name, as JSON.parse makes it, is followed and replaced in place.
+    const parsed = objectOf(JSON.parse('{"__proto__": {"x": 1}, "y": 0}'));
+    putPath(parsed, ["__proto__", "b"], 3);
+    expect(JSON.stringify(parsed)).toBe('{"__proto__":{"x":1,"b":3},"y":0}');
+    putPath(parsed, ["__proto__"], 4);
+    expect(JSON.stringify(parsed)).toBe('{"__proto__":4,"y":0}');
+  });
+
+  it("drops a key that putPath wrote, __proto__ included", () => {
+    for (const key of ["__proto__", "plain"]) {
+      const root: Record<string, unknown> = {};
+      putPath(root, [key], 1);
+      expect(Object.hasOwn(root, key)).toBe(true);
+      dropPath(root, [key]);
+      expect(Object.hasOwn(root, key)).toBe(false);
+      const deep: Record<string, unknown> = {};
+      putPath(deep, ["a", key], 1);
+      expect(isObject(deep["a"])).toBe(true);
+      expect(Object.hasOwn(objectOf(deep["a"]), key)).toBe(true);
+      dropPath(deep, ["a", key]);
+      expect(isObject(deep["a"])).toBe(true);
+      expect(Object.hasOwn(objectOf(deep["a"]), key)).toBe(false);
+    }
   });
 });
