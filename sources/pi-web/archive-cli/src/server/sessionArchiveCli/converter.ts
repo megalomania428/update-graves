@@ -1,11 +1,14 @@
 import { linkSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { isNodeErrorWithCode } from "../workspaces/pathSafety.js";
+import { removeEmptyDirs } from "./archiveDirs.js";
+import { comparePaths } from "./common.js";
 import type { Linker, MoveContext } from "./fileMoves.js";
 import { FileTimes, NODE_READER, type Reader } from "./fileTimes.js";
 import { compareText } from "./json.js";
 import { Namer } from "./namer.js";
 import type { Options } from "./options.js";
+import { Summaries } from "./summaries.js";
 
 const TREE_DIR_NAME = "archived-projects";
 const PROGRESS_SECONDS = 5;
@@ -79,6 +82,11 @@ export class Converter implements MoveContext {
   readonly treeRoot: string;
   readonly namer: Namer | undefined;
   readonly progress: Progress;
+  readonly summaries: Summaries;
+  // The directories to remove once empty after a run without an error and without
+  // --dry-run; flush() adds those of emptied summaries. Strings as they are, so build
+  // them with join from treeRoot: one directory, one key.
+  readonly cleanup = new Set<string>();
 
   constructor(
     readonly options: Options,
@@ -93,19 +101,30 @@ export class Converter implements MoveContext {
     const { naming, dryRun } = options;
     this.namer = naming === undefined || dryRun ? undefined : new Namer(naming, say);
     this.progress = new Progress(this.counts, say);
+    this.summaries = new Summaries(say, dryRun);
   }
 
   run(): void {
     try {
-      // Until its step ports a mode, a data dir without entries is all it handles,
-      // where Python has nothing to do as well.
-      const mode = this.options.mode;
-      if (mode !== "opencode" && hasNoEntries(this.options.dataDir)) return;
-      throw new Error(`not implemented yet: ${mode}`);
+      this.dispatch();
     } finally {
-      // However the run ends, as Python after the flush of the summaries.
-      this.times.restoreRewritten();
+      // After a mode error the summaries are written, then the times restored; a flush
+      // error replaces it, as in Python. A signal (Ctrl+C) skips this finally, unlike
+      // KeyboardInterrupt (M:3172-3176): the step moving files decides.
+      try {
+        this.flush();
+      } finally {
+        this.times.restoreRewritten();
+      }
     }
+    // Only after a run without errors. Children go before their parents.
+    if (this.options.dryRun) return;
+    const directories = [...this.cleanup].sort(comparePaths).reverse();
+    for (const directory of directories) removeEmptyDirs(directory, this.treeRoot);
+  }
+
+  flush(): void {
+    for (const directory of this.summaries.flush()) this.cleanup.add(directory);
   }
 
   report(): void {
@@ -141,6 +160,14 @@ export class Converter implements MoveContext {
   warnPrefix(shorter: string, longer: string): void {
     // An unfinished copy or an older version that pi may still be writing: only reported.
     this.warning(`${shorter} is a strict prefix of ${longer}, both files are kept`);
+  }
+
+  private dispatch(): void {
+    // Until its step ports a mode, a data dir without entries is all it handles, where
+    // Python has nothing to do as well.
+    const mode = this.options.mode;
+    if (mode !== "opencode" && hasNoEntries(this.options.dataDir)) return;
+    throw new Error(`not implemented yet: ${mode}`);
   }
 }
 
