@@ -1,3 +1,4 @@
+import { patchOutputs, patchSections } from "./applyPatch.js";
 import { textOf } from "./common.js";
 import { textDetails, type TextDetails } from "./diffText.js";
 import { fileDetails, patchDetails } from "./hunks.js";
@@ -6,6 +7,7 @@ import {
   isObject,
   MISSING,
   objectOf,
+  putPath,
   sameJson,
   whole,
   type JsonPath,
@@ -71,10 +73,69 @@ export class ToolPlan {
     return this.state["status"] === "completed";
   }
 
-  // Step 055 splits an apply_patch on several files here; until then every part is one
-  // call, which is what the script does when the patch does not split.
+  // The files of a completed apply_patch, or none when one of them is not an object:
+  // the sections go to the files by position.
+  private patchFiles(): readonly Readonly<Record<string, unknown>>[] {
+    if (this.tool !== "apply_patch" || !this.completed) return [];
+    const files: unknown = objectOf(this.state["metadata"])["files"];
+    if (!Array.isArray(files)) return [];
+    const items: readonly unknown[] = files;
+    return items.every(isObject) ? items : [];
+  }
+
+  // An apply_patch on several files becomes one call per file with its own result.
   private patches(): boolean {
-    return false;
+    const files = this.patchFiles();
+    const [first, ...others] = files;
+    if (first !== undefined && others.length === 0) {
+      this.onePatch(first);
+      return true;
+    }
+    const patchText = textOf(objectOf(this.state["input"])["patchText"]) ?? "";
+    const sections = files.length > 0 ? patchSections(patchText) : undefined;
+    if (sections?.length !== files.length) return false;
+    const output = textOf(this.state["output"]) ?? "";
+    // An output that does not split goes whole to the first call.
+    const unsplit = files.map((_, index) => (index === 0 ? output : ""));
+    const outputs = patchOutputs(output, files) ?? unsplit;
+    const extra = this.content().slice(1);
+    for (const [index, change] of files.entries()) {
+      const path = textOf(change["filePath"]) ?? "";
+      const text = outputs[index] ?? "";
+      this.calls.push(
+        new ToolCall({
+          callId: `${this.callId}-${String(index + 1)}`,
+          name: "apply_patch",
+          arguments: { path, patchText: sections[index] ?? "" },
+          content: [{ type: "text", text }, ...(index === 0 ? extra : [])],
+          isError: false,
+          details: fileDetails(path, change),
+        }),
+      );
+    }
+    return true;
+  }
+
+  // An apply_patch on one file keeps its call: the path of the file, then the input.
+  private onePatch(change: Readonly<Record<string, unknown>>): void {
+    const path = textOf(change["filePath"]) ?? "";
+    const values: Record<string, unknown> = { path };
+    for (const [key, value] of Object.entries(objectOf(this.state["input"]))) {
+      if (Object.hasOwn(values, key)) continue;
+      putPath(values, [key], value);
+      const source = ["state", "input", key];
+      this.links.push({ source, call: 0, inResult: false, target: [key] });
+    }
+    this.calls.push(
+      new ToolCall({
+        callId: this.callId,
+        name: "apply_patch",
+        arguments: values,
+        content: this.content(),
+        isError: false,
+        details: fileDetails(path, change),
+      }),
+    );
   }
 
   private single(version: string | undefined): void {
