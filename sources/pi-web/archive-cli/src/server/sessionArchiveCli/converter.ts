@@ -5,6 +5,12 @@ import { removeEmptyDirs } from "./archiveDirs.js";
 import { comparePaths } from "./common.js";
 import type { Linker, MoveContext } from "./fileMoves.js";
 import { FileTimes, NODE_READER, type Reader } from "./fileTimes.js";
+import {
+  readRegisteredProjects,
+  resolveAgentDir,
+  resolveSessionDir,
+  type EnvContext,
+} from "./env.js";
 import { compareText } from "./json.js";
 import { Namer } from "./namer.js";
 import type { Options } from "./options.js";
@@ -76,7 +82,7 @@ export class ReadError extends Error {
   }
 }
 
-export class Converter implements MoveContext {
+export class Converter implements MoveContext, EnvContext {
   readonly counts = new Counts();
   readonly times: FileTimes;
   readonly treeRoot: string;
@@ -87,6 +93,9 @@ export class Converter implements MoveContext {
   // --dry-run; flush() adds those of emptied summaries. Strings as they are, so build
   // them with join from treeRoot: one directory, one key.
   readonly cleanup = new Set<string>();
+  // The caches of agent_dir() and default_session_dir() of Python, one per run.
+  private agent: string | undefined;
+  private readonly defaultSessionDirs = new Map<string, string>();
 
   constructor(
     readonly options: Options,
@@ -162,11 +171,32 @@ export class Converter implements MoveContext {
     this.warning(`${shorter} is a strict prefix of ${longer}, both files are kept`);
   }
 
+  agentDir(): string {
+    this.agent ??= resolveAgentDir(this);
+    return this.agent;
+  }
+
+  defaultSessionDir(cwd: string): string {
+    let found = this.defaultSessionDirs.get(cwd);
+    if (found === undefined) {
+      found = resolveSessionDir(this, cwd);
+      this.defaultSessionDirs.set(cwd, found);
+    }
+    return found;
+  }
+
+  registeredProjects(): Set<string> {
+    return readRegisteredProjects(this);
+  }
+
   private dispatch(): void {
     // Until its step ports a mode, a data dir without entries is all it handles, where
     // Python has nothing to do as well.
     const mode = this.options.mode;
     if (mode !== "opencode" && hasNoEntries(this.options.dataDir)) return;
+    // PI WEB does not start with an agent dir it cannot use, so the modes that place
+    // sessions stop on one before any write; --reverse does not need it.
+    if (mode !== "reverse") this.agentDir();
     throw new Error(`not implemented yet: ${mode}`);
   }
 }

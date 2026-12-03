@@ -39,12 +39,18 @@ class ClosedPipe extends Writable {
   }
 }
 
+// A home and a missing PI WEB config in the test dir, so a run never reads the config
+// of the host.
+function testEnv(): NodeJS.ProcessEnv {
+  return { HOME: root, PI_WEB_CONFIG: join(root, "config.json") };
+}
+
 async function run(
   ...argv: string[]
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   const stdout = new Sink();
   const stderr = new Sink();
-  const code = await main(argv, { env: {}, cwd: root, stdout, stderr });
+  const code = await main(argv, { env: testEnv(), cwd: root, stdout, stderr });
   return { code, stdout: stdout.text, stderr: stderr.text };
 }
 
@@ -196,7 +202,7 @@ describe("pi-web-archive with a closed pipe", () => {
       });
     }
     const argv = flag === "" ? ["--data-dir", dataDir] : [flag];
-    return runCli(argv, { env: {}, cwd: root, ...streams });
+    return runCli(argv, { env: testEnv(), cwd: root, ...streams });
   }
 
   it.each(RUNS)("keeps the exit code on open streams: %j %j", async (...run) => {
