@@ -49,7 +49,7 @@ export function withoutSurrogates(value: unknown): unknown {
   return value;
 }
 
-function cleanText(text: string): string {
+export function cleanText(text: string): string {
   return text.replace(LONE_SURROGATE, REPLACEMENT_CHARACTER);
 }
 
