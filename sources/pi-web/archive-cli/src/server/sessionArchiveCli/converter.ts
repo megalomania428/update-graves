@@ -1,7 +1,8 @@
-import { readdirSync } from "node:fs";
+import { linkSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { isNodeErrorWithCode } from "../workspaces/pathSafety.js";
-import { FileTimes, NODE_READER, type FileContext, type Reader } from "./fileTimes.js";
+import type { Linker, MoveContext } from "./fileMoves.js";
+import { FileTimes, NODE_READER, type Reader } from "./fileTimes.js";
 import { compareText } from "./json.js";
 import { Namer } from "./namer.js";
 import type { Options } from "./options.js";
@@ -72,7 +73,7 @@ export class ReadError extends Error {
   }
 }
 
-export class Converter implements FileContext {
+export class Converter implements MoveContext {
   readonly counts = new Counts();
   readonly times: FileTimes;
   readonly treeRoot: string;
@@ -85,6 +86,7 @@ export class Converter implements FileContext {
     readonly env: NodeJS.ProcessEnv,
     readonly cwd: string,
     readonly reader: Reader = NODE_READER,
+    readonly linker: Linker = { link: linkSync },
   ) {
     this.times = new FileTimes(cwd);
     this.treeRoot = join(options.dataDir, TREE_DIR_NAME);
