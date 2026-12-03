@@ -22,6 +22,7 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
   - it reads times only in the form `2026-01-02T03:04:05.678Z` that pi, pi-web, opencode and the script write and takes other stamps as missing
   - it reads JSON by the rules of Node, so `NaN` or `Infinity` make a file unreadable and `1.0` counts as the integer `1`
     - an object keeps its keys that are integers, such as `"1"`, before the others, where the script keeps the order of writing
+  - it writes a lone UTF-16 surrogate in a session name or a first message to `summary.json` and `archived-sessions.json` escaped as `\udXXX`, where the script stops with exit code 2
   - it refuses to run while the session daemon of the data dir runs, also with `--dry-run`
     - the daemon counts as running by the pid in its marker, so one in another pid namespace, such as a container with the same data dir, is not seen
   - past that check, `--opencode` stops with `error: not implemented yet: opencode` and exit code 2, also for a missing data dir
