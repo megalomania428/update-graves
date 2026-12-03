@@ -213,7 +213,7 @@ function isPermissionError(error: unknown): boolean {
   return PERMISSION_CODES.some((code) => isNodeErrorWithCode(error, code));
 }
 
-function isWritable(path: string): boolean {
+export function isWritable(path: string): boolean {
   try {
     accessSync(path, constants.W_OK);
     return true;
