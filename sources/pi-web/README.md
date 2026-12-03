@@ -121,9 +121,11 @@ The tests of the script in `tests/test_convert_session_archive.py` run in `scrip
 
 The golden test in `tests/archive-golden/` checks `pi-web-archive` of the copy `archive-cli/` against the script. `run.py` runs a command on every case of `cases/` and compares its exit code, final counters and file tree with `expected.json`, captured from the script; JSON numbers count by their exact value. `deviations/` lists the agreed differences, each with a `summary`, and is empty for now.
 
+A case may give `databases`, a path mapped to the SQL the runner builds an opencode SQLite file from before the call, and proves that the call left that file and its journals unchanged. A case may also give `history`, the steps of the script and the file actions the runner plays before the compared call.
+
 `scripts/build.sh` runs `selftest.py` before `npm ci`, and `scripts/archive-cli-check.sh` runs the golden test on the built command. A new case goes into the `CASES` of a step module, from which `cases.py` writes its `case.json`, and `python3 -B sources/pi-web/tests/archive-golden/run.py --capture -- python3 "${PWD}/sources/pi-web/scripts/convert-session-archive.py"` captures the missing `expected.json`.
 
-`fixtures.py <dir>` writes the results of the script functions the command ports as JSONL fixtures for its vitest tests, kept in `archive-cli/src/server/sessionArchiveCli/fixtures/`.
+`fixtures.py <dir>` writes the results of the script functions the command ports as JSONL fixtures and the opencode `schema.sql` for its vitest tests, kept in `archive-cli/src/server/sessionArchiveCli/fixtures/`.
 
 The cases, the fixture writers and the deviations are split by step so that parallel steps touch different files: `steps/s<step>_<name>.py` holds the `CASES` and `FIXTURES` of a step, and `deviations/<step>-<name>.json` its agreed deviations, such as `s01_scaffold.py` and `01-scaffold.json`. `cases.py`, `fixtures.py` and `run.py` read all of them in the order of names, and a repeated case, fixture file or deviation is an error.
 

@@ -164,6 +164,18 @@ def migrated_name(name: str, started: int, ended: int) -> str | None:
   return f'<utc>{suffix}' if started // NS <= second <= ended // NS else None
 
 
+def input_files(root: Path, case: dict[str, object]) -> set[Path]:
+  # The regular files the compared call starts with: those of the case, and with a
+  # history those it made too.
+  files = set(path_map(case, 'files'))
+  if case.get('history'):
+    with closing(entries(root)) as walked:
+      files.update(
+        path.relative_to(root) for path, info in walked if stat.S_ISREG(info.st_mode)
+      )
+  return files
+
+
 class Normalizations:
   def __init__(self, root: Path, case: dict[str, object]) -> None:
     self.indexes = path_list(case, 'migrated_indexes')
@@ -172,7 +184,7 @@ class Normalizations:
     sessions = path_map(case, 'named_sessions')
     if not self.indexes and not sessions:
       return
-    files = path_map(case, 'files')
+    files = input_files(root, case)
     for index in self.indexes:
       if index.name != 'archived-sessions.json' or index not in files:
         message = f'migrated_indexes lists {index}, which is no input index file'
