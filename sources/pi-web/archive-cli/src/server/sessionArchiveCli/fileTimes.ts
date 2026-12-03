@@ -117,6 +117,24 @@ export class FileTimes {
     this.rewritten.add(absolute(this.cwd, path));
   }
 
+  // Times the run has set itself, read back: Node sets them within 1 µs of the asked
+  // ones, and restoreRewritten() compares the mtime exactly.
+  remember(path: string, times: Times): void {
+    const key = absolute(this.cwd, path);
+    this.first.set(key, times);
+    this.rewritten.add(key);
+  }
+
+  // A moved file keeps its noted times and its mark under the new name.
+  move(source: string, target: string): void {
+    const from = absolute(this.cwd, source);
+    const to = absolute(this.cwd, target);
+    const noted = this.first.get(from);
+    this.first.delete(from);
+    if (noted !== undefined) this.first.set(to, noted);
+    if (this.rewritten.delete(from)) this.rewritten.add(to);
+  }
+
   // The access time from before the first read stays and is noted for
   // restoreRewritten(); Python takes the one a read has moved, which the user rejected.
   setMtime(path: string, momentMs: number): void {
