@@ -2,6 +2,12 @@ import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { isNodeErrorWithCode } from "../workspaces/pathSafety.js";
 import type { Context } from "./common.js";
+import {
+  readRegisteredProjects,
+  resolveAgentDir,
+  resolveSessionDir,
+  type EnvContext,
+} from "./env.js";
 import { compareText } from "./json.js";
 import { Namer } from "./namer.js";
 import type { Options } from "./options.js";
@@ -72,11 +78,14 @@ export class ReadError extends Error {
   }
 }
 
-export class Converter implements Context {
+export class Converter implements Context, EnvContext {
   readonly counts = new Counts();
   readonly treeRoot: string;
   readonly namer: Namer | undefined;
   readonly progress: Progress;
+  // The caches of agent_dir() and default_session_dir() of Python, one per run.
+  private agent: string | undefined;
+  private readonly defaultSessionDirs = new Map<string, string>();
 
   constructor(
     readonly options: Options,
@@ -95,6 +104,9 @@ export class Converter implements Context {
     // where Python has nothing to do as well.
     const mode = this.options.mode;
     if (mode !== "opencode" && hasNoEntries(this.options.dataDir)) return;
+    // PI WEB does not start with an agent dir it cannot use, so the modes that place
+    // sessions stop on one before any write; --reverse does not need it.
+    if (mode !== "reverse") this.agentDir();
     throw new Error(`not implemented yet: ${mode}`);
   }
 
@@ -131,6 +143,24 @@ export class Converter implements Context {
   warnPrefix(shorter: string, longer: string): void {
     // An unfinished copy or an older version that pi may still be writing: only reported.
     this.warning(`${shorter} is a strict prefix of ${longer}, both files are kept`);
+  }
+
+  agentDir(): string {
+    this.agent ??= resolveAgentDir(this);
+    return this.agent;
+  }
+
+  defaultSessionDir(cwd: string): string {
+    let found = this.defaultSessionDirs.get(cwd);
+    if (found === undefined) {
+      found = resolveSessionDir(this, cwd);
+      this.defaultSessionDirs.set(cwd, found);
+    }
+    return found;
+  }
+
+  registeredProjects(): Set<string> {
+    return readRegisteredProjects(this);
   }
 }
 
