@@ -12,14 +12,35 @@ import json
 import operator
 import os
 import re
-import shutil
 import stat
 import subprocess  # ruff: ignore[suspicious-subprocess-import]  # nosec B404
 import sys
 import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+# MegaLinter runs pyright with no search path to the modules of this directory.
+from inputs import (  # pyright: ignore[reportMissingImports]
+  INPUT_NS,
+  MTIME_TOLERANCE_NS,
+  NOW_WINDOW_NS,
+  ROOT_SLOT,
+  CaseError,
+  Result,
+  accessible,
+  build,
+  entries,
+  needs_permissions,
+  path_map,
+  remove_tree,
+  time_of,
+)
+from normalizations import (  # pyright: ignore[reportMissingImports]
+  Normalizations,
+  OutputError,
+)
 
 if TYPE_CHECKING:
   from collections.abc import Sequence
@@ -27,32 +48,33 @@ if TYPE_CHECKING:
 HERE = Path(__file__).resolve().parent
 CASE_NAME = 'case.json'
 EXPECTED_NAME = 'expected.json'
-# Every input file gets this mtime, so a file the command leaves alone keeps it.
-INPUT_NS = 1_700_000_000_000_000_000
-# fs.utimes of Node takes seconds as a double and loses the nanoseconds.
-MTIME_TOLERANCE_NS = 1_000
-# An mtime this close to the run is the time of the run, not a value to compare.
-NOW_WINDOW_NS = 2_000_000_000
 TIMEOUT_SECONDS = 300
 UMASK = 0o022
 ROOT_MARK = '<root>'
-# Written in case.json for the case root, which is a new directory on every run.
-ROOT_SLOT = '{root}'
 # Strings and numbers of JSON text: the layout of a file is its text with every number
 # turned into 0, while the parsed value holds each number by its exact decimal value.
 JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?')
 NOTHING_TO_DO = 'nothing to do'
 DEVIATION_KEYS = frozenset(('exit', 'counts', 'tree'))
+# Every key of case.json that the runner or inputs.py reads; a typo must not be skipped.
+CASE_KEYS = frozenset((
+  'args',
+  'dirs',
+  'env',
+  'files',
+  'hardlinks',
+  'migrated_indexes',
+  'modes',
+  'mtime_ns',
+  'named_sessions',
+  'needs_permissions',
+  'root_files',
+  'symlinks',
+))
 ENTRY_KEYS = frozenset(('case', 'summary', 'user_answer', 'expected'))
 PASSED = 0
 FAILED = 1
 BROKEN = 2
-
-Result = dict[str, object]
-
-
-class CaseError(Exception):
-  pass
 
 
 def say(text: str) -> None:
@@ -86,25 +108,6 @@ def string_map(value: object, what: str) -> dict[str, str]:
   }
 
 
-def inside(root: Path, relative: str) -> Path:
-  path = Path(relative)
-  if path.is_absolute() or '..' in path.parts or not path.parts:
-    message = f'{relative!r} is not a relative path inside the case root'
-    raise CaseError(message)
-  return root / path
-
-
-def build(root: Path, case: dict[str, object]) -> None:
-  (root / 'home').mkdir()
-  for relative in string_list(case.get('dirs', []), 'dirs'):
-    inside(root, relative).mkdir(parents=True, exist_ok=True)
-  for relative, text in string_map(case.get('files', {}), 'files').items():
-    path = inside(root, relative)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding='utf-8', newline='')
-    os.utime(path, ns=(INPUT_NS, INPUT_NS))
-
-
 def counts_of(stdout: str) -> dict[str, int] | None:
   # The last line of a run is its report: the counters or "nothing to do".
   lines = stdout.splitlines()
@@ -128,15 +131,19 @@ def mtime_of(ns: int, started: int, ended: int) -> int | str:
   return ns
 
 
-def content_of(path: Path, root: str) -> dict[str, object]:
-  raw = path.read_bytes()
+def content_of(
+  path: Path, root: Path, mode: int, norms: Normalizations,
+) -> dict[str, object]:
+  with accessible(path, mode, stat.S_IRUSR):
+    raw = path.read_bytes()
   try:
     text = raw.decode('utf-8')
   except UnicodeDecodeError:
     return {
       'base64': base64.b64encode(raw).decode('ascii'),
     }
-  text = text.replace(root, ROOT_MARK)
+  text = norms.content(path.relative_to(root).as_posix(), text)
+  text = text.replace(str(root), ROOT_MARK)
   try:
     if path.suffix == '.json':
       return {
@@ -193,44 +200,55 @@ def layout_of(text: str) -> str:
   return JSON_TOKEN.sub(lambda token: token[0] if token[0][0] == '"' else '0', text)
 
 
-def snapshot(root: Path, started: int, ended: int) -> dict[str, Result]:
+def snapshot(
+  root: Path, started: int, ended: int, norms: Normalizations,
+) -> dict[str, Result]:
   tree: dict[str, Result] = {}
   inodes: dict[tuple[int, int], list[str]] = {}
-  for path in sorted(root.rglob('*')):
-    name = path.relative_to(root).as_posix()
-    info = path.lstat()
-    entry: Result = {
-      'mode': f'{stat.S_IMODE(info.st_mode):04o}',
-    }
-    if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
-      inodes.setdefault((info.st_dev, info.st_ino), []).append(name)
-    if stat.S_ISLNK(info.st_mode):
-      entry['kind'] = 'link'
-      entry['target'] = os.readlink(path).replace(str(root), ROOT_MARK)
-    elif stat.S_ISDIR(info.st_mode):
-      entry['kind'] = 'dir'
-    elif stat.S_ISREG(info.st_mode):
-      entry['kind'] = 'file'
-      entry['mtime'] = mtime_of(info.st_mtime_ns, started, ended)
-      entry['content'] = content_of(path, str(root))
-    else:
-      entry['kind'] = 'other'
-    tree[name] = entry
+  with closing(entries(root)) as walked:
+    for path, info in walked:
+      name = path.relative_to(root).as_posix()
+      entry: Result = {
+        'mode': f'{stat.S_IMODE(info.st_mode):04o}',
+      }
+      if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+        inodes.setdefault((info.st_dev, info.st_ino), []).append(name)
+      if stat.S_ISLNK(info.st_mode):
+        entry['kind'] = 'link'
+        entry['target'] = os.readlink(path).replace(str(root), ROOT_MARK)
+      elif stat.S_ISDIR(info.st_mode):
+        entry['kind'] = 'dir'
+      elif stat.S_ISREG(info.st_mode):
+        entry['kind'] = 'file'
+        entry['mtime'] = mtime_of(info.st_mtime_ns, started, ended)
+        entry['content'] = content_of(path, root, stat.S_IMODE(info.st_mode), norms)
+      else:
+        entry['kind'] = 'other'
+      tree[name] = entry
   # Hard links of a file inside the tree; a copy with the same bytes and times has none.
   for group in inodes.values():
     for linked in group:
-      tree[linked]['links'] = [other for other in group if other != linked]
-  return tree
+      tree[linked]['links'] = sorted(other for other in group if other != linked)
+  return norms.names(tree, started, ended)
 
 
-def run_case(case_dir: Path, program: Sequence[str]) -> Result:
+def read_case(case_dir: Path) -> Result:
   case = load_json(case_dir / CASE_NAME)
   if not isinstance(case, dict):
     message = f'{case_dir / CASE_NAME} is not an object'
     raise CaseError(message)
+  unknown = sorted(case.keys() - CASE_KEYS)
+  if unknown:
+    message = f'{case_dir / CASE_NAME} has unknown keys {unknown}'
+    raise CaseError(message)
+  return case
+
+
+def run_case(case_dir: Path, case: Result, program: Sequence[str]) -> Result:
   root = Path(tempfile.mkdtemp(prefix='archive-golden-'))
   try:
     build(root, case)
+    norms = Normalizations(root, case)
     env = {
       'PATH': os.environ.get('PATH', os.defpath),
       'HOME': str(root / 'home'),
@@ -254,13 +272,20 @@ def run_case(case_dir: Path, program: Sequence[str]) -> Result:
       message = f'cannot run {case_dir.name}: {error}'
       raise CaseError(message) from error
     ended = time.time_ns()
+    for name, fixed in path_map(case, 'mtime_ns').items():
+      ns = time_of(fixed)
+      if started - NOW_WINDOW_NS - MTIME_TOLERANCE_NS <= ns <= (
+        ended + NOW_WINDOW_NS + MTIME_TOLERANCE_NS
+      ):
+        message = f'mtime_ns[{name}] overlaps the actual run window'
+        raise CaseError(message)
     return {
       'exit': result.returncode,
       'counts': counts_of(result.stdout.decode('utf-8', 'replace')),
-      'tree': snapshot(root, started, ended),
+      'tree': snapshot(root, started, ended, norms),
     }
   finally:
-    shutil.rmtree(root, ignore_errors=True)
+    remove_tree(root)
 
 
 def same_mtime(first: object, second: object) -> bool:
@@ -375,7 +400,9 @@ def write_json(path: Path, value: object) -> None:
   path.write_text(f'{text}\n', encoding='utf-8')
 
 
-def check_case(case_dir: Path, program: Sequence[str], deviation: Result | None) -> bool:
+def check_case(
+  case_dir: Path, case: Result, program: Sequence[str], deviation: Result | None,
+) -> bool:
   expected_path = case_dir / EXPECTED_NAME
   expected = load_json(expected_path)
   if not isinstance(expected, dict):
@@ -383,17 +410,17 @@ def check_case(case_dir: Path, program: Sequence[str], deviation: Result | None)
     raise CaseError(message)
   if deviation is not None:
     expected = with_deviation(expected, deviation)
-  found = differences(expected, run_case(case_dir, program))
+  found = differences(expected, run_case(case_dir, case, program))
   say(f'{"FAIL" if found else "ok"} {case_dir.name}')
   for line in found:
     say(f'  {line}')
   return not found
 
 
-def capture_case(case_dir: Path, program: Sequence[str]) -> bool:
+def capture_case(case_dir: Path, case: Result, program: Sequence[str]) -> bool:
   # Two runs must agree, else the case depends on something the runner does not fix.
-  first = run_case(case_dir, program)
-  found = differences(first, run_case(case_dir, program))
+  first = run_case(case_dir, case, program)
+  found = differences(first, run_case(case_dir, case, program))
   if found:
     say(f'FAIL {case_dir.name}: two runs differ')
     for line in found:
@@ -437,17 +464,26 @@ def case_dirs(options: argparse.Namespace) -> dict[str, Path]:
   return cases
 
 
-def run_cases(options: argparse.Namespace) -> list[bool]:
+def run_cases(options: argparse.Namespace) -> list[bool | None]:
   cases = case_dirs(options)
   selected = sorted(options.case) if options.case else sorted(cases)
   deviations = load_deviations(options.registry, cases) if options.deviations else {}
-  passed = []
+  passed: list[bool | None] = []
   for name in selected:
     case_dir = cases[name]
-    if options.capture and not (case_dir / EXPECTED_NAME).exists():
-      passed.append(capture_case(case_dir, options.program))
-    else:
-      passed.append(check_case(case_dir, options.program, deviations.get(name)))
+    case = read_case(case_dir)
+    if needs_permissions(case) and os.geteuid() == 0:
+      say(f'SKIP {name}: needs a non-root user')
+      passed.append(None)
+      continue
+    try:
+      if options.capture and not (case_dir / EXPECTED_NAME).exists():
+        passed.append(capture_case(case_dir, case, options.program))
+      else:
+        passed.append(check_case(case_dir, case, options.program, deviations.get(name)))
+    except OutputError as error:
+      say(f'FAIL {name}: {error}')
+      passed.append(False)
   return passed
 
 
@@ -461,8 +497,9 @@ def main(argv: Sequence[str] | None = None) -> int:
   except (CaseError, OSError, ValueError) as error:
     say(f'error: {error}')
     return BROKEN
-  say(f'{passed.count(True)} passed, {passed.count(False)} failed')
-  return PASSED if all(passed) else FAILED
+  skipped = f', {passed.count(None)} skipped' if None in passed else ''
+  say(f'{passed.count(True)} passed, {passed.count(False)} failed{skipped}')
+  return FAILED if False in passed else PASSED
 
 
 if __name__ == '__main__':
