@@ -26,6 +26,7 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
   - the first Ctrl+C prints a notice to stderr and lets the file operation in progress end or remove its temporary file, then the run writes its summaries, prints `interrupted` and the counters and dies by SIGINT
     - the script stops the same way, but prints a trace instead of the line and the counters
     - a second Ctrl+C stops it at once, as `kill -INT` does, and `--repair` picks up what is left
+  - in tool calls and files of opencode it takes `0.0.0-…` versions of preview builds for ones whose `read` counts lines from 1, reads `data:` and `;base64` of a data URL in any case and sizes base64 data by its decoded bytes
   - it refuses to run while the session daemon of the data dir runs, also with `--dry-run`
     - the daemon counts as running by the pid in its marker, so one in another pid namespace, such as a container with the same data dir, is not seen
   - past that check, `--opencode` stops with `error: not implemented yet: opencode` and exit code 2, also for a missing data dir
