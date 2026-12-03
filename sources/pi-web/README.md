@@ -24,6 +24,7 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
     - an object keeps its keys that are integers, such as `"1"`, before the others, where the script keeps the order of writing
   - it writes a lone UTF-16 surrogate in a session name or a first message to `summary.json` and `archived-sessions.json` escaped as `\udXXX`, where the script stops with exit code 2
   - in tool calls and files of opencode it takes `0.0.0-…` versions of preview builds for ones whose `read` counts lines from 1, reads `data:` and `;base64` of a data URL in any case and sizes base64 data by its decoded bytes
+  - an interrupted tool call of opencode with part of its output in `metadata.output` gives a result with that output, an empty line and the error, as pi does for an aborted `bash`, where the script gives only the error
   - it refuses to run while the session daemon of the data dir runs, also with `--dry-run`
     - the daemon counts as running by the pid in its marker, so one in another pid namespace, such as a container with the same data dir, is not seen
   - past that check, `--opencode` stops with `error: not implemented yet: opencode` and exit code 2, also for a missing data dir
@@ -138,6 +139,8 @@ The cases, the fixture writers and the deviations are split by step so that para
 The last step of the port makes the patch `917-session-archive-cli` of the copy with one `diff -ruN` against upstream with the patches, removes the copy and returns the command to `scripts/build.sh`.
 
 `scripts/archive-cli-check.sh <dir>` checks a copy of `archive-cli/` and refuses with code 2 when the copy lies inside a git work tree, so that `node_modules` and `dist` never land in a repository. It runs `npm ci --include=dev`, `npm run verify` without the git config of the user, `npm run build`, `selftest.py` and the golden test on the built command, and stops at the first error with its code.
+
+Before `npm ci` it drops the exported `PI_*` and `PI_WEB_*` variables whose names bash accepts, which are the ones a PI WEB session creates: the session gives them to the agents it runs, and the tests of pi-web read them.
 
 The file linters of MegaLinter and `check-dir.sh` skip the copy through `FILTER_REGEX_EXCLUDE` and `.lintignore`. The MegaLinter linters that scan the whole project skip it only where they found something in it and their configs can exclude a directory; one that cannot stays red. `tsc`, `eslint` and `knip` of pi-web check the copy only when `scripts/archive-cli-check.sh` runs, which CI does not do.
 
