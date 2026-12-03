@@ -81,9 +81,15 @@ export function getPath(root: unknown, path: JsonPath): unknown {
   return current;
 }
 
+// A plain assignment of "__proto__" would set the prototype instead of a key.
+function setKey(target: Record<string, unknown>, key: string, value: unknown): void {
+  const property = { value, enumerable: true, writable: true, configurable: true };
+  Object.defineProperty(target, key, property);
+}
+
 function childOf(container: unknown, key: string | number, fresh: unknown): unknown {
   if (isObject(container) && typeof key === "string") {
-    if (!Object.hasOwn(container, key)) container[key] = fresh;
+    if (!Object.hasOwn(container, key)) setKey(container, key, fresh);
     return container[key];
   }
   if (isList(container) && isIndex(key)) {
@@ -102,7 +108,7 @@ export function putPath(root: object, path: JsonPath, value: unknown): void {
   }
   const last = path.at(-1);
   if (isObject(current) && typeof last === "string") {
-    current[last] = value;
+    setKey(current, last, value);
     return;
   }
   if (isList(current) && last !== undefined && isIndex(last)) {
