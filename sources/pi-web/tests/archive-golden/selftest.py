@@ -16,6 +16,9 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+# MegaLinter runs pyright with no search path to the modules of this directory.
+from input_selftest import probe, skip  # pyright: ignore[reportMissingImports]
+
 if TYPE_CHECKING:
   from collections.abc import Sequence
 
@@ -233,6 +236,7 @@ def selftest() -> bool:
     for kind in SAME:
       result = runner(cases, '--', *broken(kind), *python)
       results.append(check(kind, result, 0, 'ok keep'))
+    results.extend((probe(cases, runner, check), skip(SCRIPT, runner, check)))
     return all(results)
   finally:
     shutil.rmtree(root, ignore_errors=True)
