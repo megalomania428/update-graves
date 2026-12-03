@@ -58,7 +58,10 @@ function entriesOf(input: Input, view: ReturnType<typeof planned>): unknown[] {
   );
 }
 
-const FIXTURES = readFixtures("tool-plan.jsonl");
+const FIXTURES = [
+  ...readFixtures("tool-plan.jsonl"),
+  ...readFixtures("apply-patch.jsonl"),
+];
 
 // The answers q2 and q7 and A04 hold for any tool opencode stops, not only bash.
 function interrupted(tool: string, metadata: Record<string, unknown>, error?: string) {
@@ -144,5 +147,74 @@ describe("tool plans", () => {
     const assistant = { id: "assistant-1", message: { content: [call.block()] } };
     const entries = [assistant, { id: "result-1", message: result }];
     expect(restored(record, entries)).toStrictEqual(data);
+  });
+});
+
+// An apply_patch completed on two files as opencode 1.15.13 stores it.
+function twoFiles(patchText: string): Record<string, unknown> {
+  const file = (path: string, type: string) => ({
+    filePath: `/w/${path}`,
+    relativePath: path,
+    type,
+    patch: `--- ${path}\n+++ ${path}\n@@ -1 +1 @@\n-x\n+y\n`,
+  });
+  const output = "Success. Updated the following files:\nM a.py\nA b.md";
+  const files = [file("a.py", "update"), file("b.md", "add")];
+  const metadata = { files };
+  const state = { status: "completed", input: { patchText }, output, metadata };
+  return { type: "tool", callID: "call-1", tool: "apply_patch", state };
+}
+
+function patchTexts(data: Record<string, unknown>): unknown[] {
+  const plan = new ToolPlan({ partId: "p", data }, "1.15.13", 1);
+  return plan.calls.map((call) => call.arguments["patchText"]);
+}
+
+describe("apply_patch on several files", () => {
+  // The answer q1-headers: a file starts at a header opencode reads. With a space after
+  // the colon the script sees three sections and keeps one call; without it, it splits
+  // at the context line. No fixtures.
+  const update = "*** Update File: a.py\n@@\n *** Add File: x\n-x\n+y\n";
+  it.each(["*** Add File: b.md\n+new\n", "*** Add File:b.md\n+new\n"])(
+    "splits by the headers opencode reads, %j",
+    (add) => {
+      const data = twoFiles(`*** Begin Patch\n${update}${add}*** End Patch\n`);
+      expect(patchTexts(data)).toStrictEqual([
+        `*** Begin Patch\n${update}*** End Patch\n`,
+        `*** Begin Patch\n${add}*** End Patch\n`,
+      ]);
+    },
+  );
+
+  // q1-headers: the path is checked by trim(), which keeps U+0085, so the line is a
+  // header and the call stays one; strip() of Python takes it for text and splits.
+  it("takes a header whose path is only U+0085 as a file", () => {
+    const body = "*** Update File: a.py\n@@\n-x\n+y\n*** Add File:\u0085\n";
+    const text = `*** Begin Patch\n${body}*** Add File: b.md\n+new\n*** End Patch\n`;
+    expect(patchTexts(twoFiles(text))).toHaveLength(1);
+  });
+
+  // The markers are found as strip() of Python does: it keeps a byte order mark and drops
+  // a next line character, which trim() would treat the other way round.
+  it.each([
+    ["\uFEFF", "", 1],
+    ["", "\u0085", 2],
+    ["\u0085", "", 2],
+  ])("finds the markers as Python does, %j %j", (head, tail, calls) => {
+    const body = "*** Update File: a.py\n@@\n-x\n+y\n*** Add File: b.md\n+new\n";
+    const data = twoFiles(`${head}*** Begin Patch\n${body}*** End Patch${tail}\n`);
+    expect(patchTexts(data)).toHaveLength(calls);
+  });
+
+  // An object lists keys that are integers first, where the script keeps the order of
+  // the input after the path.
+  it("puts the integer keys of the input on one file first", () => {
+    const metadata = { files: [{ filePath: "/w/a.py" }] };
+    const input = { patchText: "x", 1: "y" };
+    const state = { status: "completed", input, output: "", metadata };
+    const data = { type: "tool", callID: "c", tool: "apply_patch", state };
+    const [call] = new ToolPlan({ partId: "p", data }, "1.15.13", 1).calls;
+    if (call === undefined) throw new Error("no call");
+    expect(Object.keys(call.arguments)).toStrictEqual(["1", "path", "patchText"]);
   });
 });
