@@ -1,7 +1,7 @@
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { isNodeErrorWithCode } from "../workspaces/pathSafety.js";
-import type { Context } from "./common.js";
+import { FileTimes, NODE_READER, type FileContext, type Reader } from "./fileTimes.js";
 import { compareText } from "./json.js";
 import { Namer } from "./namer.js";
 import type { Options } from "./options.js";
@@ -72,8 +72,9 @@ export class ReadError extends Error {
   }
 }
 
-export class Converter implements Context {
+export class Converter implements FileContext {
   readonly counts = new Counts();
+  readonly times: FileTimes;
   readonly treeRoot: string;
   readonly namer: Namer | undefined;
   readonly progress: Progress;
@@ -83,7 +84,9 @@ export class Converter implements Context {
     readonly say: Say,
     readonly env: NodeJS.ProcessEnv,
     readonly cwd: string,
+    readonly reader: Reader = NODE_READER,
   ) {
+    this.times = new FileTimes(cwd);
     this.treeRoot = join(options.dataDir, TREE_DIR_NAME);
     const { naming, dryRun } = options;
     this.namer = naming === undefined || dryRun ? undefined : new Namer(naming, say);
@@ -91,11 +94,16 @@ export class Converter implements Context {
   }
 
   run(): void {
-    // Until its step ports a mode, a data dir without entries is all it handles,
-    // where Python has nothing to do as well.
-    const mode = this.options.mode;
-    if (mode !== "opencode" && hasNoEntries(this.options.dataDir)) return;
-    throw new Error(`not implemented yet: ${mode}`);
+    try {
+      // Until its step ports a mode, a data dir without entries is all it handles,
+      // where Python has nothing to do as well.
+      const mode = this.options.mode;
+      if (mode !== "opencode" && hasNoEntries(this.options.dataDir)) return;
+      throw new Error(`not implemented yet: ${mode}`);
+    } finally {
+      // However the run ends, as Python after the flush of the summaries.
+      this.times.restoreRewritten();
+    }
   }
 
   report(): void {
