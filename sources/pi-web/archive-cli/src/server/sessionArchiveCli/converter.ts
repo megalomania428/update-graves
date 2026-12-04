@@ -2,6 +2,7 @@ import { linkSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { isNodeErrorWithCode } from "../workspaces/pathSafety.js";
 import { removeEmptyDirs } from "./archiveDirs.js";
+import { ArchiveIndex } from "./archiveIndex.js";
 import { comparePaths } from "./common.js";
 import type { Linker, MoveContext } from "./fileMoves.js";
 import { FileTimes, NODE_READER, type Reader } from "./fileTimes.js";
@@ -90,6 +91,8 @@ export class Converter implements MoveContext, EnvContext {
   readonly namer: Namer | undefined;
   readonly progress: Progress;
   readonly summaries: Summaries;
+  // The index of --repair and --opencode: empty until scanArchive() reads the tree.
+  readonly archive: ArchiveIndex;
   // The directories to remove once empty after a run without an error and without
   // --dry-run; flush() adds those of emptied summaries. Strings as they are, so build
   // them with join from treeRoot: one directory, one key.
@@ -114,6 +117,7 @@ export class Converter implements MoveContext, EnvContext {
     this.namer = naming === undefined || dryRun ? undefined : new Namer(naming, say);
     this.progress = new Progress(this.counts, say);
     this.summaries = new Summaries(say, dryRun);
+    this.archive = new ArchiveIndex(this, this.treeRoot, this.summaries);
   }
 
   run(): void {
@@ -144,6 +148,15 @@ export class Converter implements MoveContext, EnvContext {
 
   flush(): void {
     for (const directory of this.summaries.flush()) this.cleanup.add(directory);
+  }
+
+  // The other modes never read the tree at any depth, so only --repair and --opencode
+  // call this, once per run.
+  scanArchive(): void {
+    this.archive.scan();
+    for (const { path, reason } of this.archive.failed) {
+      this.problem(`cannot read ${path}: ${reason}, left as is`);
+    }
   }
 
   // Ctrl+C stops the run at the checks between its steps: the operation in progress

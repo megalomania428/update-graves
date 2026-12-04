@@ -17,6 +17,7 @@ import {
   monthDirs,
   removeDir,
   removeEmptyDirs,
+  summaryFiles,
 } from "./archiveDirs.js";
 import { isObject } from "./json.js";
 
@@ -219,14 +220,22 @@ describe("archiveFiles", () => {
     ]);
   });
 
-  it("follows a project directory that is a link, and a missing one has none", () => {
+  it("follows a project directory that is a link", () => {
     file("real", "a.jsonl");
     symlinkSync(join(root(), "real"), join(root(), "p"));
     expect(local(archiveFiles(join(root(), "p")))).toEqual(["p/a.jsonl"]);
-    expect(archiveFiles(join(root(), "missing"))).toEqual([]);
   });
 
-  it.skipIf(ROOT)("skips a directory it cannot list, not a file it cannot stat", () => {
+  it("stops on a project directory that is missing or is a file", () => {
+    const missing = join(root(), "missing");
+    expect(() => archiveFiles(missing)).toThrow(
+      `cannot list ${missing}: no such file or directory`,
+    );
+    const plain = file("plain.txt");
+    expect(() => archiveFiles(plain)).toThrow(`cannot list ${plain}: not a directory`);
+  });
+
+  it.skipIf(ROOT)("stops on a directory it cannot list and a file it cannot stat", () => {
     file("p", "a.jsonl");
     const closed = made("p", "closed");
     file("p", "closed", "b.jsonl");
@@ -235,7 +244,10 @@ describe("archiveFiles", () => {
     file("q", "blind", "c.jsonl");
     chmodSync(blind, 0o444);
     try {
-      expect(local(archiveFiles(join(root(), "p")))).toEqual(["p/a.jsonl"]);
+      // rglob() of Python skips the directory and hides its sessions.
+      const message = `cannot list ${closed}: permission denied`;
+      expect(() => archiveFiles(join(root(), "p"))).toThrow(message);
+      expect(() => summaryFiles(join(root(), "p"))).toThrow(message);
       // rglob() lists the name, and is_file() of Python fails on it as well.
       expect(thrownCode(() => archiveFiles(join(root(), "q")))).toBe("EACCES");
     } finally {
@@ -245,28 +257,44 @@ describe("archiveFiles", () => {
   });
 
   describe("when the entry types cannot be read", () => {
-    it("finds the names and walks the directories, not the links", () => {
+    it("stops on the directory, not skipping its subdirectories", () => {
       const project = made("p");
-      file("p", "a.jsonl");
-      file("p", "sub", "b.jsonl");
-      file("p", "sub", "note.txt");
-      const outside = file("outside", "o.jsonl");
-      symlinkSync(dirname(outside), join(project, "linked"));
-      blind.paths.add(project);
-      blind.paths.add(join(project, "sub"));
-      expect(local(archiveFiles(project))).toEqual(["p/a.jsonl", "p/sub/b.jsonl"]);
+      file("p", "2025", "10", "summary.json");
+      file("p", "2025", "a.jsonl");
+      blind.paths.add(join(project, "2025"));
+      const message = `cannot list ${join(project, "2025")}: permission denied`;
+      expect(() => archiveFiles(project)).toThrow(message);
+      expect(() => summaryFiles(project)).toThrow(message);
     });
+  });
+});
 
-    it.skipIf(ROOT)("lets the failure of the file check out", () => {
-      file("q", "c.jsonl");
-      const closed = join(root(), "q");
-      chmodSync(closed, 0o444);
-      blind.paths.add(closed);
-      try {
-        expect(thrownCode(() => archiveFiles(closed))).toBe("EACCES");
-      } finally {
-        chmodSync(closed, 0o755);
-      }
-    });
+describe("summaryFiles", () => {
+  it("finds summary.json of any type at any depth as rglob() of Python does", () => {
+    const project = made("p");
+    file("p", "summary.json");
+    file("p", "2025", "10", "summary.json");
+    file("p", ".old", "summary.json");
+    file("p", "summary.json.tmp");
+    made("p", "dir", "summary.json");
+    symlinkSync(join(root(), "missing.json"), join(project, "2025", "summary.json"));
+    const outside = file("outside", "summary.json");
+    symlinkSync(dirname(outside), join(project, "linked"));
+    expect(local(summaryFiles(project))).toEqual([
+      "p/.old/summary.json",
+      "p/2025/10/summary.json",
+      "p/2025/summary.json",
+      "p/dir/summary.json",
+      "p/summary.json",
+    ]);
+  });
+
+  it("stops on a project directory that is missing or is a file", () => {
+    const missing = join(root(), "missing");
+    expect(() => summaryFiles(missing)).toThrow(
+      `cannot list ${missing}: no such file or directory`,
+    );
+    const plain = file("plain.txt");
+    expect(() => summaryFiles(plain)).toThrow(`cannot list ${plain}: not a directory`);
   });
 });

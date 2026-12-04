@@ -36,7 +36,7 @@ function systemMessage(): ((errno: number) => string) | undefined {
   return (errno) => String(Reflect.apply(found, util, [errno]));
 }
 
-const SYSTEM_MESSAGE = systemMessage();
+export const SYSTEM_MESSAGE = systemMessage();
 
 // The libuv text of a system error such as "i/o error", where Python prints "Input/output
 // error". Without the function the reason is the code of the error, such as "EIO".

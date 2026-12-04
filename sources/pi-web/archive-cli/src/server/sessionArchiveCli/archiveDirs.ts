@@ -1,10 +1,12 @@
-import { lstatSync, readdirSync, rmdirSync } from "node:fs";
+import { readdirSync, rmdirSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
   MONTH_DIR_PATTERN,
+  SUMMARY_FILE_NAME,
   YEAR_DIR_PATTERN,
 } from "../sessions/sessionArchiveStore.js";
 import { comparePaths, exists, isDir, isFile } from "./common.js";
+import { reasonOf, SYSTEM_MESSAGE } from "./files.js";
 import { isOsError } from "./fileTimes.js";
 
 const SESSION_SUFFIX = ".jsonl";
@@ -35,7 +37,7 @@ export function removeEmptyDirs(
 }
 
 // root in path.parents of Python compares whole parts: "/a/bc" is not under "/a/b".
-function isUnder(path: string, root: string): boolean {
+export function isUnder(path: string, root: string): boolean {
   if (isAbsolute(path) !== isAbsolute(root)) return false;
   const rest = relative(root, path);
   if (rest === "" || isAbsolute(rest)) return false;
@@ -70,9 +72,21 @@ export function* monthDirs(projectDir: string): Generator<string, void, undefine
 }
 
 // Session files at any depth, hidden names included, as rglob() of Python 3.13 finds
-// them: an unlistable directory is skipped, while a file that cannot be stat-ed stops
-// the run.
+// them; a file that cannot be stat-ed stops the run.
 export function archiveFiles(projectDir: string): string[] {
+  return walked(projectDir, (name) => name.endsWith(SESSION_SUFFIX))
+    .filter((path) => isFile(path))
+    .sort(comparePaths);
+}
+
+// The summary.json names at any depth, as rglob() of Python 3.13 finds them: of any
+// type, so a directory with that name fails when it is read, as in Python.
+export function summaryFiles(projectDir: string): string[] {
+  return walked(projectDir, (name) => name === SUMMARY_FILE_NAME).sort(comparePaths);
+}
+
+// The paths with the names matches takes at any depth of projectDir, hidden ones too.
+function walked(projectDir: string, matches: (name: string) => boolean): string[] {
   const found: string[] = [];
   const pending: string[] = [];
   // readdirSync() with recursive: true enters links to directories, rglob() does not.
@@ -80,12 +94,12 @@ export function archiveFiles(projectDir: string): string[] {
   while (directory !== undefined) {
     for (const entry of listed(directory)) {
       const path = join(directory, entry.name);
-      if (entry.name.endsWith(SESSION_SUFFIX)) found.push(path);
+      if (matches(entry.name)) found.push(path);
       if (entry.walk) pending.push(path);
     }
     directory = pending.pop();
   }
-  return found.filter((path) => isFile(path)).sort(comparePaths);
+  return found;
 }
 
 interface Child {
@@ -93,7 +107,8 @@ interface Child {
   walk: boolean;
 }
 
-// Without entry types a failed lstat means "not a directory", as is_dir() in rglob().
+// One listing with entry types: a system error of it, such as the lstat of a child on a
+// file system without types, stops the run and is not taken for "not a directory".
 function listed(directory: string): Child[] {
   try {
     return readdirSync(directory, { withFileTypes: true }).map((entry) => ({
@@ -102,23 +117,9 @@ function listed(directory: string): Child[] {
     }));
   } catch (error) {
     if (!isOsError(error)) throw error;
-  }
-  try {
-    return readdirSync(directory).map((name) => ({
-      name,
-      walk: isRealDir(join(directory, name)),
-    }));
-  } catch (error) {
-    if (!isOsError(error)) throw error;
-    return [];
-  }
-}
-
-function isRealDir(path: string): boolean {
-  try {
-    return lstatSync(path).isDirectory();
-  } catch (error) {
-    if (!isOsError(error)) throw error;
-    return false;
+    // rglob() skips a directory it cannot list and hides its sessions from --repair and
+    // --opencode, so here the run stops, for a directory that is gone as well.
+    const reason = reasonOf(error, SYSTEM_MESSAGE);
+    throw new Error(`cannot list ${directory}: ${reason}`, { cause: error });
   }
 }
