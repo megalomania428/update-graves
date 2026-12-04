@@ -12,12 +12,13 @@ import json
 import operator
 import os
 import re
+import signal
 import stat
 import subprocess  # ruff: ignore[suspicious-subprocess-import]  # nosec B404
 import sys
 import tempfile
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -40,6 +41,7 @@ from inputs import (  # pyright: ignore[reportMissingImports]
   entries,
   needs_permissions,
   path_map,
+  relative_path,
   remove_tree,
   time_of,
 )
@@ -55,6 +57,7 @@ HERE = Path(__file__).resolve().parent
 CASE_NAME = 'case.json'
 EXPECTED_NAME = 'expected.json'
 TIMEOUT_SECONDS = 300
+MARKER_POLL_SECONDS = 0.01
 UMASK = 0o022
 ROOT_MARK = '<root>'
 # Strings and numbers of JSON text: the layout of a file is its text with every number
@@ -71,6 +74,7 @@ CASE_KEYS = frozenset((
   'files',
   'hardlinks',
   'history',
+  'interrupt',
   'migrated_indexes',
   'modes',
   'mtime_ns',
@@ -262,6 +266,84 @@ def read_case(case_dir: Path) -> Result:
   return case
 
 
+def marker_size(path: Path) -> int:
+  try:
+    return path.stat().st_size
+  except OSError:
+    return 0
+
+
+def interrupted_run(
+  command: list[str], root: Path, env: dict[str, str], marker: Path,
+) -> int:
+  # Ctrl+C of a terminal: SIGINT to the process group of the call, which also reaches
+  # a pi it runs, once the call has made the marker, such as fake-pi.stdin.
+  if (root / marker).exists():
+    message = f'the interrupt marker {marker} exists before the call'
+    raise CaseError(message)
+  deadline = time.monotonic() + TIMEOUT_SECONDS
+  # A runner started in the background of a non-interactive shell has SIGINT ignored,
+  # which the call would inherit through exec; a handler is reset to the default there.
+  inherited = signal.signal(signal.SIGINT, signal.default_int_handler)
+  try:
+    process = subprocess.Popen(  # ruff: ignore[subprocess-without-shell-equals-true]
+      command,
+      cwd=root,
+      env=env,
+      stdout=subprocess.DEVNULL,
+      stderr=subprocess.DEVNULL,
+      start_new_session=True,
+    )  # nosec B603
+  finally:
+    signal.signal(signal.SIGINT, inherited)
+  try:
+    previous = -1
+    while True:
+      # A marker written in several operations, as `cat > fake-pi.stdin` does, is
+      # made by the first one, so it is ready when it has not changed for a poll.
+      size = marker_size(root / marker)
+      if size > 0 and size == previous:
+        break
+      if process.poll() is not None:
+        message = f'the call ended before it made the interrupt marker {marker}'
+        if size > 0:
+          message = f'the call ended before the interrupt, after making {marker}'
+        raise CaseError(message)
+      if time.monotonic() > deadline:
+        raise subprocess.TimeoutExpired(command, TIMEOUT_SECONDS)
+      previous = size
+      time.sleep(MARKER_POLL_SECONDS)
+    if process.poll() is not None:
+      message = f'the call ended before the interrupt, after making {marker}'
+      raise CaseError(message)
+    os.killpg(process.pid, signal.SIGINT)
+    return process.wait(timeout=max(deadline - time.monotonic(), 0))
+  finally:
+    # What the group still runs, also after a failure, must not change the tree.
+    with suppress(ProcessLookupError):
+      os.killpg(process.pid, signal.SIGKILL)
+    process.wait()
+
+
+def call(
+  command: list[str], root: Path, env: dict[str, str], marker: object,
+) -> tuple[int, dict[str, int] | None]:
+  # The exit code and the final counters of the compared call. The script stops on
+  # Ctrl+C with a trace instead of its report, so the counters of an interrupted call
+  # are not compared.
+  if marker is not None:
+    return interrupted_run(command, root, env, relative_path(marker)), None
+  result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+    command,
+    cwd=root,
+    env=env,
+    capture_output=True,
+    timeout=TIMEOUT_SECONDS,
+    check=False,
+  )  # nosec B603
+  return result.returncode, counts_of(result.stdout.decode('utf-8', 'replace'))
+
+
 def run_case(case_dir: Path, case: Result, program: Sequence[str]) -> Result:
   root = Path(tempfile.mkdtemp(prefix='archive-golden-'))
   try:
@@ -283,14 +365,7 @@ def run_case(case_dir: Path, case: Result, program: Sequence[str]) -> Result:
     before = databases.state()
     started = time.time_ns()
     try:
-      result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
-        [*program, *args],
-        cwd=root,
-        env=env,
-        capture_output=True,
-        timeout=TIMEOUT_SECONDS,
-        check=False,
-      )  # nosec B603
+      exit_code, counts = call([*program, *args], root, env, case.get('interrupt'))
     except (OSError, subprocess.TimeoutExpired) as error:
       message = f'cannot run {case_dir.name}: {error}'
       raise CaseError(message) from error
@@ -304,8 +379,8 @@ def run_case(case_dir: Path, case: Result, program: Sequence[str]) -> Result:
         message = f'mtime_ns[{name}] overlaps the actual run window'
         raise CaseError(message)
     return {
-      'exit': result.returncode,
-      'counts': counts_of(result.stdout.decode('utf-8', 'replace')),
+      'exit': exit_code,
+      'counts': counts,
       'tree': snapshot(root, started, ended, norms, databases.names),
     }
   finally:

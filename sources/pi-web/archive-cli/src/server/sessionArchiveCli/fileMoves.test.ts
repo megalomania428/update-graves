@@ -32,6 +32,7 @@ import {
   type Linker,
 } from "./fileMoves.js";
 import { NODE_READER, setTimes, timesOf, type Reader, type Times } from "./fileTimes.js";
+import { Interrupted } from "./interrupt.js";
 import { isObject } from "./json.js";
 import type { Options } from "./options.js";
 
@@ -159,8 +160,12 @@ function touch(flag: "-a" | "-m", time: bigint, path: string): void {
   execFileSync("touch", [flag, "-d", `${date}.${fraction}Z`, path]);
 }
 
-function converter(linker = NODE_LINKER, reader = NODE_READER): Converter {
-  return new Converter(OPTIONS, () => undefined, {}, root(), reader, linker);
+function converter(
+  linker = NODE_LINKER,
+  reader = NODE_READER,
+  interrupted = (): boolean => false,
+): Converter {
+  return new Converter(OPTIONS, () => undefined, {}, root(), reader, linker, interrupted);
 }
 
 // The error a file system without hard links or a broken disk gives.
@@ -760,6 +765,75 @@ describe("the hidden copy", () => {
     expect(text(target)).toBe("data\n");
     expect(statSync(target).nlink).toBe(1);
     expect(names()).toEqual(["b.jsonl"]);
+  });
+});
+
+describe("Ctrl+C during a copy", () => {
+  // The flag rises after the first check: the one before the first chunk is written.
+  function afterFirstCheck(): () => boolean {
+    let checks = 0;
+    return () => {
+      checks += 1;
+      return checks > 1;
+    };
+  }
+
+  // The bytes the copy has read: a stop between chunks leaves the end of the source
+  // unread, while one after the whole copy has read all of it.
+  function counting(): { reader: Reader; bytes: () => number } {
+    let total = 0;
+    const reader: Reader = {
+      ...NODE_READER,
+      read: (descriptor, buffer) => {
+        const got = NODE_READER.read(descriptor, buffer);
+        total += got;
+        return got;
+      },
+    };
+    return { reader, bytes: () => total };
+  }
+
+  it("stops the fallback copy of a move and leaves the source alone", () => {
+    const data = "a".repeat(3 * 64 * 1024);
+    const source = file("a.jsonl", data);
+    const target = join(root(), "x", "a.jsonl");
+    const read = counting();
+    const run = converter(refusing("EXDEV"), read.reader, afterFirstCheck());
+    expect(thrown(() => {
+      moveFile(run, source, target);
+    })).toBeInstanceOf(Interrupted);
+    expect(read.bytes()).toBeLessThan(data.length);
+    expect(text(source)).toBe(data);
+    expect(timesOf(source)[1]).toBe(FIRST[1]);
+    expect(readdirSync(join(root(), "x"))).toEqual([]);
+  });
+
+  it("stops a rewrite and leaves the file as it is", () => {
+    const data = `{}\n${"b".repeat(3 * 64 * 1024)}`;
+    const path = file("a.jsonl", data, 0o640);
+    const inode = statSync(path).ino;
+    const read = counting();
+    const run = converter(NODE_LINKER, read.reader, afterFirstCheck());
+    expect(thrown(() => {
+      replaceHeader(run, path, { a: 1 });
+    })).toBeInstanceOf(Interrupted);
+    expect(read.bytes()).toBeLessThan(data.length);
+    expect(text(path)).toBe(data);
+    expect(statSync(path).ino).toBe(inode);
+    expect(modeOf(path)).toBe(0o640);
+    expect(timesOf(path)[1]).toBe(FIRST[1]);
+    expect(names()).toEqual(["a.jsonl"]);
+  });
+
+  it("stops a copy after its last chunk, before it gets the name of the target", () => {
+    const source = file("a.jsonl", "data\n");
+    const target = join(root(), "b.jsonl");
+    const run = converter(refusing("EXDEV"), NODE_READER, afterFirstCheck());
+    expect(thrown(() => {
+      moveFile(run, source, target);
+    })).toBeInstanceOf(Interrupted);
+    expect(text(source)).toBe("data\n");
+    expect(names()).toEqual(["a.jsonl"]);
   });
 });
 

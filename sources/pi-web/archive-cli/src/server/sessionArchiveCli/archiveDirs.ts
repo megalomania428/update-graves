@@ -21,9 +21,15 @@ export function removeDir(path: string): boolean {
 }
 
 // The emptied directories from start up to root, root itself excluded: the first
-// directory that stays stops the walk, a missing one is skipped.
-export function removeEmptyDirs(start: string, root: string): void {
+// directory that stays stops the walk, a missing one is skipped. check runs before
+// each directory and stops the walk by a throw, such as Ctrl+C does.
+export function removeEmptyDirs(
+  start: string,
+  root: string,
+  check: () => void = () => undefined,
+): void {
   for (let current = start; isUnder(current, root); current = dirname(current)) {
+    check();
     if (exists(current) && !removeDir(current)) return;
   }
 }

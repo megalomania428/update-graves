@@ -37,6 +37,8 @@ export interface Context {
   warning(message: string): void;
   unreadable(left: string, action: () => void): void;
   warnPrefix(shorter: string, longer: string): void;
+  // Throws Interrupted once Ctrl+C has come.
+  checkInterrupt(): void;
 }
 
 export function textOf(value: unknown): string | undefined {

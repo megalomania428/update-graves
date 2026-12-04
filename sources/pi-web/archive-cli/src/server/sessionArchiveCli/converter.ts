@@ -11,6 +11,7 @@ import {
   resolveSessionDir,
   type EnvContext,
 } from "./env.js";
+import { Interrupted } from "./interrupt.js";
 import { compareText } from "./json.js";
 import { Namer } from "./namer.js";
 import type { Options } from "./options.js";
@@ -104,6 +105,8 @@ export class Converter implements MoveContext, EnvContext {
     readonly cwd: string,
     readonly reader: Reader = NODE_READER,
     readonly linker: Linker = { link: linkSync },
+    // Whether Ctrl+C has come: the flag of the main thread, or a function of a test.
+    readonly interrupted: () => boolean = () => false,
   ) {
     this.times = new FileTimes(cwd);
     this.treeRoot = join(options.dataDir, TREE_DIR_NAME);
@@ -115,25 +118,38 @@ export class Converter implements MoveContext, EnvContext {
 
   run(): void {
     try {
+      // Ctrl+C during the daemon check stops the run before the mode.
+      this.checkInterrupt();
       this.dispatch();
     } finally {
-      // After a mode error the summaries are written, then the times restored; a flush
-      // error replaces it, as in Python. A signal (Ctrl+C) skips this finally, unlike
-      // KeyboardInterrupt (M:3172-3176): the step moving files decides.
+      // After a mode error or Ctrl+C the summaries are written, then the times restored;
+      // a flush error replaces it, as in Python. The flush itself has no checks.
       try {
         this.flush();
       } finally {
         this.times.restoreRewritten();
       }
     }
-    // Only after a run without errors. Children go before their parents.
+    // Only after a run without errors and without Ctrl+C, also one during the flush;
+    // Ctrl+C stops it at any directory, as KeyboardInterrupt does. Children go before
+    // their parents.
+    this.checkInterrupt();
     if (this.options.dryRun) return;
     const directories = [...this.cleanup].sort(comparePaths).reverse();
-    for (const directory of directories) removeEmptyDirs(directory, this.treeRoot);
+    const check = (): void => {
+      this.checkInterrupt();
+    };
+    for (const directory of directories) removeEmptyDirs(directory, this.treeRoot, check);
   }
 
   flush(): void {
     for (const directory of this.summaries.flush()) this.cleanup.add(directory);
+  }
+
+  // Ctrl+C stops the run at the checks between its steps: the operation in progress
+  // removes its temporary file, run() writes the summaries and gives back the times.
+  checkInterrupt(): void {
+    if (this.interrupted()) throw new Interrupted();
   }
 
   report(): void {

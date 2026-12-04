@@ -13,6 +13,7 @@ import { Converter, ReadError, type Say } from "./converter.js";
 import { ArchiveEntry } from "./entries.js";
 import { writeJson } from "./files.js";
 import { readFixtures, type Fixture } from "./fixtures.testSupport.js";
+import { Interrupted } from "./interrupt.js";
 import { isObject } from "./json.js";
 import type { Options } from "./options.js";
 import {
@@ -70,8 +71,10 @@ function tempDir(): string {
 function converter(
   options: Partial<Options> = {},
   say: Say = () => undefined,
+  interrupted = (): boolean => false,
 ): Converter {
-  return new Converter({ ...OPTIONS, ...options }, say, {}, tempDir());
+  const all = { ...OPTIONS, ...options };
+  return new Converter(all, say, {}, tempDir(), undefined, undefined, interrupted);
 }
 
 function cases(fn: string): Fixture[] {
@@ -595,14 +598,23 @@ describe("Converter", () => {
 
   // The data dir is missing when the run looks at it, which a mode needs to write
   // anything, so the write of the summary makes the directories a mode would leave.
-  function prepared(options: Partial<Options>, lines: string[] = []): {
+  function prepared(
+    options: Partial<Options>,
+    lines: string[] = [],
+    interrupted = (): boolean => false,
+  ): {
     run: Converter;
     kept: string;
     left: string;
   } {
-    const run = converter({ dataDir: join(tempDir(), "data"), ...options }, (line) => {
+    const say = (line: string): void => {
       lines.push(line);
-    });
+    };
+    const run = converter(
+      { dataDir: join(tempDir(), "data"), ...options },
+      say,
+      interrupted,
+    );
     const kept = join(run.treeRoot, "work-p--", "2025", "10", "summary.json");
     const left = join(run.treeRoot, "work-q--", "2025", "11", "05");
     run.summaries.upsert(kept, entry());
@@ -652,5 +664,54 @@ describe("Converter", () => {
       run.run();
     }).toThrow("No space left on device");
     expect(restore).toHaveBeenCalledTimes(1);
+  });
+
+  it("finishes the summaries and the times on Ctrl+C, keeps the directories", () => {
+    const { run, kept, left } = prepared({}, [], () => true);
+    mkdirSync(left, { recursive: true });
+    const restore = vi.spyOn(run.times, "restoreRewritten");
+    expect(() => {
+      run.run();
+    }).toThrow(Interrupted);
+    expect(onDisk(kept)).toEqual(["ses_a"]);
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(existsSync(left)).toBe(true);
+  });
+
+  it("keeps the directories after Ctrl+C at the end of the flush", () => {
+    let raised = false;
+    const { run, kept, left } = prepared({}, [], () => raised);
+    const restore = run.times.restoreRewritten.bind(run.times);
+    vi.spyOn(run.times, "restoreRewritten").mockImplementation(() => {
+      restore();
+      raised = true;
+    });
+    expect(() => {
+      run.run();
+    }).toThrow(Interrupted);
+    expect(onDisk(kept)).toEqual(["ses_a"]);
+    expect(existsSync(left)).toBe(true);
+  });
+
+  it("stops the removal of the emptied directories at Ctrl+C", () => {
+    let checks = 0;
+    let other = "";
+    // The second directory appears after the flush: the run refuses a data directory
+    // with a tree in it. Ctrl+C comes once the day directory is gone.
+    const { run, left } = prepared({}, [], () => {
+      checks += 1;
+      if (checks === 2) mkdirSync(other, { recursive: true });
+      return checks > 2 && !existsSync(other);
+    });
+    other = join(run.treeRoot, "work-r--", "2025", "12", "01");
+    run.cleanup.add(other);
+    expect(() => {
+      run.run();
+    }).toThrow(Interrupted);
+    // Children go first, in the reverse order of paths: work-r-- before work-q--. The
+    // parents of the day directory and the next directory stay.
+    expect(existsSync(other)).toBe(false);
+    expect(existsSync(join(run.treeRoot, "work-r--", "2025", "12"))).toBe(true);
+    expect(existsSync(left)).toBe(true);
   });
 });
