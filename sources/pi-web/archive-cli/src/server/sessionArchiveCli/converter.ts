@@ -12,6 +12,7 @@ import {
   resolveSessionDir,
   type EnvContext,
 } from "./env.js";
+import { forward } from "./forward.js";
 import { Interrupted } from "./interrupt.js";
 import { compareText } from "./json.js";
 import { Leftovers } from "./leftovers.js";
@@ -234,7 +235,8 @@ export class Converter implements MoveContext, EnvContext {
     // PI WEB does not start with an agent dir it cannot use, so the modes that place
     // sessions stop on one before any write; --reverse does not need it.
     if (mode !== "reverse") this.agentDir();
-    throw new Error(`not implemented yet: ${mode}`);
+    if (mode === "forward") forward(this);
+    else throw new Error(`not implemented yet: ${mode}`);
   }
 }
 

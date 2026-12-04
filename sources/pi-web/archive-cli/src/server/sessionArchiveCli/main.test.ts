@@ -110,7 +110,7 @@ describe("pi-web-archive", () => {
   });
 
   it.each([
-    [[], "forward"],
+    [["--name-unnamed", "--pi", "/nonexistent/pi"], "name-unnamed"],
     [["--reverse"], "reverse"],
     [["--repair"], "repair"],
   ])("does not convert a data dir with entries yet: %j", async (argv, mode) => {
@@ -149,11 +149,7 @@ describe("pi-web-archive", () => {
     async (pid) => {
       await writeMarker(pid);
       const result = await run("--data-dir", dataDir);
-      expect(result).toEqual({
-        code: 2,
-        stdout: "error: not implemented yet: forward\nnothing to do\n",
-        stderr: "",
-      });
+      expect(result).toEqual({ code: 0, stdout: "nothing to do\n", stderr: "" });
     },
   );
 

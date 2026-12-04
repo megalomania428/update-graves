@@ -644,17 +644,17 @@ describe("Converter", () => {
   });
 
   it("writes the summaries but keeps the directories after an error", () => {
-    const { run, kept, left } = prepared({});
+    const { run, kept, left } = prepared({ mode: "reverse" });
     mkdirSync(left, { recursive: true });
     expect(() => {
       run.run();
-    }).toThrow("not implemented yet: forward");
+    }).toThrow("not implemented yet: reverse");
     expect(onDisk(kept)).toEqual(["ses_a"]);
     expect(existsSync(left)).toBe(true);
   });
 
   it("fails with the error of the flush, which replaces the one of the mode", () => {
-    const { run, left } = prepared({});
+    const { run, left } = prepared({ mode: "reverse" });
     mkdirSync(left, { recursive: true });
     vi.spyOn(run.summaries, "write").mockImplementation(() => {
       throw noSpace();

@@ -39,10 +39,12 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
   - on an integer outside ±(2^53 − 1) in the opencode database `--opencode` stops with exit code 2, where the script reads it; opencode keeps milliseconds there, which never reach such values
   - `--repair` and `--opencode` stop with code 2 and no change on a directory under `archived-projects/` they cannot list, which the script skips with its sessions, losing their records or importing them twice
   - `--repair` leaves a session as it is with a problem when a session file it cannot read may hold it, as `--opencode` does, where the script places the readable file of the session and drops the record of the unreadable one
+  - it keeps an index renamed before as `archived-sessions.json.migrated-<UTC time>` in the same second and renames the new one with `-2`, `-3` and so on after that name, where the script replaces the earlier file
+  - the default mode, like the other modes that place sessions, stops with exit code 2 before any write when the PI WEB config it takes the agent directory from is unreadable or not JSON, as PI WEB does at start, where the script skips such a config
   - it refuses to run while the session daemon of the data dir runs, also with `--dry-run`
     - the daemon counts as running by the pid in its marker, so one in another pid namespace, such as a container with the same data dir, is not seen
   - past that check, `--opencode` stops with `error: not implemented yet: opencode` and exit code 2, also for a missing data dir
-  - the other modes have nothing to do in a missing or empty data dir and stop with `not implemented yet` otherwise
+  - `--reverse`, `--repair` and the default mode with `--name-unnamed` have nothing to do in a missing or empty data dir and stop with `not implemented yet` otherwise
 - `001-composer-send-binding` – backport of upstream `77c4f529` and `5275ca4d`: chat composer send bindings in Settings → Keyboard replace the Enter-key preference, app shortcuts accept single keys and sequences, and the keyboard send action while the agent is running is configurable; the send buttons keep working as before
   - `shortcuts.composer.send.desktop` – one key combination, `mod` means Ctrl/⌘, `null` disables keyboard sending; unset falls back to the browser-local Enter preference, Enter by default
   - `shortcuts.composer.send.mobile` – the same for touch or narrow screens (coarse pointer or viewport up to 760px); unset falls back to the browser-local Enter preference, Shift+Enter by default
@@ -136,7 +138,7 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
 
 The tests of the script in `tests/test_convert_session_archive.py` run in `scripts/build.sh` before `npm ci` and a failing test fails the build; run them by hand from the repository root with `python3 -B -m unittest discover -s sources/pi-web/tests -p 'test_*.py' -v`.
 
-The golden test in `tests/archive-golden/` checks `pi-web-archive` of the copy `archive-cli/` against the script. `run.py` runs a command on every case of `cases/` and compares its exit code, final counters and file tree with `expected.json`, captured from the script; JSON numbers count by their exact value. `deviations/` lists the agreed differences, each with a `summary`, and is empty for now.
+The golden test in `tests/archive-golden/` checks `pi-web-archive` of the copy `archive-cli/` against the script. `run.py` runs a command on every case of `cases/` and compares its exit code, final counters and file tree with `expected.json`, captured from the script; JSON numbers count by their exact value. `deviations/` lists the agreed differences, each with a `summary`.
 
 A case may give `databases`, a path mapped to the SQL the runner builds an opencode SQLite file from before the call, and proves that the call left that file and its journals unchanged. A case may also give `history`, the steps of the script and the file actions the runner plays before the compared call.
 
