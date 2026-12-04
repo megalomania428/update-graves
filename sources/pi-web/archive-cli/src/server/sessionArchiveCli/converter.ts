@@ -14,6 +14,7 @@ import {
 } from "./env.js";
 import { Interrupted } from "./interrupt.js";
 import { compareText } from "./json.js";
+import { Leftovers } from "./leftovers.js";
 import { Namer } from "./namer.js";
 import type { Options } from "./options.js";
 import { Summaries } from "./summaries.js";
@@ -93,6 +94,8 @@ export class Converter implements MoveContext, EnvContext {
   readonly summaries: Summaries;
   // The index of --repair and --opencode: empty until scanArchive() reads the tree.
   readonly archive: ArchiveIndex;
+  // The leftovers of interrupted operations that --repair resolves, with their state.
+  readonly leftovers: Leftovers;
   // The directories to remove once empty after a run without an error and without
   // --dry-run; flush() adds those of emptied summaries. Strings as they are, so build
   // them with join from treeRoot: one directory, one key.
@@ -118,6 +121,7 @@ export class Converter implements MoveContext, EnvContext {
     this.progress = new Progress(this.counts, say);
     this.summaries = new Summaries(say, dryRun);
     this.archive = new ArchiveIndex(this, this.treeRoot, this.summaries);
+    this.leftovers = new Leftovers(this);
   }
 
   run(): void {
