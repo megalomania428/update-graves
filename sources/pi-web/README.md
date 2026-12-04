@@ -35,6 +35,8 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
   - it gives an opencode reply with tool calls that ended in an error, abort or filter `toolUse` and keeps its error message, as pi drops it but not its results; the script writes `error`, `aborted` or, for a filter, `stop`
   - it makes an opencode summary with an error an ordinary reply, as opencode does not compact on it, where the script compacts whenever the summary has a text
   - it replaces a lone UTF-16 surrogate in a session name, which a repeated `--opencode` carries from the earlier session file, with the replacement character `U+FFFD` in the session file, `summary.json` and `archived-sessions.json` alike, where the script keeps the surrogate in the name and fails to write `summary.json`
+  - `--opencode` needs Node 22.19+, 23.10+ or 24+ and stops with exit code 2 on other versions, as Node 23.0–23.9 has no `node:sqlite` or cannot open the database immutable
+  - on an integer outside ±(2^53 − 1) in the opencode database `--opencode` stops with exit code 2, where the script reads it; opencode keeps milliseconds there, which never reach such values
   - it refuses to run while the session daemon of the data dir runs, also with `--dry-run`
     - the daemon counts as running by the pid in its marker, so one in another pid namespace, such as a container with the same data dir, is not seen
   - past that check, `--opencode` stops with `error: not implemented yet: opencode` and exit code 2, also for a missing data dir
