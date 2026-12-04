@@ -30,6 +30,7 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
   - an interrupted tool call of opencode with part of its output in `metadata.output` gives a result with that output, an empty line and the error, as pi does for an aborted `bash`, where the script gives only the error
   - it splits an `apply_patch` of opencode on several files at the headers opencode reads: from the start of a line, with or without a space after the colon; the script also takes indented ones and needs the space
   - it gives a reply of opencode that a content filter of the provider stopped, `finish: "content-filter"` without an error, the stop reason `error` and the error message `Provider finish_reason: content-filter`, as pi does, where the script gives the stop reason `stop`
+  - it replaces a lone UTF-16 surrogate in a session name, which a repeated `--opencode` carries from the earlier session file, with the replacement character `U+FFFD` in the session file, `summary.json` and `archived-sessions.json` alike, where the script keeps the surrogate in the name and fails to write `summary.json`
   - it refuses to run while the session daemon of the data dir runs, also with `--dry-run`
     - the daemon counts as running by the pid in its marker, so one in another pid namespace, such as a container with the same data dir, is not seen
   - past that check, `--opencode` stops with `error: not implemented yet: opencode` and exit code 2, also for a missing data dir
