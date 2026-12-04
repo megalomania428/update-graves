@@ -28,7 +28,9 @@ export interface WriterHeader {
   readonly id: string;
   readonly timestamp: string;
   readonly cwd: string;
-  readonly parentSession?: string;
+  // A path from pi, pi-web and --repair; an update keeps any other value of the
+  // archived file, as the script does.
+  readonly parentSession?: unknown;
 }
 
 // bool() of Python for JSON values.
