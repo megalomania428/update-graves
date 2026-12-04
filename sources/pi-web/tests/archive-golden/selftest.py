@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 
 # MegaLinter runs pyright with no search path to the modules of this directory.
 from input_selftest import probe, skip  # pyright: ignore[reportMissingImports]
+from interrupt_selftest import interrupt_probe  # pyright: ignore[reportMissingImports]
 from opencode_selftest import opencode_probe  # pyright: ignore[reportMissingImports]
 
 if TYPE_CHECKING:
@@ -238,7 +239,10 @@ def selftest() -> bool:
       result = runner(cases, '--', *broken(kind), *python)
       results.append(check(kind, result, 0, 'ok keep'))
     results.extend((probe(cases, runner, check), skip(SCRIPT, runner, check)))
-    results.append(opencode_probe(cases, runner, check))
+    results.extend((
+      opencode_probe(cases, runner, check),
+      interrupt_probe(cases, runner, check),
+    ))
     return all(results)
   finally:
     shutil.rmtree(root, ignore_errors=True)

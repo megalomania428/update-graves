@@ -1,9 +1,7 @@
 #!/usr/bin/env node
-import { runCli } from "./main.js";
+import { isMainThread } from "node:worker_threads";
+import { runWorker, startCli } from "./cliThread.js";
 
-process.exitCode = await runCli(process.argv.slice(2), {
-  env: process.env,
-  cwd: process.cwd(),
-  stdout: process.stdout,
-  stderr: process.stderr,
-});
+// The same file runs as the main thread of the command and as its converter thread.
+if (isMainThread) startCli(new URL(import.meta.url));
+else await runWorker();

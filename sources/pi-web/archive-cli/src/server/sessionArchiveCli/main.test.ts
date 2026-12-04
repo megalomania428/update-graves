@@ -5,6 +5,7 @@ import { Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SESSIOND_OWNER_MARKER_FILENAME } from "../sessiond/sessiondStateOwnership.js";
 import { Converter } from "./converter.js";
+import { Interrupted } from "./interrupt.js";
 import { main, runCli, type CliIo } from "./main.js";
 import { HELP, USAGE } from "./options.js";
 
@@ -48,9 +49,17 @@ function testEnv(): NodeJS.ProcessEnv {
 async function run(
   ...argv: string[]
 ): Promise<{ code: number; stdout: string; stderr: string }> {
+  return runWith(() => false, ...argv);
+}
+
+async function runWith(
+  interrupted: () => boolean,
+  ...argv: string[]
+): Promise<{ code: number; stdout: string; stderr: string }> {
   const stdout = new Sink();
   const stderr = new Sink();
-  const code = await main(argv, { env: testEnv(), cwd: root, stdout, stderr });
+  const io = { env: testEnv(), cwd: root, stdout, stderr, interrupted };
+  const code = await main(argv, io);
   return { code, stdout: stdout.text, stderr: stderr.text };
 }
 
@@ -179,6 +188,58 @@ describe("pi-web-archive", () => {
   });
 });
 
+describe("pi-web-archive after Ctrl+C", () => {
+  it("reports the stop with exit code 130 before the mode starts", async () => {
+    await mkdir(dataDir);
+    await writeFile(join(dataDir, "projects.json"), "[]\n", "utf8");
+    expect(await runWith(() => true, "--data-dir", dataDir)).toEqual({
+      code: 130,
+      stdout: "interrupted\nnothing to do\n",
+      stderr: "",
+    });
+  });
+
+  it("reports the counters of the stopped run", async () => {
+    await mkdir(dataDir);
+    vi.spyOn(Converter.prototype, "run").mockImplementation(function (
+      this: Converter,
+    ) {
+      this.problem("a session is left as is");
+      throw new Interrupted();
+    });
+    expect(await runWith(() => true, "--data-dir", dataDir)).toEqual({
+      code: 130,
+      stdout: "problem: a session is left as is\ninterrupted\nproblems: 1\n",
+      stderr: "",
+    });
+  });
+
+  it("takes Ctrl+C that came after the last check for a stop", async () => {
+    await mkdir(dataDir);
+    let raised = false;
+    vi.spyOn(Converter.prototype, "run").mockImplementation(() => {
+      raised = true;
+    });
+    expect(await runWith(() => raised, "--data-dir", dataDir)).toEqual({
+      code: 130,
+      stdout: "interrupted\nnothing to do\n",
+      stderr: "",
+    });
+  });
+
+  it("reports an error that replaced the stop as an error", async () => {
+    await mkdir(dataDir);
+    vi.spyOn(Converter.prototype, "run").mockImplementation(() => {
+      throw new Error("No space left on device");
+    });
+    expect(await runWith(() => true, "--data-dir", dataDir)).toEqual({
+      code: 2,
+      stdout: "error: No space left on device\nnothing to do\n",
+      stderr: "",
+    });
+  });
+});
+
 describe("pi-web-archive with a closed pipe", () => {
   // Runs in the data dir, with the converter leaving a problem when asked to.
   const RUNS: [string, boolean, number][] = [
@@ -224,5 +285,17 @@ describe("pi-web-archive with a closed pipe", () => {
     const stdout = new Sink();
     expect(await runIn("--bogus", false, { stdout, stderr: new ClosedPipe() })).toBe(2);
     expect(stdout.text).toBe("");
+  });
+
+  it("keeps the code of Ctrl+C when stdout is closed", async () => {
+    await mkdir(dataDir);
+    const io = {
+      env: testEnv(),
+      cwd: root,
+      stdout: new ClosedPipe(),
+      stderr: new Sink(),
+      interrupted: () => true,
+    };
+    expect(await runCli(["--data-dir", dataDir], io)).toBe(130);
   });
 });

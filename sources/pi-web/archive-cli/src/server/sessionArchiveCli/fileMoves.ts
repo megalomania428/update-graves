@@ -256,6 +256,8 @@ function writeCopy(
       created = true;
       try {
         fill(fullRead((buffer) => context.reader.read(input, buffer)), (bytes) => {
+          // Ctrl+C between chunks: the finally below removes the copy.
+          context.checkInterrupt();
           writeFileSync(output, bytes);
         });
         // ACLs, xattrs and chflags flags, which copystat() of Python carries, Node
@@ -271,6 +273,9 @@ function writeCopy(
     } finally {
       context.reader.close(input);
     }
+    // Ctrl+C up to here, also during the flush: the finally below removes the copy, and
+    // the source and the target stay as they are.
+    context.checkInterrupt();
     publish(temp);
     return copied;
   } finally {

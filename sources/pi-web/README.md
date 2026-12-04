@@ -23,6 +23,9 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
   - it reads JSON by the rules of Node, so `NaN` or `Infinity` make a file unreadable and `1.0` counts as the integer `1`
     - an object keeps its keys that are integers, such as `"1"`, before the others, where the script keeps the order of writing
   - it writes a lone UTF-16 surrogate in a session name or a first message to `summary.json` and `archived-sessions.json` escaped as `\udXXX`, where the script stops with exit code 2
+  - the first Ctrl+C prints a notice to stderr and lets the file operation in progress end or remove its temporary file, then the run writes its summaries, prints `interrupted` and the counters and dies by SIGINT
+    - the script stops the same way, but prints a trace instead of the line and the counters
+    - a second Ctrl+C stops it at once, as `kill -INT` does, and `--repair` picks up what is left
   - it refuses to run while the session daemon of the data dir runs, also with `--dry-run`
     - the daemon counts as running by the pid in its marker, so one in another pid namespace, such as a container with the same data dir, is not seen
   - past that check, `--opencode` stops with `error: not implemented yet: opencode` and exit code 2, also for a missing data dir
@@ -123,6 +126,8 @@ The tests of the script in `tests/test_convert_session_archive.py` run in `scrip
 The golden test in `tests/archive-golden/` checks `pi-web-archive` of the copy `archive-cli/` against the script. `run.py` runs a command on every case of `cases/` and compares its exit code, final counters and file tree with `expected.json`, captured from the script; JSON numbers count by their exact value. `deviations/` lists the agreed differences, each with a `summary`, and is empty for now.
 
 A case may give `databases`, a path mapped to the SQL the runner builds an opencode SQLite file from before the call, and proves that the call left that file and its journals unchanged. A case may also give `history`, the steps of the script and the file actions the runner plays before the compared call.
+
+A case may give `interrupt`, a path the compared call makes, such as `fake-pi.stdin` of the fake pi: once it is not empty and has not grown for a poll, the runner sends SIGINT to the process group of the call, as Ctrl+C of a terminal does, also when the runner itself ignores SIGINT; a call that has ended by then is an error of the case. The counters of such a call are not compared, since the script stops with a trace instead of its report.
 
 `scripts/build.sh` runs `selftest.py` before `npm ci`, and `scripts/archive-cli-check.sh` runs the golden test on the built command. A new case goes into the `CASES` of a step module, from which `cases.py` writes its `case.json`, and `python3 -B sources/pi-web/tests/archive-golden/run.py --capture -- python3 "${PWD}/sources/pi-web/scripts/convert-session-archive.py"` captures the missing `expected.json`.
 
