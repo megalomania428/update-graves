@@ -190,13 +190,15 @@ describe("Converter", () => {
   it("gives back the access times when the run fails", () => {
     const path = file();
     const say = (): void => undefined;
-    const converter = new Converter({ ...options, dataDir: dir ?? "/" }, say, {}, "/");
+    // A mode not ported yet fails on a data dir with entries.
+    const reverse = { ...options, mode: "reverse" as const, dataDir: dir ?? "/" };
+    const converter = new Converter(reverse, say, {}, "/");
     converter.times.note(path);
     read(path);
     converter.times.rewrite(path);
     expect(() => {
       converter.run();
-    }).toThrow("not implemented yet: forward");
+    }).toThrow("not implemented yet: reverse");
     expect(timesOf(path)).toEqual(FIRST);
   });
 });

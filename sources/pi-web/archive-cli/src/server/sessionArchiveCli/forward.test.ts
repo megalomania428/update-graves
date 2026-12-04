@@ -1,18 +1,22 @@
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { FLAT_DIR_NAME } from "./common.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { FLAT_DIR_NAME, INDEX_NAME } from "./common.js";
 import { Converter } from "./converter.js";
 import { ArchiveEntry, TreeSlot } from "./entries.js";
-import { entryFromFile, forwardRecord } from "./forward.js";
+import { entryFromFile, forward, forwardRecord } from "./forward.js";
+import { Interrupted } from "./interrupt.js";
 import type { Options } from "./options.js";
 
 const OPTIONS: Options = {
@@ -327,4 +331,153 @@ describe("entryFromFile", () => {
     ]);
     expect(run.counts.items()).toEqual(["problems: 1"]);
   });
+});
+
+describe("forward", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // Ctrl+C comes once the first session has moved, or with `inFlush` only inside the
+  // final write of the summaries, once a session has moved by then.
+  function stoppedAfterMove(dataDir: string, inFlush = false): Converter {
+    const env = { PI_CODING_AGENT_DIR: join(tempDir(), "agent") };
+    const say = (): void => undefined;
+    const moved = { count: (): number => 0 };
+    const state = { raised: false };
+    const interrupted = (): boolean => state.raised || (!inFlush && moved.count() > 0);
+    const options = { ...OPTIONS, dataDir };
+    const cwd = tempDir();
+    const run = new Converter(options, say, env, cwd, undefined, undefined, interrupted);
+    moved.count = () => run.counts.get("moved");
+    if (inFlush) {
+      const flush = run.flush.bind(run);
+      vi.spyOn(run, "flush").mockImplementation(() => {
+        flush();
+        state.raised = moved.count() > 0;
+      });
+    }
+    return run;
+  }
+
+  it.each([{}, { dryRun: true }])(
+    "stops under --name-unnamed before it moves anything: %j",
+    (options) => {
+      const { run, lines, flatDir } = setup({ naming: NAMING, ...options });
+      const source = join(flatDir, NAME);
+      session(source, HEADER, MESSAGE);
+      expect(() => {
+        forward(run);
+      }).toThrow("not implemented yet: name-unnamed");
+      expect(existsSync(source)).toBe(true);
+      expect(existsSync(run.treeRoot)).toBe(false);
+      expect(lines).toEqual([]);
+    },
+  );
+
+  it("leaves a session file without a record that it cannot date", () => {
+    const { run, lines, flatDir, agentDir } = setup();
+    const path = join(flatDir, "plain.jsonl");
+    session(path, { id: ID, cwd: CWD }, MESSAGE);
+    forward(run);
+    const guess = join(agentDir, "sessions", "--work-p--", "plain.jsonl");
+    expect(lines).toEqual([
+      `warning: ${guess} is only a guess of where ${path} came from`,
+      `problem: cannot date session file ${path}`,
+    ]);
+    expect(existsSync(path)).toBe(true);
+    expect(existsSync(run.treeRoot)).toBe(false);
+    expect(run.counts.items()).toEqual(["problems: 1", "warnings: 1"]);
+  });
+
+  // Python replaces an earlier index of the same second; by the answer of the user the
+  // command takes the next free name. Golden cannot set the clock of both programs.
+  it("keeps the indexes kept before in the same second", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-04T10:15:00.250Z"));
+    const { run, flatDir } = setup();
+    mkdirSync(flatDir, { recursive: true });
+    const indexPath = join(dirname(flatDir), INDEX_NAME);
+    writeFileSync(indexPath, '{"sessions": []}\n');
+    const migrated = `${indexPath}.migrated-20261204T101500Z`;
+    writeFileSync(migrated, "first\n");
+    writeFileSync(`${migrated}-2`, "second\n");
+    forward(run);
+    expect(readFileSync(migrated, "utf8")).toBe("first\n");
+    expect(readFileSync(`${migrated}-2`, "utf8")).toBe("second\n");
+    expect(readFileSync(`${migrated}-3`, "utf8")).toBe('{"sessions": []}\n');
+    expect(existsSync(indexPath)).toBe(false);
+    expect(existsSync(flatDir)).toBe(false);
+  });
+
+  it("stops at Ctrl+C between sessions with the index as it was", () => {
+    const dataDir = join(tempDir(), "data");
+    const flatDir = join(dataDir, FLAT_DIR_NAME);
+    const run = stoppedAfterMove(dataDir);
+    const later = "2024-02-03T04-05-06-000Z_ses_b.jsonl";
+    session(join(flatDir, NAME), HEADER, MESSAGE);
+    session(join(flatDir, later), { ...HEADER, id: "ses_b" }, MESSAGE);
+    const second = { ...RECORD, sessionId: "ses_b", originalPath: `/sessions/${later}` };
+    const indexPath = join(dataDir, INDEX_NAME);
+    const text = `${JSON.stringify({ sessions: [RECORD, second] })}\n`;
+    writeFileSync(indexPath, text);
+    expect(() => {
+      run.run();
+    }).toThrow(Interrupted);
+    expect(readFileSync(indexPath, "utf8")).toBe(text);
+    const day = slot(run, "2024-01-02T03:04:05.000Z");
+    expect(existsSync(join(day.dayDir, NAME))).toBe(true);
+    expect(existsSync(day.summary)).toBe(true);
+    expect(existsSync(join(flatDir, later))).toBe(true);
+  });
+
+  it("keeps the index at Ctrl+C in the final write of the summaries", () => {
+    const dataDir = join(tempDir(), "data");
+    const flatDir = join(dataDir, FLAT_DIR_NAME);
+    const run = stoppedAfterMove(dataDir, true);
+    session(join(flatDir, NAME), HEADER, MESSAGE);
+    const indexPath = join(dataDir, INDEX_NAME);
+    const text = `${JSON.stringify({ sessions: [RECORD] })}\n`;
+    writeFileSync(indexPath, text);
+    expect(() => {
+      run.run();
+    }).toThrow(Interrupted);
+    expect(readFileSync(indexPath, "utf8")).toBe(text);
+    const day = slot(run, "2024-01-02T03:04:05.000Z");
+    expect(existsSync(join(day.dayDir, NAME))).toBe(true);
+    expect(existsSync(flatDir)).toBe(true);
+  });
+
+  // The directory that closes is the flat one itself or the parent of the one its link
+  // names.
+  it.skipIf(process.getuid?.() === 0).each(["directory", "link"])(
+    "refuses a flat directory it cannot list before any move: %s",
+    (kind) => {
+      const { run, flatDir } = setup();
+      const dataDir = dirname(flatDir);
+      const parent = join(dataDir, "closed");
+      const real = kind === "link" ? join(parent, "inner") : flatDir;
+      const closed = kind === "link" ? parent : flatDir;
+      const file = join(real, NAME);
+      session(file, HEADER, MESSAGE);
+      if (kind === "link") symlinkSync(real, flatDir);
+      const indexPath = join(dataDir, INDEX_NAME);
+      const text = `${JSON.stringify({ sessions: [RECORD] })}\n`;
+      writeFileSync(indexPath, text);
+      const content = readFileSync(file, "utf8");
+      chmodSync(closed, 0);
+      let message = "";
+      try {
+        forward(run);
+      } catch (error) {
+        message = error instanceof Error ? error.message : String(error);
+      } finally {
+        chmodSync(closed, 0o700);
+      }
+      expect(message.startsWith(`cannot list ${flatDir}: `)).toBe(true);
+      expect(readFileSync(file, "utf8")).toBe(content);
+      expect(readFileSync(indexPath, "utf8")).toBe(text);
+      expect(existsSync(run.treeRoot)).toBe(false);
+    },
+  );
 });

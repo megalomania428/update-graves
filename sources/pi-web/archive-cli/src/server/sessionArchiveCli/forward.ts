@@ -1,19 +1,76 @@
+import { readdirSync } from "node:fs";
 import { basename, join } from "node:path";
-import { canonicalCwd, exists, PLACED, textOf } from "./common.js";
-import { ArchiveEntry, findProjectFile, TreeSlot } from "./entries.js";
+import { removeDir } from "./archiveDirs.js";
+import {
+  canonicalCwd,
+  comparePaths,
+  exists,
+  FLAT_DIR_NAME,
+  INDEX_NAME,
+  isDir,
+  isFile,
+  PLACED,
+  textOf,
+} from "./common.js";
+import { ReadError } from "./converter.js";
+import { ArchiveEntry, entryMoment, findProjectFile, TreeSlot } from "./entries.js";
 import type { EnvContext } from "./env.js";
-import { createdMs, headerMs } from "./files.js";
+import { moveFile } from "./fileMoves.js";
+import { createdMs, headerMs, reading, writeJson } from "./files.js";
 import { nameEntry, type NamingContext } from "./naming.js";
 import { pythonStrip } from "./options.js";
 import { place, type PlaceContext } from "./place.js";
 import { SessionFile } from "./sessionFile.js";
-import { recordCount, recordFileName, type Summaries } from "./summaries.js";
+import {
+  originalDirs,
+  readIndex,
+  recordCount,
+  recordFileName,
+  type Summaries,
+} from "./summaries.js";
 import { mtimeIso } from "./time.js";
+
+const SESSION_SUFFIX = ".jsonl";
 
 // The state of the Converter the default mode reads beyond a placement.
 export interface ForwardContext extends PlaceContext, EnvContext, NamingContext {
   readonly treeRoot: string;
   readonly summaries: Summaries;
+  flush(): void;
+}
+
+// The default mode: the records of the old flat index, then the session files of the flat
+// directory it does not name, then the index itself.
+export function forward(context: ForwardContext): void {
+  // Until step 034 ports name_entry, a run that may name a session stops before any
+  // write: even under --dry-run its counter of unnamed sessions would be wrong.
+  if (context.options.naming !== undefined) {
+    throw new Error("not implemented yet: name-unnamed");
+  }
+  const indexPath = join(context.options.dataDir, INDEX_NAME);
+  const flatDir = join(context.options.dataDir, FLAT_DIR_NAME);
+  const records = readIndex(indexPath);
+  const sessionDirs = originalDirs(records);
+  const referenced = new Set(records.map((record) => recordFileName(record)));
+  // Listed before any move, as in Python.
+  const orphans = flatFiles(flatDir).filter((path) => !referenced.has(basename(path)));
+  context.progress.start(records.length + orphans.length);
+  const remaining: Record<string, unknown>[] = [];
+  for (const record of records) {
+    context.checkInterrupt();
+    if (!forwardRecord(context, record, flatDir)) remaining.push(record);
+    context.progress.step();
+  }
+  for (const path of orphans) {
+    context.checkInterrupt();
+    forwardOrphan(context, path, sessionDirs);
+    context.progress.step();
+  }
+  // The summaries are on disk before the index goes. Ctrl+C up to here keeps the index,
+  // as KeyboardInterrupt does in Python.
+  context.flush();
+  context.checkInterrupt();
+  finishIndex(context, indexPath, remaining);
 }
 
 // The record of summary.json for a session file the old index does not name. join folds
@@ -112,4 +169,98 @@ function recordMoment(
 // missing value as None. The message is a text golden does not compare.
 function shown(value: unknown): string {
   return value === undefined ? "None" : JSON.stringify(value);
+}
+
+// glob("*.jsonl") of Python with is_file(), hidden names included. A missing directory or
+// a file has none, while one that cannot be listed or searched stops the run: Python sees
+// no files there and would rename the index over them.
+function flatFiles(flatDir: string): string[] {
+  try {
+    return reading(flatDir, () => {
+      if (!isDir(flatDir)) return [];
+      return readdirSync(flatDir)
+        .filter((name) => name.endsWith(SESSION_SUFFIX))
+        .map((name) => join(flatDir, name))
+        .sort(comparePaths)
+        .filter((path) => isFile(path));
+    });
+  } catch (error) {
+    if (!(error instanceof ReadError)) throw error;
+    throw new Error(`cannot list ${flatDir}: ${error.reason}`, { cause: error });
+  }
+}
+
+// A session file of the flat directory without an index record: its record comes from
+// its header and is on disk before the file moves.
+function forwardOrphan(
+  context: ForwardContext,
+  path: string,
+  sessionDirs: ReadonlyMap<string, string>,
+): void {
+  const entry = entryFromFile(context, path, sessionDirs);
+  if (entry === undefined) return;
+  if (!sessionDirs.has(entry.cwd)) {
+    context.warning(`${entry.originalPath} is only a guess of where ${path} came from`);
+  }
+  const moment = entryMoment(context, entry, path);
+  if (moment === undefined) {
+    context.problem(`cannot date session file ${path}`);
+    return;
+  }
+  const slot = TreeSlot.at(context.treeRoot, entry.cwd, moment);
+  const name = basename(path);
+  const target = join(slot.dayDir, name);
+  const known = context.summaries
+    .entries(slot.summary)
+    .some((item) => item.sameSession(entry));
+  if (!known) {
+    context.summaries.upsert(slot.summary, entry);
+    context.flush();
+  }
+  if (!PLACED.has(place(context, path, target, entry.sessionId))) {
+    if (!known) context.summaries.remove(slot.summary, entry);
+    return;
+  }
+  context.summaries.upsert(slot.summary, entry);
+  nameEntry(context, entry, exists(target) ? target : path);
+  const done = `added ${name} that had no index record`;
+  context.say(context.past(done, `add ${name} that has no index record`));
+}
+
+// After a run without problems the index is kept under the name migrated-<UTC> beside
+// it; otherwise it keeps the records left for the next run.
+function finishIndex(
+  context: ForwardContext,
+  indexPath: string,
+  remaining: readonly Record<string, unknown>[],
+): void {
+  if (!exists(indexPath)) return;
+  if (remaining.length > 0 || context.counts.get("problems") > 0) {
+    const count = String(remaining.length);
+    context.say(`${count} records stay in ${indexPath}, fix the problems, run again`);
+    writeJson(context.say, indexPath, { sessions: remaining }, context.options.dryRun);
+    return;
+  }
+  const migrated = freeName(`${indexPath}.migrated-${utcStamp()}`);
+  if (context.options.dryRun) {
+    context.say(`would rename ${indexPath} -> ${migrated}`);
+    return;
+  }
+  moveFile(context, indexPath, migrated);
+  removeDir(join(context.options.dataDir, FLAT_DIR_NAME));
+}
+
+// strftime("%Y%m%dT%H%M%SZ") of the current UTC time.
+function utcStamp(): string {
+  return `${new Date().toISOString().slice(0, 19).replaceAll(/[-:]/gu, "")}Z`;
+}
+
+// Python replaces an earlier index kept in the same second; by the answer of the user a
+// taken name gets -2, -3 and so on instead.
+function freeName(base: string): string {
+  let candidate = base;
+  for (let number = 2; exists(candidate); number += 1) {
+    candidate = `${base}-${String(number)}`;
+  }
+  return candidate;
 }
