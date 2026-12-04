@@ -32,6 +32,8 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
   - it gives a reply of opencode that a content filter of the provider stopped, `finish: "content-filter"` without an error, the stop reason `error` and the error message `Provider finish_reason: content-filter`, as pi does, where the script gives the stop reason `stop`
   - it keeps a user text of opencode marked `ignored`, which opencode shows only to the user, out of the pi user message and only in its `opencode-import.message` entry, where the script makes it a user text
   - it keeps a `text/plain` or `application/x-directory` file, which opencode never gives the model, only in that entry too, where the script adds an attachment note
+  - it gives an opencode reply with tool calls that ended in an error, abort or filter `toolUse` and keeps its error message, as pi drops it but not its results; the script writes `error`, `aborted` or, for a filter, `stop`
+  - it makes an opencode summary with an error an ordinary reply, as opencode does not compact on it, where the script compacts whenever the summary has a text
   - it replaces a lone UTF-16 surrogate in a session name, which a repeated `--opencode` carries from the earlier session file, with the replacement character `U+FFFD` in the session file, `summary.json` and `archived-sessions.json` alike, where the script keeps the surrogate in the name and fails to write `summary.json`
   - it refuses to run while the session daemon of the data dir runs, also with `--dry-run`
     - the daemon counts as running by the pid in its marker, so one in another pid namespace, such as a container with the same data dir, is not seen

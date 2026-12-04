@@ -10,8 +10,8 @@ export const NEW_YEAR_MS = 1_767_225_600_000;
 export const NEW_YEAR = "2026-01-01T00:00:00.000Z";
 const DECODER = new TextDecoder("utf-8", { fatal: true });
 
-// The rows of opencode messages and parts in memory, as the helpers text, user_data and
-// assistant_data of the Python tests T:193-216 build them.
+// The rows of opencode messages and parts in memory, as the helpers of the Python tests
+// T:193-301 build them.
 export function textPart(text: string): Data {
   return { type: "text", text };
 }
@@ -20,8 +20,45 @@ export function filePart(url: string, mime: string): Data {
   return { type: "file", mime, url };
 }
 
-export function compactionPart(): Data {
-  return { type: "compaction", auto: true };
+export function reasoningPart(text: string): Data {
+  return { type: "reasoning", text };
+}
+
+// The start of the tail opencode keeps, as in CompactionTailTest T:797-814.
+export function compactionPart(tail?: string): Data {
+  return tail === undefined
+    ? { type: "compaction", auto: true }
+    : { type: "compaction", auto: true, tail_start_id: tail };
+}
+
+export function stepPart(
+  input: number,
+  output: number,
+  cost: number,
+  reasoning = 0,
+): Data {
+  return {
+    type: "step-finish",
+    cost,
+    tokens: { input, output, reasoning, cache: { read: 0, write: 0 } },
+  };
+}
+
+// A completed opencode tool part.
+export function toolPart(name: string, given: Data): Data {
+  return {
+    type: "tool",
+    callID: `call_${name}`,
+    tool: name,
+    state: {
+      status: "completed",
+      input: given,
+      title: name,
+      metadata: { truncated: false },
+      time: { start: NEW_YEAR_MS + 50, end: NEW_YEAR_MS + 60 },
+      output: "done",
+    },
+  };
 }
 
 export function userData(model = "m1"): Data {
