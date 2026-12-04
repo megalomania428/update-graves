@@ -8,7 +8,6 @@ import { describe, expect, it } from "vitest";
 import { readFixtures } from "./fixtures.testSupport.js";
 import { getPath } from "./json.js";
 import {
-  assistantData,
   compactionPart,
   entriesOf,
   filePart,
@@ -181,23 +180,6 @@ describe("the pi entries of opencode user messages", () => {
     const [record] = messageRecords(entries);
     expect(getPath(record, ["parts", 2, "data"])).toStrictEqual(plain);
     expect(getPath(record, ["parts", 3, "data"])).toStrictEqual(directory);
-  });
-
-  it("refuses an assistant message until step 063", () => {
-    // Decision q1-stub: the assistant leaves no entry and no model behind.
-    const { writer, lines } = openedWriter(header("ses_t"));
-    const converter = new OpencodeTranscript(writer, undefined);
-    for (const data of [assistantData(), assistantData({ summary: true })]) {
-      const reply = message("m1", NEW_YEAR_MS, data);
-      expect(() => {
-        converter.add(reply, [part("m1-p1", textPart("answer"))]);
-      }).toThrow(new Error("not implemented yet: opencode assistant"));
-    }
-    expect(lines).toHaveLength(1);
-    const next = message("m2", NEW_YEAR_MS, userData());
-    converter.add(next, [part("m2-p1", textPart("go"))]);
-    const types = entriesOf(lines).map((entry) => getPath(entry, ["type"]));
-    expect(types).toStrictEqual(["session", "model_change", "message", "custom"]);
   });
 
   it("rebuilds the user rows of opencode from the session file", () => {
