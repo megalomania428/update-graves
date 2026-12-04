@@ -4,13 +4,11 @@ import { appendLine } from "./fileMoves.js";
 import { isWritable, parseJsonLine, reading } from "./files.js";
 import type { FileContext, Reader } from "./fileTimes.js";
 import { cleanText, isObject, objectOf } from "./json.js";
+import { OPENCODE_API } from "./opencodeValues.js";
 import { pythonStrip } from "./options.js";
+import { RECORD_PREFIX } from "./sessionWriter.js";
 import { laterStamp, nowIso } from "./time.js";
 
-// Private copies until the lanes merge: OPENCODE_API belongs to step 060 and
-// RECORD_PREFIX to step 061, whose modules replace them then.
-const OPENCODE_API = "opencode";
-const RECORD_PREFIX = "opencode-import.";
 const IMPORTED_KINDS: ReadonlySet<string> = new Set([
   "session",
   "session_info",

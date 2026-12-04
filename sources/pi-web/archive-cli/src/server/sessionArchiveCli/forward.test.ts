@@ -1,0 +1,330 @@
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { FLAT_DIR_NAME } from "./common.js";
+import { Converter } from "./converter.js";
+import { ArchiveEntry, TreeSlot } from "./entries.js";
+import { entryFromFile, forwardRecord } from "./forward.js";
+import type { Options } from "./options.js";
+
+const OPTIONS: Options = {
+  dataDir: "/nonexistent/pi-web-archive-data",
+  mode: "forward",
+  dryRun: false,
+  naming: undefined,
+  opencode: undefined,
+  fixMtime: false,
+};
+const NAMING = { pi: "pi", model: undefined, limit: undefined, timeout: 60 };
+const ID = "ses_a";
+const CWD = "/work/p";
+// Dated by its name: 2024-01-02.
+const NAME = "2024-01-02T03-04-05-000Z_ses_a.jsonl";
+const HEADER = { id: ID, cwd: CWD, timestamp: "2024-03-04T05:06:07.000Z" };
+const MESSAGE = { type: "message", message: { role: "user", content: "hi" } };
+const MTIME = "2024-05-06T07:08:09.000Z";
+const RECORD = {
+  sessionId: ID,
+  cwd: CWD,
+  originalPath: `/sessions/${NAME}`,
+  archivedAt: "2024-04-05T06:07:08.000Z",
+  messageCount: 7,
+};
+
+let dir: string | undefined;
+
+afterEach(() => {
+  if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+  dir = undefined;
+});
+
+function tempDir(): string {
+  dir ??= mkdtempSync(join(tmpdir(), "pi-web-archive-forward-"));
+  return dir;
+}
+
+interface Setup {
+  readonly run: Converter;
+  readonly lines: string[];
+  readonly flatDir: string;
+  readonly agentDir: string;
+}
+
+function setup(options: Partial<Options> = {}): Setup {
+  const lines: string[] = [];
+  const say = (line: string): void => {
+    lines.push(line);
+  };
+  const dataDir = join(tempDir(), "data");
+  // The agent directory holds no settings.json: the host settings must not leak in.
+  const agentDir = join(tempDir(), "agent");
+  const env = { PI_CODING_AGENT_DIR: agentDir };
+  const run = new Converter({ ...OPTIONS, dataDir, ...options }, say, env, tempDir());
+  return { run, lines, flatDir: join(dataDir, FLAT_DIR_NAME), agentDir };
+}
+
+// A session file with its header and entries, the modification time MTIME.
+function session(
+  path: string,
+  header: Record<string, unknown>,
+  ...entries: Record<string, unknown>[]
+): void {
+  const lines = [{ type: "session", ...header }, ...entries];
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, lines.map((line) => `${JSON.stringify(line)}\n`).join(""));
+  utimesSync(path, new Date(MTIME), new Date(MTIME));
+}
+
+function slot(run: Converter, moment: string): TreeSlot {
+  return TreeSlot.at(run.treeRoot, CWD, Date.parse(moment));
+}
+
+describe("forwardRecord", () => {
+  it("moves the file of a record to its day and puts the record in the summary", () => {
+    const { run, lines, flatDir } = setup();
+    session(join(flatDir, NAME), HEADER, MESSAGE);
+    const record = {
+      ...RECORD,
+      cwd: "/work//p/",
+      name: "\u0085 Fix it ",
+      parentSessionPath: "/sessions/parent.jsonl",
+    };
+    expect(forwardRecord(run, record, flatDir)).toBe(true);
+    const day = slot(run, "2024-01-02T03:04:05.000Z");
+    expect(existsSync(join(day.dayDir, NAME))).toBe(true);
+    expect(existsSync(join(flatDir, NAME))).toBe(false);
+    expect(run.summaries.entries(day.summary)).toEqual([
+      new ArchiveEntry({
+        ...RECORD,
+        name: "Fix it",
+        parentSessionPath: "/sessions/parent.jsonl",
+      }),
+    ]);
+    expect(run.counts.items()).toEqual(["moved: 1"]);
+    expect([...run.cleanup]).toEqual([flatDir]);
+    expect(lines).toEqual([]);
+  });
+
+  it("takes from the file what the record lacks", () => {
+    const { run, flatDir } = setup();
+    session(join(flatDir, NAME), HEADER, MESSAGE, MESSAGE);
+    const record = { ...RECORD, archivedAt: "", messageCount: "7", name: " " };
+    expect(forwardRecord(run, record, flatDir)).toBe(true);
+    const day = slot(run, "2024-01-02T03:04:05.000Z");
+    expect(run.summaries.entries(day.summary)).toEqual([
+      new ArchiveEntry({ ...RECORD, archivedAt: MTIME, messageCount: 2 }),
+    ]);
+  });
+
+  it("reads the source under --dry-run and moves nothing", () => {
+    const { run, lines, flatDir } = setup({ dryRun: true });
+    const source = join(flatDir, NAME);
+    session(source, HEADER, MESSAGE);
+    const record = { sessionId: ID, cwd: CWD, originalPath: RECORD.originalPath };
+    expect(forwardRecord(run, record, flatDir)).toBe(true);
+    const day = slot(run, "2024-01-02T03:04:05.000Z");
+    expect(lines).toEqual([`would move ${source} -> ${join(day.dayDir, NAME)}`]);
+    expect(existsSync(source)).toBe(true);
+    expect(existsSync(run.treeRoot)).toBe(false);
+    expect(run.summaries.entries(day.summary)).toEqual([
+      new ArchiveEntry({ ...RECORD, archivedAt: MTIME, messageCount: 1 }),
+    ]);
+  });
+
+  it.each([Date.UTC(2023, 6, 8, 9, 10, 11), 0])(
+    "dates the session by its UUIDv7 id before its file name and header: %d",
+    (moment) => {
+      const { run, flatDir } = setup();
+      const hex = moment.toString(16).padStart(12, "0");
+      const id = `${hex.slice(0, 8)}-${hex.slice(8)}-7000-8000-000000000000`;
+      const name = `2024-01-02T03-04-05-000Z_${id}.jsonl`;
+      session(join(flatDir, name), { ...HEADER, id }, MESSAGE);
+      const record = { ...RECORD, sessionId: id, originalPath: `/sessions/${name}` };
+      expect(forwardRecord(run, record, flatDir)).toBe(true);
+      const day = TreeSlot.at(run.treeRoot, CWD, moment);
+      expect(existsSync(join(day.dayDir, name))).toBe(true);
+    },
+  );
+
+  it("dates the session by its file name without the leading dots", () => {
+    const { run, flatDir } = setup();
+    const name = `.${NAME}`;
+    session(join(flatDir, name), HEADER, MESSAGE);
+    const record = { ...RECORD, archivePath: `/old/${name}` };
+    expect(forwardRecord(run, record, flatDir)).toBe(true);
+    const day = slot(run, "2024-01-02T03:04:05.000Z");
+    expect(existsSync(join(day.dayDir, name))).toBe(true);
+  });
+
+  it("dates the session by the header of its file", () => {
+    const { run, flatDir } = setup();
+    session(join(flatDir, "plain.jsonl"), HEADER, MESSAGE);
+    const record = { ...RECORD, originalPath: "/sessions/plain.jsonl" };
+    expect(forwardRecord(run, record, flatDir)).toBe(true);
+    const day = slot(run, HEADER.timestamp);
+    expect(existsSync(join(day.dayDir, "plain.jsonl"))).toBe(true);
+    expect(run.summaries.entries(day.summary)).toHaveLength(1);
+  });
+
+  it("finds the file an interrupted run placed and keeps it", () => {
+    const { run, lines, flatDir } = setup();
+    const day = slot(run, HEADER.timestamp);
+    session(join(day.dayDir, "plain.jsonl"), HEADER, MESSAGE);
+    const record = { ...RECORD, originalPath: "/sessions/plain.jsonl" };
+    expect(forwardRecord(run, record, flatDir)).toBe(true);
+    expect(run.summaries.entries(day.summary)).toEqual([
+      new ArchiveEntry({ ...RECORD, originalPath: "/sessions/plain.jsonl" }),
+    ]);
+    expect(run.counts.items()).toEqual([]);
+    expect(lines).toEqual([]);
+  });
+
+  it.each([
+    ["a header without a time", true, false],
+    ["no file anywhere", false, false],
+    ["a header without a time and a dated file in the tree", true, true],
+  ])("keeps the record of a session it cannot date: %s", (_, withFile, inTree) => {
+    const { run, lines, flatDir } = setup();
+    const source = join(flatDir, "plain.jsonl");
+    if (withFile) session(source, { id: ID, cwd: CWD }, MESSAGE);
+    if (inTree) {
+      const day = slot(run, HEADER.timestamp);
+      session(join(day.dayDir, "plain.jsonl"), HEADER, MESSAGE);
+    }
+    const record = { ...RECORD, originalPath: "/sessions/plain.jsonl" };
+    expect(forwardRecord(run, record, flatDir)).toBe(false);
+    expect(lines).toEqual([`problem: cannot date session ${ID}`]);
+    expect(existsSync(source)).toBe(withFile);
+    expect(run.summaries.loaded.size).toBe(0);
+  });
+
+  // !r of Python prints 'ses_a'; the double quotes of JSON are a difference of the
+  // environment in a message golden does not compare.
+  it.each([
+    [{ cwd: CWD, originalPath: `/sessions/${NAME}` }, "None"],
+    [{ sessionId: 7, cwd: CWD, originalPath: `/sessions/${NAME}` }, "7"],
+    [{ sessionId: ID, cwd: CWD, archivePath: `/old/${NAME}` }, '"ses_a"'],
+    [{ sessionId: ID, cwd: CWD, originalPath: "" }, '"ses_a"'],
+    [{ sessionId: ID, originalPath: `/sessions/${NAME}` }, '"ses_a"'],
+    [{ sessionId: ID, cwd: "", originalPath: `/sessions/${NAME}` }, '"ses_a"'],
+    [{ sessionId: ID, cwd: "/work/..", originalPath: `/sessions/${NAME}` }, '"ses_a"'],
+  ])("keeps an incomplete record or one of /: %j", (record, shown) => {
+    const { run, lines, flatDir } = setup();
+    session(join(flatDir, NAME), HEADER, MESSAGE);
+    expect(forwardRecord(run, record, flatDir)).toBe(false);
+    expect(lines).toEqual([`problem: index record ${shown} is incomplete or of /`]);
+    expect(existsSync(join(flatDir, NAME))).toBe(true);
+    expect(run.summaries.loaded.size).toBe(0);
+  });
+
+  it("takes an empty id and an empty original path, as Python", () => {
+    const { run, flatDir } = setup();
+    session(join(flatDir, NAME), { ...HEADER, id: "" }, MESSAGE);
+    const record = { ...RECORD, sessionId: "", originalPath: "", archivePath: NAME };
+    expect(forwardRecord(run, record, flatDir)).toBe(true);
+    const day = slot(run, "2024-01-02T03:04:05.000Z");
+    expect(run.summaries.entries(day.summary)).toEqual([
+      new ArchiveEntry({ ...RECORD, sessionId: "", originalPath: "" }),
+    ]);
+  });
+
+  it("keeps the record of a missing file", () => {
+    const { run, lines, flatDir } = setup();
+    expect(forwardRecord(run, RECORD, flatDir)).toBe(false);
+    expect(lines).toEqual([`problem: session file ${join(flatDir, NAME)} is missing`]);
+    expect(run.summaries.loaded.size).toBe(0);
+  });
+
+  it("keeps the record when a file of another session is in the way", () => {
+    const { run, lines, flatDir } = setup();
+    const target = join(slot(run, "2024-01-02T03:04:05.000Z").dayDir, NAME);
+    session(target, { ...HEADER, id: "ses_b" }, MESSAGE);
+    expect(forwardRecord(run, RECORD, flatDir)).toBe(false);
+    expect(lines).toEqual([
+      `problem: ${target} exists but is not a file of session ${ID}`,
+    ]);
+    expect(run.summaries.loaded.size).toBe(0);
+  });
+
+  it("stops before naming a session until step 034", () => {
+    const { run, flatDir } = setup({ naming: NAMING });
+    const source = join(flatDir, NAME);
+    session(source, HEADER, MESSAGE);
+    expect(() => forwardRecord(run, RECORD, flatDir)).toThrow(
+      "not implemented yet: name-unnamed",
+    );
+    // The stub comes after the move and the upsert.
+    const day = slot(run, "2024-01-02T03:04:05.000Z");
+    expect(existsSync(join(day.dayDir, NAME))).toBe(true);
+    expect(existsSync(source)).toBe(false);
+    expect(run.summaries.entries(day.summary)).toEqual([new ArchiveEntry(RECORD)]);
+  });
+
+  it("keeps the name of a record under --name-unnamed", () => {
+    const { run, flatDir } = setup({ naming: NAMING });
+    session(join(flatDir, NAME), HEADER, MESSAGE);
+    expect(forwardRecord(run, { ...RECORD, name: "Named" }, flatDir)).toBe(true);
+  });
+});
+
+describe("entryFromFile", () => {
+  it.each(["the default directory", "a directory of the map"])(
+    "builds the record of a file without one: %s",
+    (kind) => {
+      const { run, lines, flatDir, agentDir } = setup();
+      const path = join(flatDir, NAME);
+      const parentSession = "/sessions/parent.jsonl";
+      // A project inside the temporary directory, without .pi/settings.json.
+      const cwd = join(tempDir(), "work", "p");
+      const header = { ...HEADER, cwd: `${dirname(cwd)}//p/`, parentSession };
+      // The rule of pi, not defaultSessionDir: <agent>/sessions/--<cwd with - for / \ :>--.
+      const name = cwd.replace(/^[/\\]/u, "").replace(/[/\\:]/gu, "-");
+      const byDefault = join(agentDir, "sessions", `--${name}--`);
+      const sessionDirs = new Map(
+        kind === "the default directory" ? [] : [[cwd, "/old"]],
+      );
+      const directory = kind === "the default directory" ? byDefault : "/old";
+      const originalPath = join(directory, NAME);
+      const named = { type: "session_info", name: " Named " };
+      session(path, header, MESSAGE, MESSAGE, named);
+      expect(entryFromFile(run, path, sessionDirs)).toEqual(
+        new ArchiveEntry({
+          sessionId: ID,
+          cwd,
+          archivedAt: MTIME,
+          originalPath,
+          messageCount: 2,
+          name: "Named",
+          parentSessionPath: parentSession,
+        }),
+      );
+      expect(lines).toEqual([]);
+    },
+  );
+
+  it.each([
+    { cwd: CWD },
+    { id: 7, cwd: CWD },
+    { id: ID },
+    { id: ID, cwd: "" },
+    { id: ID, cwd: "/" },
+    { id: ID, cwd: "/work/.." },
+  ])("refuses a file without an id or with a cwd of /: %j", (header) => {
+    const { run, lines, flatDir } = setup();
+    const path = join(flatDir, NAME);
+    session(path, header, MESSAGE);
+    expect(entryFromFile(run, path, new Map())).toBeUndefined();
+    expect(lines).toEqual([
+      `problem: ${path} has no session header with an id and a cwd other than /`,
+    ]);
+    expect(run.counts.items()).toEqual(["problems: 1"]);
+  });
+});
