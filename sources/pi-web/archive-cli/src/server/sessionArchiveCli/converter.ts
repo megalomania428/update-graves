@@ -106,6 +106,9 @@ export class Converter implements MoveContext, EnvContext {
   // session_dirs of Python: filled for a record moved to a new cwd and for a file
   // without a record.
   readonly sessionDirs = new Map<string, string>();
+  // The files --repair has placed, whose mtime --fix-mtime sets back, as settled of
+  // Python.
+  readonly settled: string[] = [];
   // The caches of agent_dir() and default_session_dir() of Python, one per run.
   private agent: string | undefined;
   private readonly defaultSessionDirs = new Map<string, string>();

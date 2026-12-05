@@ -19,6 +19,7 @@ export interface RunSetup {
   readonly reader?: Reader;
   // Ctrl+C of the run.
   readonly interrupted?: () => boolean;
+  readonly fixMtime?: boolean;
 }
 
 // A data dir of --repair in a temporary directory: the archive tree, the pi session
@@ -78,7 +79,7 @@ export class ArchiveTree {
       dryRun: setup.dryRun ?? false,
       naming: undefined,
       opencode: undefined,
-      fixMtime: false,
+      fixMtime: setup.fixMtime ?? false,
     };
     const say = (line: string): void => {
       this.lines.push(line);
