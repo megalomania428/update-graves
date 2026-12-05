@@ -17,6 +17,7 @@ import { messageRow, partRow, writeDatabase } from "./opencodeDb.testSupport.js"
 import {
   assistantData,
   sessionRow,
+  stepPart,
   textPart,
   userData,
 } from "./opencodeRows.testSupport.js";
@@ -355,6 +356,28 @@ describe("importOpencode", () => {
       run.run();
     }).toThrow("EIO");
     expect(readdirSync(slotOf(session).dayDir)).toEqual([]);
+  });
+
+  it("leaves the share and cookies of a real database out of the file (T:1522)", () => {
+    const link = "https://share.example/s/abc123";
+    const secret = "share-secret-1f2e3d";
+    const row = sessionRow("ses_a", CREATED, { directory: CWD, share_url: link });
+    const times = { time_created: CREATED, time_updated: CREATED };
+    const share = { session_id: "ses_a", id: "abc123", secret, url: link, ...times };
+    const headers = { "Set-Cookie": "_cfuvid=1", "request-id": "req_1" };
+    const data = { message: "bad gateway", isRetryable: false, responseHeaders: headers };
+    const reply = assistantData({ error: { name: "APIError", data } });
+    const message = messageRow("ses_a-a", "ses_a", CREATED + 11, reply);
+    const step = partRow("prt_ses_a-a", "ses_a-a", "ses_a", stepPart(1, 1, 0));
+    const database = tree().outside("opencode.db");
+    const tables = { session: [row], session_share: [share], message: [message] };
+    writeDatabase(database, { ...tables, part: [step] });
+    tree().converter({ mode: "opencode", opencode: database }).run();
+    const text = readFileSync(targetOf(OpencodeSession.of(row)), "utf8");
+    for (const hidden of [secret, link, "_cfuvid", "set-cookie"]) {
+      expect(text.toLowerCase()).not.toContain(hidden);
+    }
+    expect(text).toContain("req_1");
   });
 
   it.skipIf(ROOT)("stops on an archive tree it cannot list", () => {
