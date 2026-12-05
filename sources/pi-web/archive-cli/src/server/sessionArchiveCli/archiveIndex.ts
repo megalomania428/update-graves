@@ -1,6 +1,6 @@
 import { basename, dirname, join, relative, sep } from "node:path";
 import { SESSION_FILE_TIME_PATTERN } from "../sessions/sessionArchiveStore.js";
-import { archiveFiles, childDirs, isUnder, summaryFiles } from "./archiveDirs.js";
+import { archiveFiles, isUnder, projectDirs, summaryFiles } from "./archiveDirs.js";
 import { canonicalCwd, comparePaths, textOf } from "./common.js";
 import { ReadError } from "./converter.js";
 import type { ArchiveEntry, TreeSlot } from "./entries.js";
@@ -43,7 +43,7 @@ export class ArchiveIndex {
   // Once per run, as in Python: a second scan would add every file and record again.
   // The scan only reads, so Ctrl+C may stop it before any project, file or summary.
   scan(): void {
-    for (const projectDir of childDirs(this.treeRoot)) {
+    for (const projectDir of projectDirs(this.treeRoot)) {
       this.context.checkInterrupt();
       for (const path of archiveFiles(projectDir)) {
         this.context.checkInterrupt();

@@ -58,6 +58,18 @@ export function childDirs(path: string, pattern?: RegExp): string[] {
     .sort(comparePaths);
 }
 
+// The project directories of the tree. A tree root the run cannot list hides every
+// archived session, so the run stops as for a directory inside a project.
+export function projectDirs(treeRoot: string): string[] {
+  try {
+    return childDirs(treeRoot);
+  } catch (error) {
+    if (!isOsError(error)) throw error;
+    const reason = reasonOf(error, SYSTEM_MESSAGE);
+    throw new Error(`cannot list ${treeRoot}: ${reason}`, { cause: error });
+  }
+}
+
 // A match at index 0 is what pattern.match of Python finds. The copy has no g or y flag,
 // so it keeps no lastIndex between names and calls.
 function withoutState(pattern: RegExp): RegExp {

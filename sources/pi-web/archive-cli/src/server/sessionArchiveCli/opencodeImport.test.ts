@@ -1,0 +1,376 @@
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { ArchiveTree, brokenReader, type RunSetup } from "./archiveTree.testSupport.js";
+import type { Converter } from "./converter.js";
+import { TreeSlot } from "./entries.js";
+import { Interrupted } from "./interrupt.js";
+import { objectOf } from "./json.js";
+import { messageRow, partRow, writeDatabase } from "./opencodeDb.testSupport.js";
+import {
+  assistantData,
+  sessionRow,
+  textPart,
+  userData,
+} from "./opencodeRows.testSupport.js";
+import { OpencodeSession } from "./opencodeValues.js";
+
+type Data = Readonly<Record<string, unknown>>;
+type Rows = Record<"session" | "message" | "part", Data[]>;
+
+const CWD = "/work/p";
+// 2025-10-09T08:53:20.000Z
+const CREATED = 1_760_000_000_000;
+const DAY_MS = 86_400_000;
+const ROOT = process.getuid?.() === 0;
+const UPDATE = "not implemented yet: opencode update";
+const DEFAULT_TITLE = "New session - 2025-10-09T08:53:20.000Z";
+
+let current: ArchiveTree | undefined;
+
+afterEach(() => {
+  current?.remove();
+  current = undefined;
+});
+
+function tree(): ArchiveTree {
+  current ??= new ArchiveTree();
+  return current;
+}
+
+interface SessionSpec {
+  readonly created?: number;
+  readonly parent?: string;
+  readonly directory?: string;
+  readonly title?: string;
+  // The user messages, each with an answer, as OpencodeDb.exchange of the Python tests.
+  readonly exchanges?: number;
+}
+
+function newRows(): Rows {
+  return { session: [], message: [], part: [] };
+}
+
+function add(rows: Rows, sessionId: string, spec: SessionSpec = {}): OpencodeSession {
+  const created = spec.created ?? CREATED;
+  const row = sessionRow(sessionId, created, {
+    parent_id: spec.parent ?? null,
+    directory: spec.directory ?? CWD,
+    title: spec.title ?? "A real title",
+  });
+  rows.session.push(row);
+  for (let index = 0; index < (spec.exchanges ?? 1); index += 1) {
+    const moment = created + 10 + index * 2;
+    const replies = [
+      ["u", moment, userData(), "hi"],
+      ["a", moment + 1, assistantData(), "hello"],
+    ] as const;
+    for (const [suffix, at, data, words] of replies) {
+      const messageId = `${sessionId}-${String(index)}${suffix}`;
+      rows.message.push(messageRow(messageId, sessionId, at, data));
+      rows.part.push(partRow(`prt_${messageId}`, messageId, sessionId, textPart(words)));
+    }
+  }
+  return OpencodeSession.of(row);
+}
+
+// A converter of --opencode over a database with the rows.
+function importer(rows: Rows, setup: RunSetup = {}): Converter {
+  const database = tree().outside("opencode.db");
+  writeDatabase(database, rows);
+  return tree().converter({ ...setup, mode: "opencode", opencode: database });
+}
+
+function slotOf(session: OpencodeSession, cwd = CWD): TreeSlot {
+  return TreeSlot.at(tree().tree(""), cwd, session.created);
+}
+
+function targetOf(session: OpencodeSession, cwd = CWD): string {
+  return join(slotOf(session, cwd).dayDir, session.fileName);
+}
+
+// The file of a session in the default session dir of pi for its cwd.
+function originOf(session: OpencodeSession, cwd = CWD): string {
+  const name = `--${cwd.slice(1).replaceAll("/", "-")}--`;
+  return join(tree().agentDir, "sessions", name, session.fileName);
+}
+
+function entriesOf(path: string): Record<string, unknown>[] {
+  const text = readFileSync(path, "utf8").trimEnd();
+  return text.split("\n").map((line) => objectOf(JSON.parse(line)));
+}
+
+function summaryOf(session: OpencodeSession): Record<string, unknown>[] {
+  const data = objectOf(JSON.parse(readFileSync(slotOf(session).summary, "utf8")));
+  const sessions = data["sessions"];
+  return Array.isArray(sessions) ? sessions.map(objectOf) : [];
+}
+
+function said(prefix: string): string[] {
+  return tree().lines.filter((line) => line.startsWith(prefix));
+}
+
+function unregistered(cwd: string, count: number): string {
+  const sessions = `${String(count)} archived sessions`;
+  return `warning: ${cwd} is not a pi-web project, add it to see its ${sessions}`;
+}
+
+describe("importOpencode", () => {
+  it("writes a new session with the time of its latest entry and a usual mode", () => {
+    const rows = newRows();
+    const session = add(rows, "ses_a");
+    const run = importer(rows);
+    run.run();
+    const target = targetOf(session);
+    const entries = entriesOf(target);
+    expect(entries[0]).toMatchObject({ type: "session", id: "ses_a", cwd: CWD });
+    const stamps = entries.map((entry) => entry["timestamp"]);
+    const times = stamps.filter((stamp) => typeof stamp === "string").map(Date.parse);
+    expect(Math.round(statSync(target).mtimeMs)).toBe(Math.max(...times));
+    // The mode a new file gets under the umask of the test, as Python creates it.
+    const probe = tree().write(tree().outside("probe"), "");
+    expect(statSync(target).mode & 0o777).toBe(statSync(probe).mode & 0o777);
+    expect(readdirSync(dirname(target))).toEqual([session.fileName]);
+    const record = { sessionId: "ses_a", cwd: CWD, originalPath: originOf(session) };
+    expect(summaryOf(session)).toEqual([expect.objectContaining(record)]);
+    expect(run.counts.items()).toEqual(["imported: 1", "warnings: 1"]);
+    expect(said("warning: ")).toEqual([unregistered(CWD, 1)]);
+  });
+
+  it("warns for each cwd without a project in the order of code points", () => {
+    const rows = newRows();
+    add(rows, "ses_a", { directory: "/work/\u{10000}" });
+    add(rows, "ses_b", { directory: "/work/\uE000" });
+    add(rows, "ses_c", { directory: "/work/\uE000" });
+    add(rows, "ses_d");
+    const projects = { projects: [{ path: CWD }] };
+    tree().write(join(tree().dataDir, "projects.json"), JSON.stringify(projects));
+    importer(rows).run();
+    expect(said("warning: ")).toEqual([
+      unregistered("/work/\uE000", 2),
+      unregistered("/work/\u{10000}", 1),
+    ]);
+  });
+
+  it.each(["", "/"])("leaves a session with the directory %j", (directory) => {
+    const rows = newRows();
+    add(rows, "ses_a", { directory });
+    const run = importer(rows);
+    run.run();
+    const message = "opencode session ses_a has no directory other than /";
+    expect(said("problem: ")).toEqual([`problem: ${message}`]);
+    expect(existsSync(tree().tree(""))).toBe(false);
+  });
+
+  it("counts a restored parent present and links its child to it (T:924)", () => {
+    const rows = newRows();
+    const parent = add(rows, "ses_p");
+    const child = add(rows, "ses_c", { parent: "ses_p", created: CREATED + 100 });
+    const recorded = tree().outside("sessions-a/parent.jsonl");
+    tree().write(recorded, ArchiveTree.session("ses_p"));
+    tree().write(slotOf(parent).summary, ArchiveTree.summary({ ses_p: recorded }));
+    const run = importer(rows);
+    run.run();
+    expect(run.counts.get("present")).toBe(1);
+    expect(run.counts.get("imported")).toBe(1);
+    expect(existsSync(targetOf(parent))).toBe(false);
+    expect(entriesOf(targetOf(child))[0]).toMatchObject({ parentSession: recorded });
+    expect(said("warning: ")).toEqual([unregistered(CWD, 2)]);
+  });
+
+  it("leaves a target of another session and imports the child unlinked (T:587)", () => {
+    const rows = newRows();
+    const parent = add(rows, "ses_p");
+    const child = add(rows, "ses_c", { parent: "ses_p", created: CREATED + 100 });
+    const taken = tree().write(targetOf(parent), ArchiveTree.session("ses_other"));
+    const run = importer(rows);
+    run.run();
+    const message = `${taken} exists but is not a file of session ses_p`;
+    expect(said("problem: ")).toEqual([`problem: ${message}`]);
+    expect(readFileSync(taken, "utf8")).toBe(ArchiveTree.session("ses_other"));
+    expect(entriesOf(targetOf(child))[0]).not.toHaveProperty("parentSession");
+    expect(run.counts.get("imported")).toBe(1);
+  });
+
+  it("leaves a session an unreadable file may hold and imports the others", () => {
+    const rows = newRows();
+    const first = add(rows, "ses_a");
+    const second = add(rows, "ses_b", { created: CREATED + 100 });
+    const broken = tree().write(targetOf(first), ArchiveTree.session("ses_a"));
+    const run = importer(rows, { reader: brokenReader(broken) });
+    run.run();
+    const blocked = `session ses_a may be in ${broken}, which cannot be read, left as is`;
+    expect(said("problem: ")).toContain(`problem: ${blocked}`);
+    expect(run.counts.get("problems")).toBe(2);
+    expect(readFileSync(broken, "utf8")).toBe(ArchiveTree.session("ses_a"));
+    expect(existsSync(targetOf(second))).toBe(true);
+  });
+
+  // T:1912-T:1927: the file was moved into a stash of its project, maybe under a hidden
+  // name and without its record; only its name tells its session.
+  it.each([
+    { hidden: false, record: true },
+    { hidden: false, record: false },
+    { hidden: true, record: true },
+    { hidden: true, record: false },
+  ])("leaves a session an unreadable stash file may hold, %o", (stash) => {
+    const rows = newRows();
+    const first = add(rows, "ses_a");
+    const second = add(rows, "ses_b", { created: CREATED + 100 });
+    const name = stash.hidden ? `.${first.fileName}` : first.fileName;
+    const stashed = tree().tree(`work-p--/stash/${name}`);
+    const moved = tree().write(stashed, ArchiveTree.session("ses_a"));
+    if (stash.record) {
+      const records = { ses_a: originOf(first) };
+      tree().write(slotOf(first).summary, ArchiveTree.summary(records));
+    }
+    const run = importer(rows, { reader: brokenReader(moved) });
+    run.run();
+    expect(said(`problem: cannot read ${moved}: `)).toHaveLength(1);
+    expect(said("problem: ").filter((line) => line.includes("ses_a"))).not.toEqual([]);
+    expect(readFileSync(moved, "utf8")).toBe(ArchiveTree.session("ses_a"));
+    expect(existsSync(targetOf(first))).toBe(false);
+    expect(existsSync(targetOf(second))).toBe(true);
+    expect(run.counts.get("imported")).toBe(1);
+  });
+
+  it("imports a session next to an unreadable file of an unknown name (T:1929)", () => {
+    const rows = newRows();
+    const session = add(rows, "ses_b");
+    const unknown = tree().tree("work-p--/unknown.jsonl");
+    const other = tree().write(unknown, ArchiveTree.session("ses_x"));
+    const run = importer(rows, { reader: brokenReader(other) });
+    run.run();
+    expect(said(`problem: cannot read ${other}: `)).toHaveLength(1);
+    expect(existsSync(targetOf(session))).toBe(true);
+    expect(run.counts.get("imported")).toBe(1);
+  });
+
+  it("reports a restored file it cannot read and goes on", () => {
+    const rows = newRows();
+    const first = add(rows, "ses_a");
+    const second = add(rows, "ses_b", { created: CREATED + 100 });
+    tree().write(originOf(first), ArchiveTree.session("ses_a"));
+    const run = importer(rows, { reader: brokenReader(originOf(first)) });
+    run.run();
+    const left = `problem: cannot read ${originOf(first)}: `;
+    const problems = said("problem: ");
+    expect(problems).toHaveLength(1);
+    expect(problems[0]?.startsWith(left)).toBe(true);
+    expect(problems[0]?.endsWith(", session ses_a left as is")).toBe(true);
+    expect(existsSync(targetOf(first))).toBe(false);
+    expect(existsSync(targetOf(second))).toBe(true);
+  });
+
+  describe.each([false, true])("with dryRun %s", (dryRun) => {
+    it("stops at a session in the tree and keeps the sessions before it", () => {
+      const rows = newRows();
+      const first = add(rows, "ses_a");
+      const found = add(rows, "ses_b", { created: CREATED + 100 });
+      const last = add(rows, "ses_c", { created: CREATED + 200 });
+      tree().write(targetOf(found), ArchiveTree.session("ses_b"));
+      const run = importer(rows, { dryRun });
+      expect(() => {
+        run.run();
+      }).toThrow(UPDATE);
+      expect(existsSync(targetOf(first))).toBe(!dryRun);
+      expect(existsSync(targetOf(last))).toBe(false);
+      expect(said("warning: ")).toEqual([]);
+      expect(run.counts.get("imported")).toBe(1);
+      if (dryRun) {
+        expect(said("would import ")).toEqual([
+          `would import ses_a -> ${targetOf(first)}`,
+        ]);
+      } else {
+        expect(summaryOf(first).map((record) => record["sessionId"])).toEqual(["ses_a"]);
+      }
+    });
+
+    it("stops at a session in the flat archive", () => {
+      const rows = newRows();
+      const found = add(rows, "ses_b");
+      tree().write(tree().flat(found.fileName), ArchiveTree.session("ses_b"));
+      const run = importer(rows, { dryRun });
+      expect(() => {
+        run.run();
+      }).toThrow(UPDATE);
+      expect(existsSync(targetOf(found))).toBe(false);
+    });
+  });
+
+  it("writes nothing and starts no pi in a dry run", () => {
+    const rows = newRows();
+    const parent = add(rows, "ses_p", { title: DEFAULT_TITLE });
+    add(rows, "ses_c", { parent: "ses_p", created: CREATED + 100, title: DEFAULT_TITLE });
+    const naming = {
+      pi: tree().outside("no-pi"),
+      model: undefined,
+      limit: undefined,
+      timeout: 1,
+    };
+    const run = importer(rows, { dryRun: true, naming });
+    const before = tree().snapshot();
+    run.run();
+    expect(tree().snapshot()).toEqual(before);
+    expect(run.counts.get("imported")).toBe(2);
+    expect(run.counts.get("unnamed")).toBe(2);
+    expect(said("would import ")[0]).toBe(`would import ses_p -> ${targetOf(parent)}`);
+  });
+
+  it("removes its file when Ctrl+C comes during the translation", () => {
+    const rows = newRows();
+    const first = add(rows, "ses_a");
+    const second = add(rows, "ses_b", { created: CREATED + DAY_MS, exchanges: 2 });
+    const dayDir = slotOf(second).dayDir;
+    // Ctrl+C once the file of the second session exists, before its first message.
+    const interrupted = (): boolean =>
+      existsSync(dayDir) && readdirSync(dayDir).some((name) => name.endsWith(".copying"));
+    const run = importer(rows, { interrupted });
+    expect(() => {
+      run.run();
+    }).toThrow(Interrupted);
+    expect(readdirSync(dayDir)).toEqual([]);
+    expect(existsSync(targetOf(first))).toBe(true);
+    expect(summaryOf(first).map((record) => record["sessionId"])).toEqual(["ses_a"]);
+  });
+
+  it("removes its file when the link fails", () => {
+    const rows = newRows();
+    const session = add(rows, "ses_a");
+    const linker = {
+      link: (): void => {
+        const message = "EIO: i/o error, link";
+        throw Object.assign(new Error(message), { errno: -5, code: "EIO" });
+      },
+    };
+    const run = importer(rows, { linker });
+    expect(() => {
+      run.run();
+    }).toThrow("EIO");
+    expect(readdirSync(slotOf(session).dayDir)).toEqual([]);
+  });
+
+  it.skipIf(ROOT)("stops on an archive tree it cannot list", () => {
+    const rows = newRows();
+    add(rows, "ses_a");
+    const root = tree().tree("");
+    mkdirSync(root, { recursive: true });
+    const run = importer(rows);
+    chmodSync(root, 0o000);
+    try {
+      expect(() => {
+        run.run();
+      }).toThrow(`cannot list ${root}: `);
+    } finally {
+      chmodSync(root, 0o755);
+    }
+    expect(readdirSync(root)).toEqual([]);
+  });
+});

@@ -17,6 +17,7 @@ import { Interrupted } from "./interrupt.js";
 import { compareText } from "./json.js";
 import { Leftovers } from "./leftovers.js";
 import { Namer } from "./namer.js";
+import { importOpencode } from "./opencodeImport.js";
 import type { Options } from "./options.js";
 import { repair } from "./repair.js";
 import { reverse } from "./reverse.js";
@@ -243,6 +244,7 @@ export class Converter implements MoveContext, EnvContext {
     if (mode === "forward") forward(this);
     else if (mode === "reverse") reverse(this);
     else if (mode === "repair") repair(this);
+    else if (mode === "opencode") importOpencode(this);
     else throw new Error(`not implemented yet: ${mode}`);
   }
 }

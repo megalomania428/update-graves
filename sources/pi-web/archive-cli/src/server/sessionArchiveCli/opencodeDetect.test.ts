@@ -1,20 +1,9 @@
-import {
-  chmodSync,
-  mkdirSync,
-  mkdtempSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { chmodSync, mkdirSync, readdirSync } from "node:fs";
+import { dirname } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { SUMMARY_VERSION } from "../sessions/sessionArchiveStore.js";
-import { Converter, ReadError } from "./converter.js";
-import { ArchiveEntry, TreeSlot } from "./entries.js";
+import { ArchiveTree, brokenReader } from "./archiveTree.testSupport.js";
+import { ReadError } from "./converter.js";
+import { TreeSlot } from "./entries.js";
 import { NODE_READER, type Reader } from "./fileTimes.js";
 import {
   ancestorsFirst,
@@ -25,7 +14,6 @@ import {
 import { sessionRow } from "./opencodeRows.testSupport.js";
 import { OpencodePlace } from "./opencodeTranscription.js";
 import { OpencodeSession } from "./opencodeValues.js";
-import type { Options } from "./options.js";
 
 const CWD = "/work/p";
 // 2025-10-09T08:53:20.000Z
@@ -33,16 +21,17 @@ const CREATED = 1_760_000_000_000;
 const ID = "ses_parent";
 const ROOT = process.getuid?.() === 0;
 
-let dir: string | undefined;
+let current: ArchiveTree | undefined;
 
 afterEach(() => {
-  if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
-  dir = undefined;
+  current?.remove();
+  current = undefined;
 });
 
-function tempDir(): string {
-  dir ??= mkdtempSync(join(tmpdir(), "pi-web-archive-detect-"));
-  return dir;
+// The data dir and the files of a test, one per test.
+function tree(): ArchiveTree {
+  current ??= new ArchiveTree();
+  return current;
 }
 
 function session(sessionId: string, parentId: string | null = null): OpencodeSession {
@@ -63,25 +52,13 @@ interface Run {
   readonly said: string[];
 }
 
-// A converter over a data dir in a temporary directory with the tree index of the scan
-// as files, and the place of the session ID with its file in sessions/ there.
+// A converter of --opencode over the data dir of the tree with the tree index of the
+// scan as files, and the place of the session ID with its file in sessions/ there.
 function run(
   files: Record<string, string[]> = {},
   reader: Reader = NODE_READER,
 ): Run {
-  const said: string[] = [];
-  const options: Options = {
-    dataDir: join(tempDir(), "data"),
-    mode: "opencode",
-    dryRun: false,
-    naming: undefined,
-    opencode: undefined,
-    fixMtime: false,
-  };
-  const say = (message: string): void => {
-    said.push(message);
-  };
-  const converter = new Converter(options, say, {}, tempDir(), reader);
+  const converter = tree().converter({ mode: "opencode", reader });
   const archive = { files: new Map(Object.entries(files)) };
   const context = Object.assign(converter, { archive });
   const place = new OpencodePlace({
@@ -91,47 +68,27 @@ function run(
     original: originalPath(),
     parentPath: undefined,
   });
-  return { context, place, said };
+  return { context, place, said: tree().lines };
 }
 
 function originalPath(): string {
-  return join(tempDir(), "sessions", session(ID).fileName);
+  return tree().outside(`sessions/${session(ID).fileName}`);
 }
 
 function flatPath(name: string): string {
-  return join(tempDir(), "data", "archived-sessions", name);
-}
-
-function write(path: string, contents: string | Uint8Array): string {
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, contents);
-  return path;
+  return tree().flat(name);
 }
 
 function sessionFile(path: string, sessionId = ID): string {
-  return write(path, `${JSON.stringify({ type: "session", id: sessionId })}\n`);
+  return tree().write(path, ArchiveTree.session(sessionId));
 }
 
 function summary(place: OpencodePlace, originalPath: string, cwd = CWD): void {
-  const entry = new ArchiveEntry({
-    sessionId: ID,
-    cwd,
-    archivedAt: "2025-10-09T09:00:00.000Z",
-    originalPath,
-    messageCount: 2,
-    name: undefined,
-    parentSessionPath: undefined,
-  });
-  const data = { version: SUMMARY_VERSION, sessions: [entry.toSummary()] };
-  write(place.slot.summary, `${JSON.stringify(data)}\n`);
-}
-
-function indexPath(): string {
-  return join(tempDir(), "data", "archived-sessions.json");
+  tree().write(place.slot.summary, ArchiveTree.summary({ [ID]: originalPath }, cwd));
 }
 
 function index(records: readonly object[]): void {
-  write(indexPath(), `${JSON.stringify({ sessions: records })}\n`);
+  tree().index(records);
 }
 
 function restored(origin: string): object {
@@ -140,32 +97,6 @@ function restored(origin: string): object {
 
 function flatFound(path: string, origin = path): object {
   return { kind: "flat", path, origin };
-}
-
-// The paths under the temporary directory with file contents, to see nothing is written.
-function listed(): Map<string, string> {
-  const names = readdirSync(tempDir(), { encoding: "utf8", recursive: true });
-  return new Map(
-    names.map((name) => {
-      const path = join(tempDir(), name);
-      return [name, statSync(path).isFile() ? readFileSync(path, "utf8") : ""];
-    }),
-  );
-}
-
-// A reader that fails with EIO on one path, as a broken disk does.
-function failingOn(broken: string): Reader {
-  return {
-    ...NODE_READER,
-    open: (path) => {
-      if (path !== broken) return openSync(path, "r");
-      throw Object.assign(new Error(`EIO: i/o error, open '${path}'`), {
-        errno: -5,
-        code: "EIO",
-        path,
-      });
-    },
-  };
 }
 
 describe("opencodeRoot", () => {
@@ -259,8 +190,8 @@ describe("detectImported", () => {
   describe("recorded origin (RecordedOriginTest)", () => {
     it("finds the restored file at the recorded path (T:924)", () => {
       const { context, place } = run();
-      sessionFile(join(tempDir(), "sessions-a", "parent.jsonl"));
-      const recorded = `${tempDir()}/sessions-a/../sessions-a/parent.jsonl`;
+      sessionFile(tree().outside("sessions-a/parent.jsonl"));
+      const recorded = `${tree().dir}/sessions-a/../sessions-a/parent.jsonl`;
       summary(place, recorded);
       expect(detectImported(context, place)).toEqual(restored(recorded));
       expect(context.counts.get("present")).toBe(0);
@@ -268,19 +199,19 @@ describe("detectImported", () => {
 
     it("does not take a file of another session at the recorded path (T:935)", () => {
       const { context, place } = run();
-      summary(place, sessionFile(join(tempDir(), "sessions-a", "p.jsonl"), "ses_other"));
+      summary(place, sessionFile(tree().outside("sessions-a/p.jsonl"), "ses_other"));
       expect(detectImported(context, place)).toEqual({ kind: "absent" });
     });
 
     it("finds nothing when the recorded file is gone (T:943)", () => {
       const { context, place } = run();
-      summary(place, join(tempDir(), "sessions-a", "parent.jsonl"));
+      summary(place, tree().outside("sessions-a/parent.jsonl"));
       expect(detectImported(context, place)).toEqual({ kind: "absent" });
     });
 
     it("prefers the recorded path to the copy in the session dir (T:951)", () => {
       const { context, place } = run();
-      const recorded = sessionFile(join(tempDir(), "sessions-a", "parent.jsonl"));
+      const recorded = sessionFile(tree().outside("sessions-a/parent.jsonl"));
       summary(place, recorded);
       sessionFile(place.original);
       expect(detectImported(context, place)).toEqual(restored(recorded));
@@ -288,14 +219,14 @@ describe("detectImported", () => {
 
     it("takes the copy in the session dir without the recorded file (T:965)", () => {
       const { context, place } = run();
-      summary(place, join(tempDir(), "sessions-a", "parent.jsonl"));
+      summary(place, tree().outside("sessions-a/parent.jsonl"));
       sessionFile(place.original);
       expect(detectImported(context, place)).toEqual(restored(place.original));
     });
 
     it("skips a record of the session with another cwd", () => {
       const { context, place } = run();
-      summary(place, sessionFile(join(tempDir(), "sessions-a", "p.jsonl")), "/work/q");
+      summary(place, sessionFile(tree().outside("sessions-a/p.jsonl")), "/work/q");
       expect(detectImported(context, place)).toEqual({ kind: "absent" });
     });
   });
@@ -342,14 +273,14 @@ describe("detectImported", () => {
       { name: "no sessions", contents: "{}\n" },
     ])("reads an index with $name as no records", ({ contents }) => {
       const { context, place } = run();
-      write(indexPath(), contents);
+      tree().write(tree().indexPath, contents);
       const flat = sessionFile(flatPath(place.session.fileName));
       expect(detectImported(context, place)).toEqual(flatFound(flat));
     });
 
     it("reads an index it cannot open as no records", () => {
       const { context, place } = run();
-      mkdirSync(indexPath(), { recursive: true });
+      mkdirSync(tree().indexPath, { recursive: true });
       const flat = sessionFile(flatPath(place.session.fileName));
       expect(detectImported(context, place)).toEqual(flatFound(flat));
     });
@@ -377,30 +308,30 @@ describe("detectImported", () => {
 
   it("stops on an unreadable flat file of the index before both restored files", () => {
     const renamed = flatPath("renamed.jsonl");
-    const { context, place, said } = run({}, failingOn(renamed));
+    const { context, place, said } = run({}, brokenReader(renamed));
     sessionFile(renamed);
     sessionFile(place.original);
     index([{ sessionId: ID, archivePath: renamed }]);
     expect(() => detectImported(context, place)).toThrow(ReadError);
     expect(said).toEqual([]);
-    summary(place, sessionFile(join(tempDir(), "sessions-a", "parent.jsonl")));
+    summary(place, sessionFile(tree().outside("sessions-a/parent.jsonl")));
     context.summaries.loaded.clear();
     expect(() => detectImported(context, place)).toThrow(ReadError);
     expect(said).toEqual([]);
   });
 
   it("lets a ReadError of the restored file out", () => {
-    const { context, place } = run({}, failingOn(originalPath()));
+    const { context, place } = run({}, brokenReader(originalPath()));
     sessionFile(place.original);
     expect(() => detectImported(context, place)).toThrow(ReadError);
   });
 
   it("writes nothing", () => {
     const { context, place } = run();
-    summary(place, join(tempDir(), "sessions-a", "parent.jsonl"));
+    summary(place, tree().outside("sessions-a/parent.jsonl"));
     index([{ sessionId: ID, originalPath: "/s/a.jsonl" }]);
-    const before = listed();
+    const before = tree().snapshot();
     expect(detectImported(context, place)).toEqual({ kind: "absent" });
-    expect(listed()).toEqual(before);
+    expect(tree().snapshot()).toEqual(before);
   });
 });

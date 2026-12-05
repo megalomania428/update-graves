@@ -109,12 +109,14 @@ describe("pi-web-archive", () => {
     });
   });
 
-  it("does not import from opencode yet, even into a missing data dir", async () => {
+  it("stops on a missing opencode database, even into a missing data dir", async () => {
     expect(
       await run("--opencode", join(root, "opencode.db"), "--data-dir", dataDir),
     ).toEqual({
       code: 2,
-      stdout: "error: not implemented yet: opencode\nnothing to do\n",
+      stdout:
+        `error: opencode database ${join(root, "opencode.db")} is not a file\n` +
+        "nothing to do\n",
       stderr: "",
     });
   });

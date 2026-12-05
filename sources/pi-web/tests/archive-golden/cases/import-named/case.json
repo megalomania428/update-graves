@@ -1,0 +1,52 @@
+{
+  "args": [
+    "--data-dir",
+    "data",
+    "--opencode",
+    "{root}/opencode.db",
+    "--name-unnamed",
+    "--pi",
+    "{root}/bin/fake-pi"
+  ],
+  "databases": {
+    "opencode.db": "/* tsqllint-disable set-ansi set-quoted-identifier set-transaction-isolation-level */\n/* tsqllint-disable data-compression schema-qualify */\n-- The T-SQL rules above do not apply to SQLite: it has no schemas, compression, SET.\n\n-- The tables of opencode 1.15.13 that convert-session-archive.py reads, exactly as\n-- OpencodeDb of tests/test_convert_session_archive.py creates them.\n\n-- Unlike opencode, without indexes, foreign keys and NOT NULL.\n\n-- cspell:ignore opencode sandboxes tsqllint vcs worktree\nCREATE TABLE project (\n  id TEXT PRIMARY KEY,\n  worktree TEXT,\n  vcs TEXT,\n  name TEXT,\n  time_created INTEGER,\n  time_updated INTEGER,\n  sandboxes TEXT\n);\nCREATE TABLE session (\n  id TEXT PRIMARY KEY,\n  project_id TEXT,\n  parent_id TEXT,\n  slug TEXT,\n  directory TEXT,\n  title TEXT,\n  version TEXT,\n  share_url TEXT,\n  time_created INTEGER,\n  time_updated INTEGER,\n  time_archived INTEGER\n);\nCREATE TABLE message (\n  id TEXT PRIMARY KEY,\n  session_id TEXT,\n  time_created INTEGER,\n  time_updated INTEGER,\n  data TEXT\n);\nCREATE TABLE part (\n  id TEXT PRIMARY KEY,\n  message_id TEXT,\n  session_id TEXT,\n  time_created INTEGER,\n  time_updated INTEGER,\n  data TEXT\n);\nCREATE TABLE todo (\n  session_id TEXT,\n  content TEXT,\n  status TEXT,\n  priority TEXT,\n  position INTEGER,\n  time_created INTEGER,\n  time_updated INTEGER\n);\nCREATE TABLE session_message (\n  id TEXT PRIMARY KEY,\n  session_id TEXT,\n  type TEXT,\n  time_created INTEGER,\n  time_updated INTEGER,\n  data TEXT\n);\nCREATE TABLE session_share (\n  session_id TEXT PRIMARY KEY,\n  id TEXT,\n  secret TEXT,\n  url TEXT,\n  time_created INTEGER,\n  time_updated INTEGER\n);\nINSERT INTO session (id, parent_id, project_id, slug, directory, title, version, share_url, time_archived, time_created, time_updated) VALUES ('ses_a', NULL, 'prj_a', 'quick-falcon', '/work/proj-a', 'New session - 2025-10-09T08:53:20.000Z', '1.2.16', NULL, NULL, 1760000000000, 1760000000001);\nINSERT INTO message (id, session_id, time_created, time_updated, data) VALUES ('ses_a-u', 'ses_a', 1760000000010, 1760000000012, '{\"role\": \"user\", \"model\": {\"providerID\": \"p\", \"modelID\": \"m1\"}}');\nINSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES ('prt_00001', 'ses_a-u', 'ses_a', 1760000000010, 1760000000011, '{\"type\": \"text\", \"text\": \"hi\"}');\nINSERT INTO message (id, session_id, time_created, time_updated, data) VALUES ('ses_a-a', 'ses_a', 1760000000011, 1760000000013, '{\"role\": \"assistant\", \"providerID\": \"p\", \"modelID\": \"m1\"}');\nINSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES ('prt_00002', 'ses_a-a', 'ses_a', 1760000000011, 1760000000012, '{\"type\": \"text\", \"text\": \"hello\"}');\n"
+  },
+  "dirs": [
+    "data"
+  ],
+  "env": {
+    "PI_WEB_AGENT_DIR": "{root}/agent",
+    "PI_WEB_AGENT_SESSION_DIR": "{root}/sessions-a",
+    "PI_WEB_CONFIG": "{root}/config.json"
+  },
+  "files": {
+    "bin/fake-pi": "#!/bin/sh\ncat > fake-pi.stdin || exit 1\nprintf '%s\\n' 'fake pi title'\n"
+  },
+  "history": [
+    {
+      "run": {
+        "args": [
+          "--data-dir",
+          "data",
+          "--opencode",
+          "{root}/opencode.db"
+        ]
+      }
+    },
+    {
+      "move": {
+        "from": "data/archived-projects/work-proj-a--/2025/10/09/2025-10-09T08-53-20-000Z_ses_a.jsonl",
+        "to": "preimage/2025-10-09T08-53-20-000Z_ses_a.jsonl"
+      }
+    },
+    {
+      "remove": "data/archived-projects/work-proj-a--/2025/10/summary.json"
+    }
+  ],
+  "modes": {
+    "bin/fake-pi": "0755"
+  },
+  "named_sessions": {
+    "data/archived-projects/work-proj-a--/2025/10/09/2025-10-09T08-53-20-000Z_ses_a.jsonl": "preimage/2025-10-09T08-53-20-000Z_ses_a.jsonl"
+  }
+}
