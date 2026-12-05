@@ -95,6 +95,13 @@ export class ArchiveTree {
     );
   }
 
+  // A converter of --repair whose index has read the tree.
+  scanned(setup: RunSetup = {}): Converter {
+    const converter = this.converter(setup);
+    converter.scanArchive();
+    return converter;
+  }
+
   remove(): void {
     rmSync(this.dir, { recursive: true, force: true });
   }
