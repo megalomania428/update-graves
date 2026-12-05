@@ -363,7 +363,7 @@ describe("the directories of a run", () => {
     }).toThrow(/must /u);
     expect(() => {
       converter(root, env, "reverse").run();
-    }).toThrow("not implemented yet: reverse");
+    }).not.toThrow();
   });
 
   it("does not check the agent dir for an empty or missing data dir", () => {

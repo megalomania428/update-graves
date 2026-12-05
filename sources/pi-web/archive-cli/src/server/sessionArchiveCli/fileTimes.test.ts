@@ -1,6 +1,6 @@
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Converter } from "./converter.js";
 import { FileTimes, setTimes, timesOf, type Times } from "./fileTimes.js";
@@ -190,15 +190,16 @@ describe("Converter", () => {
   it("gives back the access times when the run fails", () => {
     const path = file();
     const say = (): void => undefined;
-    // A mode not ported yet fails on a data dir with entries.
-    const reverse = { ...options, mode: "reverse" as const, dataDir: dir ?? "/" };
+    // An index that is not an object fails --reverse before any write.
+    writeFileSync(join(dirname(path), "archived-sessions.json"), "[]\n");
+    const reverse = { ...options, mode: "reverse" as const, dataDir: dirname(path) };
     const converter = new Converter(reverse, say, {}, "/");
     converter.times.note(path);
     read(path);
     converter.times.rewrite(path);
     expect(() => {
       converter.run();
-    }).toThrow("not implemented yet: reverse");
+    }).toThrow("unsupported archive index");
     expect(timesOf(path)).toEqual(FIRST);
   });
 });
