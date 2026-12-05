@@ -588,8 +588,8 @@ function assertBilling (body: Record<string, unknown>, prompt: string): void {
   assert.equal(system[0], billing[0])
   assert.deepEqual(billing[0], {
     type: 'text',
-    text: 'x-anthropic-billing-header: cc_version=2.1.281.' +
-      `${buildHashFor('2.1.281', prompt)}; cc_entrypoint=cli;`
+    text: 'x-anthropic-billing-header: cc_version=2.1.322.' +
+      `${buildHashFor('2.1.322', prompt)}; cc_entrypoint=cli;`
   })
 }
 export async function runTests (
@@ -598,7 +598,7 @@ export async function runTests (
     settings: SessionBeforeCompactEvent['preparation']['settings']) =>
   SessionBeforeCompactEvent['preparation'] | undefined
 ): Promise<void> {
-  await test('ordinary hooks retain frozen pre-refactor results and guards',
+  await test('ordinary hooks preserve caller controls and apply identity and guards',
     async (t) => {
       const h = new Harness(t)
       assert.deepEqual([...h.hooks.keys()], [
@@ -635,7 +635,7 @@ export async function runTests (
         assert.deepEqual(applyFingerprintPayload(input, fixture.id), fixture.result)
       }
       assert.equal(
-        buildHashFor('2.1.281', 'The real synthetic prompt for regression.'), 'b83'
+        buildHashFor('2.1.322', 'The real synthetic prompt for regression.'), '7c0'
       )
       for (const scope of ['no-model', 'api-key', 'other-provider']) {
         h.model = scope === 'no-model'
@@ -1054,9 +1054,9 @@ export async function runTests (
     assert.equal(call.options.headers?.['X-Auth'], 'yes')
     assert.equal(call.options.headers?.['X-Client-Request-Id'], undefined)
     assert.equal(
-      call.options.headers?.['User-Agent'], 'claude-cli/2.1.281 (external, cli)'
+      call.options.headers?.['user-agent'], 'claude-cli/2.1.322 (external, cli)'
     )
-    assert.equal(call.options.headers?.['user-agent'], undefined)
+    assert.equal(call.options.headers?.['User-Agent'], undefined)
     assert.equal(call.options.timeoutMs, 23)
     assert.equal(call.options.websocketConnectTimeoutMs, 24)
     assert.equal(call.options.maxRetries, 4)
@@ -1114,7 +1114,7 @@ export async function runTests (
     assert.deepEqual(h.calls[2].options.env, { optionsOnly: 'c' })
     assert.equal(h.calls[2].options.headers?.['X-Auth'], undefined)
     assert.equal(
-      h.calls[2].options.headers?.['User-Agent'], 'claude-cli/2.1.281 (external, cli)'
+      h.calls[2].options.headers?.['user-agent'], 'claude-cli/2.1.322 (external, cli)'
     )
     assert.deepEqual(mergeHeaders({ 'X-Drop': 'old', 'x-drop': 'duplicate' },
       { 'X-DROP': null }), { 'X-DROP': null })
@@ -1542,7 +1542,7 @@ export async function runTests (
         assert.ok(Object.keys(headers).every((name) =>
           name.toLowerCase() !== 'x-client-request-id'))
         assert.equal(headers['X-Claude-Code-Session-Id'], fingerprint.sessionId)
-        assert.equal(headers['User-Agent'], 'claude-cli/2.1.281 (external, cli)')
+        assert.equal(headers['user-agent'], 'claude-cli/2.1.322 (external, cli)')
       }
       assert.deepEqual(h.calls[0].options.headers, h.calls[1].options.headers)
       assert.equal(h.bodies.length, 2)
@@ -1880,12 +1880,14 @@ export async function runTests (
       h.model = requestModel
       const rawBodies: Array<Record<string, unknown>> = []
       const finalBodies: Array<Record<string, unknown>> = []
+      const finalHeaders: Headers[] = []
       let providerCalls = 0
       let callbacks = 0
       const fetch: typeof globalThis.fetch = async (_input, init) => {
         const body: unknown = JSON.parse(String(init?.body))
         assert.ok(isRecord(body))
         finalBodies.push(body)
+        finalHeaders.push(new Headers(init?.headers))
         return sseResponse()
       }
       t.mock.method(h.ctx.modelRegistry, 'getProvider', () => strictFake<Provider>({
@@ -1918,7 +1920,8 @@ export async function runTests (
       assert.ok(Array.isArray(raw.messages) && Array.isArray(body.messages))
       const managed = requestModel.id !== 'claude-sonnet-4-5'
       assert.equal(raw.messages.length, managed ? 2 : 1)
-      assert.equal(body.messages.length, 1)
+      assert.deepEqual(body.messages, raw.messages)
+      assert.deepEqual(body.output_config, raw.output_config)
       assert.ok(isRecord(body.messages[0]))
       assert.equal(body.messages[0].role, 'user')
       assert.equal(body.messages[0].output_config, undefined)
@@ -1935,17 +1938,14 @@ export async function runTests (
       assert.ok(systemText.some((text) => typeof text === 'string' &&
           text.includes('context summarization assistant')))
       if (managed) {
-        assert.deepEqual(body.thinking, { type: 'adaptive' })
         assert.ok(isRecord(raw.messages[1]))
         assert.deepEqual(raw.messages[1].content, [])
         assert.ok(isRecord(raw.messages[1].output_config))
         assert.equal(typeof raw.messages[1].output_config.effort, 'string')
       }
-      const fixture = ordinary.cases.find((entry) => entry.id === requestModel.id)
-      if (fixture !== undefined) {
-        assert.deepEqual(applyFingerprintPayload(raw, requestModel.id).betas,
-          fixture.result.betas)
-      }
+      assert.ok(Array.isArray(raw.betas))
+      assert.equal(finalHeaders[0].get('anthropic-beta'), raw.betas.join(','))
+      assert.deepEqual(body.thinking, raw.thinking)
     }
   })
   await test('summary-only guards reject callback corruption ' +

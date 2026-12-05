@@ -9,60 +9,12 @@ import type {
   SessionBeforeTreeEvent, SessionEntry
 } from '@earendil-works/pi-coding-agent'
 import type { Api, Model } from '@earendil-works/pi-ai'
-const CLAUDE_CODE_VERSION = '2.1.281'
-const CLAUDE_CODE_STAINLESS_VERSION = '0.112.1'
-const CLAUDE_CODE_RUNTIME_VERSION = 'v26.3.0'
+const CLAUDE_CODE_VERSION = '2.1.322'
+const CLAUDE_CODE_STAINLESS_VERSION = '0.128.0'
+const CLAUDE_CODE_RUNTIME_VERSION = 'v26.12.1'
 const VERSION_HASH_SALT = '59cf53e54c78'
 const VERSION_HASH_CHARACTER_INDEXES = [4, 7, 20] as const
 const BILLING_PREFIX = 'x-anthropic-billing-header:'
-const BASE_BETAS = [
-  'claude-code-20250219',
-  'oauth-2025-04-20',
-  'interleaved-thinking-2025-05-14',
-  'redact-thinking-2026-02-12',
-  'thinking-token-count-2026-05-13',
-  'context-management-2025-06-27',
-  'prompt-caching-scope-2026-01-05'
-]
-const COMMON_BETAS = [...BASE_BETAS, 'mid-conversation-system-2026-04-07']
-const SONNET_BETAS = [
-  ...COMMON_BETAS,
-  'effort-2025-11-24',
-  'extended-cache-ttl-2025-04-11'
-]
-const OPUS_5_5_BETAS = [
-  ...COMMON_BETAS,
-  'per-turn-control-2026-07-01',
-  'mid-conversation-tool-changes-2026-07-01',
-  'effort-2025-11-24',
-  'fallback-credit-2026-06-01',
-  'extended-cache-ttl-2025-04-11'
-]
-const OPUS_5_BETAS = [
-  ...COMMON_BETAS,
-  'mid-conversation-tool-changes-2026-07-01',
-  'effort-2025-11-24',
-  'fallback-credit-2026-06-01',
-  'extended-cache-ttl-2025-04-11'
-]
-const OPUS_4_8_BETAS = [
-  ...COMMON_BETAS,
-  'mid-conversation-tool-changes-2026-07-01',
-  'effort-2025-11-24',
-  'extended-cache-ttl-2025-04-11'
-]
-const OPUS_4_7_BETAS = [
-  ...BASE_BETAS,
-  'effort-2025-11-24',
-  'extended-cache-ttl-2025-04-11'
-]
-const BETAS_BY_MODEL: Record<string, string[]> = {
-  'claude-sonnet-5': SONNET_BETAS,
-  'claude-opus-5-5': OPUS_5_5_BETAS,
-  'claude-opus-5': OPUS_5_BETAS,
-  'claude-opus-4-8': OPUS_4_8_BETAS,
-  'claude-opus-4-7': OPUS_4_7_BETAS
-}
 export type ProviderPayload = Record<string, unknown>
 export type ProviderSystemBlock = Record<string, unknown>
 function isProviderPayload (payload: unknown): payload is ProviderPayload {
@@ -176,7 +128,7 @@ export function applyFingerprintHeaders (
   setHeader(headers, 'anthropic-version', '2023-06-01')
   setHeader(headers, 'anthropic-dangerous-direct-browser-access', 'true')
   setHeader(headers, 'x-app', 'cli')
-  setHeader(headers, 'User-Agent', `claude-cli/${CLAUDE_CODE_VERSION} (external, cli)`)
+  setHeader(headers, 'user-agent', `claude-cli/${CLAUDE_CODE_VERSION} (external, cli)`)
   setHeader(headers, 'X-Stainless-Package-Version', CLAUDE_CODE_STAINLESS_VERSION)
   setHeader(headers, 'X-Stainless-Timeout', '600')
   setHeader(headers, 'X-Stainless-Arch', stainlessArch())
@@ -190,6 +142,7 @@ export function applyFingerprintHeaders (
 export function applyFingerprintPayload (
   payload: ProviderPayload, modelId: string
 ): ProviderPayload {
+  void modelId
   const prompt = firstUserPrompt(payload)
   const billingBlock: ProviderSystemBlock & { text: string } = {
     type: 'text',
@@ -198,30 +151,8 @@ export function applyFingerprintPayload (
       `${buildHashFor(CLAUDE_CODE_VERSION, prompt)}; cc_entrypoint=cli;`
     )
   }
-  const betas = BETAS_BY_MODEL[modelId] ?? payload.betas
-  const isOpus5 = ['claude-opus-5', 'claude-opus-5-5'].includes(modelId)
-  const thinking = payload.thinking
-  const normalizedThinking = isOpus5 && isProviderPayload(thinking) &&
-    thinking.type === 'adaptive'
-    ? { type: 'adaptive' }
-    : thinking
-  const messages = isOpus5 && Array.isArray(payload.messages)
-    ? payload.messages
-      .filter((message) => !isProviderPayload(message) ||
-        message.role !== 'system' || !Array.isArray(message.content) ||
-        message.content.length > 0)
-      .map((message) => {
-        if (!isProviderPayload(message) || message.role !== 'system') return message
-        const { output_config: outputConfig, ...systemMessage } = message
-        void outputConfig
-        return systemMessage
-      })
-    : payload.messages
   return {
     ...payload,
-    ...(betas === undefined ? {} : { betas }),
-    ...(normalizedThinking === undefined ? {} : { thinking: normalizedThinking }),
-    ...(messages === undefined ? {} : { messages }),
     system: [billingBlock, ...systemWithoutBilling(payload.system)]
   }
 }
