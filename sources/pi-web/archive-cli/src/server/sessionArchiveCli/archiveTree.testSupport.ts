@@ -54,12 +54,17 @@ export class ArchiveTree {
     return text === undefined ? header : `${header}${JSON.stringify({ text })}\n`;
   }
 
-  // The text of a summary.json with a record per session id and original path.
-  static summary(records: Readonly<Record<string, string>>): string {
+  // The text of a summary.json with a record per session id and original path, all of
+  // the project cwd.
+  static summary(
+    records: Readonly<Record<string, string>>,
+    cwd = RECORD_FIELDS.cwd,
+  ): string {
     const sessions = Object.entries(records).map(([sessionId, originalPath]) => ({
       sessionId,
       originalPath,
       ...RECORD_FIELDS,
+      cwd,
     }));
     return JSON.stringify({ version: SUMMARY_VERSION, sessions });
   }

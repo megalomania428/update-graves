@@ -100,6 +100,10 @@ export class Converter implements MoveContext, EnvContext {
   // --dry-run; flush() adds those of emptied summaries. Strings as they are, so build
   // them with join from treeRoot: one directory, one key.
   readonly cleanup = new Set<string>();
+  // The pi session dir of each cwd --repair places a file for, once per run, as
+  // session_dirs of Python: filled for a record moved to a new cwd and for a file
+  // without a record.
+  readonly sessionDirs = new Map<string, string>();
   // The caches of agent_dir() and default_session_dir() of Python, one per run.
   private agent: string | undefined;
   private readonly defaultSessionDirs = new Map<string, string>();

@@ -61,13 +61,13 @@ export function comparePaths(first: string, second: string): number {
 
 // str() of a Python path drops empty and "." parts but keeps exactly two leading
 // slashes, which POSIX leaves to the system.
-function pathText(path: string): string {
+export function pathText(path: string): string {
   const root = /^\/\/(?!\/)/.test(path) ? "//" : path.startsWith("/") ? "/" : "";
   const parts = path.split("/").filter((part) => part !== "" && part !== ".");
   return root + parts.join("/") || ".";
 }
 
-function compareCodePoints(first: string, second: string): number {
+export function compareCodePoints(first: string, second: string): number {
   const code = (char: string): number => char.codePointAt(0) ?? 0;
   return compareLists(Array.from(first), Array.from(second), (a, b) => code(a) - code(b));
 }
