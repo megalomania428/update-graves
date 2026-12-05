@@ -94,3 +94,26 @@ export class ArchiveTree {
     rmSync(this.dir, { recursive: true, force: true });
   }
 }
+
+// A disk whose open() fails with EIO for the paths given, as BrokenFile of the Python
+// tests does for a whole file.
+export function brokenReader(...paths: string[]): Reader {
+  return {
+    ...NODE_READER,
+    open: (path) => {
+      if (!paths.includes(path)) return NODE_READER.open(path);
+      const message = `EIO: i/o error, open '${path}'`;
+      throw Object.assign(new Error(message), { errno: -5, code: "EIO", path });
+    },
+  };
+}
+
+// Ctrl+C that comes after left more checks; none until a test sets left.
+export class Stop {
+  left = Number.POSITIVE_INFINITY;
+
+  readonly interrupted = (): boolean => {
+    this.left -= 1;
+    return this.left < 0;
+  };
+}
