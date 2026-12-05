@@ -14,12 +14,11 @@ export STABLE_RELEASE=true
 export PNPM_CONFIG_STORE_DIR=/cache/pnpm-store
 export XDG_CACHE_HOME=/cache/xdg
 shopt -s nullglob
-# Node with pnpm and the Rust toolchain live in the cached mounts /cache/node and
-# /cache/rustup, so a warm cache installs nothing.
+# Node with pnpm lives in the cached mount /cache/node; the Rust version is defined
+# by the rust-builder image only, so a warm cache installs nothing.
 node_version='26.13.0'
 node_sha256="d28\
 a96af6c38596f6d9d97c0ee531c13d238d757742387d1928de822d959e997" # DevSkim: ignore DS173237
-rust_version='1.99.1'
 node_dir="/cache/node/node-v${node_version}-linux-x64"
 if [[ ! -x "${node_dir}/bin/node" ]]; then
   work="$(mktemp -d -p /cache/node)"
@@ -35,12 +34,19 @@ export PATH="${node_dir}/bin:${PATH}"
 if [[ "$(pnpm --version 2>/dev/null || true)" != "${PNPM_VERSION:?}" ]]; then
   npm install -g "pnpm@${PNPM_VERSION}"
 fi
-export RUSTUP_TOOLCHAIN="${rust_version}"
-if ! rustup toolchain list | grep -q "^${rust_version}-x86_64-unknown-linux-gnu"; then
-  rustup toolchain install "${rust_version}" --profile minimal --no-self-update
+# The upstream tree is the working directory, so its rust-toolchain file would make
+# the rustup proxy download another toolchain; `rustup default` ignores overrides.
+image_toolchain="$(rustup default)"
+image_toolchain="${image_toolchain%% *}"
+if [[ -z "${image_toolchain}" ]]; then
+  echo 'the image has no default Rust toolchain' >&2
+  exit 1
 fi
-if [[ "${GRAVES_TARGET:?}" != 'linux' ]]; then
-  rustup target add x86_64-pc-windows-msvc
+export RUSTUP_TOOLCHAIN="${image_toolchain}" RUSTUP_AUTO_INSTALL=0
+if [[ "${GRAVES_TARGET:?}" == win-* ]] &&
+  ! rustup target list --installed | grep -qx 'x86_64-pc-windows-msvc'; then
+  echo 'the image lacks the x86_64-pc-windows-msvc Rust target' >&2
+  exit 1
 fi
 rustc --version
 # build.rs never reruns when BUILD_TAG changes, so the cached target trees keep

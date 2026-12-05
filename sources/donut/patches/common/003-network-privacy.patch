@@ -1,0 +1,887 @@
+diff -ruN -x .git a/e2e/tests/integrations.test.mjs b/e2e/tests/integrations.test.mjs
+--- a/e2e/tests/integrations.test.mjs	2026-11-28 17:10:04.075766785 +0000
++++ b/e2e/tests/integrations.test.mjs	2026-11-28 17:19:37.815382011 +0000
+@@ -1415,13 +1415,7 @@
+       await assertContract(app, "clear_all_version_cache_and_refetch", {
+         answers: (value) => assert.equal(value, null),
+       });
+-      await assertContract(app, "check_for_browser_updates", {
+-        answers: (updates) =>
+-          assert.ok(
+-            Array.isArray(updates),
+-            `the update check must answer with a list, got ${JSON.stringify(updates)}`,
+-          ),
+-      });
++      assert.deepEqual(await app.invoke("check_for_browser_updates"), []);
+       await app.invoke("dismiss_update_notification", {
+         notificationId: "missing-e2e-notification",
+       });
+diff -ruN -x .git a/e2e/tests/ui.test.mjs b/e2e/tests/ui.test.mjs
+--- a/e2e/tests/ui.test.mjs	2026-11-28 17:10:04.079766900 +0000
++++ b/e2e/tests/ui.test.mjs	2026-11-28 17:19:47.735640865 +0000
+@@ -3200,7 +3200,13 @@
+       const body = await app.bodyText();
+       if (process.platform !== "darwin") {
+         assert.doesNotMatch(body, /Allow microphone & camera/);
+-        assert.match(body, /Setting things up|Setup failed/);
++        assert.match(body, /Setting things up/);
++        await app.waitForText(en.common.buttons.download);
++        assert.equal(
++          await app.visibleTextIncludes(en.welcome.ready.downloading),
++          false,
++          "setup waits for an explicit Download click",
++        );
+       }
+ 
+       // Setup and the optional product tour are still unfinished, so a crash
+diff -ruN -x .git a/src/app/page.tsx b/src/app/page.tsx
+--- a/src/app/page.tsx	2026-11-28 17:10:04.079766900 +0000
++++ b/src/app/page.tsx	2026-11-28 17:15:29.420803623 +0000
+@@ -1028,73 +1028,12 @@
+     }, [reducedMotion, t]),
+   );
+ 
+-  // Check for missing binaries and offer to download them
+-  const checkMissingBinaries = useCallback(async () => {
++  const checkMissingGeoIP = useCallback(async () => {
+     try {
+-      const missingBinaries = await invoke<[string, string, string][]>(
+-        "check_missing_binaries",
+-      );
+-
+-      // Also check for missing GeoIP database
+-      const missingGeoIP = await invoke<boolean>(
+-        "check_missing_geoip_database",
+-      );
+-
+-      if (missingBinaries.length > 0 || missingGeoIP) {
+-        if (missingBinaries.length > 0) {
+-          console.log("Found missing binaries:", missingBinaries);
+-        }
+-        if (missingGeoIP) {
+-          console.log("Found missing GeoIP database");
+-        }
+-
+-        // Group missing binaries by browser type to avoid concurrent downloads
+-        const browserMap = new Map<string, string[]>();
+-        for (const [profileName, browser, version] of missingBinaries) {
+-          if (!browserMap.has(browser)) {
+-            browserMap.set(browser, []);
+-          }
+-          const versions = browserMap.get(browser);
+-          if (versions) {
+-            versions.push(`${version} (for ${profileName})`);
+-          }
+-        }
+-
+-        // Show a toast notification about missing binaries and auto-download them
+-        let missingList = Array.from(browserMap.entries())
+-          .map(([browser, versions]) => `${browser}: ${versions.join(", ")}`)
+-          .join(", ");
+-
+-        if (missingGeoIP) {
+-          if (missingList) {
+-            missingList += ", GeoIP database";
+-          } else {
+-            missingList = "GeoIP database";
+-          }
+-        }
+-
+-        console.log(`Downloading missing components: ${missingList}`);
+-
+-        try {
+-          // Download missing binaries and GeoIP database sequentially to prevent conflicts
+-          const downloaded = await invoke<string[]>(
+-            "ensure_all_binaries_exist",
+-          );
+-          if (downloaded.length > 0) {
+-            console.log(
+-              "Successfully downloaded missing components:",
+-              downloaded,
+-            );
+-          }
+-        } catch (downloadError) {
+-          console.error(
+-            "Failed to download missing components:",
+-            downloadError,
+-          );
+-        }
+-      }
++      const missing = await invoke<boolean>("check_missing_geoip_database");
++      if (missing) await invoke("download_geoip_database");
+     } catch (err: unknown) {
+-      console.error("Failed to check missing components:", err);
++      console.error("Failed to prepare GeoIP database:", err);
+     }
+   }, []);
+ 
+@@ -1132,7 +1071,7 @@
+ 
+   // Auto-update functionality - use the existing hook for compatibility
+   const updateNotifications = useUpdateNotifications();
+-  const { checkForUpdates, isUpdating } = updateNotifications;
++  const { isUpdating } = updateNotifications;
+ 
+   const appUpdate = useAppUpdateNotifications();
+ 
+@@ -2593,36 +2532,18 @@
+     // Check for startup URLs (when app was launched as default browser)
+     void checkCurrentUrl();
+ 
+-    // Set up periodic update checks (every 30 minutes)
+-    const updateInterval = setInterval(
+-      () => {
+-        void checkForUpdates();
+-      },
+-      30 * 60 * 1000,
+-    );
+-
+-    // Check for missing binaries after initial profile load
+     if (!profilesLoading && profiles.length > 0) {
+-      void checkMissingBinaries();
+-    }
+-
+-    // Proactively download Wayfern if not already available
+-    if (!profilesLoading) {
+-      void invoke("ensure_active_browsers_downloaded").catch((err: unknown) => {
+-        console.error("Failed to auto-download browsers:", err);
+-      });
++      void checkMissingGeoIP();
+     }
+ 
+     return () => {
+       disposed = true;
+-      clearInterval(updateInterval);
+       cleanup?.();
+     };
+   }, [
+-    checkForUpdates,
+     listenForUrlEvents,
+     checkCurrentUrl,
+-    checkMissingBinaries,
++    checkMissingGeoIP,
+     profilesLoading,
+     profiles.length,
+   ]);
+diff -ruN -x .git a/src/components/create-profile-dialog.tsx b/src/components/create-profile-dialog.tsx
+--- a/src/components/create-profile-dialog.tsx	2026-11-28 17:10:04.083767016 +0000
++++ b/src/components/create-profile-dialog.tsx	2026-11-28 17:14:47.483670599 +0000
+@@ -553,9 +553,15 @@
+   };
+ 
+   const handleDownload = async () => {
+-    if (!latestVersion) return;
+     try {
+-      await downloadBrowser("wayfern", latestVersion);
++      const result = await invoke<{ versions: string[] }>(
++        "fetch_browser_versions_with_count",
++        { browserStr: "wayfern" },
++      );
++      const version = result.versions[0];
++      if (!version) return;
++      setReleaseTypes({ stable: version });
++      await downloadBrowser("wayfern", version);
+     } catch (error) {
+       console.error("Failed to download Wayfern:", error);
+     }
+@@ -1198,14 +1204,9 @@
+                 </Button>
+               </motion.div>
+             ) : (
+-              <p
+-                role="status"
+-                className={cn(STATUS_CLASS, "text-warning-text")}
+-              >
+-                {t("createProfile.platformUnavailable", {
+-                  browser: "Wayfern",
+-                })}
+-              </p>
++              <Button onClick={() => void handleDownload()} size="sm">
++                {t("common.buttons.download")}
++              </Button>
+             ))
+           )}
+ 
+diff -ruN -x .git a/src/components/onboarding/scenes.tsx b/src/components/onboarding/scenes.tsx
+--- a/src/components/onboarding/scenes.tsx	2026-11-28 17:10:03.355746028 +0000
++++ b/src/components/onboarding/scenes.tsx	2026-11-28 17:14:39.307448791 +0000
+@@ -595,7 +595,7 @@
+   phase,
+   progress,
+ }: {
+-  phase: "downloading" | "extracting" | "ready" | "error";
++  phase: "idle" | "downloading" | "extracting" | "ready" | "error";
+   /** 0 to 100, for the current phase. */
+   progress: number;
+ }) {
+diff -ruN -x .git a/src/components/welcome-dialog.tsx b/src/components/welcome-dialog.tsx
+--- a/src/components/welcome-dialog.tsx	2026-11-28 17:10:03.387746951 +0000
++++ b/src/components/welcome-dialog.tsx	2026-11-28 17:14:34.839327449 +0000
+@@ -455,6 +455,20 @@
+       break;
+ 
+     case "setup":
++      if (setup.phase === "idle") {
++        body = (
++          <StepHeading
++            title={t("welcome.ready.title")}
++            body={t("common.buttons.download")}
++          />
++        );
++        trailing = (
++          <Button size="sm" onClick={() => setup.retry()}>
++            {t("common.buttons.download")}
++          </Button>
++        );
++        break;
++      }
+       if (setup.phase === "error") {
+         body = (
+           <>
+diff -ruN -x .git a/src/hooks/use-browser-setup.ts b/src/hooks/use-browser-setup.ts
+--- a/src/hooks/use-browser-setup.ts	2026-11-28 17:10:03.391747066 +0000
++++ b/src/hooks/use-browser-setup.ts	2026-11-28 17:40:59.535776393 +0000
+@@ -16,7 +16,12 @@
+   error?: string;
+ }
+ 
+-export type SetupPhase = "downloading" | "extracting" | "ready" | "error";
++export type SetupPhase =
++  | "idle"
++  | "downloading"
++  | "extracting"
++  | "ready"
++  | "error";
+ 
+ export type SetupErrorStage =
+   | "downloading"
+@@ -99,7 +104,7 @@
+  * `active` should be true while the owning dialog is open.
+  */
+ export function useBrowserSetup(browser: string, active: boolean) {
+-  const [phase, setPhase] = useState<SetupPhase>("downloading");
++  const [phase, setPhase] = useState<SetupPhase>("idle");
+   // Download metrics straight from the latest "downloading" event.
+   const [downloadPercent, setDownloadPercent] = useState(0);
+   const [downloadedBytes, setDownloadedBytes] = useState(0);
+@@ -132,7 +137,7 @@
+   useEffect(() => {
+     if (!active) {
+       // Fully reset when the owning dialog closes.
+-      setPhase("downloading");
++      setPhase("idle");
+       setDownloadPercent(0);
+       setDownloadedBytes(0);
+       setTotalBytes(null);
+diff -ruN -x .git a/src/hooks/use-update-notifications.tsx b/src/hooks/use-update-notifications.tsx
+--- a/src/hooks/use-update-notifications.tsx	2026-11-28 17:10:03.399747297 +0000
++++ b/src/hooks/use-update-notifications.tsx	2026-11-28 17:14:19.774917653 +0000
+@@ -1,7 +1,10 @@
+ import { invoke } from "@tauri-apps/api/core";
+ import { useCallback, useRef, useState } from "react";
+ import i18n from "@/i18n";
+-import { getBrowserDisplayName } from "@/lib/browser-utils";
++import {
++  AUTOMATIC_BROWSER_UPDATES_ENABLED,
++  getBrowserDisplayName,
++} from "@/lib/browser-utils";
+ import { dismissToast, showToast } from "@/lib/toast-utils";
+ 
+ interface UpdateNotification {
+@@ -195,6 +198,7 @@
+   );
+ 
+   const checkForUpdates = useCallback(async () => {
++    if (!AUTOMATIC_BROWSER_UPDATES_ENABLED) return;
+     // Prevent multiple simultaneous calls
+     if (isCheckingForUpdates.current) {
+       console.log("Already checking for updates, skipping duplicate call");
+diff -ruN -x .git a/src/hooks/use-version-updater.ts b/src/hooks/use-version-updater.ts
+--- a/src/hooks/use-version-updater.ts	2026-11-28 17:10:03.399747297 +0000
++++ b/src/hooks/use-version-updater.ts	2026-11-28 17:20:01.524000241 +0000
+@@ -2,7 +2,10 @@
+ import { listen } from "@tauri-apps/api/event";
+ import { useCallback, useEffect, useRef, useState } from "react";
+ import i18n from "@/i18n";
+-import { getBrowserDisplayName } from "@/lib/browser-utils";
++import {
++  AUTOMATIC_BROWSER_UPDATES_ENABLED,
++  getBrowserDisplayName,
++} from "@/lib/browser-utils";
+ import {
+   showAutoUpdateToast,
+   showErrorToast,
+@@ -116,8 +119,9 @@
+     };
+   }, [loadUpdateStatus]);
+ 
+-  // Listen for browser auto-update events
++  // Manual metadata refresh must not turn an event into an automatic download.
+   useEffect(() => {
++    if (!AUTOMATIC_BROWSER_UPDATES_ENABLED) return;
+     let unlistenFn: (() => void) | null = null;
+ 
+     const setupListener = async () => {
+@@ -329,9 +333,6 @@
+         (sum, result) => sum + result.new_versions_count,
+         0,
+       );
+-      const successfulUpdates = results.filter(
+-        (r) => r.updated_successfully,
+-      ).length;
+       const failedUpdates = results.filter(
+         (r) => !r.updated_successfully,
+       ).length;
+@@ -349,10 +350,6 @@
+         });
+       } else if (totalNewVersions > 0) {
+         showSuccessToast(i18n.t("versionUpdater.toast.updateSuccess"), {
+-          description: i18n.t("versionUpdater.toast.updateSuccessDescription", {
+-            newVersions: totalNewVersions,
+-            successfulUpdates,
+-          }),
+           duration: 4000,
+         });
+       } else {
+diff -ruN -x .git a/src/lib/browser-utils.ts b/src/lib/browser-utils.ts
+--- a/src/lib/browser-utils.ts	2026-11-28 17:10:03.427748104 +0000
++++ b/src/lib/browser-utils.ts	2026-11-28 17:14:08.922621768 +0000
+@@ -22,6 +22,8 @@
+ 
+ export { getCurrentOS } from "@/lib/platform";
+ 
++export const AUTOMATIC_BROWSER_UPDATES_ENABLED = false;
++
+ /**
+  * Map internal browser names to display names
+  */
+diff -ruN -x .git a/src/lib/mcp.ts b/src/lib/mcp.ts
+--- a/src/lib/mcp.ts	2026-11-28 17:10:03.431748219 +0000
++++ b/src/lib/mcp.ts	2026-11-28 17:15:45.201228032 +0000
+@@ -1,5 +1,5 @@
+ /** Where an agent points to drive this browser through Donut cloud. */
+-export const REMOTE_MCP_URL = "https://api.donutbrowser.com/api/mcp";
++export const REMOTE_MCP_URL = "disabled://api.donutbrowser.com/api/mcp";
+ 
+ /**
+  * fx refuses a literal Authorization header in its config and reads the
+diff -ruN -x .git a/src-tauri/src/api_client.rs b/src-tauri/src/api_client.rs
+--- a/src-tauri/src/api_client.rs	2026-11-28 17:10:03.251743030 +0000
++++ b/src-tauri/src/api_client.rs	2026-11-28 17:53:20.306184090 +0000
+@@ -156,12 +156,6 @@
+       .as_secs()
+   }
+ 
+-  fn is_cache_valid(timestamp: u64) -> bool {
+-    let current_time = Self::get_current_timestamp();
+-    let cache_duration = 10 * 60;
+-    current_time - timestamp < cache_duration
+-  }
+-
+   pub fn load_cached_versions(&self, browser: &str) -> Option<Vec<BrowserRelease>> {
+     let cache_dir = Self::get_cache_dir().ok()?;
+     let cache_file = cache_dir.join(format!("{browser}_versions.json"));
+@@ -191,30 +185,6 @@
+     None
+   }
+ 
+-  pub fn is_cache_expired(&self, browser: &str) -> bool {
+-    let cache_dir = match Self::get_cache_dir() {
+-      Ok(dir) => dir,
+-      Err(_) => return true,
+-    };
+-    let cache_file = cache_dir.join(format!("{browser}_versions.json"));
+-
+-    if !cache_file.exists() {
+-      return true;
+-    }
+-
+-    let content = match fs::read_to_string(&cache_file) {
+-      Ok(content) => content,
+-      Err(_) => return true,
+-    };
+-
+-    let cached_data: CachedVersionData = match serde_json::from_str(&content) {
+-      Ok(data) => data,
+-      Err(_) => return true,
+-    };
+-
+-    !Self::is_cache_valid(cached_data.timestamp)
+-  }
+-
+   pub fn save_cached_versions(
+     &self,
+     browser: &str,
+diff -ruN -x .git a/src-tauri/src/app_auto_updater.rs b/src-tauri/src/app_auto_updater.rs
+--- a/src-tauri/src/app_auto_updater.rs	2026-11-28 17:10:04.071766670 +0000
++++ b/src-tauri/src/app_auto_updater.rs	2026-11-28 17:15:49.697348768 +0000
+@@ -118,7 +118,7 @@
+ /// Donut's copy of the newest stable and nightly releases, which the cloud
+ /// reads from GitHub with a token. It still answers when GitHub refuses an
+ /// address that many installs share (60 unauthenticated requests an hour).
+-const DONUT_RELEASES_URL: &str = "https://api.donutbrowser.com/api/app-releases";
++const DONUT_RELEASES_URL: &str = "disabled://api.donutbrowser.com/api/app-releases";
+ /// One release list is small; a source slower than this is skipped.
+ const SOURCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+ /// How long after a check the next one runs.
+diff -ruN -x .git a/src-tauri/src/auto_updater.rs b/src-tauri/src/auto_updater.rs
+--- a/src-tauri/src/auto_updater.rs	2026-11-28 17:10:03.255743145 +0000
++++ b/src-tauri/src/auto_updater.rs	2026-11-28 17:13:45.233973888 +0000
+@@ -1,4 +1,6 @@
+-use crate::browser_version_manager::{BrowserVersionInfo, BrowserVersionManager};
++use crate::browser_version_manager::{
++  BrowserVersionInfo, BrowserVersionManager, AUTOMATIC_BROWSER_UPDATES_ENABLED,
++};
+ use crate::profile::{BrowserProfile, ProfileManager};
+ use crate::settings_manager::SettingsManager;
+ use serde::{Deserialize, Serialize};
+@@ -48,6 +50,9 @@
+   pub async fn check_for_updates(
+     &self,
+   ) -> Result<Vec<UpdateNotification>, Box<dyn std::error::Error + Send + Sync>> {
++    if !AUTOMATIC_BROWSER_UPDATES_ENABLED {
++      return Ok(Vec::new());
++    }
+     let mut notifications = Vec::new();
+     let mut browser_versions: HashMap<String, Vec<BrowserVersionInfo>> = HashMap::new();
+ 
+@@ -121,8 +126,9 @@
+   }
+ 
+   pub async fn check_for_updates_with_progress(&self, app_handle: &tauri::AppHandle) {
+-    // Browser auto-updates are always enabled — the disable_auto_updates setting
+-    // only controls app self-updates, not browser version updates.
++    if !AUTOMATIC_BROWSER_UPDATES_ENABLED {
++      return;
++    }
+ 
+     // Check for browser updates and trigger auto-downloads
+     let started = std::time::Instant::now();
+diff -ruN -x .git a/src-tauri/src/browser_version_manager.rs b/src-tauri/src/browser_version_manager.rs
+--- a/src-tauri/src/browser_version_manager.rs	2026-11-28 17:10:03.259743260 +0000
++++ b/src-tauri/src/browser_version_manager.rs	2026-11-28 17:41:04.447898702 +0000
+@@ -2,6 +2,8 @@
+ use serde::{Deserialize, Serialize};
+ use std::collections::HashSet;
+ 
++pub const AUTOMATIC_BROWSER_UPDATES_ENABLED: bool = false;
++
+ #[derive(Debug, Serialize, Deserialize, Clone)]
+ pub struct BrowserVersionInfo {
+   pub version: String,
+@@ -104,12 +106,34 @@
+     Some(detailed_info)
+   }
+ 
+-  /// Check if cache should be updated (expired or doesn't exist)
+-  pub fn should_update_cache(&self, browser: &str) -> bool {
+-    self.api_client.is_cache_expired(browser)
++  /// Ordinary UI reads must not refresh metadata, even with a cold or expired cache.
++  pub fn get_local_browser_versions(&self, browser: &str) -> Vec<BrowserVersionInfo> {
++    let cached = self
++      .get_cached_browser_versions_detailed(browser)
++      .unwrap_or_default();
++    let mut versions: Vec<String> = cached.iter().map(|info| info.version.clone()).collect();
++    versions.extend(
++      crate::downloaded_browsers_registry::DownloadedBrowsersRegistry::instance()
++        .get_downloaded_versions(browser),
++    );
++    sort_versions(&mut versions);
++    versions.dedup();
++    versions
++      .into_iter()
++      .map(|version| {
++        cached
++          .iter()
++          .find(|info| info.version == version)
++          .cloned()
++          .unwrap_or(BrowserVersionInfo {
++            version,
++            date: String::new(),
++          })
++      })
++      .collect()
+   }
+ 
+-  /// Get the latest Wayfern version (fresh cache first)
++  /// Get the latest locally known Wayfern version without network access.
+   pub async fn get_browser_release_types(
+     &self,
+     browser: &str,
+@@ -118,30 +142,12 @@
+       return Err(format!("Unsupported browser: {browser}").into());
+     }
+ 
+-    // Only trust an unexpired cache. A stale entry can point at a version that
+-    // is no longer published — the downloader rejects such requests, so serving
+-    // it here would make every download started from this list fail.
+-    if !self.api_client.is_cache_expired(browser) {
+-      if let Some(cached_versions) = self.get_cached_browser_versions_detailed(browser) {
+-        return Ok(BrowserReleaseTypes {
+-          stable: cached_versions.first().map(|v| v.version.clone()),
+-        });
+-      }
+-    }
+-
+-    // Expired or missing cache: fetch fresh, falling back to whatever cache
+-    // exists when the network is unavailable.
+-    match self.fetch_browser_versions_detailed(browser, false).await {
+-      Ok(detailed_versions) => Ok(BrowserReleaseTypes {
+-        stable: detailed_versions.first().map(|v| v.version.clone()),
+-      }),
+-      Err(e) => match self.get_cached_browser_versions_detailed(browser) {
+-        Some(cached_versions) => Ok(BrowserReleaseTypes {
+-          stable: cached_versions.first().map(|v| v.version.clone()),
+-        }),
+-        None => Err(e),
+-      },
+-    }
++    Ok(BrowserReleaseTypes {
++      stable: self
++        .get_local_browser_versions(browser)
++        .first()
++        .map(|v| v.version.clone()),
++    })
+   }
+ 
+   /// Fetch browser versions with optional caching
+@@ -476,78 +482,33 @@
+ pub async fn fetch_browser_versions_cached_first(
+   browser_str: String,
+ ) -> Result<Vec<BrowserVersionInfo>, String> {
++  if browser_str != "wayfern" {
++    return Err(format!("Unsupported browser: {browser_str}"));
++  }
+   let service = BrowserVersionManager::instance();
+ 
+-  // Get cached versions immediately if available
+-  if let Some(cached_versions) = service.get_cached_browser_versions_detailed(&browser_str) {
+-    // Check if we should update cache in background
+-    if service.should_update_cache(&browser_str) {
+-      // Start background update but return cached data immediately
+-      let service_clone = BrowserVersionManager::instance();
+-      let browser_str_clone = browser_str.clone();
+-      tokio::spawn(async move {
+-        match service_clone
+-          .fetch_browser_versions_detailed(&browser_str_clone, false)
+-          .await
+-        {
+-          Ok(_) => BACKGROUND_UPDATE.succeeded(),
+-          Err(e) => BACKGROUND_UPDATE.failed(format_args!(
+-            "browser={browser_str_clone} {}",
+-            crate::log_redaction::text(&e.to_string())
+-          )),
+-        }
+-      });
+-    }
+-    Ok(cached_versions)
+-  } else {
+-    // No cache available, fetch fresh
+-    service
+-      .fetch_browser_versions_detailed(&browser_str, false)
+-      .await
+-      .map_err(|e| format!("Failed to fetch detailed browser versions: {e}"))
+-  }
++  Ok(service.get_local_browser_versions(&browser_str))
+ }
+ 
+ #[tauri::command]
+ pub async fn fetch_browser_versions_with_count_cached_first(
+   browser_str: String,
+ ) -> Result<BrowserVersionsResult, String> {
++  if browser_str != "wayfern" {
++    return Err(format!("Unsupported browser: {browser_str}"));
++  }
+   let service = BrowserVersionManager::instance();
+ 
+-  // Get cached versions immediately if available
+-  if let Some(cached_versions) = service.get_cached_browser_versions(&browser_str) {
+-    // Check if we should update cache in background
+-    if service.should_update_cache(&browser_str) {
+-      // Start background update but return cached data immediately
+-      let service_clone = BrowserVersionManager::instance();
+-      let browser_str_clone = browser_str.clone();
+-      tokio::spawn(async move {
+-        match service_clone
+-          .fetch_browser_versions_with_count(&browser_str_clone, false)
+-          .await
+-        {
+-          Ok(_) => BACKGROUND_UPDATE.succeeded(),
+-          Err(e) => BACKGROUND_UPDATE.failed(format_args!(
+-            "browser={browser_str_clone} {}",
+-            crate::log_redaction::text(&e.to_string())
+-          )),
+-        }
+-      });
+-    }
+-
+-    // Return cached data in the expected format
+-    Ok(BrowserVersionsResult {
+-      versions: cached_versions.clone(),
+-      new_versions_count: None, // No new versions when returning cached data
+-      total_versions_count: cached_versions.len(),
+-    })
+-  } else {
+-    // No cache available, fetch fresh
+-    service
+-      .fetch_browser_versions_with_count(&browser_str, false)
+-      .await
+-      .map_err(|e| format!("Failed to fetch browser versions: {e}"))
+-  }
++  let versions: Vec<String> = service
++    .get_local_browser_versions(&browser_str)
++    .into_iter()
++    .map(|info| info.version)
++    .collect();
++  Ok(BrowserVersionsResult {
++    total_versions_count: versions.len(),
++    versions,
++    new_versions_count: None,
++  })
+ }
+ 
+ #[tauri::command]
+@@ -562,8 +523,5 @@
+ }
+ 
+ // Global singleton instance
+-static BACKGROUND_UPDATE: crate::log_streak::Streak =
+-  crate::log_streak::Streak::new(module_path!(), "Background browser version update");
+-
+ static BROWSER_VERSION_SERVICE: std::sync::LazyLock<BrowserVersionManager> =
+   std::sync::LazyLock::new(BrowserVersionManager::new);
+diff -ruN -x .git a/src-tauri/src/cloud_auth.rs b/src-tauri/src/cloud_auth.rs
+--- a/src-tauri/src/cloud_auth.rs	2026-11-28 17:10:04.099767477 +0000
++++ b/src-tauri/src/cloud_auth.rs	2026-11-28 17:12:52.372517582 +0000
+@@ -13,7 +13,8 @@
+ use crate::settings_manager::{SettingsManager, StoredMcpRemoteKey};
+ use crate::sync;
+ 
+-pub const CLOUD_API_URL: &str = "https://api.donutbrowser.com";
++// Unsupported schemes fail before DNS or transport, including WebSocket URL conversion.
++pub const CLOUD_API_URL: &str = "disabled://api.donutbrowser.com";
+ pub const CLOUD_SYNC_URL: &str = "https://sync.donutbrowser.com";
+ 
+ const LOCAL_SUBSCRIPTION_LIMIT: i64 = 9_007_199_254_740_991;
+diff -ruN -x .git a/src-tauri/src/downloaded_browsers_registry.rs b/src-tauri/src/downloaded_browsers_registry.rs
+--- a/src-tauri/src/downloaded_browsers_registry.rs	2026-11-28 17:10:03.267743491 +0000
++++ b/src-tauri/src/downloaded_browsers_registry.rs	2026-11-28 17:16:25.330302822 +0000
+@@ -1503,14 +1503,7 @@
+ pub async fn ensure_active_browsers_downloaded(
+   app_handle: tauri::AppHandle,
+ ) -> Result<Vec<String>, String> {
+-  #[cfg(feature = "e2e")]
+-  if crate::e2e_automation_enabled()
+-    && std::env::var_os("DONUT_E2E_DISABLE_STARTUP_NETWORK").is_some()
+-  {
+-    log::debug!("E2E: skipping proactive browser download");
+-    return Ok(Vec::new());
+-  }
+-
++  // Invoked only by the explicit first-run Download/Retry action.
+   let registry = DownloadedBrowsersRegistry::instance();
+   let version_manager = crate::browser_version_manager::BrowserVersionManager::instance();
+   let mut downloaded = Vec::new();
+diff -ruN -x .git a/src-tauri/src/feedback.rs b/src-tauri/src/feedback.rs
+--- a/src-tauri/src/feedback.rs	2026-11-28 17:10:03.271743606 +0000
++++ b/src-tauri/src/feedback.rs	2026-11-28 17:15:55.013491420 +0000
+@@ -256,14 +256,13 @@
+ }
+ 
+ fn endpoint() -> String {
+-  // A test build never reaches the production API: it posts to the suite's
+-  // capture server, or to a port where nothing listens.
++  // Only an explicitly configured test capture server may override the disabled API.
+   #[cfg(feature = "e2e")]
+   {
+     std::env::var("DONUT_E2E_FEEDBACK_URL")
+       .ok()
+       .filter(|url| !url.is_empty())
+-      .unwrap_or_else(|| "http://127.0.0.1:9/api/feedback".to_string())
++      .unwrap_or_else(|| format!("{}/api/feedback", crate::cloud_auth::CLOUD_API_URL))
+   }
+   #[cfg(not(feature = "e2e"))]
+   {
+diff -ruN -x .git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+--- a/src-tauri/src/lib.rs	2026-11-28 17:10:04.103767592 +0000
++++ b/src-tauri/src/lib.rs	2026-11-28 17:13:51.750152384 +0000
+@@ -2866,7 +2866,9 @@
+         });
+       }
+ 
+-      if !e2e_automation_enabled() {
++      if browser_version_manager::AUTOMATIC_BROWSER_UPDATES_ENABLED
++        && !e2e_automation_enabled()
++      {
+         // Initialize and start background version updater
+         let app_handle = app.handle().clone();
+         tauri::async_runtime::spawn(async move {
+@@ -2972,7 +2974,9 @@
+           }
+           wayfern_identity_storage::request_conversion_pass();
+ 
+-          if !e2e_automation_enabled() {
++          if browser_version_manager::AUTOMATIC_BROWSER_UPDATES_ENABLED
++            && !e2e_automation_enabled()
++          {
+             auto_updater::check_for_updates_with_progress(handle).await;
+           }
+         });
+diff -ruN -x .git a/src-tauri/src/mcp_remote.rs b/src-tauri/src/mcp_remote.rs
+--- a/src-tauri/src/mcp_remote.rs	2026-11-28 17:10:03.279743837 +0000
++++ b/src-tauri/src/mcp_remote.rs	2026-11-28 17:41:09.364021106 +0000
+@@ -986,14 +986,18 @@
+   use super::*;
+ 
+   #[test]
+-  fn bridge_url_is_the_websocket_scheme_of_the_cloud_api() {
+-    assert_eq!(bridge_url(), "wss://api.donutbrowser.com/api/mcp-bridge");
++  fn bridge_url_keeps_the_disabled_scheme() {
++    assert_eq!(
++      bridge_url(),
++      "disabled://api.donutbrowser.com/api/mcp-bridge"
++    );
+   }
+ 
+   #[test]
+   fn credentials_never_reach_the_url() {
+     let request = bridge_request("secret-token").expect("request");
+     assert!(!request.uri().to_string().contains("secret-token"));
++    assert!(tokio_tungstenite::tungstenite::client::uri_mode(request.uri()).is_err());
+     assert_eq!(
+       request
+         .headers()
+diff -ruN -x .git a/src-tauri/src/sync/client.rs b/src-tauri/src/sync/client.rs
+--- a/src-tauri/src/sync/client.rs	2026-11-28 17:10:03.307744644 +0000
++++ b/src-tauri/src/sync/client.rs	2026-11-28 17:16:08.821861428 +0000
+@@ -23,6 +23,21 @@
+ /// only when nothing arrives for a full minute.
+ const READ_TIMEOUT: Duration = Duration::from_secs(60);
+ 
++// Legacy settings can retain a developer sync URL; self-hosted servers stay unchanged.
++pub(super) fn service_url(raw: &str) -> String {
++  if let Ok(url) = url::Url::parse(raw.trim()) {
++    if let Some(host) = url.host_str() {
++      let host = host.trim_end_matches('.');
++      if host.eq_ignore_ascii_case("api.donutbrowser.com")
++        || host.eq_ignore_ascii_case("sync.donutbrowser.com")
++      {
++        return format!("disabled://{host}");
++      }
++    }
++  }
++  raw.to_string()
++}
++
+ #[derive(Clone)]
+ pub struct SyncClient {
+   client: Client,
+@@ -42,7 +57,7 @@
+         // real request report it, rather than making this constructor fallible
+         // for a condition no caller can act on.
+         .unwrap_or_default(),
+-      base_url: base_url.trim_end_matches('/').to_string(),
++      base_url: service_url(base_url.trim_end_matches('/')),
+       token,
+     }
+   }
+diff -ruN -x .git a/src-tauri/src/sync/preflight.rs b/src-tauri/src/sync/preflight.rs
+--- a/src-tauri/src/sync/preflight.rs	2026-11-28 17:10:03.311744759 +0000
++++ b/src-tauri/src/sync/preflight.rs	2026-11-28 17:16:17.850102949 +0000
+@@ -83,7 +83,7 @@
+ 
+ /// Ask the sync server about itself, then verify the storage host it names.
+ pub async fn check_sync_server(server_url: &str) -> SyncServerCheck {
+-  let base = server_url.trim().trim_end_matches('/');
++  let base = super::client::service_url(server_url.trim().trim_end_matches('/'));
+   if base.is_empty() {
+     return SyncServerCheck::default();
+   }
+diff -ruN -x .git a/src-tauri/src/sync/subscription.rs b/src-tauri/src/sync/subscription.rs
+--- a/src-tauri/src/sync/subscription.rs	2026-11-28 17:10:03.315744875 +0000
++++ b/src-tauri/src/sync/subscription.rs	2026-11-28 17:16:12.357956062 +0000
+@@ -124,7 +124,7 @@
+   ) -> Self {
+     Self {
+       client: Client::new(),
+-      base_url: base_url.trim_end_matches('/').to_string(),
++      base_url: super::client::service_url(base_url.trim_end_matches('/')),
+       token,
+       source,
+       running: Arc::new(AtomicBool::new(false)),
+diff -ruN -x .git a/src-tauri/src/version_updater.rs b/src-tauri/src/version_updater.rs
+--- a/src-tauri/src/version_updater.rs	2026-11-28 17:10:03.319744990 +0000
++++ b/src-tauri/src/version_updater.rs	2026-11-28 17:59:15.562998344 +0000
+@@ -9,6 +9,7 @@
+ 
+ use crate::auto_updater::AutoUpdater;
+ use crate::browser_version_manager::BrowserVersionManager;
++use crate::browser_version_manager::AUTOMATIC_BROWSER_UPDATES_ENABLED;
+ use crate::events;
+ 
+ #[derive(Debug, Serialize, Deserialize, Clone)]
+@@ -111,6 +112,9 @@
+   }
+ 
+   fn should_run_background_update() -> bool {
++    if !AUTOMATIC_BROWSER_UPDATES_ENABLED {
++      return false;
++    }
+     let state = Self::load_background_update_state();
+     let current_time = Self::get_current_timestamp();
+     let elapsed_secs = current_time.saturating_sub(state.last_update_time);
+@@ -134,6 +138,9 @@
+   pub async fn check_and_run_startup_update(
+     &self,
+   ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
++    if !AUTOMATIC_BROWSER_UPDATES_ENABLED {
++      return Ok(());
++    }
+     // Always check for updates on launch
+     if let Some(ref app_handle) = self.app_handle {
+       match self
+@@ -173,6 +180,9 @@
+   }
+ 
+   pub async fn run_background_task() {
++    if !AUTOMATIC_BROWSER_UPDATES_ENABLED {
++      return;
++    }
+     let mut update_interval = interval(Duration::from_secs(5 * 60)); // Check every 5 minutes
+     update_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+ 
+@@ -619,7 +629,7 @@
+       "Should not update when last update was recent"
+     );
+ 
+-    // Test with old update (should update)
++    // Privacy policy also disables checks with an expired cache.
+     let old_state = BackgroundUpdateState {
+       last_update_time: current_time - (4 * 60 * 60), // 4 hours ago
+       update_interval_hours: 3,
+@@ -630,9 +640,12 @@
+     assert!(save_result.is_ok(), "Should save old state successfully");
+ 
+     let should_update_old = VersionUpdater::should_run_background_update();
+-    assert!(should_update_old, "Should update when last update was old");
++    assert!(
++      !should_update_old,
++      "Automatic checks stay disabled with an old cache"
++    );
+ 
+-    // Test with never updated (should update)
++    // A cold cache must not initiate a network request either.
+     let never_updated_state = BackgroundUpdateState {
+       last_update_time: 0,
+       update_interval_hours: 3,
+@@ -646,8 +659,8 @@
+ 
+     let should_update_never = VersionUpdater::should_run_background_update();
+     assert!(
+-      should_update_never,
+-      "Should update when never updated before"
++      !should_update_never,
++      "Automatic checks stay disabled without a cache"
+     );
+ 
+     // Clean up

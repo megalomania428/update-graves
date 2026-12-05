@@ -5,7 +5,7 @@
 
 [Donut Browser](https://github.com/donutbrowser/donutbrowser) is an anti-detect browser manager built with Tauri. This recipe builds patched Windows x64 and Linux x64 releases from the upstream ref in `build.yaml` and publishes them only to the private `megalomania428/update-bunker` repository.
 
-Every target is a separate matrix job on `ubuntu-24.04`; the glibc baseline of the Linux AppImage comes from the image, not from the runner. `scripts/build.sh` frees disk space and sets up rootless Podman when the runner lacks them, builds a local Podman image from `Dockerfile` – `mirror.gcr.io/ubuntu:22.04` for Linux, `mirror.gcr.io/ubuntu:24.04` with LLVM, NSIS and cargo-xwin for Windows – and runs `scripts/container.sh` in it, which installs pinned Node, pnpm from `packageManager` of the upstream and the pinned Rust toolchain into cached mounts when they are missing. Windows targets are cross-built with cargo-xwin and clang-cl against the pinned MSVC CRT and Windows SDK, downloaded from Microsoft on the first build; by using them the build accepts the Microsoft license at <https://go.microsoft.com/fwlink/?LinkId=2086102>.
+Every target is a separate matrix job on `ubuntu-24.04`; the glibc baseline of the Linux AppImage comes from the image, not from the runner. `scripts/build.sh` frees disk space and sets up rootless Podman when the runner lacks them, pulls `ghcr.io/megalomania428/rust-builder:latest` – `mirror.gcr.io/ubuntu:22.04` with the packages of all targets, LLVM 19, NSIS, cargo-xwin and the Rust toolchain with the Windows target, built by the `container-images` repository, which alone defines the Rust version – and runs `scripts/container.sh` in it, which installs pinned Node and pnpm from `packageManager` of the upstream into cached mounts when they are missing. Windows targets are cross-built with cargo-xwin and clang-cl against the pinned MSVC CRT and Windows SDK, downloaded from Microsoft on the first build; by using them the build accepts the Microsoft license at <https://go.microsoft.com/fwlink/?LinkId=2086102>.
 
 Each target publishes one asset, where `<version>` is `GRAVES_FILE_VERSION`:
 
@@ -15,13 +15,16 @@ Each target publishes one asset, where `<version>` is `GRAVES_FILE_VERSION`:
 
 The portable directory also includes `donut-daemon.exe` and `WebView2Loader.dll` when the build produces them.
 
-Node with pnpm, the Rust toolchain, the cargo registry, the pnpm store, the Tauri tools, the MSVC CRT and SDK of Windows and the Rust `target` tree of dependencies are cached under `~/.cache/donut` and `.graves/upstream/src-tauri/target`; own crates are always rebuilt, so the cached tree never carries an old version. On a Linux host Tauri finds no `NSIS.exe` in its cached `NSIS` directory, so `win-set` recreates it and downloads `nsis_tauri_utils.dll` from GitHub on every build.
+Node with pnpm, the cargo registry, the pnpm store, the Tauri tools, the MSVC CRT and SDK of Windows and the Rust `target` tree of dependencies are cached under `~/.cache/donut` and `.graves/upstream/src-tauri/target`; own crates are always rebuilt, so the cached tree never carries an old version. On a Linux host Tauri finds no `NSIS.exe` in its cached `NSIS` directory, so `win-set` recreates it and downloads `nsis_tauri_utils.dll` from GitHub on every build.
 
 ## Patches
 
 ### `patches/common`
 
 - `001-version-no-updater` – set version `0.35.5-p000` and disable the self-update check and download of the application
+- `002-local-subscription` – use offline Enterprise capabilities and remove local subscription gates in the frontend, MCP, REST API, profiles, fingerprints, launch settings and sync.
+  - Subscription refreshes no longer query the cloud. Real sign-in, team roles, service credentials and server-side limits remain independent of this local override.
+- `003-network-privacy` – disable automatic browser checks/downloads and developer service transports; ordinary UI reads use local versions. Explicit metadata refresh and browser downloads remain available.
 
 ### `patches/windows`
 
