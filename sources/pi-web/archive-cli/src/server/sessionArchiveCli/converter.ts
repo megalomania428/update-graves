@@ -18,6 +18,7 @@ import { compareText } from "./json.js";
 import { Leftovers } from "./leftovers.js";
 import { Namer } from "./namer.js";
 import type { Options } from "./options.js";
+import { reverse } from "./reverse.js";
 import { Summaries } from "./summaries.js";
 
 const TREE_DIR_NAME = "archived-projects";
@@ -236,6 +237,7 @@ export class Converter implements MoveContext, EnvContext {
     // sessions stop on one before any write; --reverse does not need it.
     if (mode !== "reverse") this.agentDir();
     if (mode === "forward") forward(this);
+    else if (mode === "reverse") reverse(this);
     else throw new Error(`not implemented yet: ${mode}`);
   }
 }
