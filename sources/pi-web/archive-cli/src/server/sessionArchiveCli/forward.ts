@@ -123,13 +123,16 @@ export function forwardRecord(
     return false;
   }
   const source = join(flatDir, fileName);
-  const moment = recordMoment(context, source, sessionId, cwd, fileName);
+  // The tree, --reverse and PI WEB find a file by the name of its originalPath. By the
+  // answer of the user a renamed flat file gets that name back, where Python keeps it.
+  const treeName = basename(original) === "" ? fileName : basename(original);
+  const moment = recordMoment(context, source, sessionId, cwd, treeName);
   if (moment === undefined) {
     context.problem(`cannot date session ${sessionId}`);
     return false;
   }
   const slot = TreeSlot.at(context.treeRoot, cwd, moment);
-  const target = join(slot.dayDir, fileName);
+  const target = join(slot.dayDir, treeName);
   if (!PLACED.has(place(context, source, target, sessionId))) return false;
   // Under --dry-run the file has not moved.
   const readable = exists(target) ? target : source;
@@ -190,6 +193,21 @@ function flatFiles(flatDir: string): string[] {
   }
 }
 
+// PI WEB looks for the file of a record in the month of its summary, in the day that the
+// time of the kept name gives, whatever the month and year of that time. A name without
+// a time is searched in every day, so the day of the orphan is as good as any.
+function dayDirOf(
+  context: ForwardContext,
+  entry: ArchiveEntry,
+  slot: TreeSlot,
+  keptName: string,
+): string {
+  const moment = keptName === "" ? undefined : createdMs(entry.sessionId, keptName);
+  if (moment === undefined) return slot.dayDir;
+  const named = TreeSlot.at(context.treeRoot, entry.cwd, moment);
+  return join(slot.monthDir, basename(named.dayDir));
+}
+
 // A session file of the flat directory without an index record: its record comes from
 // its header and is on disk before the file moves.
 function forwardOrphan(
@@ -208,18 +226,26 @@ function forwardOrphan(
     return;
   }
   const slot = TreeSlot.at(context.treeRoot, entry.cwd, moment);
-  const name = basename(path);
-  const target = join(slot.dayDir, name);
   const known = context.summaries
     .entries(slot.summary)
-    .some((item) => item.sameSession(entry));
-  if (!known) {
+    .find((item) => item.sameSession(entry));
+  // --reverse and PI WEB look for the file by the name of the original path it keeps.
+  const keptName = known?.fileName ?? "";
+  const name = keptName === "" ? basename(path) : keptName;
+  const target = join(dayDirOf(context, entry, slot, keptName), name);
+  if (known === undefined) {
     context.summaries.upsert(slot.summary, entry);
     context.flush();
   }
   if (!PLACED.has(place(context, path, target, entry.sessionId))) {
-    if (!known) context.summaries.remove(slot.summary, entry);
+    if (known === undefined) context.summaries.remove(slot.summary, entry);
     return;
+  }
+  // A known record, as --reverse killed after its move leaves it, keeps where the session
+  // came from and when it was archived. By the answer of the user; Python takes its guess.
+  if (known !== undefined) {
+    entry.originalPath = known.originalPath;
+    entry.archivedAt = known.archivedAt;
   }
   context.summaries.upsert(slot.summary, entry);
   nameEntry(context, entry, exists(target) ? target : path);

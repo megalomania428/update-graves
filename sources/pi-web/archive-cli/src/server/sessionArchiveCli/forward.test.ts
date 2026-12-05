@@ -162,7 +162,11 @@ describe("forwardRecord", () => {
     const { run, flatDir } = setup();
     const name = `.${NAME}`;
     session(join(flatDir, name), HEADER, MESSAGE);
-    const record = { ...RECORD, archivePath: `/old/${name}` };
+    const record = {
+      ...RECORD,
+      originalPath: `/sessions/${name}`,
+      archivePath: `/old/${name}`,
+    };
     expect(forwardRecord(run, record, flatDir)).toBe(true);
     const day = slot(run, "2024-01-02T03:04:05.000Z");
     expect(existsSync(join(day.dayDir, name))).toBe(true);
@@ -176,6 +180,23 @@ describe("forwardRecord", () => {
     const day = slot(run, HEADER.timestamp);
     expect(existsSync(join(day.dayDir, "plain.jsonl"))).toBe(true);
     expect(run.summaries.entries(day.summary)).toHaveLength(1);
+  });
+
+  // By the answer of the user the file gets the name of its originalPath back, where
+  // --reverse and PI WEB look for it; Python keeps the name of the renamed flat file.
+  it("names a renamed flat file in the tree after its original path", () => {
+    const { run, flatDir } = setup();
+    const renamed = join(flatDir, "renamed.jsonl");
+    session(renamed, HEADER, MESSAGE);
+    const record = { ...RECORD, archivePath: "/old/renamed.jsonl" };
+    expect(forwardRecord(run, record, flatDir)).toBe(true);
+    // The name of the original path dates the session, not the header of the file.
+    const day = slot(run, "2024-01-02T03:04:05.000Z");
+    expect(existsSync(join(day.dayDir, NAME))).toBe(true);
+    expect(existsSync(join(day.dayDir, "renamed.jsonl"))).toBe(false);
+    expect(existsSync(renamed)).toBe(false);
+    expect(run.summaries.entries(day.summary)).toEqual([new ArchiveEntry(RECORD)]);
+    expect(run.counts.items()).toEqual(["moved: 1"]);
   });
 
   it("finds the file an interrupted run placed and keeps it", () => {
@@ -375,6 +396,55 @@ describe("forward", () => {
     },
   );
 
+  // By the answer of the user a known summary record keeps where the session came from,
+  // and the file takes the name of that path, where --reverse and PI WEB look for it.
+  it("names a session file without a record after its known summary record", () => {
+    const { run, flatDir } = setup();
+    const copy = join(flatDir, "copy.jsonl");
+    session(copy, HEADER, MESSAGE);
+    // Dated by the header: the name has no time and the id is not a UUIDv7.
+    const day = slot(run, HEADER.timestamp);
+    mkdirSync(dirname(day.summary), { recursive: true });
+    writeFileSync(day.summary, `${JSON.stringify({ version: 1, sessions: [RECORD] })}\n`);
+    forward(run);
+    // The month is that of the summary, the day is that of the name: 2024-01-02.
+    expect(existsSync(join(day.monthDir, "02", NAME))).toBe(true);
+    expect(existsSync(join(day.dayDir, NAME))).toBe(false);
+    expect(existsSync(join(day.dayDir, "copy.jsonl"))).toBe(false);
+    expect(existsSync(copy)).toBe(false);
+    const summary: unknown = JSON.parse(readFileSync(day.summary, "utf8"));
+    const kept = { originalPath: RECORD.originalPath, archivedAt: RECORD.archivedAt };
+    expect(summary).toMatchObject({ sessions: [{ ...kept, messageCount: 1 }] });
+    expect(run.counts.items()).toEqual(["moved: 1", "warnings: 1"]);
+  });
+
+  // The month is that of the record, the day follows the name of the original path.
+  it.each([
+    ["the same month", "2024-01-03", "2024-01-02", "2024-01-02", "2024-01-03"],
+    ["another month", "2024-02-03", "2024-01-02", "2024-02-02", "2024-02-03"],
+    ["a name without a date", "2024-02-03", "plain", "2024-02-03", "2024-02-02"],
+  ])("places a file without a record by its known record in %s", (_, orphan, kept, to, not) => {
+    const { run, flatDir } = setup();
+    const name = `${orphan}T03-04-05-000Z_${ID}.jsonl`;
+    const path = join(flatDir, name);
+    session(path, HEADER, MESSAGE);
+    const day = (date: string): TreeSlot => slot(run, `${date}T03:04:05.000Z`);
+    const dated = `${kept}T03-04-05-000Z_${ID}.jsonl`;
+    const keptName = kept === "plain" ? "plain.jsonl" : dated;
+    const record = { ...RECORD, originalPath: `/sessions/${keptName}` };
+    const summary = day(orphan).summary;
+    mkdirSync(dirname(summary), { recursive: true });
+    writeFileSync(summary, `${JSON.stringify({ version: 1, sessions: [record] })}\n`);
+    forward(run);
+    expect(existsSync(join(day(to).dayDir, keptName))).toBe(true);
+    expect(existsSync(join(day(not).dayDir, keptName))).toBe(false);
+    expect(existsSync(join(day(orphan).dayDir, name))).toBe(false);
+    expect(existsSync(path)).toBe(false);
+    const saved: unknown = JSON.parse(readFileSync(summary, "utf8"));
+    const same = { originalPath: record.originalPath, archivedAt: record.archivedAt };
+    expect(saved).toMatchObject({ sessions: [same] });
+  });
+
   it("leaves a session file without a record that it cannot date", () => {
     const { run, lines, flatDir, agentDir } = setup();
     const path = join(flatDir, "plain.jsonl");
@@ -408,6 +478,40 @@ describe("forward", () => {
     expect(readFileSync(`${migrated}-3`, "utf8")).toBe('{"sessions": []}\n');
     expect(existsSync(indexPath)).toBe(false);
     expect(existsSync(flatDir)).toBe(false);
+  });
+
+  // Without an index the summary record is known and stays as it was; with one, the
+  // record the run wrote for a file without an index record goes again.
+  it.each([
+    ["a record", [RECORD], ["problems: 1"]],
+    ["a file without a record", [], ["problems: 1", "warnings: 1"]],
+    ["a file with a summary record", undefined, ["problems: 1", "warnings: 1"]],
+  ])("keeps both files when another session is in the place of %s", (_, records, counts) => {
+    const { run, flatDir } = setup();
+    const source = join(flatDir, NAME);
+    session(source, HEADER, MESSAGE);
+    const day = slot(run, "2024-01-02T03:04:05.000Z");
+    const target = join(day.dayDir, NAME);
+    session(target, { ...HEADER, id: "ses_b" }, MESSAGE);
+    const files = [readFileSync(source, "utf8"), readFileSync(target, "utf8")];
+    const indexPath = join(dirname(flatDir), INDEX_NAME);
+    if (records !== undefined) {
+      writeFileSync(indexPath, `${JSON.stringify({ sessions: records })}\n`);
+    }
+    const entry = { ...RECORD, archivedAt: MTIME, messageCount: 1 };
+    const summary = `${JSON.stringify({ version: 1, sessions: [entry] })}\n`;
+    if (records === undefined) writeFileSync(day.summary, summary);
+    forward(run);
+    expect([readFileSync(source, "utf8"), readFileSync(target, "utf8")]).toEqual(files);
+    expect(run.counts.items()).toEqual(counts);
+    if (records === undefined) {
+      expect(existsSync(indexPath)).toBe(false);
+      expect(readFileSync(day.summary, "utf8")).toBe(summary);
+    } else {
+      const kept: unknown = JSON.parse(readFileSync(indexPath, "utf8"));
+      expect(kept).toEqual({ sessions: records });
+      expect(existsSync(day.summary)).toBe(false);
+    }
   });
 
   it("stops at Ctrl+C between sessions with the index as it was", () => {
