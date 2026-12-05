@@ -158,7 +158,7 @@ describe("SessionArchiveStore", () => {
     });
     const store = new SessionArchiveStore(archiveRoot);
 
-    await expect(store.archive(sessionInput({ sessionId: SESSION_ID, path: sourcePath }))).rejects.toThrow("--repair");
+    await expect(store.archive(sessionInput({ sessionId: SESSION_ID, path: sourcePath }))).rejects.toThrow(/undoing the operation failed too, stop PI WEB and run pi-web-archive --repair$/);
 
     vi.restoreAllMocks();
     const archivePath = join(archiveRoot, "workspace-demo--", "2026", "10", "22", SESSION_FILE);

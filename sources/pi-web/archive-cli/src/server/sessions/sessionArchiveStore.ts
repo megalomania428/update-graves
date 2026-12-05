@@ -131,7 +131,7 @@ const COPY_CHUNK_BYTES = 1024 * 1024;
 /** `link()` failures meaning another filesystem or one without hard links: copy instead. */
 export const LINK_FALLBACK_CODES: ReadonlySet<string> = new Set(["EXDEV", "EPERM", "ENOTSUP"]);
 export const DIR_SYNC_UNSUPPORTED_CODES: ReadonlySet<string> = new Set(["EISDIR", "EPERM", "EINVAL"]);
-const REPAIR_HINT = "stop PI WEB and run the release asset pi-web-convert-session-archive-<version>.py with --repair";
+const REPAIR_HINT = "stop PI WEB and run pi-web-archive --repair";
 
 export function defaultSessionArchiveRootDir(env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): string {
   return join(piWebDataDir(env, cwd), "archived-projects");

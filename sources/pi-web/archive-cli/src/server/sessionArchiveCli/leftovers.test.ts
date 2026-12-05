@@ -1,7 +1,8 @@
-import { existsSync, linkSync, readFileSync } from "node:fs";
+import { existsSync, linkSync, opendirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ArchiveTree } from "./archiveTree.testSupport.js";
+import { comparePaths } from "./common.js";
 import { NODE_READER, type Reader } from "./fileTimes.js";
 import { Interrupted } from "./interrupt.js";
 
@@ -61,6 +62,42 @@ function present(...paths: string[]): boolean[] {
   return paths.map((path) => existsSync(path));
 }
 
+// Twelve backups of one month with the same mtime and their own record each. The test
+// tells the listing order from the order of code points only while the last listed
+// backup is not the last by code points, so such backups are deleted and the listing
+// is read again; fewer than two left means this file system cannot tell them apart.
+function equalBackups(skip: (note: string) => never): { order: string[] } {
+  for (const name of "dakblchjegif".split("")) {
+    tree.write(
+      join(monthDir(), `.summary.json.${name}.previous`),
+      ArchiveTree.summary({ [`ses_${name}`]: `/s/${name}.jsonl` }),
+      EARLIER,
+    );
+  }
+  for (;;) {
+    const order = listed().map((name) => name.split(".")[3] ?? "");
+    if (order.length < 2) {
+      return skip(`the listing ${order.join("")} is in the order of code points`);
+    }
+    const last = order.at(-1) ?? "";
+    if (last !== [...order].sort().at(-1)) return { order };
+    rmSync(join(monthDir(), `.summary.json.${last}.previous`));
+  }
+}
+
+function listed(): string[] {
+  const dir = opendirSync(monthDir());
+  const names: string[] = [];
+  try {
+    for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
+      names.push(entry.name);
+    }
+  } finally {
+    dir.closeSync();
+  }
+  return names;
+}
+
 describe("Leftovers.readBackup", () => {
   it("loads the newest backup by mtime when the month has no summary.json", () => {
     const older = tree.write(
@@ -108,23 +145,34 @@ describe("Leftovers.readBackup", () => {
     expect(converter.summaries.loaded.size).toBe(0);
   });
 
-  it("takes the later name for backups with equal times", () => {
-    // Python keeps the order of the listing between equal mtimes, which the file system
-    // decides: an environment difference, here the names decide by code points.
-    tree.write(
-      join(monthDir(), ".summary.json.a.previous"),
-      ArchiveTree.summary({ ses_a: "/s/a.jsonl" }),
-      EARLIER,
-    );
-    tree.write(
-      join(monthDir(), ".summary.json.b.previous"),
-      ArchiveTree.summary({ ses_b: "/s/b.jsonl" }),
-      EARLIER,
-    );
+  it("takes the last backup of the listing for equal times", (context) => {
+    const { order } = equalBackups(context.skip);
+    const last = order.at(-1) ?? "";
+    const summary = join(monthDir(), "summary.json");
+    const backup = (name: string): string =>
+      join(monthDir(), `.summary.json.${name}.previous`);
     const converter = tree.converter();
     converter.leftovers.readBackup(monthDir());
-    const loaded = converter.summaries.loaded.get(join(monthDir(), "summary.json"));
-    expect(loaded?.map((entry) => entry.sessionId)).toEqual(["ses_b"]);
+    const loaded = converter.summaries.loaded.get(summary);
+    expect(loaded?.map((entry) => entry.sessionId)).toEqual([`ses_${last}`]);
+    const others = order.slice(0, -1).map(backup);
+    const removed = [...others].sort(comparePaths);
+    tree.converter({ dryRun: true }).leftovers.clean(monthDir());
+    expect(tree.lines).toEqual([
+      `would restore ${summary} from ${backup(last)}`,
+      ...removed.map((path) => `would remove ${path}`),
+    ]);
+    expect(present(summary, ...others)).toEqual([false, ...others.map(() => true)]);
+    tree.lines.length = 0;
+    tree.converter().leftovers.clean(monthDir());
+    expect(tree.lines).toEqual([
+      `restored ${summary} from ${backup(last)}`,
+      ...removed.map((path) => `removed ${path} left by an interrupted operation`),
+    ]);
+    expect(readFileSync(summary, "utf8")).toBe(
+      ArchiveTree.summary({ [`ses_${last}`]: `/s/${last}.jsonl` }),
+    );
+    expect(present(...others)).toEqual(others.map(() => false));
   });
 });
 

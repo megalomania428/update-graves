@@ -109,18 +109,6 @@ describe("pi-web-archive", () => {
     });
   });
 
-  it.each([
-    [["--repair"], "repair"],
-  ])("does not convert a data dir with entries yet: %j", async (argv, mode) => {
-    await mkdir(dataDir);
-    await writeFile(join(dataDir, "projects.json"), "[]\n", "utf8");
-    expect(await run(...argv, "--data-dir", dataDir)).toEqual({
-      code: 2,
-      stdout: `error: not implemented yet: ${mode}\nnothing to do\n`,
-      stderr: "",
-    });
-  });
-
   it("does not import from opencode yet, even into a missing data dir", async () => {
     expect(
       await run("--opencode", join(root, "opencode.db"), "--data-dir", dataDir),

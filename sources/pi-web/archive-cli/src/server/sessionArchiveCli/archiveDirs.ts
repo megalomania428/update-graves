@@ -8,6 +8,7 @@ import {
 import { comparePaths, exists, isDir, isFile } from "./common.js";
 import { reasonOf, SYSTEM_MESSAGE } from "./files.js";
 import { isOsError } from "./fileTimes.js";
+import { COPYING } from "./leftovers.js";
 
 const SESSION_SUFFIX = ".jsonl";
 
@@ -71,6 +72,29 @@ export function* monthDirs(projectDir: string): Generator<string, void, undefine
   }
 }
 
+// The month directories of every project in the order of Python, year by year, all
+// listed before --reverse or --repair changes anything.
+export function monthsOf(treeRoot: string): string[] {
+  return listedDirs(treeRoot).flatMap((project) =>
+    listedDirs(project, YEAR_DIR_PATTERN).flatMap((year) =>
+      listedDirs(year, MONTH_DIR_PATTERN),
+    ),
+  );
+}
+
+// A directory of the tree that cannot be listed stops the run before any move with the
+// message of the other modes; Python stops there as well, with the error of the system.
+// The days of a month are listed only by entryFile, later, and stop as in Python.
+function listedDirs(path: string, pattern?: RegExp): string[] {
+  try {
+    return childDirs(path, pattern);
+  } catch (error) {
+    if (!isOsError(error)) throw error;
+    const reason = reasonOf(error, SYSTEM_MESSAGE);
+    throw new Error(`cannot list ${path}: ${reason}`, { cause: error });
+  }
+}
+
 // Session files at any depth, hidden names included, as rglob() of Python 3.13 finds
 // them; a file that cannot be stat-ed stops the run.
 export function archiveFiles(projectDir: string): string[] {
@@ -83,6 +107,34 @@ export function archiveFiles(projectDir: string): string[] {
 // type, so a directory with that name fails when it is read, as in Python.
 export function summaryFiles(projectDir: string): string[] {
   return walked(projectDir, (name) => name === SUMMARY_FILE_NAME).sort(comparePaths);
+}
+
+// The unfinished copies .*.copying of the header rewrites, as glob() and rglob() of
+// Python 3.13 find them: right in flatDir, none when it is missing or not a directory,
+// and at any depth of each project. A directory that cannot be listed stops the run.
+export function copyLeftovers(flatDir: string, treeRoot: string): string[] {
+  const matches = (name: string): boolean =>
+    name.length > COPYING.length && name.startsWith(".") && name.endsWith(COPYING);
+  const flat = flatDirectory(flatDir)
+    ? listed(flatDir).map(({ name }) => name)
+    : [];
+  const found = flat.filter(matches).map((name) => join(flatDir, name));
+  for (const projectDir of childDirs(treeRoot)) {
+    found.push(...walked(projectDir, matches));
+  }
+  return found.sort(comparePaths);
+}
+
+// A system error of the stat of the flat directory, such as a link into a directory
+// that cannot be entered, stops the run like a listing that fails.
+function flatDirectory(flatDir: string): boolean {
+  try {
+    return isDir(flatDir);
+  } catch (error) {
+    if (!isOsError(error)) throw error;
+    const reason = reasonOf(error, SYSTEM_MESSAGE);
+    throw new Error(`cannot list ${flatDir}: ${reason}`, { cause: error });
+  }
 }
 
 // The paths with the names matches takes at any depth of projectDir, hidden ones too.

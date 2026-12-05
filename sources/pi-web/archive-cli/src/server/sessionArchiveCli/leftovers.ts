@@ -1,4 +1,4 @@
-import { readdirSync, renameSync, statSync } from "node:fs";
+import { opendirSync, readdirSync, renameSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { SUMMARY_FILE_NAME } from "../sessions/sessionArchiveStore.js";
@@ -159,27 +159,50 @@ export class Leftovers {
   }
 }
 
-// _backups of Python, the oldest first by the nanoseconds of their mtime. Python keeps
-// the order of the listing between equal times, which the file system decides; here the
-// names decide by code points.
+// _backups of Python, the oldest first by the nanoseconds of their mtime. Between equal
+// times the order of the directory listing decides, as the stable sort of Python does.
 function backupsOf(monthDir: string): string[] {
-  const timed = matching(monthDir, SUMMARY_PREFIX, PREVIOUS)
-    .sort(comparePaths)
+  const timed = listing(monthDir)
+    .filter((name) => isOfKind(name, SUMMARY_PREFIX, PREVIOUS))
+    .map((name) => join(monthDir, name))
     .map((path) => ({ path, mtimeNs: statSync(path, { bigint: true }).mtimeNs }));
   timed.sort((first, second) => Number(first.mtimeNs - second.mtimeNs));
   return timed.map(({ path }) => path);
+}
+
+// The names of a directory in the order the file system lists them, like os.scandir();
+// readdirSync() sorts them.
+function listing(directory: string): string[] {
+  const names: string[] = [];
+  try {
+    const dir = opendirSync(directory);
+    try {
+      for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
+        names.push(entry.name);
+      }
+    } finally {
+      dir.closeSync();
+    }
+  } catch (error) {
+    if (isOsError(error)) return [];
+    throw error;
+  }
+  return names;
+}
+
+function isOfKind(name: string, prefix: string, suffix: string): boolean {
+  return (
+    name.length >= prefix.length + suffix.length &&
+    name.startsWith(prefix) &&
+    name.endsWith(suffix)
+  );
 }
 
 // The paths of glob("<prefix>*<suffix>") of Python 3.13: hidden names included and the
 // star possibly empty, so the prefix and the suffix must not overlap.
 function matching(directory: string, prefix: string, suffix: string): string[] {
   return namesIn(directory)
-    .filter(
-      (name) =>
-        name.length >= prefix.length + suffix.length &&
-        name.startsWith(prefix) &&
-        name.endsWith(suffix),
-    )
+    .filter((name) => isOfKind(name, prefix, suffix))
     .map((name) => join(directory, name));
 }
 

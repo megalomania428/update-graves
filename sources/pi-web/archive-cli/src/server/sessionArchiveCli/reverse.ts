@@ -1,14 +1,9 @@
 import { basename, join } from "node:path";
-import {
-  MONTH_DIR_PATTERN,
-  SUMMARY_FILE_NAME,
-  YEAR_DIR_PATTERN,
-} from "../sessions/sessionArchiveStore.js";
-import { childDirs } from "./archiveDirs.js";
+import { SUMMARY_FILE_NAME } from "../sessions/sessionArchiveStore.js";
+import { monthsOf } from "./archiveDirs.js";
 import { exists, FLAT_DIR_NAME, INDEX_NAME, PLACED, textOf } from "./common.js";
-import { ReadError } from "./converter.js";
 import { entryFile } from "./entries.js";
-import { reading, writeJson } from "./files.js";
+import { writeJson } from "./files.js";
 import { place, type PlaceContext } from "./place.js";
 import { flatRecord, readIndex, type Summaries } from "./summaries.js";
 
@@ -87,24 +82,5 @@ function reverseMonth(
       known.set(entry.sessionId, record);
     }
     context.summaries.remove(summary, entry);
-  }
-}
-
-// The month directories of every project in the order of Python, year by year.
-function monthsOf(treeRoot: string): string[] {
-  return listed(treeRoot).flatMap((project) =>
-    listed(project, YEAR_DIR_PATTERN).flatMap((year) => listed(year, MONTH_DIR_PATTERN)),
-  );
-}
-
-// A directory of the tree that cannot be listed stops the run before any move with the
-// message of the other modes; Python stops there as well, with the error of the system.
-// The days of a month are listed only by entryFile, later, and stop as in Python.
-function listed(path: string, pattern?: RegExp): string[] {
-  try {
-    return reading(path, () => childDirs(path, pattern));
-  } catch (error) {
-    if (!(error instanceof ReadError)) throw error;
-    throw new Error(`cannot list ${path}: ${error.reason}`, { cause: error });
   }
 }
