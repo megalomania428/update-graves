@@ -14,7 +14,7 @@ import { readSummary, type Summaries } from "./summaries.js";
 const PREVIOUS = ".previous";
 const TEMP = ".tmp";
 const MOVING = ".moving";
-const COPYING = ".copying";
+export const COPYING = ".copying";
 const SUMMARY_PREFIX = `.${SUMMARY_FILE_NAME}.`;
 
 // What the leftovers of interrupted operations need from the run.
