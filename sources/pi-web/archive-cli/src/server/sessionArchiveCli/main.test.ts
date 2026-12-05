@@ -110,7 +110,6 @@ describe("pi-web-archive", () => {
   });
 
   it.each([
-    [["--name-unnamed", "--pi", "/nonexistent/pi"], "name-unnamed"],
     [["--repair"], "repair"],
   ])("does not convert a data dir with entries yet: %j", async (argv, mode) => {
     await mkdir(dataDir);

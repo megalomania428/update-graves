@@ -209,7 +209,7 @@ export function fsyncDir(path: string): void {
   }
 }
 
-function isPermissionError(error: unknown): boolean {
+export function isPermissionError(error: unknown): boolean {
   return PERMISSION_CODES.some((code) => isNodeErrorWithCode(error, code));
 }
 
