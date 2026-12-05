@@ -41,6 +41,9 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
   - `--repair` leaves a session as it is with a problem when a session file it cannot read may hold it, as `--opencode` does, where the script places the readable file of the session and drops the record of the unreadable one
   - it keeps an index renamed before as `archived-sessions.json.migrated-<UTC time>` in the same second and renames the new one with `-2`, `-3` and so on after that name, where the script replaces the earlier file
   - the default mode, like the other modes that place sessions, stops with exit code 2 before any write when the PI WEB config it takes the agent directory from is unreadable or not JSON, as PI WEB does at start, where the script skips such a config
+  - it names the file of an old index record in `archived-projects/` after its `originalPath`, as PI WEB names a session it archives, where the script keeps the name of a renamed `archived-sessions/` file, under which `--reverse` and PI WEB do not find it
+  - a file of `archived-sessions/` without an index record whose session has a record in `summary.json`, as a killed `--reverse` leaves it, takes the name of that `originalPath` and the day PI WEB looks for it in, where the script keeps the file name
+    - the record keeps its `originalPath` and `archivedAt`, where the script takes them from the file
   - it refuses to run while the session daemon of the data dir runs, also with `--dry-run`
     - the daemon counts as running by the pid in its marker, so one in another pid namespace, such as a container with the same data dir, is not seen
   - past that check, `--opencode` stops with `error: not implemented yet: opencode` and exit code 2, also for a missing data dir
