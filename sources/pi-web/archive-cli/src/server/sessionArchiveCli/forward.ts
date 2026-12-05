@@ -42,11 +42,6 @@ export interface ForwardContext extends PlaceContext, EnvContext, NamingContext 
 // The default mode: the records of the old flat index, then the session files of the flat
 // directory it does not name, then the index itself.
 export function forward(context: ForwardContext): void {
-  // Until step 034 ports name_entry, a run that may name a session stops before any
-  // write: even under --dry-run its counter of unnamed sessions would be wrong.
-  if (context.options.naming !== undefined) {
-    throw new Error("not implemented yet: name-unnamed");
-  }
   const indexPath = join(context.options.dataDir, INDEX_NAME);
   const flatDir = join(context.options.dataDir, FLAT_DIR_NAME);
   const records = readIndex(indexPath);

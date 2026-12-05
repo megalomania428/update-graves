@@ -1,4 +1,8 @@
-import { spawnSync, type SpawnSyncReturns } from "node:child_process";
+import {
+  spawnSync,
+  type SpawnSyncOptionsWithBufferEncoding,
+  type SpawnSyncReturns,
+} from "node:child_process";
 import { basename } from "node:path";
 import type { Say } from "./converter.js";
 import { decodeText, LONE_SURROGATE } from "./json.js";
@@ -12,6 +16,11 @@ const NAME_INPUT_LIMIT = 4000;
 const NAME_LENGTH_LIMIT = 60;
 const ELLIPSIS = "\u2026";
 const LINE_BREAKS = /[\r\n]+/gu;
+// Ctrl+C of a terminal goes to the whole group: the main thread raises the flag while
+// this worker may already be back from pi, so it waits a little for the flag before it
+// reports a failure of pi.
+export const SIGINT_WAIT_MS = 500;
+const SIGINT_POLL_MS = 10;
 
 export interface NamedSession {
   readonly path: string;
@@ -24,7 +33,8 @@ export class Namer {
 
   constructor(private readonly options: NamingOptions, private readonly say: Say) {}
 
-  nameFor(session: NamedSession): string | undefined {
+  // The check throws at Ctrl+C; it runs right before pi starts, after the output.
+  nameFor(session: NamedSession, check?: () => void): string | undefined {
     const { limit, model } = this.options;
     let text = session.firstUserText;
     const exhausted = limit !== undefined && this.used >= limit;
@@ -36,22 +46,26 @@ export class Namer {
       text = chars.slice(0, NAME_INPUT_LIMIT).join("") + ELLIPSIS;
     }
     const file = basename(session.path);
-    this.say(`naming ${file}${ELLIPSIS}`);
     const args = ["-p", "--no-session", "--no-tools", "--no-extensions", "--no-skills"];
     args.push("--no-context-files", "--system-prompt", NAME_SYSTEM_PROMPT);
     if (model !== undefined && model !== "") args.push("--model", model);
     const timeout = timeoutMs(this.options.timeout);
+    const spawnOptions: SpawnSyncOptionsWithBufferEncoding = {
+      // A string input would be encoded with the encoding of the output, "buffer";
+      // errors="replace" of Python writes a lone surrogate as "?".
+      input: Buffer.from((NAME_USER_PROMPT + text).replace(LONE_SURROGATE, "?")),
+      encoding: "buffer",
+      killSignal: "SIGKILL",
+      maxBuffer: Number.POSITIVE_INFINITY,
+      ...(timeout === undefined ? {} : { timeout }),
+    };
     let result: SpawnSyncReturns<Buffer>;
+    this.say(`naming ${file}${ELLIPSIS}`);
+    // The last statement before pi: what is left is the gap inside spawnSync before
+    // the process starts, like the one of Python between the signal check and fork.
+    check?.();
     try {
-      result = spawnSync(this.options.pi, args, {
-        // A string input would be encoded with the encoding of the output, "buffer";
-        // errors="replace" of Python writes a lone surrogate as "?".
-        input: Buffer.from((NAME_USER_PROMPT + text).replace(LONE_SURROGATE, "?")),
-        encoding: "buffer",
-        killSignal: "SIGKILL",
-        maxBuffer: Number.POSITIVE_INFINITY,
-        ...(timeout === undefined ? {} : { timeout }),
-      });
+      result = spawnSync(this.options.pi, args, spawnOptions);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       this.say(`naming ${file} failed: ${reason}`);
@@ -62,6 +76,7 @@ export class Namer {
       return undefined;
     }
     if (result.status !== 0) {
+      if (result.signal === "SIGINT" && check !== undefined) awaitFlag(check);
       const code = result.signal ?? String(result.status);
       this.say(`naming ${file} failed: pi exited with ${code}`);
       return undefined;
@@ -77,4 +92,16 @@ export class Namer {
 function timeoutMs(seconds: number): number | undefined {
   if (!Number.isFinite(seconds)) return undefined;
   return Math.max(1, Math.ceil(seconds * 1000));
+}
+
+// Polls the check for the flag of the main thread, so that Ctrl+C that killed pi stops
+// the run instead of being reported as a failure of pi.
+function awaitFlag(check: () => void): void {
+  const pause = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+  const end = Date.now() + SIGINT_WAIT_MS;
+  for (;;) {
+    check();
+    if (Date.now() >= end) return;
+    Atomics.wait(pause, 0, 0, SIGINT_POLL_MS);
+  }
 }

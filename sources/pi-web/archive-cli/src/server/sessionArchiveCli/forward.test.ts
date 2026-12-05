@@ -279,18 +279,25 @@ describe("forwardRecord", () => {
     expect(run.summaries.loaded.size).toBe(0);
   });
 
-  it("stops before naming a session until step 034", () => {
+  it("names a session after its move and upsert under --name-unnamed", () => {
     const { run, flatDir } = setup({ naming: NAMING });
     const source = join(flatDir, NAME);
     session(source, HEADER, MESSAGE);
-    expect(() => forwardRecord(run, RECORD, flatDir)).toThrow(
-      "not implemented yet: name-unnamed",
-    );
-    // The stub comes after the move and the upsert.
+    const namer = run.namer;
+    if (namer === undefined) throw new Error("the run has no namer");
+    vi.spyOn(namer, "nameFor").mockReturnValue("Generated name");
+    expect(forwardRecord(run, RECORD, flatDir)).toBe(true);
     const day = slot(run, "2024-01-02T03:04:05.000Z");
-    expect(existsSync(join(day.dayDir, NAME))).toBe(true);
     expect(existsSync(source)).toBe(false);
-    expect(run.summaries.entries(day.summary)).toEqual([new ArchiveEntry(RECORD)]);
+    expect(run.summaries.entries(day.summary)).toEqual([
+      new ArchiveEntry({ ...RECORD, name: "Generated name" }),
+    ]);
+    const lines = readFileSync(join(day.dayDir, NAME), "utf8").trimEnd().split("\n");
+    expect(JSON.parse(lines.at(-1) ?? "")).toMatchObject({
+      type: "session_info",
+      name: "Generated name",
+    });
+    expect(run.counts.items()).toEqual(["moved: 1", "named: 1", "unnamed: 1"]);
   });
 
   it("keeps the name of a record under --name-unnamed", () => {
@@ -381,20 +388,17 @@ describe("forward", () => {
     return run;
   }
 
-  it.each([{}, { dryRun: true }])(
-    "stops under --name-unnamed before it moves anything: %j",
-    (options) => {
-      const { run, lines, flatDir } = setup({ naming: NAMING, ...options });
-      const source = join(flatDir, NAME);
-      session(source, HEADER, MESSAGE);
-      expect(() => {
-        forward(run);
-      }).toThrow("not implemented yet: name-unnamed");
-      expect(existsSync(source)).toBe(true);
-      expect(existsSync(run.treeRoot)).toBe(false);
-      expect(lines).toEqual([]);
-    },
-  );
+  it("counts an unnamed session under --dry-run and moves nothing", () => {
+    const { run, flatDir } = setup({ naming: NAMING, dryRun: true });
+    const source = join(flatDir, NAME);
+    session(source, HEADER, MESSAGE);
+    forward(run);
+    expect(run.counts.get("moved")).toBe(1);
+    expect(run.counts.get("unnamed")).toBe(1);
+    expect(run.counts.get("named")).toBe(0);
+    expect(existsSync(source)).toBe(true);
+    expect(existsSync(run.treeRoot)).toBe(false);
+  });
 
   // By the answer of the user a known summary record keeps where the session came from,
   // and the file takes the name of that path, where --reverse and PI WEB look for it.

@@ -1,8 +1,9 @@
+import { existsSync } from "node:fs";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { Namer } from "./namer.js";
+import { Namer, SIGINT_WAIT_MS } from "./namer.js";
 import type { NamingOptions } from "./options.js";
 
 let dir: string;
@@ -23,6 +24,15 @@ async function fakePi(body: string): Promise<string> {
   await writeFile(path, script, "utf8");
   await chmod(path, 0o755);
   return path;
+}
+
+// A path as one word of sh: an apostrophe or a space in it does not break the script.
+function shellQuote(path: string): string {
+  return `'${path.replaceAll("'", "'\\''")}'`;
+}
+
+function noFlag(): void {
+  // Ctrl+C never comes.
 }
 
 function namer(options: Partial<NamingOptions>): { namer: Namer; lines: string[] } {
@@ -110,5 +120,72 @@ describe.skipIf(process.platform === "win32")("Namer", () => {
       slow.namer.nameFor({ path: "a.jsonl", firstUserText: "text" }),
     ).toBeUndefined();
     expect(slow.lines[1]).toMatch(/^naming a\.jsonl failed: .*ETIMEDOUT/u);
+  });
+
+  it("stops at the check before pi starts, after the line of naming", async () => {
+    const marker = join(dir, "started");
+    const pi = await fakePi(`touch ${shellQuote(marker)}`);
+    const lines: string[] = [];
+    const stop = new Error("interrupted");
+    // Ctrl+C comes while the line is being printed: the flag is up after the output.
+    let raised = false;
+    const check = (): void => {
+      if (raised) throw stop;
+    };
+    const say = (line: string): void => {
+      lines.push(line);
+      raised = true;
+    };
+    const stopper = new Namer(
+      { pi, model: undefined, limit: undefined, timeout: 120 },
+      say,
+    );
+    expect(() =>
+      stopper.nameFor({ path: "/archive/s.jsonl", firstUserText: "text" }, check),
+    ).toThrow(stop);
+    expect(lines).toEqual(["naming s.jsonl\u2026"]);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("waits for the flag of Ctrl+C that killed pi and reports no failure", async () => {
+    const { namer: run, lines } = namer({ pi: await fakePi("kill -INT $$") });
+    const stop = new Error("interrupted");
+    let calls = 0;
+    // The flag is late: the first calls, before pi and right after it, see nothing.
+    const check = (): void => {
+      calls += 1;
+      if (calls >= 3) throw stop;
+    };
+    expect(() => run.nameFor({ path: "s.jsonl", firstUserText: "text" }, check)).toThrow(
+      stop,
+    );
+    expect(lines).toEqual(["naming s.jsonl\u2026"]);
+  });
+
+  it("reports pi killed by SIGINT after the wait when no flag comes", async () => {
+    const { namer: run, lines } = namer({ pi: await fakePi("kill -INT $$") });
+    const started = Date.now();
+    const name = run.nameFor({ path: "s.jsonl", firstUserText: "text" }, noFlag);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(SIGINT_WAIT_MS);
+    expect(name).toBeUndefined();
+    expect(lines).toEqual([
+      "naming s.jsonl\u2026",
+      "naming s.jsonl failed: pi exited with SIGINT",
+    ]);
+  });
+
+  it("does not wait for the flag when pi exits with a code", async () => {
+    const { namer: run, lines } = namer({ pi: await fakePi("exit 3") });
+    let calls = 0;
+    const check = (): void => {
+      calls += 1;
+    };
+    const name = run.nameFor({ path: "s.jsonl", firstUserText: "text" }, check);
+    expect(calls).toBe(1);
+    expect(name).toBeUndefined();
+    expect(lines).toEqual([
+      "naming s.jsonl\u2026",
+      "naming s.jsonl failed: pi exited with 3",
+    ]);
   });
 });

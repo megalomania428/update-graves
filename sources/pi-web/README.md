@@ -47,7 +47,7 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
   - it refuses to run while the session daemon of the data dir runs, also with `--dry-run`
     - the daemon counts as running by the pid in its marker, so one in another pid namespace, such as a container with the same data dir, is not seen
   - past that check, `--opencode` stops with `error: not implemented yet: opencode` and exit code 2, also for a missing data dir
-  - `--repair` and the default mode with `--name-unnamed` have nothing to do in a missing or empty data dir and stop with `not implemented yet` otherwise
+  - `--repair` has nothing to do in a missing or empty data dir and stops with `not implemented yet` otherwise
 - `001-composer-send-binding` – backport of upstream `77c4f529` and `5275ca4d`: chat composer send bindings in Settings → Keyboard replace the Enter-key preference, app shortcuts accept single keys and sequences, and the keyboard send action while the agent is running is configurable; the send buttons keep working as before
   - `shortcuts.composer.send.desktop` – one key combination, `mod` means Ctrl/⌘, `null` disables keyboard sending; unset falls back to the browser-local Enter preference, Enter by default
   - `shortcuts.composer.send.mobile` – the same for touch or narrow screens (coarse pointer or viewport up to 760px); unset falls back to the browser-local Enter preference, Shift+Enter by default
