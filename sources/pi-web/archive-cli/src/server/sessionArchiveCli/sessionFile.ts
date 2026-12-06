@@ -6,7 +6,7 @@ import type { FileContext, Reader } from "./fileTimes.js";
 import { cleanText, isObject, objectOf } from "./json.js";
 import { OPENCODE_API } from "./opencodeValues.js";
 import { pythonStrip } from "./options.js";
-import { RECORD_PREFIX } from "./sessionWriter.js";
+import { chainId, RECORD_PREFIX } from "./sessionWriter.js";
 import { laterStamp, nowIso } from "./time.js";
 
 const IMPORTED_KINDS: ReadonlySet<string> = new Set([
@@ -17,7 +17,6 @@ const IMPORTED_KINDS: ReadonlySet<string> = new Set([
 ]);
 // user and toolResult are the roles the import writes, so they are its own. bashExecution
 // and other pi roles are foreign: a deviation from Python, agreed at step 023.
-// A user message with no answer is told apart at step 076.
 const IMPORTED_ROLES: ReadonlySet<string> = new Set(["user", "toolResult"]);
 const CHUNK_BYTES = 64 * 1024;
 const LINE_FEED = 0x0a;
@@ -44,6 +43,7 @@ export class SessionFile {
   readonly names: Record<string, unknown>[] = [];
   // A string type as is, a missing one and null as None like Python, the rest as JSON.
   readonly foreign = new Set<string>();
+  private readonly userIds: unknown[] = [];
 
   constructor(private readonly context: FileContext, readonly path: string) {
     context.times.note(path);
@@ -53,6 +53,7 @@ export class SessionFile {
         if (entry !== undefined) this.take(entry);
       });
     });
+    this.takePiUsers();
   }
 
   // The names given after the import: the import names a session at its creation.
@@ -100,6 +101,7 @@ export class SessionFile {
     }
     if (kind === "message") {
       this.messageCount += 1;
+      if (objectOf(entry["message"])["role"] === "user") this.userIds.push(entry["id"]);
       if (this.firstUserText === "") this.firstUserText = userText(entry["message"]);
     } else if (kind === "session_info") {
       const value = entry["name"];
@@ -107,6 +109,27 @@ export class SessionFile {
       this.name = cleaned === "" ? undefined : cleaned;
       this.hasNameEntry = true;
       this.names.push(entry);
+    }
+  }
+
+  // A user message pi wrote, which no answer follows yet, has an id outside the chain
+  // the import numbers its entries with: a deviation from Python, agreed at step 076.
+  private takePiUsers(): void {
+    const seed = this.header["id"];
+    if (typeof seed !== "string" || this.userIds.length === 0) return;
+    // The writer numbers every entry but the header and skips a number whose id is taken
+    // by a carried name or an earlier number, so numbers run past the count of entries
+    // until as many distinct ids exist as the file can hold; a repeated id counts once.
+    const chain = new Set<string>();
+    const wanted = this.entryIds.size + this.names.length;
+    for (let sequence = 1; chain.size < wanted; sequence += 1) {
+      chain.add(chainId(seed, sequence));
+    }
+    // A file without an id of the chain, as the import before p010 wrote with random
+    // ids, is told by the roles alone.
+    if (![...this.entryIds].some((id) => chain.has(id))) return;
+    if (this.userIds.some((id) => typeof id !== "string" || !chain.has(id))) {
+      this.foreign.add("message");
     }
   }
 }

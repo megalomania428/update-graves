@@ -4,13 +4,15 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ArchiveTree, brokenReader, type RunSetup } from "./archiveTree.testSupport.js";
 import type { Converter } from "./converter.js";
 import { TreeSlot } from "./entries.js";
+import { NODE_READER, type Reader } from "./fileTimes.js";
 import { Interrupted } from "./interrupt.js";
 import { objectOf } from "./json.js";
 import { messageRow, partRow, writeDatabase } from "./opencodeDb.testSupport.js";
@@ -26,6 +28,19 @@ import {
 import { OpencodeSession } from "./opencodeValues.js";
 import { restoredRows } from "./restored.testSupport.js";
 
+const copyingModes = vi.hoisted(() => new Map<string, number | undefined>());
+
+vi.mock("node:fs", async (importOriginal) => {
+  const original = await importOriginal<typeof import("node:fs")>();
+  const openSync: typeof original.openSync = (path, flags, mode) => {
+    if (typeof path === "string" && path.endsWith(".copying") && flags === "wx") {
+      copyingModes.set(path, typeof mode === "number" ? mode : undefined);
+    }
+    return original.openSync(path, flags, mode);
+  };
+  return { ...original, openSync };
+});
+
 type Data = Readonly<Record<string, unknown>>;
 type Rows = Record<"session" | "message" | "part", Data[]>;
 
@@ -34,10 +49,11 @@ const CWD = "/work/p";
 const CREATED = 1_760_000_000_000;
 const DAY_MS = 86_400_000;
 const ROOT = process.getuid?.() === 0;
-const UPDATE = "not implemented yet: opencode update";
 const DEFAULT_TITLE = "New session - 2025-10-09T08:53:20.000Z";
+const MORE_MS = CREATED + 50;
 
 let current: ArchiveTree | undefined;
+let databases = 0;
 
 afterEach(() => {
   current?.remove();
@@ -85,9 +101,11 @@ function add(rows: Rows, sessionId: string, spec: SessionSpec = {}): OpencodeSes
   return OpencodeSession.of(row);
 }
 
-// A converter of --opencode over a database with the rows.
+// A converter of --opencode over a new database with the rows: a later run sees the
+// rows opencode has added since.
 function importer(rows: Rows, setup: RunSetup = {}): Converter {
-  const database = tree().outside("opencode.db");
+  databases += 1;
+  const database = tree().outside(`opencode-${String(databases)}.db`);
   writeDatabase(database, rows);
   return tree().converter({ ...setup, mode: "opencode", opencode: database });
 }
@@ -124,6 +142,46 @@ function said(prefix: string): string[] {
 function unregistered(cwd: string, count: number): string {
   const sessions = `${String(count)} archived sessions`;
   return `warning: ${cwd} is not a pi-web project, add it to see its ${sessions}`;
+}
+
+// A user message opencode has added to the session since its import, with no answer.
+function ask(rows: Rows, sessionId: string, moment: number, words: string): void {
+  const messageId = `${sessionId}-${String(moment)}u`;
+  rows.message.push(messageRow(messageId, sessionId, moment, userData()));
+  rows.part.push(partRow(`prt_${messageId}`, messageId, sessionId, textPart(words)));
+}
+
+function indexRecords(): Record<string, unknown>[] {
+  const data = objectOf(JSON.parse(readFileSync(tree().indexPath, "utf8")));
+  const sessions = data["sessions"];
+  return Array.isArray(sessions) ? sessions.map(objectOf) : [];
+}
+
+// BrokenFile(header=True) of the Python tests: each opening of the file reads its header
+// line, the next read fails.
+function brokenAfterHeader(path: string): Reader {
+  const bytes = readFileSync(path);
+  const header = bytes.subarray(0, bytes.indexOf(0x0a) + 1);
+  const reads = new Map<number, number>();
+  return {
+    open: (file) => {
+      const descriptor = NODE_READER.open(file);
+      if (file === path) reads.set(descriptor, 0);
+      return descriptor;
+    },
+    read: (descriptor, buffer) => {
+      const count = reads.get(descriptor);
+      if (count === undefined) return NODE_READER.read(descriptor, buffer);
+      reads.set(descriptor, count + 1);
+      if (count === 0) return header.copy(buffer);
+      const message = `EIO: i/o error, read '${path}'`;
+      throw Object.assign(new Error(message), { errno: -5, code: "EIO", path });
+    },
+    close: (descriptor) => {
+      reads.delete(descriptor);
+      NODE_READER.close(descriptor);
+    },
+  };
 }
 
 describe("importOpencode", () => {
@@ -274,39 +332,167 @@ describe("importOpencode", () => {
   });
 
   describe.each([false, true])("with dryRun %s", (dryRun) => {
-    it("stops at a session in the tree and keeps the sessions before it", () => {
+    it("updates a changed session in the tree and keeps an unchanged one", () => {
       const rows = newRows();
-      const first = add(rows, "ses_a");
-      const found = add(rows, "ses_b", { created: CREATED + 100 });
-      const last = add(rows, "ses_c", { created: CREATED + 200 });
-      tree().write(targetOf(found), ArchiveTree.session("ses_b"));
+      const changed = add(rows, "ses_a");
+      const kept = add(rows, "ses_b", { created: CREATED + 100 });
+      importer(rows).run();
+      const text = readFileSync(targetOf(changed), "utf8");
+      const keptMtime = statSync(targetOf(kept)).mtimeMs;
+      ask(rows, "ses_a", MORE_MS, "more");
       const run = importer(rows, { dryRun });
-      expect(() => {
-        run.run();
-      }).toThrow(UPDATE);
-      expect(existsSync(targetOf(first))).toBe(!dryRun);
-      expect(existsSync(targetOf(last))).toBe(false);
-      expect(said("warning: ")).toEqual([]);
-      expect(run.counts.get("imported")).toBe(1);
+      const before = tree().snapshot();
+      run.run();
+      expect(run.counts.get("updated")).toBe(1);
+      expect(run.counts.get("present")).toBe(1);
+      expect(said(dryRun ? "would update " : "updated ")).toEqual([
+        `${dryRun ? "would update" : "updated"} ${targetOf(changed)}`,
+      ]);
+      expect(statSync(targetOf(kept)).mtimeMs).toBe(keptMtime);
       if (dryRun) {
-        expect(said("would import ")).toEqual([
-          `would import ses_a -> ${targetOf(first)}`,
-        ]);
-      } else {
-        expect(summaryOf(first).map((record) => record["sessionId"])).toEqual(["ses_a"]);
+        expect(tree().snapshot()).toEqual(before);
+        expect(readFileSync(targetOf(changed), "utf8")).toBe(text);
+        return;
       }
+      const messages = entriesOf(targetOf(changed)).filter(
+        (entry) => entry["type"] === "message",
+      );
+      expect(messages).toHaveLength(3);
+      const record = summaryOf(changed).find((item) => item["sessionId"] === "ses_a");
+      expect(record).toMatchObject({ messageCount: 3, originalPath: originOf(changed) });
     });
 
-    it("stops at a session in the flat archive", () => {
+    it("updates a session in the flat archive and its record", () => {
       const rows = newRows();
-      const found = add(rows, "ses_b");
-      tree().write(tree().flat(found.fileName), ArchiveTree.session("ses_b"));
+      const session = add(rows, "ses_a");
+      importer(rows).run();
+      tree().converter({ mode: "reverse" }).run();
+      const flat = tree().flat(session.fileName);
+      ask(rows, "ses_a", MORE_MS, "more");
+      tree().lines.length = 0;
       const run = importer(rows, { dryRun });
-      expect(() => {
-        run.run();
-      }).toThrow(UPDATE);
-      expect(existsSync(targetOf(found))).toBe(false);
+      const before = tree().snapshot();
+      run.run();
+      const record = `the record of ${session.fileName} in archived-sessions.json`;
+      expect(said(dryRun ? "would update " : "updated ")).toEqual(
+        dryRun
+          ? [`would update ${flat}`, `would update ${record}`]
+          : [`updated ${flat}`, `updated ${record}`],
+      );
+      expect(run.counts.get("updated")).toBe(1);
+      expect(existsSync(targetOf(session))).toBe(false);
+      if (dryRun) {
+        expect(tree().snapshot()).toEqual(before);
+        return;
+      }
+      const [entry] = indexRecords();
+      expect(entry).toMatchObject({ sessionId: "ses_a", messageCount: 3 });
+      // pop() and a new key of Python put the name last.
+      expect(Object.keys(entry ?? {}).at(-1)).toBe("name");
     });
+  });
+
+  it("updates a renamed flat file its record names (T:2585)", () => {
+    // Only a manual rename gives this input, so it is no golden case.
+    const rows = newRows();
+    const session = add(rows, "ses_a");
+    importer(rows).run();
+    tree().converter({ mode: "reverse" }).run();
+    const renamed = tree().flat("renamed.jsonl");
+    const text = readFileSync(tree().flat(session.fileName));
+    tree().write(renamed, text);
+    rmSync(tree().flat(session.fileName));
+    const records = indexRecords().map((item) => ({ ...item, archivePath: renamed }));
+    tree().index(records);
+    ask(rows, "ses_a", MORE_MS, "more");
+    const run = importer(rows);
+    run.run();
+    expect(said("updated ")[0]).toBe(`updated ${renamed}`);
+    const messages = entriesOf(renamed).filter((entry) => entry["type"] === "message");
+    expect(messages).toHaveLength(3);
+    expect(indexRecords()[0]).toMatchObject({ messageCount: 3, archivePath: renamed });
+    expect(existsSync(targetOf(session))).toBe(false);
+  });
+
+  it("finds a flat file by its name when its record names another file (T:2603)", () => {
+    // Only a manual change of the index gives this input, so it is no golden case.
+    const rows = newRows();
+    const session = add(rows, "ses_a");
+    importer(rows).run();
+    tree().converter({ mode: "reverse" }).run();
+    const other = tree().write(tree().flat("other.jsonl"), ArchiveTree.session("ses_o"));
+    const records = indexRecords().map((item) => ({ ...item, archivePath: other }));
+    tree().index(records);
+    ask(rows, "ses_a", MORE_MS, "more");
+    const run = importer(rows);
+    run.run();
+    expect(said("updated ")[0]).toBe(`updated ${tree().flat(session.fileName)}`);
+    expect(readFileSync(other, "utf8")).toBe(ArchiveTree.session("ses_o"));
+    const messages = entriesOf(tree().flat(session.fileName)).filter(
+      (entry) => entry["type"] === "message",
+    );
+    expect(messages).toHaveLength(3);
+    expect(run.counts.get("updated")).toBe(1);
+  });
+
+  it("goes on past a file that fails after its header (T:1880)", () => {
+    const rows = newRows();
+    const broken = add(rows, "ses_a");
+    const updated = add(rows, "ses_b", { created: CREATED + 100 });
+    importer(rows).run();
+    const fresh = add(rows, "ses_c", { created: CREATED + 200 });
+    ask(rows, "ses_a", MORE_MS, "more");
+    ask(rows, "ses_b", MORE_MS + 100, "more");
+    const text = readFileSync(targetOf(broken), "utf8");
+    const reader = brokenAfterHeader(targetOf(broken));
+    tree().lines.length = 0;
+    const run = importer(rows, { reader });
+    run.run();
+    const problems = said("problem: ");
+    expect(problems).toHaveLength(1);
+    expect(problems[0]?.startsWith(`problem: cannot read ${targetOf(broken)}: `)).toBe(
+      true,
+    );
+    expect(problems[0]?.endsWith(", session ses_a left as is")).toBe(true);
+    expect(readFileSync(targetOf(broken), "utf8")).toBe(text);
+    expect(said("updated ")).toEqual([`updated ${targetOf(updated)}`]);
+    const messages = entriesOf(targetOf(updated)).filter(
+      (entry) => entry["type"] === "message",
+    );
+    expect(messages).toHaveLength(3);
+    expect(existsSync(targetOf(fresh))).toBe(true);
+    expect(run.counts.get("updated")).toBe(1);
+    expect(run.counts.get("imported")).toBe(1);
+  });
+
+  it("leaves a session continued in pi by a user message without an answer", () => {
+    // An agreed deviation from Python (step 076), which overwrites the file and loses
+    // the message: pi gives its entries random ids, the import ids of its chain.
+    const rows = newRows();
+    const session = add(rows, "ses_a");
+    importer(rows).run();
+    const target = targetOf(session);
+    const last = entriesOf(target).at(-1) ?? {};
+    const content = [{ type: "text", text: "go on" }];
+    const message = { role: "user", content, timestamp: CREATED + DAY_MS };
+    const line = {
+      type: "message",
+      id: "a1b2c3d4",
+      parentId: last["id"],
+      timestamp: "2025-10-10T08:53:20.000Z",
+      message,
+    };
+    const text = `${readFileSync(target, "utf8")}${JSON.stringify(line)}\n`;
+    tree().write(target, text);
+    ask(rows, "ses_a", MORE_MS, "more");
+    tree().lines.length = 0;
+    const run = importer(rows);
+    run.run();
+    expect(readFileSync(target, "utf8")).toBe(text);
+    const kinds = "has entries the opencode import does not write (message)";
+    expect(said("warning: ")).toContain(`warning: ${target} ${kinds}, left as is`);
+    expect(run.counts.get("present")).toBe(1);
+    expect(run.counts.get("updated")).toBe(0);
   });
 
   it("writes nothing and starts no pi in a dry run", () => {
@@ -343,6 +529,72 @@ describe("importOpencode", () => {
     expect(readdirSync(dayDir)).toEqual([]);
     expect(existsSync(targetOf(first))).toBe(true);
     expect(summaryOf(first).map((record) => record["sessionId"])).toEqual(["ses_a"]);
+  });
+
+  it.each([
+    ["022", 0o022],
+    ["000", 0o000],
+    ["0277", 0o277],
+  ])(
+    "writes the file of an update privately at umask %s and keeps the old mode",
+    (_label, mask) => {
+      const rows = newRows();
+      const session = add(rows, "ses_a");
+      importer(rows).run();
+      const target = targetOf(session);
+      chmodSync(target, 0o600);
+      ask(rows, "ses_a", MORE_MS, "more");
+      const modes = new Set<number>();
+      const interrupted = (): boolean => {
+        for (const name of readdirSync(dirname(target))) {
+          if (name.endsWith(".copying")) {
+            modes.add(statSync(join(dirname(target), name)).mode & 0o777);
+          }
+        }
+        return false;
+      };
+      const old = process.umask(mask);
+      try {
+        importer(rows, { interrupted }).run();
+      } finally {
+        process.umask(old);
+      }
+      expect([...modes]).toEqual([0o600]);
+      expect(statSync(target).mode & 0o777).toBe(0o600);
+      expect(entriesOf(target).filter((entry) => entry["type"] === "message")).toHaveLength(
+        3,
+      );
+    },
+  );
+
+  it("creates the file of an update with mode 0600 at umask 000", () => {
+    const rows = newRows();
+    const session = add(rows, "ses_a");
+    importer(rows).run();
+    ask(rows, "ses_a", MORE_MS, "more");
+    copyingModes.clear();
+    const old = process.umask(0o000);
+    try {
+      importer(rows).run();
+    } finally {
+      process.umask(old);
+    }
+    const dayDir = dirname(targetOf(session));
+    const paths = [...copyingModes.keys()].filter((path) => dirname(path) === dayDir);
+    expect(paths).toHaveLength(1);
+    expect(copyingModes.get(paths[0] ?? "")).toBe(0o600);
+  });
+
+  it("gives a new file the mode of the umask while an update is private", () => {
+    const rows = newRows();
+    const session = add(rows, "ses_a");
+    const old = process.umask(0o000);
+    try {
+      importer(rows).run();
+    } finally {
+      process.umask(old);
+    }
+    expect(statSync(targetOf(session)).mode & 0o777).toBe(0o666);
   });
 
   it("removes its file when the link fails", () => {

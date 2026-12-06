@@ -15,6 +15,7 @@ import { readFixtures } from "./fixtures.testSupport.js";
 import { compareText, isObject } from "./json.js";
 import type { Options } from "./options.js";
 import { ReadOnlyError, SessionFile } from "./sessionFile.js";
+import { PiSessionWriter, chainId } from "./sessionWriter.js";
 
 const OPTIONS: Options = {
   dataDir: "/nonexistent/pi-web-archive-data",
@@ -117,6 +118,58 @@ describe("SessionFile", () => {
         new Set(["message"]),
       );
     }
+  });
+
+  it("takes a user message with an id off the chain of the import for pi's", () => {
+    // An agreed deviation from Python (step 076): pi writes the user message of a
+    // continued session before its answer, with a random id.
+    const head = `{"type":"session","id":"ses_a","timestamp":"${STAMP}"}\n`;
+    const line = (id: string, role: string): string =>
+      `{"type":"message","id":"${id}","message":{"role":"${role}"}}\n`;
+    const own = line(chainId("ses_a", 1), "user") + line(chainId("ses_a", 2), "user");
+    expect(new SessionFile(converter(), file(head + own)).foreign).toEqual(new Set());
+    const continued = head + own + line("a1b2c3d4", "user");
+    expect(new SessionFile(converter(), file(continued)).foreign).toEqual(
+      new Set(["message"]),
+    );
+    // The import before p010 gave random ids: a file without an id of the chain is told
+    // by the roles alone, as in Python.
+    const old = head + line("0f1e2d3c", "user") + line("a1b2c3d4", "user");
+    expect(new SessionFile(converter(), file(old)).foreign).toEqual(new Set());
+  });
+
+  it("takes an id of the chain only from a custom entry as the proof of the chain", () => {
+    // The only user message has the id of pi, the chain ids belong to custom entries: the
+    // user message is pi's, so the file is foreign.
+    const head = `{"type":"session","id":"ses_a","timestamp":"${STAMP}"}\n`;
+    const custom = `{"type":"custom","id":"${chainId("ses_a", 1)}","customType":"opencode-import.x"}\n`;
+    const user = '{"type":"message","id":"a1b2c3d4","message":{"role":"user"}}\n';
+    expect(new SessionFile(converter(), file(head + custom + user)).foreign).toEqual(
+      new Set(["message"]),
+    );
+  });
+
+  it("keeps the last user message of a file with an equal id in the chain", () => {
+    // The ids of the numbers 482 and 1191 of the session ses_f6954 are equal, found once
+    // by a script: the writer skips 1191, so 1200 entries reach the number 1201, which
+    // lies beyond the count of ids.
+    const lines: string[] = [];
+    const writer = new PiSessionWriter(
+      (bytes) => lines.push(new TextDecoder().decode(bytes)),
+      { type: "session", version: 3, id: "ses_f6954", timestamp: STAMP, cwd: "/w" },
+      [],
+    );
+    for (let at = 0; at < 1200; at += 1) {
+      writer.add("message", 1_760_000_000_000 + at, { message: { role: "user" } });
+    }
+    expect(chainId("ses_f6954", 482)).toBe(chainId("ses_f6954", 1191));
+    const stored = new SessionFile(converter(), file(lines.join("")));
+    expect(stored.entryIds.size).toBe(1200);
+    expect(stored.lastId).toBe(chainId("ses_f6954", 1201));
+    expect(stored.foreign).toEqual(new Set());
+    const piLast = `{"type":"message","id":"a1b2c3d4","message":{"role":"user"}}\n`;
+    const continued = new SessionFile(converter(), file(lines.join("") + piLast));
+    expect(continued.foreign).toEqual(new Set(["message"]));
   });
 
   it("names a type that is not a string by its JSON", () => {

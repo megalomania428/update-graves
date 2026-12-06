@@ -133,16 +133,9 @@ export class PiSessionWriter {
   }
 
   private nextId(): string {
-    // The ids depend only on the session and the order of its entries, so the same
-    // session is written byte for byte the same way again.
     for (;;) {
       this.sequence += 1;
-      // A lone surrogate of the id is hashed as U+FFFD where the script fails; opencode
-      // ids are ASCII.
-      const candidate = createHash("sha256")
-        .update(`${this.seed}\n${String(this.sequence)}`)
-        .digest("hex")
-        .slice(0, ENTRY_ID_LENGTH);
+      const candidate = chainId(this.seed, this.sequence);
       if (!this.ids.has(candidate)) {
         this.ids.add(candidate);
         return candidate;
@@ -159,6 +152,18 @@ export class PiSessionWriter {
     this.held = undefined;
     this.heldAfter = [];
   }
+}
+
+// The id of the entry the import numbers sequence in a session. The ids depend only on
+// the session and the order of its entries, so the same session is written byte for
+// byte the same way again.
+export function chainId(seed: string, sequence: number): string {
+  // A lone surrogate of the id is hashed as U+FFFD where the script fails; opencode ids
+  // are ASCII.
+  return createHash("sha256")
+    .update(`${seed}\n${String(sequence)}`)
+    .digest("hex")
+    .slice(0, ENTRY_ID_LENGTH);
 }
 
 // The custom record of an opencode message: its row without the cookies of an API
