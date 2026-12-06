@@ -234,8 +234,7 @@ export class Converter implements MoveContext, EnvContext {
   }
 
   private dispatch(): void {
-    // Until its step ports a mode, a data dir without entries is all it handles, where
-    // Python has nothing to do as well.
+    // A data dir without entries leaves the other modes nothing to do, as in Python.
     const mode = this.options.mode;
     if (mode !== "opencode" && hasNoEntries(this.options.dataDir)) return;
     // PI WEB does not start with an agent dir it cannot use, so the modes that place
@@ -244,8 +243,7 @@ export class Converter implements MoveContext, EnvContext {
     if (mode === "forward") forward(this);
     else if (mode === "reverse") reverse(this);
     else if (mode === "repair") repair(this);
-    else if (mode === "opencode") importOpencode(this);
-    else throw new Error(`not implemented yet: ${mode}`);
+    else importOpencode(this);
   }
 }
 
