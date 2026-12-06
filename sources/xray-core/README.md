@@ -3,9 +3,11 @@
 <!-- markdownlint-disable MD013 -->
 <!-- cspell:ignore xray xtls geoip geosite geodata softfloat riscv loong mips mipsle armv openbsd Vless Xtls trimpath buildid GOARM GOMIPS leastload leastlopi devi protoc outbounds vprotogen -->
 
-Patched build of [Xray-core](https://github.com/XTLS/Xray-core), distributed in [GitHub Releases](https://github.com/megalomania428/update-graves/releases) as binaries. `build.yaml` pins tag `v24.11.11` with `patch: 1` and `patch_width: 3`: the release version is `24.11.11-p001`, pull requests and manual builds use `24.11.11-p001.dev.<run>.<attempt>`. The binaries are built like the official upstream release: `CGO_ENABLED=0`, `-trimpath`, `-s -w -buildid=`, Go 1.23.3, and Go 1.21.4 for Windows 7. `xray version` shows the upstream version `24.11.11` and then the recipe version in place of the upstream build name.
+Patched build of [Xray-core](https://github.com/XTLS/Xray-core), distributed in [GitHub Releases](https://github.com/megalomania428/update-graves/releases) as binaries. `build.yaml` pins `v24.11.11`, `patch: 2` and `patch_width: 3`. The release version is `24.11.11-p002`; pull requests and manual builds use `24.11.11-p002.dev.<run>.<attempt>`.
 
-A release has these assets, where `<version>` is the file-name form `24_11_11-p001`, each archive with one binary named like the archive without the extension, plus `.exe` on Windows:
+Builds use `CGO_ENABLED=0`, `-trimpath`, `-s -w -buildid=`, Go 1.23.3 and Go 1.21.4 for Windows 7. `xray version` shows upstream version `24.11.11` followed by the recipe version in place of the upstream build name.
+
+A release has these assets, where `<version>` is the file-name form `24_11_11-p002`, each archive with one binary named like the archive without the extension, plus `.exe` on Windows:
 
 - `xray-<version>-<platform>.txz` for `linux-amd64`, `linux-386`, `linux-arm64`, `linux-armv7`, `linux-armv6`, `linux-armv5` (`GOARM` 7, 6 and 5), `linux-riscv64`, `linux-loong64`, `linux-mips64`, `linux-mips64le`, `linux-mips`, `linux-mipsle`, `linux-mips-softfloat`, `linux-mipsle-softfloat` (`GOMIPS=softfloat`), `linux-ppc64`, `linux-ppc64le`, `linux-s390x`, `android-arm64`, `darwin-amd64`, `darwin-arm64`, `freebsd-amd64`, `freebsd-386`, `freebsd-arm64`, `freebsd-armv7`, `openbsd-amd64`, `openbsd-386`, `openbsd-arm64` and `openbsd-armv7`; the Linux and FreeBSD binaries are fully static, and the build fails if `file` does not report them as statically linked;
 - `xray-<version>-<platform>.7z` for `windows-amd64`, `windows-386`, `windows-arm64`, `windows-armv7`, `windows7-amd64` and `windows7-386` – the same binary with `.exe`, the `windows7-*` ones built by Go 1.21.4 for Windows 7.
@@ -13,8 +15,8 @@ A release has these assets, where `<version>` is the file-name form `24_11_11-p0
 Installation on Linux x64:
 
 ```bash
-T="$(mktemp -d)" && curl -fsSL 'https://github.com/megalomania428/update-graves/releases/download/xray-core-v24.11.11p001/xray-24_11_11-p001-linux-amd64.txz' -o "${T}/xray.txz" \
-  && tar -xJf "${T}/xray.txz" -C "${T}" && install -D -m 0755 "${T}/xray-24_11_11-p001-linux-amd64" ~/.local/bin/xray; rc=$?
+T="$(mktemp -d)" && curl -fsSL 'https://github.com/megalomania428/update-graves/releases/download/xray-core-v24.11.11p002/xray-24_11_11-p002-linux-amd64.txz' -o "${T}/xray.txz" \
+  && tar -xJf "${T}/xray.txz" -C "${T}" && install -D -m 0755 "${T}/xray-24_11_11-p002-linux-amd64" ~/.local/bin/xray; rc=$?
 rm -rf "${T}"; (exit "${rc}")
 ```
 
@@ -85,6 +87,22 @@ A line shows the tag, `alive`, then `avg`, `dev`, `min` and `max` of the success
 
 `-json` prints the same groups in the same order as `{"balancers": [{"tag", "strategy", "outbounds"}], "unassigned"}`, where `unassigned` is the `(no balancer):` group and appears only without arguments. An outbound has `outboundTag`, `alive`, `status` (`false` for a candidate missing from the observatory report), `delayMs` of the plain observatory in milliseconds or `average`, `deviation`, `min` and `max` in nanoseconds, `fail` and `all`, `score` in nanoseconds or `null`, and the weights named as in `outboundCosts`; missing values are omitted.
 
+## mKCP memory handling
+
+The server-side fixes preserve the `v24.11.11` wire format and work with unchanged clients. SRTP and DTLS remain header camouflage; neither requires a client update.
+
+- Receive-window ACKs are deduplicated. A fixed-size replay cache preserves selective ACKs for legacy senders after delivery and sequence rollover.
+- Closing transitions cannot overwrite each other. Silent peer-closed sessions expire, and final termination releases both windows and stops the connection updaters.
+- Small segment payloads use recyclable 2 KiB allocations. Rejected segments and pending writes release their buffers; receive batches are compacted before entering the dispatcher pipes.
+- Legacy burst pacing is preserved on delayed links. One timed probe recovers a silently reopened peer window; sequence and retransmission timers use wrap-aware comparisons.
+- The read limit reserves backing storage, including partial reads. The write limit preserves the legacy payload-window capacity; allocation padding remains additional memory.
+- Activity timers reject stale periodic callbacks and cannot restart after finishing.
+
+These changes do not impose a process-wide memory limit. Active connections, dispatcher policies, traffic bursts and Go's reusable heap still affect RSS. Live heap after GC must be distinguished from allocation totals and RSS.
+
+[Verification results and commands](MEMORY-TESTS.md) cover unchanged clients, both header types, buffer ownership, timers and connection cleanup.
+
 ## List of patches
 
 - `001-leastlopi-balancer-costs` – the [`leastLoPi` strategy](#balancer-strategy-leastlopi) in `app/router` and `infra/conf`; the `strategy`, `costRules`, `outboundCosts` and `candidates` fields of `BalancerMsg` read by `GetBalancerInfo` and the `ListBalancers` RPC of `RoutingService`; the `leastLoad` and `leastLoPi` score functions shared by the strategies and the [`xray api lb` command](#balancer-list) in `main/commands/all/api`; with tests. `app/router/config.pb.go`, `app/router/command/command.pb.go` and `app/router/command/command_grpc.pb.go` are generated as by `infra/vprotogen` of the tag: protoc 28.2 (`v5.28.2`), `protoc-gen-go` v1.35.1 and `protoc-gen-go-grpc` v1.5.1, with `paths=source_relative`.
+- `002-mkcp-memory` – bounded ACKs and payload storage, legacy-client flow control, session and timer cleanup, broadcast I/O notifications and cancelable retries; regression tests. No client update is needed.

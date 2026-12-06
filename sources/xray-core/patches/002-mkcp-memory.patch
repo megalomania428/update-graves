@@ -1,0 +1,2791 @@
+diff -ruN -x .git a/common/buf/buffer.go b/common/buf/buffer.go
+--- a/common/buf/buffer.go	2026-12-05 17:28:17.515779956 +0000
++++ b/common/buf/buffer.go	2026-12-05 18:32:57.250654271 +0000
+@@ -10,10 +10,14 @@
+ 
+ const (
+ 	// Size of a regular buffer.
+-	Size = 8192
++	Size      = 8192
++	smallSize = 2048
+ )
+ 
+-var pool = bytespool.GetPool(Size)
++var (
++	pool      = bytespool.GetPool(Size)
++	smallPool = bytespool.GetPool(smallSize)
++)
+ 
+ // Buffer is a recyclable allocation of a byte array. Buffer.Release() recycles
+ // the buffer into an internal buffer pool, in order to recreate a buffer more
+@@ -91,8 +95,11 @@
+ 	b.v = nil
+ 	b.Clear()
+ 
+-	if cap(p) == Size {
++	switch cap(p) {
++	case Size:
+ 		pool.Put(p)
++	case smallSize:
++		smallPool.Put(p)
+ 	}
+ 	b.UDP = nil
+ }
+diff -ruN -x .git a/common/signal/timer.go b/common/signal/timer.go
+--- a/common/signal/timer.go	2026-12-05 17:28:17.547780722 +0000
++++ b/common/signal/timer.go	2026-12-05 18:32:57.258654315 +0000
+@@ -18,6 +18,7 @@
+ 	updated   chan struct{}
+ 	checkTask *task.Periodic
+ 	onTimeout func()
++	finished  bool
+ }
+ 
+ func (t *ActivityTimer) Update() {
+@@ -27,11 +28,19 @@
+ 	}
+ }
+ 
+-func (t *ActivityTimer) check() error {
++func (t *ActivityTimer) check(checkTask *task.Periodic) error {
++	t.Lock()
++	defer t.Unlock()
++
++	if t.checkTask != checkTask {
++		// Start can reopen a closed task, so a stale callback must close itself.
++		checkTask.Close()
++		return nil
++	}
+ 	select {
+ 	case <-t.updated:
+ 	default:
+-		t.finish()
++		t.finishLocked()
+ 	}
+ 	return nil
+ }
+@@ -39,7 +48,11 @@
+ func (t *ActivityTimer) finish() {
+ 	t.Lock()
+ 	defer t.Unlock()
++	t.finishLocked()
++}
+ 
++func (t *ActivityTimer) finishLocked() {
++	t.finished = true
+ 	if t.onTimeout != nil {
+ 		t.onTimeout()
+ 		t.onTimeout = nil
+@@ -56,19 +69,26 @@
+ 		return
+ 	}
+ 
+-	checkTask := &task.Periodic{
++	var checkTask *task.Periodic
++	checkTask = &task.Periodic{
+ 		Interval: timeout,
+-		Execute:  t.check,
++		Execute: func() error {
++			return t.check(checkTask)
++		},
+ 	}
+ 
+ 	t.Lock()
+-
++	if t.finished {
++		t.Unlock()
++		return
++	}
+ 	if t.checkTask != nil {
+ 		t.checkTask.Close()
+ 	}
+ 	t.checkTask = checkTask
+-	t.Unlock()
+ 	t.Update()
++	t.Unlock()
++	// Start executes the callback synchronously and must not hold t.Lock.
+ 	common.Must(checkTask.Start())
+ }
+ 
+diff -ruN -x .git a/common/signal/timer_memory_test.go b/common/signal/timer_memory_test.go
+--- a/common/signal/timer_memory_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/common/signal/timer_memory_test.go	2026-12-05 18:32:57.266654359 +0000
+@@ -0,0 +1,97 @@
++package signal
++
++import (
++	"context"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func TestActivityTimer_SetTimeout(t *testing.T) {
++	tests := []struct {
++		name string
++		run  func(*testing.T)
++	}{
++		{"stale task cannot expire replacement", func(t *testing.T) {
++			var calls atomic.Int32
++			timer := CancelAfterInactivity(context.Background(), func() {
++				calls.Add(1)
++			}, time.Hour)
++			defer timer.SetTimeout(0)
++			stale := timer.checkTask
++			defer stale.Close()
++			timer.SetTimeout(time.Hour)
++			replacement := timer.checkTask
++			if err := stale.Start(); err != nil {
++				t.Fatal(err)
++			}
++			timer.Lock()
++			active := timer.checkTask
++			timer.Unlock()
++			if calls.Load() != 0 || active != replacement {
++				t.Fatal("stale task expired or replaced the current timer")
++			}
++		}},
++		{"finished timer cannot restart", func(t *testing.T) {
++			var calls atomic.Int32
++			timer := CancelAfterInactivity(context.Background(), func() {
++				calls.Add(1)
++			}, time.Hour)
++			timer.SetTimeout(0)
++			timer.SetTimeout(time.Hour)
++			defer timer.SetTimeout(0)
++			if timer.checkTask != nil || calls.Load() != 1 {
++				t.Fatal("finished timer created another periodic task")
++			}
++		}},
++		{"finished timer without callback cannot restart", func(t *testing.T) {
++			timer := &ActivityTimer{updated: make(chan struct{}, 1)}
++			timer.SetTimeout(0)
++			timer.SetTimeout(time.Hour)
++			defer timer.SetTimeout(0)
++			if timer.checkTask != nil {
++				t.Fatal("finished timer without callback restarted")
++			}
++		}},
++		{"stale task cannot consume replacement activity", func(t *testing.T) {
++			timer := CancelAfterInactivity(context.Background(), nil, time.Hour)
++			defer timer.SetTimeout(0)
++			stale := timer.checkTask
++			defer stale.Close()
++			timer.SetTimeout(time.Hour)
++			timer.Update()
++			if err := stale.Start(); err != nil {
++				t.Fatal(err)
++			}
++			if len(timer.updated) != 1 {
++				t.Fatal("stale task consumed the replacement's activity")
++			}
++		}},
++		{"concurrent replacement and finish", func(t *testing.T) {
++			var calls atomic.Int32
++			timer := CancelAfterInactivity(context.Background(), func() {
++				calls.Add(1)
++			}, time.Hour)
++			var wg sync.WaitGroup
++			for i := 0; i < 16; i++ {
++				wg.Add(1)
++				go func() {
++					defer wg.Done()
++					for j := 0; j < 16; j++ {
++						timer.SetTimeout(time.Hour)
++					}
++				}()
++			}
++			timer.SetTimeout(0)
++			wg.Wait()
++			defer timer.SetTimeout(0)
++			if calls.Load() != 1 || timer.checkTask != nil {
++				t.Fatal("concurrent shutdown resurrected the timer")
++			}
++		}},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, tt.run)
++	}
++}
+diff -ruN -x .git a/transport/internet/kcp/connection.go b/transport/internet/kcp/connection.go
+--- a/transport/internet/kcp/connection.go	2026-12-05 17:28:17.627782636 +0000
++++ b/transport/internet/kcp/connection.go	2026-12-05 18:32:57.274654403 +0000
+@@ -13,7 +13,6 @@
+ 	"github.com/xtls/xray-core/common/buf"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/signal"
+-	"github.com/xtls/xray-core/common/signal/semaphore"
+ )
+ 
+ var (
+@@ -122,10 +121,13 @@
+ 
+ type Updater struct {
+ 	interval        int64
++	mu              sync.Mutex
++	running         bool
++	stop            chan struct{}
++	stopOnce        sync.Once
+ 	shouldContinue  func() bool
+ 	shouldTerminate func() bool
+ 	updateFunc      func()
+-	notifier        *semaphore.Instance
+ }
+ 
+ func NewUpdater(interval uint32, shouldContinue func() bool, shouldTerminate func() bool, updateFunc func()) *Updater {
+@@ -134,31 +136,52 @@
+ 		shouldContinue:  shouldContinue,
+ 		shouldTerminate: shouldTerminate,
+ 		updateFunc:      updateFunc,
+-		notifier:        semaphore.New(1),
++		stop:            make(chan struct{}),
+ 	}
+ 	return u
+ }
+ 
+ func (u *Updater) WakeUp() {
+-	select {
+-	case <-u.notifier.Wait():
++	u.mu.Lock()
++	defer u.mu.Unlock()
++
++	if !u.running {
++		select {
++		case <-u.stop:
++			return
++		default:
++		}
++		u.running = true
+ 		go u.run()
+-	default:
+ 	}
+ }
+ 
+ func (u *Updater) run() {
+-	defer u.notifier.Signal()
+-
+-	if u.shouldTerminate() {
+-		return
+-	}
+-	ticker := time.NewTicker(u.Interval())
+-	for u.shouldContinue() {
++	timer := time.NewTimer(u.Interval())
++	defer timer.Stop()
++	for {
++		u.mu.Lock()
++		if u.shouldTerminate() || !u.shouldContinue() {
++			u.running = false
++			u.mu.Unlock()
++			return
++		}
++		u.mu.Unlock()
+ 		u.updateFunc()
+-		<-ticker.C
++		select {
++		case <-timer.C:
++		case <-u.stop:
++			u.mu.Lock()
++			u.running = false
++			u.mu.Unlock()
++			return
++		}
++		timer.Reset(u.Interval())
+ 	}
+-	ticker.Stop()
++}
++
++func (u *Updater) Stop() {
++	u.stopOnce.Do(func() { close(u.stop) })
+ }
+ 
+ func (u *Updater) Interval() time.Duration {
+@@ -186,6 +209,13 @@
+ 	dataOutput *signal.Notifier
+ 	Config     *Config
+ 
++	stateMu          sync.Mutex
++	flushMu          sync.Mutex
++	terminateOnce    sync.Once
++	terminated       chan struct{}
++	deadlineMu       sync.RWMutex
++	readChanged      chan struct{}
++	writeChanged     chan struct{}
+ 	state            State
+ 	stateBeginTime   uint32
+ 	lastIncomingTime uint32
+@@ -207,15 +237,19 @@
+ func NewConnection(meta ConnMetadata, writer PacketWriter, closer io.Closer, config *Config) *Connection {
+ 	errors.LogInfo(context.Background(), "#", meta.Conversation, " creating connection to ", meta.RemoteAddr)
+ 
++	terminated := make(chan struct{})
+ 	conn := &Connection{
+-		meta:       meta,
+-		closer:     closer,
+-		since:      nowMillisec(),
+-		dataInput:  signal.NewNotifier(),
+-		dataOutput: signal.NewNotifier(),
+-		Config:     config,
+-		output:     NewRetryableWriter(NewSegmentWriter(writer)),
+-		mss:        config.GetMTUValue() - uint32(writer.Overhead()) - DataSegmentOverhead,
++		meta:         meta,
++		closer:       closer,
++		since:        nowMillisec(),
++		dataInput:    signal.NewNotifier(),
++		dataOutput:   signal.NewNotifier(),
++		Config:       config,
++		terminated:   terminated,
++		readChanged:  make(chan struct{}),
++		writeChanged: make(chan struct{}),
++		output:       newRetryableWriter(NewSegmentWriter(writer), terminated),
++		mss:          config.GetMTUValue() - uint32(writer.Overhead()) - DataSegmentOverhead,
+ 		roundTrip: &RoundTripInfo{
+ 			rto:    100,
+ 			minRtt: config.GetTTIValue(),
+@@ -279,8 +313,18 @@
+ }
+ 
+ func (c *Connection) waitForDataInput() error {
++	c.deadlineMu.RLock()
++	deadline, changed := c.rd, c.readChanged
++	c.deadlineMu.RUnlock()
++	if c.State().Is(
++		StateReadyToClose, StateTerminating, StatePeerTerminating, StateTerminated,
++	) {
++		return nil
++	}
+ 	for i := 0; i < 16; i++ {
+ 		select {
++		case <-changed:
++			return nil
+ 		case <-c.dataInput.Wait():
+ 			return nil
+ 		default:
+@@ -289,10 +333,15 @@
+ 	}
+ 
+ 	duration := time.Second * 16
+-	if !c.rd.IsZero() {
+-		duration = time.Until(c.rd)
++	if !deadline.IsZero() {
++		duration = time.Until(deadline)
+ 		if duration < 0 {
+-			return ErrIOTimeout
++			select {
++			case <-changed:
++				return nil
++			default:
++				return ErrIOTimeout
++			}
+ 		}
+ 	}
+ 
+@@ -300,9 +349,11 @@
+ 	defer timeout.Stop()
+ 
+ 	select {
++	case <-changed:
+ 	case <-c.dataInput.Wait():
+ 	case <-timeout.C:
+-		if !c.rd.IsZero() && c.rd.Before(time.Now()) {
++		deadline := c.readDeadline()
++		if !deadline.IsZero() && deadline.Before(time.Now()) {
+ 			return ErrIOTimeout
+ 		}
+ 	}
+@@ -325,6 +376,9 @@
+ 			c.dataUpdater.WakeUp()
+ 			return nBytes, nil
+ 		}
++		if c.State() == StatePeerTerminating {
++			return 0, io.EOF
++		}
+ 
+ 		if err := c.waitForDataInput(); err != nil {
+ 			return 0, err
+@@ -333,8 +387,16 @@
+ }
+ 
+ func (c *Connection) waitForDataOutput() error {
++	c.deadlineMu.RLock()
++	deadline, changed := c.wd, c.writeChanged
++	c.deadlineMu.RUnlock()
++	if c.State() != StateActive {
++		return nil
++	}
+ 	for i := 0; i < 16; i++ {
+ 		select {
++		case <-changed:
++			return nil
+ 		case <-c.dataOutput.Wait():
+ 			return nil
+ 		default:
+@@ -343,10 +405,15 @@
+ 	}
+ 
+ 	duration := time.Second * 16
+-	if !c.wd.IsZero() {
+-		duration = time.Until(c.wd)
++	if !deadline.IsZero() {
++		duration = time.Until(deadline)
+ 		if duration < 0 {
+-			return ErrIOTimeout
++			select {
++			case <-changed:
++				return nil
++			default:
++				return ErrIOTimeout
++			}
+ 		}
+ 	}
+ 
+@@ -354,9 +421,11 @@
+ 	defer timeout.Stop()
+ 
+ 	select {
++	case <-changed:
+ 	case <-c.dataOutput.Wait():
+ 	case <-timeout.C:
+-		if !c.wd.IsZero() && c.wd.Before(time.Now()) {
++		deadline := c.writeDeadline()
++		if !deadline.IsZero() && deadline.Before(time.Now()) {
+ 			return ErrIOTimeout
+ 		}
+ 	}
+@@ -392,7 +461,7 @@
+ 	}()
+ 
+ 	var b *buf.Buffer
+-	defer b.Release()
++	defer func() { b.Release() }()
+ 
+ 	for {
+ 		for {
+@@ -401,10 +470,13 @@
+ 			}
+ 
+ 			if b == nil {
+-				b = buf.New()
++				b = buf.NewWithSize(int32(c.mss))
+ 				_, err := b.ReadFrom(io.LimitReader(reader, int64(c.mss)))
+ 				if err != nil {
+-					return nil
++					if err == io.EOF {
++						return nil
++					}
++					return err
+ 				}
+ 			}
+ 
+@@ -426,12 +498,34 @@
+ 	}
+ }
+ 
++func (c *Connection) changeState(previous, state State) bool {
++	c.stateMu.Lock()
++	defer c.stateMu.Unlock()
++	if c.State() != previous {
++		return false
++	}
++	c.setState(state)
++	return true
++}
++
+ func (c *Connection) SetState(state State) {
++	c.stateMu.Lock()
++	defer c.stateMu.Unlock()
++	if c.State() != StateTerminated {
++		c.setState(state)
++	}
++}
++
++func (c *Connection) setState(state State) {
+ 	current := c.Elapsed()
+ 	atomic.StoreInt32((*int32)(&c.state), int32(state))
+ 	atomic.StoreUint32(&c.stateBeginTime, current)
++	c.broadcastStateChange()
+ 	errors.LogDebug(context.Background(), "#", c.meta.Conversation, " entering state ", state, " at ", current)
+ 
++	if state == StateTerminated {
++		go c.Terminate()
++	}
+ 	switch state {
+ 	case StateReadyToClose:
+ 		c.receivingWorker.CloseRead()
+@@ -450,28 +544,40 @@
+ 		c.pingUpdater.SetInterval(time.Second)
+ 		c.dataUpdater.WakeUp()
+ 		c.pingUpdater.WakeUp()
+-		go c.Terminate()
+ 	}
+ }
+ 
++func (c *Connection) broadcastStateChange() {
++	c.deadlineMu.Lock()
++	close(c.readChanged)
++	c.readChanged = make(chan struct{})
++	close(c.writeChanged)
++	c.writeChanged = make(chan struct{})
++	c.deadlineMu.Unlock()
++}
++
+ // Close closes the connection.
+ func (c *Connection) Close() error {
+ 	if c == nil {
+ 		return ErrClosedConnection
+ 	}
+ 
+-	c.dataInput.Signal()
+-	c.dataOutput.Signal()
+-
+-	switch c.State() {
+-	case StateReadyToClose, StateTerminating, StateTerminated:
+-		return ErrClosedConnection
+-	case StateActive:
+-		c.SetState(StateReadyToClose)
+-	case StatePeerClosed:
+-		c.SetState(StateTerminating)
+-	case StatePeerTerminating:
+-		c.SetState(StateTerminated)
++	for {
++		state := c.State()
++		var next State
++		switch state {
++		case StateActive:
++			next = StateReadyToClose
++		case StatePeerClosed:
++			next = StateTerminating
++		case StatePeerTerminating:
++			next = StateTerminated
++		default:
++			return ErrClosedConnection
++		}
++		if c.changeState(state, next) {
++			break
++		}
+ 	}
+ 
+ 	errors.LogInfo(context.Background(), "#", c.meta.Conversation, " closing connection to ", c.meta.RemoteAddr)
+@@ -508,7 +614,11 @@
+ 	if c == nil || c.State() != StateActive {
+ 		return ErrClosedConnection
+ 	}
++	c.deadlineMu.Lock()
+ 	c.rd = t
++	close(c.readChanged)
++	c.readChanged = make(chan struct{})
++	c.deadlineMu.Unlock()
+ 	return nil
+ }
+ 
+@@ -517,10 +627,26 @@
+ 	if c == nil || c.State() != StateActive {
+ 		return ErrClosedConnection
+ 	}
++	c.deadlineMu.Lock()
+ 	c.wd = t
++	close(c.writeChanged)
++	c.writeChanged = make(chan struct{})
++	c.deadlineMu.Unlock()
+ 	return nil
+ }
+ 
++func (c *Connection) readDeadline() time.Time {
++	c.deadlineMu.RLock()
++	defer c.deadlineMu.RUnlock()
++	return c.rd
++}
++
++func (c *Connection) writeDeadline() time.Time {
++	c.deadlineMu.RLock()
++	defer c.deadlineMu.RUnlock()
++	return c.wd
++}
++
+ // kcp update, input loop
+ func (c *Connection) updateTask() {
+ 	c.flush()
+@@ -530,15 +656,25 @@
+ 	if c == nil {
+ 		return
+ 	}
+-	errors.LogInfo(context.Background(), "#", c.meta.Conversation, " terminating connection to ", c.RemoteAddr())
+-
+-	// v.SetState(StateTerminated)
+-	c.dataInput.Signal()
+-	c.dataOutput.Signal()
+-
+-	c.closer.Close()
+-	c.sendingWorker.Release()
+-	c.receivingWorker.Release()
++	c.terminateOnce.Do(func() {
++		close(c.terminated)
++		c.stateMu.Lock()
++		atomic.StoreInt32((*int32)(&c.state), int32(StateTerminated))
++		c.broadcastStateChange()
++		c.stateMu.Unlock()
++		c.dataUpdater.Stop()
++		c.pingUpdater.Stop()
++		c.dataInput.Signal()
++		c.dataOutput.Signal()
++		c.closer.Close()
++		c.flushMu.Lock()
++		defer c.flushMu.Unlock()
++		c.sendingWorker.Release()
++		c.receivingWorker.Release()
++		if writer, ok := c.output.(io.Closer); ok {
++			writer.Close()
++		}
++	})
+ }
+ 
+ func (c *Connection) HandleOption(opt SegmentOption) {
+@@ -548,11 +684,20 @@
+ }
+ 
+ func (c *Connection) OnPeerClosed() {
+-	switch c.State() {
+-	case StateReadyToClose:
+-		c.SetState(StateTerminating)
+-	case StateActive:
+-		c.SetState(StatePeerClosed)
++	for {
++		state := c.State()
++		var next State
++		switch state {
++		case StateActive:
++			next = StatePeerClosed
++		case StateReadyToClose:
++			next = StateTerminating
++		default:
++			return
++		}
++		if c.changeState(state, next) {
++			return
++		}
+ 	}
+ }
+ 
+@@ -562,8 +707,9 @@
+ 	atomic.StoreUint32(&c.lastIncomingTime, current)
+ 
+ 	for _, seg := range segments {
+-		if seg.Conversation() != c.meta.Conversation {
+-			break
++		if c.State() == StateTerminated || seg.Conversation() != c.meta.Conversation {
++			seg.Release()
++			continue
+ 		}
+ 
+ 		switch seg := seg.(type) {
+@@ -582,13 +728,20 @@
+ 		case *CmdOnlySegment:
+ 			c.HandleOption(seg.Option)
+ 			if seg.Command() == CommandTerminate {
+-				switch c.State() {
+-				case StateActive, StatePeerClosed:
+-					c.SetState(StatePeerTerminating)
+-				case StateReadyToClose:
+-					c.SetState(StateTerminating)
+-				case StateTerminating:
+-					c.SetState(StateTerminated)
++				for {
++					state := c.State()
++					next := state
++					switch state {
++					case StateActive, StatePeerClosed:
++						next = StatePeerTerminating
++					case StateReadyToClose:
++						next = StateTerminating
++					case StateTerminating:
++						next = StateTerminated
++					}
++					if next == state || c.changeState(state, next) {
++						break
++					}
+ 				}
+ 			}
+ 			if seg.Option == SegmentOptionClose || seg.Command() == CommandTerminate {
+@@ -596,7 +749,8 @@
+ 				c.dataOutput.Signal()
+ 			}
+ 			c.sendingWorker.ProcessReceivingNext(seg.ReceivingNext)
+-			c.receivingWorker.ProcessSendingNext(seg.SendingNext)
++			c.receivingWorker.ProcessSendingNext(seg.SendingNext, seg.Command() == CommandPing)
++			c.dataUpdater.WakeUp()
+ 			c.roundTrip.UpdatePeerRTO(seg.PeerRTO, current)
+ 			seg.Release()
+ 		default:
+@@ -605,16 +759,21 @@
+ }
+ 
+ func (c *Connection) flush() {
++	c.flushMu.Lock()
++	defer c.flushMu.Unlock()
+ 	current := c.Elapsed()
+ 
+ 	if c.State() == StateTerminated {
+ 		return
+ 	}
+-	if c.State() == StateActive && current-atomic.LoadUint32(&c.lastIncomingTime) >= 30000 {
+-		c.Close()
++	if current-atomic.LoadUint32(&c.lastIncomingTime) >= 30000 {
++		if c.State() == StateActive {
++			c.Close()
++		}
++		c.changeState(StatePeerClosed, StateTerminating)
+ 	}
+ 	if c.State() == StateReadyToClose && c.sendingWorker.IsEmpty() {
+-		c.SetState(StateTerminating)
++		c.changeState(StateReadyToClose, StateTerminating)
+ 	}
+ 
+ 	if c.State() == StateTerminating {
+@@ -622,16 +781,16 @@
+ 		c.Ping(current, CommandTerminate)
+ 
+ 		if current-atomic.LoadUint32(&c.stateBeginTime) > 8000 {
+-			c.SetState(StateTerminated)
++			c.changeState(StateTerminating, StateTerminated)
+ 		}
+ 		return
+ 	}
+ 	if c.State() == StatePeerTerminating && current-atomic.LoadUint32(&c.stateBeginTime) > 4000 {
+-		c.SetState(StateTerminating)
++		c.changeState(StatePeerTerminating, StateTerminating)
+ 	}
+ 
+ 	if c.State() == StateReadyToClose && current-atomic.LoadUint32(&c.stateBeginTime) > 15000 {
+-		c.SetState(StateTerminating)
++		c.changeState(StateReadyToClose, StateTerminating)
+ 	}
+ 
+ 	// flush acknowledges
+@@ -651,7 +810,7 @@
+ 	seg := NewCmdOnlySegment()
+ 	seg.Conv = c.meta.Conversation
+ 	seg.Cmd = cmd
+-	seg.ReceivingNext = c.receivingWorker.NextNumber()
++	seg.ReceivingNext = c.receivingWorker.AcknowledgedNext()
+ 	seg.SendingNext = c.sendingWorker.FirstUnacknowledged()
+ 	seg.PeerRTO = c.roundTrip.Timeout()
+ 	if c.State() == StateReadyToClose {
+diff -ruN -x .git a/transport/internet/kcp/connection_memory_test.go b/transport/internet/kcp/connection_memory_test.go
+--- a/transport/internet/kcp/connection_memory_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/transport/internet/kcp/connection_memory_test.go	2026-12-05 18:32:57.278654424 +0000
+@@ -0,0 +1,455 @@
++package kcp
++
++import (
++	"errors"
++	"io"
++	"runtime"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/retry"
++)
++
++const connectionMemoryWaiters = 8
++const connectionMemoryTimeout = 2 * time.Second
++
++func newMemoryTestConnection(writer PacketWriter) *Connection {
++	return NewConnection(ConnMetadata{Conversation: 1}, writer,
++		io.NopCloser(strings.NewReader("")), &Config{})
++}
++
++func memoryTestConnection(t *testing.T) *Connection {
++	t.Helper()
++	c := newMemoryTestConnection(&KCPPacketWriter{Writer: buf.DiscardBytes})
++	t.Cleanup(func() {
++		done := make(chan struct{})
++		go func() {
++			c.Terminate()
++			close(done)
++		}()
++		select {
++		case <-done:
++		case <-time.After(connectionMemoryTimeout):
++			t.Error("connection cleanup did not finish")
++		}
++	})
++	return c
++}
++
++func wakeMemoryConnection(t *testing.T, c *Connection, wake func(*Connection) error) {
++	t.Helper()
++	result := make(chan error, 1)
++	go func() { result <- wake(c) }()
++	select {
++	case err := <-result:
++		if err != nil {
++			t.Fatal(err)
++		}
++	case <-time.After(connectionMemoryTimeout):
++		t.Fatal("connection notification did not finish")
++	}
++}
++
++func setMemoryDeadline(
++	t *testing.T, c *Connection, set func(*Connection, time.Time) error, deadline time.Time,
++) {
++	t.Helper()
++	wakeMemoryConnection(t, c, func(c *Connection) error { return set(c, deadline) })
++}
++
++func startMemoryReaders(c *Connection) <-chan error {
++	results := make(chan error, connectionMemoryWaiters)
++	for i := 0; i < connectionMemoryWaiters; i++ {
++		go func(multi bool) {
++			if multi {
++				mb, err := c.ReadMultiBuffer()
++				buf.ReleaseMulti(mb)
++				results <- err
++				return
++			}
++			var b [1]byte
++			_, err := c.Read(b[:])
++			results <- err
++		}(i%2 == 0)
++	}
++	return results
++}
++
++func startMemoryWriters(c *Connection) <-chan error {
++	c.sendingWorker.Lock()
++	c.sendingWorker.windowSize = 0
++	c.sendingWorker.Unlock()
++	results := make(chan error, connectionMemoryWaiters)
++	for i := 0; i < connectionMemoryWaiters; i++ {
++		go func() {
++			_, err := c.Write([]byte{'x'})
++			results <- err
++		}()
++	}
++	return results
++}
++
++func waitForMemoryWaiters(t *testing.T, method string) {
++	t.Helper()
++	deadline := time.Now().Add(connectionMemoryTimeout)
++	stack := make([]byte, 1<<20)
++	for {
++		n := runtime.Stack(stack, true)
++		if n == len(stack) {
++			t.Fatal("goroutine stacks exceeded the inspection buffer")
++		}
++		count := 0
++		for _, goroutine := range strings.Split(string(stack[:n]), "\n\n") {
++			header, _, _ := strings.Cut(goroutine, "\n")
++			if strings.Contains(header, "[select") &&
++				strings.Contains(goroutine, "(*Connection)."+method+"(") {
++				count++
++			}
++		}
++		if count >= connectionMemoryWaiters {
++			return
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("%s blocked waiters = %d, want %d", method, count, connectionMemoryWaiters)
++		}
++		time.Sleep(5 * time.Millisecond)
++	}
++}
++
++func expectMemoryResults(t *testing.T, results <-chan error, want ...error) {
++	t.Helper()
++	timer := time.NewTimer(connectionMemoryTimeout)
++	defer timer.Stop()
++	for i := 0; i < connectionMemoryWaiters; i++ {
++		select {
++		case err := <-results:
++			matched := false
++			for _, expected := range want {
++				matched = matched || errors.Is(err, expected)
++			}
++			if !matched {
++				t.Errorf("operation error = %v, want one of %v", err, want)
++			}
++		case <-timer.C:
++			t.Fatalf("only %d of %d operations returned", i, connectionMemoryWaiters)
++		}
++	}
++}
++
++func TestConnection_waitForDataInput(t *testing.T) {
++	tests := []struct {
++		name string
++		wake func(*Connection) error
++		want []error
++	}{
++		{"read deadline", func(c *Connection) error {
++			return c.SetReadDeadline(time.Now().Add(-time.Second))
++		}, []error{ErrIOTimeout}},
++		{"local close", (*Connection).Close, []error{io.EOF}},
++		{"peer termination", func(c *Connection) error {
++			c.SetState(StatePeerTerminating)
++			return nil
++		}, []error{io.EOF}},
++		{"termination", func(c *Connection) error {
++			c.Terminate()
++			return nil
++		}, []error{io.EOF, io.ErrClosedPipe}},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			c := memoryTestConnection(t)
++			results := startMemoryReaders(c)
++			waitForMemoryWaiters(t, "waitForDataInput")
++			wakeMemoryConnection(t, c, tt.wake)
++			expectMemoryResults(t, results, tt.want...)
++		})
++	}
++}
++
++func TestConnection_waitForDataOutput(t *testing.T) {
++	tests := []struct {
++		name string
++		wake func(*Connection) error
++		want error
++	}{
++		{"write deadline", func(c *Connection) error {
++			return c.SetWriteDeadline(time.Now().Add(-time.Second))
++		}, ErrIOTimeout},
++		{"local close", (*Connection).Close, io.ErrClosedPipe},
++		{"peer close", func(c *Connection) error {
++			c.OnPeerClosed()
++			return nil
++		}, io.ErrClosedPipe},
++		{"termination", func(c *Connection) error {
++			c.Terminate()
++			return nil
++		}, io.ErrClosedPipe},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			c := memoryTestConnection(t)
++			results := startMemoryWriters(c)
++			waitForMemoryWaiters(t, "waitForDataOutput")
++			wakeMemoryConnection(t, c, tt.wake)
++			expectMemoryResults(t, results, tt.want)
++		})
++	}
++}
++
++func TestConnection_Write(t *testing.T) {
++	t.Run("combined deadline", func(t *testing.T) {
++		c := memoryTestConnection(t)
++		readers := startMemoryReaders(c)
++		writers := startMemoryWriters(c)
++		waitForMemoryWaiters(t, "waitForDataInput")
++		waitForMemoryWaiters(t, "waitForDataOutput")
++		setMemoryDeadline(t, c, (*Connection).SetDeadline, time.Now().Add(-time.Second))
++		expectMemoryResults(t, readers, ErrIOTimeout)
++		expectMemoryResults(t, writers, ErrIOTimeout)
++	})
++	tests := []struct {
++		name  string
++		start func(*Connection) <-chan error
++		set   func(*Connection, time.Time) error
++		wait  string
++	}{
++		{"read", startMemoryReaders, (*Connection).SetReadDeadline, "waitForDataInput"},
++		{"write", startMemoryWriters, (*Connection).SetWriteDeadline, "waitForDataOutput"},
++	}
++	for _, tt := range tests {
++		t.Run("clear "+tt.name+" deadline", func(t *testing.T) {
++			c := memoryTestConnection(t)
++			oldDeadline := time.Now().Add(600 * time.Millisecond)
++			setMemoryDeadline(t, c, tt.set, oldDeadline)
++			results := tt.start(c)
++			waitForMemoryWaiters(t, tt.wait)
++			setMemoryDeadline(t, c, tt.set, time.Time{})
++			time.Sleep(time.Until(oldDeadline) + 50*time.Millisecond)
++			select {
++			case err := <-results:
++				t.Fatalf("operation returned after deadline was cleared: %v", err)
++			default:
++			}
++			waitForMemoryWaiters(t, tt.wait)
++			setMemoryDeadline(t, c, tt.set, time.Now().Add(50*time.Millisecond))
++			expectMemoryResults(t, results, ErrIOTimeout)
++		})
++	}
++}
++
++var errMemoryPacket = errors.New("packet write failed")
++
++type memoryFailingPacketWriter struct {
++	calls     atomic.Int32
++	recover   atomic.Bool
++	attempted chan struct{}
++	release   chan struct{}
++	once      sync.Once
++}
++
++func (w *memoryFailingPacketWriter) Overhead() int { return 0 }
++
++func (w *memoryFailingPacketWriter) Write(p []byte) (int, error) {
++	if w.calls.Add(1) == 1 {
++		close(w.attempted)
++		if w.release != nil {
++			<-w.release
++		}
++	}
++	if w.recover.Load() {
++		return len(p), nil
++	}
++	return 0, errMemoryPacket
++}
++
++func (w *memoryFailingPacketWriter) unblock() {
++	w.once.Do(func() {
++		if w.release != nil {
++			close(w.release)
++		}
++	})
++}
++
++func failingMemoryFlush(
++	t *testing.T, blockFirst bool,
++) (*Connection, *memoryFailingPacketWriter) {
++	t.Helper()
++	w := &memoryFailingPacketWriter{attempted: make(chan struct{})}
++	if blockFirst {
++		w.release = make(chan struct{})
++	}
++	c := newMemoryTestConnection(w)
++	c.pingUpdater.Stop()
++	flushed := make(chan struct{})
++	t.Cleanup(func() {
++		w.recover.Store(true)
++		w.unblock()
++		done := make(chan struct{})
++		go func() {
++			c.Terminate()
++			close(done)
++		}()
++		select {
++		case <-done:
++		case <-time.After(connectionMemoryTimeout):
++			t.Error("connection cleanup did not finish")
++		}
++		select {
++		case <-flushed:
++		case <-time.After(connectionMemoryTimeout):
++			t.Error("flush cleanup did not finish")
++		}
++	})
++	c.flushMu.Lock()
++	for i := 0; i < 32; i++ {
++		b := buf.New()
++		b.WriteByte('x')
++		if !c.sendingWorker.Push(b) {
++			b.Release()
++			c.flushMu.Unlock()
++			t.Fatal("could not fill send window")
++		}
++	}
++	c.flushMu.Unlock()
++	go func() {
++		c.flush()
++		close(flushed)
++	}()
++	select {
++	case <-w.attempted:
++	case <-time.After(connectionMemoryTimeout):
++		t.Fatal("flush did not attempt a packet write")
++	}
++	return c, w
++}
++
++func waitMemorySignal(t *testing.T, ch <-chan struct{}, what string) {
++	t.Helper()
++	select {
++	case <-ch:
++	case <-time.After(connectionMemoryTimeout):
++		t.Fatalf("%s did not finish", what)
++	}
++}
++
++type memoryRetrySegmentWriter struct {
++	calls      atomic.Int32
++	failBefore int32
++}
++
++func (w *memoryRetrySegmentWriter) Write(Segment) error {
++	if w.calls.Add(1) <= w.failBefore {
++		return errMemoryPacket
++	}
++	return nil
++}
++
++func TestRetryableWriter_Write(t *testing.T) {
++	t.Run("retry succeeds", func(t *testing.T) {
++		w := &memoryRetrySegmentWriter{failBefore: 2}
++		result := make(chan error, 1)
++		go func() {
++			seg := NewCmdOnlySegment()
++			defer seg.Release()
++			result <- NewRetryableWriter(w).Write(seg)
++		}()
++		select {
++		case err := <-result:
++			if err != nil || w.calls.Load() != 3 {
++				t.Fatalf("retry error = %v, attempts = %d", err, w.calls.Load())
++			}
++		case <-time.After(connectionMemoryTimeout):
++			t.Fatal("successful retry did not finish")
++		}
++	})
++	t.Run("retry limit", func(t *testing.T) {
++		w := &memoryRetrySegmentWriter{failBefore: 5}
++		result := make(chan error, 1)
++		go func() {
++			seg := NewCmdOnlySegment()
++			defer seg.Release()
++			result <- NewRetryableWriter(w).Write(seg)
++		}()
++		select {
++		case err := <-result:
++			if !errors.Is(err, retry.ErrRetryFailed) || w.calls.Load() != 5 {
++				t.Fatalf("retry error = %v, attempts = %d", err, w.calls.Load())
++			}
++		case <-time.After(connectionMemoryTimeout):
++			t.Fatal("failing retry did not finish")
++		}
++	})
++	t.Run("termination interrupts failing flush", func(t *testing.T) {
++		c, _ := failingMemoryFlush(t, false)
++		done := make(chan struct{})
++		go func() {
++			c.Terminate()
++			close(done)
++		}()
++		select {
++		case <-done:
++		case <-time.After(350 * time.Millisecond):
++			t.Fatal("termination waited for retrying segments")
++		}
++	})
++	t.Run("termination interrupts a state transition waiting for flush", func(t *testing.T) {
++		c, w := failingMemoryFlush(t, true)
++		stateDone := make(chan struct{})
++		go func() {
++			c.OnPeerClosed()
++			close(stateDone)
++		}()
++		deadline := time.Now().Add(connectionMemoryTimeout)
++		for c.State() != StatePeerClosed {
++			if time.Now().After(deadline) {
++				t.Fatal("peer-close state was not published")
++			}
++			time.Sleep(time.Millisecond)
++		}
++		terminated := make(chan struct{})
++		go func() {
++			c.Terminate()
++			close(terminated)
++		}()
++		waitMemorySignal(t, c.terminated, "retry cancellation")
++		w.unblock()
++		waitMemorySignal(t, stateDone, "peer-close transition")
++		waitMemorySignal(t, terminated, "termination")
++	})
++	t.Run("terminal state interrupts a blocked flush", func(t *testing.T) {
++		c, w := failingMemoryFlush(t, true)
++		stateDone := make(chan struct{})
++		go func() {
++			c.SetState(StateTerminated)
++			close(stateDone)
++		}()
++		waitMemorySignal(t, c.terminated, "terminal-state cancellation")
++		w.unblock()
++		waitMemorySignal(t, stateDone, "terminal-state transition")
++	})
++	t.Run("already terminated", func(t *testing.T) {
++		c := memoryTestConnection(t)
++		wakeMemoryConnection(t, c, func(c *Connection) error {
++			c.Terminate()
++			return nil
++		})
++		result := make(chan error, 1)
++		go func() {
++			seg := NewCmdOnlySegment()
++			defer seg.Release()
++			result <- c.output.Write(seg)
++		}()
++		select {
++		case err := <-result:
++			if !errors.Is(err, io.ErrClosedPipe) {
++				t.Fatalf("write after termination = %v", err)
++			}
++		case <-time.After(350 * time.Millisecond):
++			t.Fatal("write after termination retried")
++		}
++	})
++}
+diff -ruN -x .git a/transport/internet/kcp/io.go b/transport/internet/kcp/io.go
+--- a/transport/internet/kcp/io.go	2026-12-05 17:28:17.631782732 +0000
++++ b/transport/internet/kcp/io.go	2026-12-05 18:32:57.286654468 +0000
+@@ -4,12 +4,24 @@
+ 	"crypto/cipher"
+ 	"crypto/rand"
+ 	"io"
++	"sync"
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
+ 	"github.com/xtls/xray-core/transport/internet"
+ )
+ 
++type lockedHeader struct {
++	internet.PacketHeader
++	mu sync.Mutex
++}
++
++func (h *lockedHeader) Serialize(b []byte) {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	h.PacketHeader.Serialize(b)
++}
++
+ type PacketReader interface {
+ 	Read([]byte) []Segment
+ }
+diff -ruN -x .git a/transport/internet/kcp/kcp.go b/transport/internet/kcp/kcp.go
+--- a/transport/internet/kcp/kcp.go	2026-12-05 17:28:17.631782732 +0000
++++ b/transport/internet/kcp/kcp.go	2026-12-05 20:27:38.972254267 +0000
+@@ -6,4 +6,11 @@
+ //	xtaci@github for translating to Golang
+ package kcp
+ 
+-const protocolName = "mkcp"
++const (
++	protocolName      = "mkcp"
++	segmentBufferSize = 2048
++)
++
++func seqBefore(a, b uint32) bool {
++	return int32(a-b) < 0
++}
+diff -ruN -x .git a/transport/internet/kcp/kcp_test.go b/transport/internet/kcp/kcp_test.go
+--- a/transport/internet/kcp/kcp_test.go	2026-12-05 17:28:17.631782732 +0000
++++ b/transport/internet/kcp/kcp_test.go	2026-12-05 19:14:48.016343913 +0000
+@@ -11,16 +11,32 @@
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/serial"
+ 	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/headers/srtp"
++	tlsheader "github.com/xtls/xray-core/transport/internet/headers/tls"
+ 	. "github.com/xtls/xray-core/transport/internet/kcp"
+ 	"github.com/xtls/xray-core/transport/internet/stat"
+ 	"golang.org/x/sync/errgroup"
+ )
+ 
+ func TestDialAndListen(t *testing.T) {
++	for _, tt := range []struct {
++		name   string
++		header *serial.TypedMessage
++	}{
++		{"none", nil},
++		{"srtp", serial.ToTypedMessage(&srtp.Config{})},
++		{"dtls", serial.ToTypedMessage(&tlsheader.PacketConfig{})},
++	} {
++		t.Run(tt.name, func(t *testing.T) { testDialAndListen(t, tt.header) })
++	}
++}
++
++func testDialAndListen(t *testing.T, header *serial.TypedMessage) {
+ 	listerner, err := NewListener(context.Background(), net.LocalHostIP, net.Port(0), &internet.MemoryStreamConfig{
+ 		ProtocolName:     "mkcp",
+-		ProtocolSettings: &Config{},
++		ProtocolSettings: &Config{HeaderConfig: header},
+ 	}, func(conn stat.Connection) {
+ 		go func(c stat.Connection) {
+ 			payload := make([]byte, 4096)
+@@ -47,7 +63,7 @@
+ 		errg.Go(func() error {
+ 			clientConn, err := DialKCP(context.Background(), net.UDPDestination(net.LocalHostIP, port), &internet.MemoryStreamConfig{
+ 				ProtocolName:     "mkcp",
+-				ProtocolSettings: &Config{},
++				ProtocolSettings: &Config{HeaderConfig: header},
+ 			})
+ 			if err != nil {
+ 				return err
+diff -ruN -x .git a/transport/internet/kcp/listener.go b/transport/internet/kcp/listener.go
+--- a/transport/internet/kcp/listener.go	2026-12-05 17:28:17.631782732 +0000
++++ b/transport/internet/kcp/listener.go	2026-12-05 18:32:57.302654556 +0000
+@@ -33,6 +33,7 @@
+ 	header    internet.PacketHeader
+ 	security  cipher.AEAD
+ 	addConn   internet.ConnHandler
++	closed    bool
+ }
+ 
+ func NewListener(ctx context.Context, address net.Address, port net.Port, streamSettings *internet.MemoryStreamConfig, addConn internet.ConnHandler) (*Listener, error) {
+@@ -41,6 +42,9 @@
+ 	if err != nil {
+ 		return nil, errors.New("failed to create packet header").Base(err).AtError()
+ 	}
++	if header != nil {
++		header = &lockedHeader{PacketHeader: header}
++	}
+ 	security, err := kcpSettings.GetSecurity()
+ 	if err != nil {
+ 		return nil, errors.New("failed to create security").Base(err).AtError()
+@@ -105,10 +109,13 @@
+ 
+ 	conn, found := l.sessions[id]
+ 
+-	if !found {
+-		if cmd == CommandTerminate {
+-			return
++	if l.closed || (!found && cmd == CommandTerminate) {
++		for _, seg := range segments {
++			seg.Release()
+ 		}
++		return
++	}
++	if !found {
+ 		writer := &Writer{
+ 			id:       id,
+ 			hub:      l.hub,
+@@ -146,17 +153,22 @@
+ 	l.Unlock()
+ }
+ 
+-// Close stops listening on the UDP address. Already Accepted connections are not closed.
+ func (l *Listener) Close() error {
+-	l.hub.Close()
+-
+ 	l.Lock()
+-	defer l.Unlock()
+-
++	if l.closed {
++		l.Unlock()
++		return nil
++	}
++	l.closed = true
++	connections := make([]*Connection, 0, len(l.sessions))
+ 	for _, conn := range l.sessions {
+-		go conn.Terminate()
++		connections = append(connections, conn)
++	}
++	l.Unlock()
++	l.hub.Close()
++	for _, conn := range connections {
++		conn.Terminate()
+ 	}
+-
+ 	return nil
+ }
+ 
+diff -ruN -x .git a/transport/internet/kcp/memory_test.go b/transport/internet/kcp/memory_test.go
+--- a/transport/internet/kcp/memory_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/transport/internet/kcp/memory_test.go	2026-12-05 20:27:42.652274391 +0000
+@@ -0,0 +1,603 @@
++package kcp
++
++import (
++	"errors"
++	"io"
++	"math"
++	"reflect"
++	"sync"
++	"sync/atomic"
++	"testing"
++
++	"github.com/xtls/xray-core/common/buf"
++)
++
++type memoryWriter struct {
++	acks     []AckSegment
++	data     []uint32
++	commands []CmdOnlySegment
++}
++
++func (w *memoryWriter) Write(seg Segment) error {
++	switch seg := seg.(type) {
++	case *AckSegment:
++		copy := *seg
++		copy.NumberList = append([]uint32(nil), seg.NumberList...)
++		w.acks = append(w.acks, copy)
++	case *DataSegment:
++		w.data = append(w.data, seg.Number)
++	case *CmdOnlySegment:
++		w.commands = append(w.commands, *seg)
++	}
++	return nil
++}
++
++func memoryWorker() (*ReceivingWorker, *memoryWriter) {
++	writer := new(memoryWriter)
++	c := &Connection{
++		Config:    &Config{Tti: &TTI{Value: 20}},
++		roundTrip: &RoundTripInfo{rto: 100},
++		output:    writer,
++	}
++	w := NewReceivingWorker(c)
++	c.receivingWorker = w
++	return w, writer
++}
++
++func memorySegment(number uint32) *DataSegment {
++	seg := NewDataSegment()
++	seg.Number = number
++	seg.Data().WriteByte(byte(number))
++	return seg
++}
++
++func memoryAckCount(l *AckList) int {
++	v := reflect.ValueOf(l).Elem()
++	for _, name := range []string{"pending", "numbers"} {
++		if field := v.FieldByName(name); field.IsValid() {
++			return field.Len()
++		}
++	}
++	panic("unknown ACK storage")
++}
++
++func TestReceivingWorker_ProcessSegment(t *testing.T) {
++	tests := []struct {
++		name string
++		run  func(*testing.T, *ReceivingWorker)
++	}{
++		{"duplicate ACKs", func(t *testing.T, w *ReceivingWorker) {
++			for i := 0; i < 64; i++ {
++				w.ProcessSegment(memorySegment(1))
++			}
++			if got := memoryAckCount(w.acklist); got != 1 {
++				t.Fatalf("ACK entries = %d, want 1", got)
++			}
++		}},
++		{"discard releases buffer", func(t *testing.T, w *ReceivingWorker) {
++			seg := memorySegment(w.windowSize)
++			payload := seg.Data()
++			w.ProcessSegment(seg)
++			if payload.Cap() != 0 {
++				t.Fatal("discarded payload still owned")
++			}
++		}},
++		{"delivered ACKs do not accumulate", func(t *testing.T, w *ReceivingWorker) {
++			for i := uint32(0); i < 64; i++ {
++				w.ProcessSegment(memorySegment(i))
++				buf.ReleaseMulti(w.ReadMultiBuffer())
++			}
++			if got := memoryAckCount(w.acklist); got != 0 {
++				t.Fatalf("delivered ACK entries = %d, want 0", got)
++			}
++		}},
++		{"late retransmission recovers cumulative ACK", func(t *testing.T, w *ReceivingWorker) {
++			w.ProcessSegment(memorySegment(0))
++			buf.ReleaseMulti(w.ReadMultiBuffer())
++			w.Flush(1)
++			w.ProcessSegment(memorySegment(0))
++			writer := w.conn.output.(*memoryWriter)
++			writer.acks = nil
++			w.Flush(2)
++			if len(writer.acks) == 0 || writer.acks[0].ReceivingNext != 1 {
++				t.Fatal("late retransmission did not recover cumulative ACK")
++			}
++		}},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			w, _ := memoryWorker()
++			defer w.Release()
++			tt.run(t, w)
++		})
++	}
++}
++
++func TestReceivingWorker_readMultiBuffer(t *testing.T) {
++	w, writer := memoryWorker()
++	defer w.Release()
++	w.nextNumber = math.MaxUint32 - 1
++	for _, number := range []uint32{0, math.MaxUint32, math.MaxUint32 - 1} {
++		w.ProcessSegment(memorySegment(number))
++	}
++	mb := w.ReadMultiBuffer()
++	defer buf.ReleaseMulti(mb)
++	got := make([]byte, mb.Len())
++	mb.Copy(got)
++	if !reflect.DeepEqual(got, []byte{254, 255, 0}) || w.NextNumber() != 1 {
++		t.Fatalf("reordered rollover delivery = %v, next %d", got, w.NextNumber())
++	}
++	w.Flush(1)
++	if len(writer.acks) == 0 || writer.acks[0].ReceivingNext != 1 {
++		t.Fatal("missing rollover cumulative ACK")
++	}
++}
++
++func TestAckList_Flush(t *testing.T) {
++	t.Run("legacy rollover ACK survives a full replay cache", func(t *testing.T) {
++		w, writer := memoryWorker()
++		defer w.Release()
++		w.nextNumber = 1000
++		w.ProcessSegment(memorySegment(math.MaxUint32))
++		for i := uint32(0); i < 512; i++ {
++			w.ProcessSegment(memorySegment(i))
++		}
++		w.Flush(1)
++		if len(writer.acks) == 0 || len(writer.acks[0].NumberList) == 0 ||
++			writer.acks[0].NumberList[0] != math.MaxUint32 {
++			t.Fatal("post-wrap retransmissions displaced the required pre-wrap ACK")
++		}
++	})
++	writer := new(memoryWriter)
++	l := NewAckList(writer)
++	l.Add(1, 10)
++	l.Add(1, 11)
++	l.Flush(10, 100)
++	l.Flush(70, 100)
++	for _, ack := range writer.acks {
++		if !reflect.DeepEqual(ack.NumberList, []uint32{1}) {
++			t.Fatalf("ACK numbers = %v, want [1]", ack.NumberList)
++		}
++	}
++	if len(writer.acks) != 2 {
++		t.Fatalf("ACK retries = %d, want 2", len(writer.acks))
++	}
++	l.Add(math.MaxUint32, 0)
++	l.Clear(2)
++	if got := memoryAckCount(l); got != 0 {
++		t.Fatalf("ACK entries after rollover clear = %d", got)
++	}
++}
++
++func TestReceivingWorker_Flush(t *testing.T) {
++	t.Run("default receive capacity is preserved", func(t *testing.T) {
++		w, _ := memoryWorker()
++		defer w.Release()
++		if w.windowSize != 310 {
++			t.Fatalf("default receive window = %d, want 310", w.windowSize)
++		}
++	})
++	t.Run("legacy cumulative ACK cannot discard missing post-wrap data", func(t *testing.T) {
++		w, writer := memoryWorker()
++		defer w.Release()
++		w.nextNumber = math.MaxUint32
++		w.ProcessSegment(memorySegment(math.MaxUint32))
++		w.Flush(1)
++		w.Flush(101)
++		for _, ack := range writer.acks {
++			if ack.ReceivingNext != 0 {
++				t.Fatal("legacy numeric clear could discard missing sequence zero")
++			}
++		}
++		w.conn.sendingWorker = NewSendingWorker(w.conn)
++		defer w.conn.sendingWorker.Release()
++		w.conn.Ping(102, CommandPing)
++		if len(writer.commands) == 0 || writer.commands[0].ReceivingNext != 0 {
++			t.Fatal("ping advertised an unsafe legacy cumulative ACK")
++		}
++	})
++	t.Run("legacy rollover selective ACK survives loss", func(t *testing.T) {
++		w, writer := memoryWorker()
++		defer w.Release()
++		w.nextNumber = math.MaxUint32
++		w.ProcessSegment(memorySegment(math.MaxUint32))
++		buf.ReleaseMulti(w.ReadMultiBuffer())
++		w.Flush(1)
++		writer.acks = nil
++		w.ProcessSegment(memorySegment(math.MaxUint32))
++		w.Flush(2)
++		found := false
++		for _, ack := range writer.acks {
++			for _, number := range ack.NumberList {
++				found = found || number == math.MaxUint32
++			}
++		}
++		if !found || w.NextNumber() != 0 {
++			t.Fatal("legacy sender cannot clear the wrapped segment after ACK loss")
++		}
++	})
++	t.Run("configured receive buffer bounds window", func(t *testing.T) {
++		w, _ := memoryWorker()
++		w.conn.Config.ReadBuffer = &ReadBuffer{Size: 2 * buf.Size}
++		limited := NewReceivingWorker(w.conn)
++		defer limited.Release()
++		defer w.Release()
++		if limited.windowSize != 4 {
++			t.Fatalf("receive window = %d, want 4", limited.windowSize)
++		}
++	})
++	w, writer := memoryWorker()
++	defer w.Release()
++	w.ProcessSegment(memorySegment(1))
++	w.Flush(1)
++	w.Flush(100)
++	if len(writer.acks) < 2 || len(w.window.cache) != 1 {
++		t.Fatal("unread data or selective ACK retry lost")
++	}
++}
++
++func TestSendingWorker_Flush(t *testing.T) {
++	t.Run("legacy read progress overtakes the advertised edge", func(t *testing.T) {
++		writer := new(memoryWriter)
++		c := &Connection{Config: &Config{}, roundTrip: &RoundTripInfo{rto: 100}, output: writer}
++		w := NewSendingWorker(c)
++		defer w.Release()
++		w.remoteNextNumber = 0
++		w.firstUnacknowledged, w.nextNumber = 1, 1
++		for i := 0; i < 6; i++ {
++			w.Push(buf.New())
++		}
++		w.Flush(1)
++		if len(writer.data) != 6 {
++			t.Fatal("confirmed reads past the old edge throttled legacy burst pacing")
++		}
++	})
++	t.Run("fresh probe is not blocked by an old packet timeout", func(t *testing.T) {
++		writer := new(memoryWriter)
++		c := &Connection{Config: &Config{}, roundTrip: &RoundTripInfo{rto: 100}, output: writer}
++		w := NewSendingWorker(c)
++		defer w.Release()
++		w.remoteNextNumber = 0
++		w.Push(buf.New())
++		w.Push(buf.New())
++		first := w.window.cache.Front().Value.(*DataSegment)
++		first.transmit, first.timeout = 1, 100
++		w.Flush(1)
++		if !reflect.DeepEqual(writer.data, []uint32{1}) {
++			t.Fatal("legacy window probe waited for an older packet's timeout")
++		}
++	})
++	for _, edge := range []uint32{0, 3} {
++		t.Run(string(rune('0'+edge)), func(t *testing.T) {
++			writer := new(memoryWriter)
++			c := &Connection{Config: &Config{}, roundTrip: &RoundTripInfo{}, output: writer}
++			w := NewSendingWorker(c)
++			defer w.Release()
++			w.remoteNextNumber = edge
++			for i := 0; i < 6; i++ {
++				b := buf.New()
++				b.WriteByte('x')
++				if !w.Push(b) {
++					b.Release()
++					t.Fatal("unexpected full queue")
++				}
++			}
++			w.Flush(1)
++			want := 6
++			if edge == 0 {
++				want = 1
++			}
++			if got := len(writer.data); got != want {
++				t.Fatalf("sent = %d, want %d", got, want)
++			}
++			if edge == 0 {
++				w.Flush(2)
++				if len(writer.data) != 1 {
++					t.Fatal("zero-window probes are not rate limited")
++				}
++				w.ProcessReceivingNext(1)
++				w.remoteNextNumber = 6
++				w.Flush(3)
++				if len(writer.data) != 6 {
++					t.Fatal("reopened legacy window did not resume sending")
++				}
++			}
++			if w.windowSize != c.Config.GetSendingBufferSize() {
++				t.Fatal("legacy write-buffer payload capacity changed")
++			}
++		})
++	}
++}
++
++func TestSendingWindow_Flush(t *testing.T) {
++	window := NewSendingWindow(new(memoryWriter), nil)
++	defer window.Release()
++	for _, number := range []uint32{math.MaxUint32 - 1, math.MaxUint32, 0} {
++		window.Push(number, buf.New())
++	}
++	window.Clear(1)
++	if !window.IsEmpty() {
++		t.Fatal("cumulative ACK did not clear rollover segments")
++	}
++}
++
++type memoryCloser struct {
++	calls atomic.Int32
++}
++
++func (c *memoryCloser) Close() error {
++	c.calls.Add(1)
++	return nil
++}
++
++func memoryConnection() (*Connection, *memoryCloser) {
++	closer := new(memoryCloser)
++	c := NewConnection(ConnMetadata{Conversation: 1}, &KCPPacketWriter{
++		Writer: buf.DiscardBytes,
++	}, closer, &Config{})
++	return c, closer
++}
++
++func TestConnection_Terminate(t *testing.T) {
++	tests := []struct {
++		name string
++		run  func(*testing.T, *Connection, *memoryCloser)
++	}{
++		{"idempotent cleanup", func(t *testing.T, c *Connection, closer *memoryCloser) {
++			c.receivingWorker.ProcessSegment(memorySegment(1))
++			c.Terminate()
++			c.Terminate()
++			if c.State() != StateTerminated || closer.calls.Load() != 1 {
++				t.Fatal("termination is not terminal and idempotent")
++			}
++			if len(c.receivingWorker.window.cache) != 0 {
++				t.Fatal("receive window survived termination")
++			}
++		}},
++		{"receive window drained", func(t *testing.T, c *Connection, _ *memoryCloser) {
++			seg := memorySegment(1)
++			payload := seg.Data()
++			c.receivingWorker.ProcessSegment(seg)
++			c.Terminate()
++			if payload.Cap() != 0 || memoryAckCount(c.receivingWorker.acklist) != 0 {
++				t.Fatal("terminal receive buffers or ACK state survived")
++			}
++		}},
++		{"input after termination", func(t *testing.T, c *Connection, _ *memoryCloser) {
++			c.Terminate()
++			seg := memorySegment(0)
++			seg.Conv = c.meta.Conversation
++			payload := seg.Data()
++			c.Input([]Segment{seg})
++			if payload.Cap() != 0 {
++				t.Fatal("terminal connection accepted a payload")
++			}
++		}},
++		{"silent peer close expires", func(t *testing.T, c *Connection, _ *memoryCloser) {
++			c.SetState(StatePeerClosed)
++			atomic.StoreUint32(&c.lastIncomingTime, c.Elapsed()-31000)
++			c.flush()
++			if c.State() != StateTerminating {
++				t.Fatalf("silent peer state = %v", c.State())
++			}
++		}},
++		{"concurrent close", func(t *testing.T, c *Connection, _ *memoryCloser) {
++			var wg sync.WaitGroup
++			wg.Add(2)
++			go func() { defer wg.Done(); c.Close() }()
++			go func() { defer wg.Done(); c.OnPeerClosed() }()
++			wg.Wait()
++			if c.State() != StateTerminating {
++				t.Fatalf("close state regressed to %v", c.State())
++			}
++		}},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			c, closer := memoryConnection()
++			defer c.Terminate()
++			tt.run(t, c, closer)
++		})
++	}
++}
++
++type memoryErrorReader struct {
++	err error
++}
++
++func (r memoryErrorReader) Read([]byte) (int, error) {
++	return 0, r.err
++}
++
++func TestConnection_changeState(t *testing.T) {
++	c, _ := memoryConnection()
++	defer c.Terminate()
++	want := errors.New("reader failed")
++	if err := c.writeMultiBufferInternal(memoryErrorReader{err: want}); err != want {
++		t.Fatalf("write input error = %v, want %v", err, want)
++	}
++	if err := c.writeMultiBufferInternal(memoryErrorReader{err: io.EOF}); err != nil {
++		t.Fatalf("write EOF = %v", err)
++	}
++}
++
++func TestSendingWorker_ProcessSegment(t *testing.T) {
++	t.Run("initial zero ACK keeps legacy retry timing", func(t *testing.T) {
++		c := &Connection{Config: &Config{}, roundTrip: &RoundTripInfo{rto: 100}}
++		w := NewSendingWorker(c)
++		defer w.Release()
++		w.Push(buf.New())
++		w.ProcessSegment(100, &AckSegment{
++			ReceivingNext: 0, ReceivingWindow: 310, Timestamp: 0,
++			NumberList: []uint32{0},
++		}, 100)
++		if !w.window.IsEmpty() || c.roundTrip.Timeout() != 100 {
++			t.Fatal("first zero ACK changed legacy retry timing or failed to release data")
++		}
++	})
++	t.Run("legacy pre-wrap selective ACK replay", func(t *testing.T) {
++		c := &Connection{Config: &Config{}, roundTrip: &RoundTripInfo{rto: 100}}
++		w := NewSendingWorker(c)
++		defer w.Release()
++		w.firstUnacknowledged, w.nextNumber = math.MaxUint32-1, math.MaxUint32-1
++		w.Push(buf.New())
++		w.Push(buf.New())
++		w.ProcessSegment(100, &AckSegment{
++			ReceivingNext: math.MaxUint32 - 1, ReceivingWindow: 32, Timestamp: 99,
++			NumberList: []uint32{math.MaxUint32 - 1, math.MaxUint32},
++		}, 100)
++		if w.window.Len() != 2 {
++			t.Fatal("replayed legacy ACK removed newly queued pre-wrap data")
++		}
++		w.ProcessReceivingNext(0)
++		if !w.window.IsEmpty() {
++			t.Fatal("cumulative rollover ACK did not confirm delivery")
++		}
++		w.Push(buf.New())
++		w.ProcessSegment(101, &AckSegment{
++			ReceivingNext: 0, ReceivingWindow: 32, Timestamp: 100,
++			NumberList: []uint32{0},
++		}, 100)
++		if !w.window.IsEmpty() {
++			t.Fatal("fresh lower-half selective ACK was ignored")
++		}
++	})
++	t.Run("first-epoch upper-half selective ACK remains valid", func(t *testing.T) {
++		c := &Connection{Config: &Config{}, roundTrip: &RoundTripInfo{rto: 100}}
++		w := NewSendingWorker(c)
++		defer w.Release()
++		w.firstUnacknowledged, w.nextNumber = 0x80000000, 0x80000000
++		w.Push(buf.New())
++		w.ProcessSegment(100, &AckSegment{
++			ReceivingNext: 0x80000000, ReceivingWindow: 0x80000020, Timestamp: 99,
++			NumberList: []uint32{0x80000000},
++		}, 100)
++		if !w.window.IsEmpty() {
++			t.Fatal("fresh first-epoch selective ACK was ignored")
++		}
++	})
++
++	t.Run("sequence span stays bounded after selective ACK", func(t *testing.T) {
++		c := &Connection{Config: &Config{}, roundTrip: &RoundTripInfo{rto: 100}}
++		w := NewSendingWorker(c)
++		defer w.Release()
++		w.windowSize = 2
++		w.firstUnacknowledged, w.nextNumber = 0x80000000, 0x80000000
++		w.Push(buf.New())
++		w.Push(buf.New())
++		w.ProcessSegment(100, &AckSegment{
++			ReceivingNext: 0x80000000, ReceivingWindow: 0x80000020, Timestamp: 99,
++			NumberList: []uint32{0x80000001},
++		}, 100)
++		b := buf.New()
++		if w.Push(b) {
++			t.Fatal("selective ACK allowed the sequence span to exceed its window")
++		}
++		b.Release()
++	})
++	t.Run("stale cumulative ACK cannot clear the current flight", func(t *testing.T) {
++		c := &Connection{Config: &Config{}, roundTrip: &RoundTripInfo{rto: 100}}
++		w := NewSendingWorker(c)
++		defer w.Release()
++		w.firstUnacknowledged, w.nextNumber = 0x80000000, 0x80000000
++		w.Push(buf.New())
++		w.ProcessReceivingNext(0)
++		if w.window.Len() != 1 {
++			t.Fatal("out-of-range cumulative ACK released current data")
++		}
++		w.ProcessReceivingNext(0x80000001)
++		if !w.window.IsEmpty() {
++			t.Fatal("valid cumulative ACK did not release data")
++		}
++	})
++	for _, current := range []uint32{0x7fffffff, 0x80000000, 0xffffffff} {
++		writer := new(memoryWriter)
++		c := &Connection{Config: &Config{}, roundTrip: &RoundTripInfo{rto: 100}, output: writer}
++		w := NewSendingWorker(c)
++		payload := buf.New()
++		payload.WriteByte('x')
++		if !w.Push(payload) {
++			t.Fatal("empty sending window rejected data")
++		}
++		w.Flush(current)
++		w.Flush(current + 50)
++		if len(writer.data) != 1 {
++			t.Fatalf("first transmission at %x = %d", current, len(writer.data))
++		}
++		w.Flush(current + 100)
++		if len(writer.data) != 2 {
++			t.Fatalf("retransmission at %x = %d", current, len(writer.data))
++		}
++		w.Release()
++	}
++}
++
++func TestReceivingWorker_Read(t *testing.T) {
++	for _, size := range []int{1460, buf.Size} {
++		w, writer := memoryWorker()
++		w.conn.Config.Mtu = &MTU{Value: 576}
++		w.conn.Config.DownlinkCapacity = &DownlinkCapacity{Value: 500}
++		w = NewReceivingWorker(w.conn)
++		if w.windowSize*2*2048 > w.conn.Config.GetReadBufferSize() {
++			t.Fatal("receive window exceeds allocation budget before payload admission")
++		}
++		payload := make([]byte, size)
++		if size > 2048 {
++			seg := NewDataSegment()
++			backing := seg.Data()
++			backing.Write(payload)
++			w.ProcessSegment(seg)
++			if len(w.window.cache) != 0 || backing.Cap() != 0 {
++				t.Fatal("oversized input was retained")
++			}
++			w.Release()
++			continue
++		}
++		push := func(number uint32) {
++			seg := NewDataSegment()
++			seg.Number = number
++			seg.Data().Write(payload)
++			w.ProcessSegment(seg)
++		}
++		for i := uint32(0); i < w.windowSize; i++ {
++			push(i)
++		}
++		one := make([]byte, 1)
++		if w.Read(one) != 1 {
++			t.Fatal("partial reader made no progress")
++		}
++		available := w.windowSize - uint32(len(w.leftOver))
++		for i := uint32(0); i < w.windowSize; i++ {
++			push(w.nextNumber + i)
++		}
++		var retained int32
++		for _, seg := range w.window.cache {
++			retained += seg.Data().Cap()
++		}
++		for _, b := range w.leftOver {
++			retained += b.Cap()
++		}
++		if uint32(retained) > w.conn.Config.GetReadBufferSize() {
++			t.Fatalf("retained %d bytes with a one-byte reader", retained)
++		}
++		w.Flush(1)
++		ack := writer.acks[len(writer.acks)-1]
++		if ack.ReceivingWindow != w.nextNumber+available {
++			t.Fatal("advertised window did not reserve partial-read storage")
++		}
++		want := int(w.windowSize+available)*size - 1
++		got := 0
++		for {
++			mb := w.ReadMultiBuffer()
++			if mb.IsEmpty() {
++				break
++			}
++			got += int(mb.Len())
++			buf.ReleaseMulti(mb)
++		}
++		w.Release()
++		if got != want {
++			t.Fatalf("partial-read recovery delivered %d, want %d", got, want)
++		}
++	}
++}
+diff -ruN -x .git a/transport/internet/kcp/output.go b/transport/internet/kcp/output.go
+--- a/transport/internet/kcp/output.go	2026-12-05 17:28:17.631782732 +0000
++++ b/transport/internet/kcp/output.go	2026-12-05 18:32:57.314654622 +0000
+@@ -3,8 +3,10 @@
+ import (
+ 	"io"
+ 	"sync"
++	"time"
+ 
+ 	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/retry"
+ )
+ 
+@@ -29,6 +31,9 @@
+ 	w.Lock()
+ 	defer w.Unlock()
+ 
++	if w.buffer == nil {
++		return io.ErrClosedPipe
++	}
+ 	w.buffer.Clear()
+ 	rawBytes := w.buffer.Extend(seg.ByteSize())
+ 	seg.Serialize(rawBytes)
+@@ -36,18 +41,56 @@
+ 	return err
+ }
+ 
++func (w *SimpleSegmentWriter) Close() error {
++	w.Lock()
++	defer w.Unlock()
++	w.buffer.Release()
++	w.buffer = nil
++	return nil
++}
++
+ type RetryableWriter struct {
+ 	writer SegmentWriter
++	done   <-chan struct{}
+ }
+ 
+ func NewRetryableWriter(writer SegmentWriter) SegmentWriter {
+-	return &RetryableWriter{
+-		writer: writer,
++	return newRetryableWriter(writer, nil)
++}
++
++func newRetryableWriter(writer SegmentWriter, done <-chan struct{}) SegmentWriter {
++	return &RetryableWriter{writer: writer, done: done}
++}
++
++func (w *RetryableWriter) Close() error {
++	if writer, ok := w.writer.(io.Closer); ok {
++		return writer.Close()
+ 	}
++	return nil
+ }
+ 
+ func (w *RetryableWriter) Write(seg Segment) error {
+-	return retry.Timed(5, 100).On(func() error {
+-		return w.writer.Write(seg)
+-	})
++	var accumulated []error
++	for attempt := 0; attempt < 5; attempt++ {
++		select {
++		case <-w.done:
++			return io.ErrClosedPipe
++		default:
++		}
++		err := w.writer.Write(seg)
++		if err == nil {
++			return nil
++		}
++		if len(accumulated) == 0 || err.Error() != accumulated[len(accumulated)-1].Error() {
++			accumulated = append(accumulated, err)
++		}
++		timer := time.NewTimer(100 * time.Millisecond)
++		select {
++		case <-w.done:
++			timer.Stop()
++			return io.ErrClosedPipe
++		case <-timer.C:
++		}
++	}
++	return errors.New(accumulated).Base(retry.ErrRetryFailed)
+ }
+diff -ruN -x .git a/transport/internet/kcp/receiving.go b/transport/internet/kcp/receiving.go
+--- a/transport/internet/kcp/receiving.go	2026-12-05 17:28:17.631782732 +0000
++++ b/transport/internet/kcp/receiving.go	2026-12-05 20:27:40.208261027 +0000
+@@ -1,6 +1,7 @@
+ package kcp
+ 
+ import (
++	"slices"
+ 	"sync"
+ 
+ 	"github.com/xtls/xray-core/common/buf"
+@@ -17,8 +18,7 @@
+ }
+ 
+ func (w *ReceivingWindow) Set(id uint32, value *DataSegment) bool {
+-	_, f := w.cache[id]
+-	if f {
++	if _, found := w.cache[id]; found {
+ 		return false
+ 	}
+ 	w.cache[id] = value
+@@ -26,123 +26,176 @@
+ }
+ 
+ func (w *ReceivingWindow) Has(id uint32) bool {
+-	_, f := w.cache[id]
+-	return f
++	_, found := w.cache[id]
++	return found
+ }
+ 
+ func (w *ReceivingWindow) Remove(id uint32) *DataSegment {
+-	v, f := w.cache[id]
+-	if !f {
+-		return nil
+-	}
++	v := w.cache[id]
+ 	delete(w.cache, id)
+ 	return v
+ }
+ 
+-type AckList struct {
+-	writer     SegmentWriter
+-	timestamps []uint32
+-	numbers    []uint32
+-	nextFlush  []uint32
++type ackEntry struct {
++	timestamp uint32
++	nextFlush uint32
++	sent      bool
++	protected bool
++}
+ 
+-	flushCandidates []uint32
+-	dirty           bool
++const deliveredAckLimit = 256
++
++type AckList struct {
++	writer    SegmentWriter
++	pending   map[uint32]ackEntry
++	delivered map[uint32]ackEntry
++	advertise bool
+ }
+ 
+ func NewAckList(writer SegmentWriter) *AckList {
+ 	return &AckList{
+-		writer:          writer,
+-		timestamps:      make([]uint32, 0, 128),
+-		numbers:         make([]uint32, 0, 128),
+-		nextFlush:       make([]uint32, 0, 128),
+-		flushCandidates: make([]uint32, 0, 128),
++		writer: writer, pending: make(map[uint32]ackEntry),
++		delivered: make(map[uint32]ackEntry),
+ 	}
+ }
+ 
+-func (l *AckList) Add(number uint32, timestamp uint32) {
+-	l.timestamps = append(l.timestamps, timestamp)
+-	l.numbers = append(l.numbers, number)
+-	l.nextFlush = append(l.nextFlush, 0)
+-	l.dirty = true
++func (l *AckList) Add(number, timestamp uint32) {
++	l.pending[number] = ackEntry{timestamp: timestamp}
+ }
+ 
+-func (l *AckList) Clear(una uint32) {
+-	count := 0
+-	for i := 0; i < len(l.numbers); i++ {
+-		if l.numbers[i] < una {
+-			continue
++func (l *AckList) AddDelivered(number, timestamp uint32) {
++	entry := ackEntry{timestamp: timestamp, protected: number >= 0x80000000}
++	_, exists := l.delivered[number]
++	if !exists && len(l.delivered) >= deliveredAckLimit {
++		var victim uint32
++		found := false
++		for old, cached := range l.delivered {
++			if !cached.protected {
++				victim, found = old, true
++				break
++			}
+ 		}
+-		if i != count {
+-			l.numbers[count] = l.numbers[i]
+-			l.timestamps[count] = l.timestamps[i]
+-			l.nextFlush[count] = l.nextFlush[i]
++		if !found {
++			if !entry.protected {
++				return
++			}
++			for old := range l.delivered {
++				victim = old
++				break
++			}
+ 		}
+-		count++
+-	}
+-	if count < len(l.numbers) {
+-		l.numbers = l.numbers[:count]
+-		l.timestamps = l.timestamps[:count]
+-		l.nextFlush = l.nextFlush[:count]
+-		l.dirty = true
++		delete(l.delivered, victim)
+ 	}
++	l.delivered[number] = entry
+ }
+ 
+-func (l *AckList) Flush(current uint32, rto uint32) {
+-	l.flushCandidates = l.flushCandidates[:0]
++func (l *AckList) Clear(una uint32) {
++	for number := range l.pending {
++		if seqBefore(number, una) {
++			delete(l.pending, number)
++		}
++	}
++	for number := range l.delivered {
++		if seqBefore(number, una) {
++			delete(l.delivered, number)
++		}
++	}
++}
+ 
+-	seg := NewAckSegment()
+-	for i := 0; i < len(l.numbers); i++ {
+-		if l.nextFlush[i] > current {
+-			if len(l.flushCandidates) < cap(l.flushCandidates) {
+-				l.flushCandidates = append(l.flushCandidates, l.numbers[i])
++func (l *AckList) Flush(current, rto uint32) {
++	if !l.advertise && len(l.pending) == 0 && len(l.delivered) == 0 {
++		return
++	}
++	var numbers [ackNumberLimit]uint32
++	seg := AckSegment{NumberList: numbers[:0]}
++	sendUpdate := l.advertise
++	l.advertise = false
++	write := func() {
++		if l.writer.Write(&seg) != nil {
++			l.advertise = true
++		}
++		seg.NumberList = seg.NumberList[:0]
++		seg.Timestamp = 0
++	}
++	var replay [deliveredAckLimit]uint32
++	order := replay[:0]
++	for number := range l.delivered {
++		order = append(order, number)
++	}
++	// Legacy numeric removal must see pre-wrap ACKs before post-wrap ACKs.
++	slices.Sort(order)
++	flushDelivered := func() {
++		if l.writer.Write(&seg) == nil {
++			for _, number := range seg.NumberList {
++				delete(l.delivered, number)
+ 			}
+-			continue
++		} else {
++			l.advertise = true
+ 		}
+-		seg.PutNumber(l.numbers[i])
+-		seg.PutTimestamp(l.timestamps[i])
+-		timeout := rto / 2
+-		if timeout < 20 {
+-			timeout = 20
++		seg.NumberList = seg.NumberList[:0]
++		seg.Timestamp = 0
++		sendUpdate = false
++	}
++	for i := len(order) - 1; i >= 0; i-- {
++		number := order[i]
++		timestamp := l.delivered[number].timestamp
++		if seg.IsEmpty() {
++			seg.Timestamp = timestamp
++		} else {
++			seg.PutTimestamp(timestamp)
+ 		}
+-		l.nextFlush[i] = current + timeout
+-
++		seg.PutNumber(number)
+ 		if seg.IsFull() {
+-			l.writer.Write(seg)
+-			seg.Release()
+-			seg = NewAckSegment()
+-			l.dirty = false
++			flushDelivered()
+ 		}
+ 	}
+-
+-	if l.dirty || !seg.IsEmpty() {
+-		for _, number := range l.flushCandidates {
+-			if seg.IsFull() {
+-				break
+-			}
+-			seg.PutNumber(number)
++	if !seg.IsEmpty() {
++		flushDelivered()
++	}
++	delay := max(rto/2, 20)
++	for number, entry := range l.pending {
++		if entry.sent && seqBefore(current, entry.nextFlush) {
++			continue
++		}
++		if seg.IsEmpty() {
++			seg.Timestamp = entry.timestamp
++		} else {
++			seg.PutTimestamp(entry.timestamp)
++		}
++		seg.PutNumber(number)
++		entry.sent = true
++		entry.nextFlush = current + delay
++		l.pending[number] = entry
++		if seg.IsFull() {
++			write()
++			sendUpdate = false
+ 		}
+-		l.writer.Write(seg)
+-		l.dirty = false
+ 	}
+-
+-	seg.Release()
++	if !seg.IsEmpty() || sendUpdate {
++		write()
++	}
+ }
+ 
+ type ReceivingWorker struct {
+ 	sync.RWMutex
+-	conn       *Connection
+-	leftOver   buf.MultiBuffer
+-	window     *ReceivingWindow
+-	acklist    *AckList
+-	nextNumber uint32
+-	windowSize uint32
++	conn        *Connection
++	leftOver    buf.MultiBuffer
++	window      *ReceivingWindow
++	acklist     *AckList
++	nextNumber  uint32
++	sendingNext uint32
++	windowSize  uint32
++	closed      bool
+ }
+ 
+ func NewReceivingWorker(kcp *Connection) *ReceivingWorker {
++	config := kcp.Config
++	// Valid peer MTUs fit in small buffers; partial reads need separate storage.
++	readLimit := max(config.GetReadBufferSize()/(2*segmentBufferSize), 1)
+ 	worker := &ReceivingWorker{
+ 		conn:       kcp,
+ 		window:     NewReceivingWindow(),
+-		windowSize: kcp.Config.GetReceivingInFlightSize(),
++		windowSize: min(config.GetReceivingInFlightSize(), readLimit),
+ 	}
+ 	worker.acklist = NewAckList(worker)
+ 	return worker
+@@ -150,69 +203,111 @@
+ 
+ func (w *ReceivingWorker) Release() {
+ 	w.Lock()
++	defer w.Unlock()
++
++	w.closed = true
+ 	buf.ReleaseMulti(w.leftOver)
+ 	w.leftOver = nil
+-	w.Unlock()
++	for _, seg := range w.window.cache {
++		seg.Release()
++	}
++	w.window.cache = nil
++	w.acklist.pending = nil
++	w.acklist.delivered = nil
++	w.acklist.advertise = false
+ }
+ 
+-func (w *ReceivingWorker) ProcessSendingNext(number uint32) {
++func (w *ReceivingWorker) clearAcked(number uint32) {
++	if seqBefore(w.sendingNext, number) {
++		w.sendingNext = number
++		w.acklist.Clear(number)
++	}
++}
++
++func (w *ReceivingWorker) ProcessSendingNext(number uint32, refresh bool) {
+ 	w.Lock()
+ 	defer w.Unlock()
+ 
+-	w.acklist.Clear(number)
++	if !w.closed {
++		w.clearAcked(number)
++		w.acklist.advertise = w.acklist.advertise || refresh
++	}
+ }
+ 
+ func (w *ReceivingWorker) ProcessSegment(seg *DataSegment) {
+ 	w.Lock()
+ 	defer w.Unlock()
+ 
++	if w.closed || seg.Data().Len() > segmentBufferSize {
++		seg.Release()
++		return
++	}
++	w.clearAcked(seg.SendingNext)
+ 	number := seg.Number
+-	idx := number - w.nextNumber
+-	if idx >= w.windowSize {
++	if number-w.nextNumber >= w.windowSize-uint32(len(w.leftOver)) {
++		if seqBefore(number, w.nextNumber) {
++			// Legacy senders also need a selective ACK when their sequence wraps.
++			w.acklist.AddDelivered(number, seg.Timestamp)
++			w.acklist.advertise = true
++		}
++		seg.Release()
+ 		return
+ 	}
+-	w.acklist.Clear(seg.SendingNext)
++	if seg.Data().Cap() > segmentBufferSize {
++		payload := buf.NewWithSize(segmentBufferSize)
++		payload.Write(seg.Data().Bytes())
++		seg.Release()
++		seg.payload = payload
++	}
+ 	w.acklist.Add(number, seg.Timestamp)
+-
+-	if !w.window.Set(seg.Number, seg) {
++	if !w.window.Set(number, seg) {
+ 		seg.Release()
+ 	}
+ }
+ 
+ func (w *ReceivingWorker) ReadMultiBuffer() buf.MultiBuffer {
++	w.Lock()
++	defer w.Unlock()
++	return w.readMultiBuffer()
++}
++
++func (w *ReceivingWorker) readMultiBuffer() buf.MultiBuffer {
+ 	if w.leftOver != nil {
+ 		mb := w.leftOver
+ 		w.leftOver = nil
++		w.acklist.advertise = true
+ 		return mb
+ 	}
+ 
+-	mb := make(buf.MultiBuffer, 0, 32)
+-
+-	w.Lock()
+-	defer w.Unlock()
++	var mb buf.MultiBuffer
+ 	for {
+ 		seg := w.window.Remove(w.nextNumber)
+ 		if seg == nil {
+ 			break
+ 		}
++		delete(w.acklist.pending, w.nextNumber)
++		w.acklist.AddDelivered(w.nextNumber, seg.Timestamp)
+ 		w.nextNumber++
+-		mb = append(mb, seg.Detach())
++		w.acklist.advertise = true
++		mb = buf.MergeBytes(mb, seg.Data().Bytes())
+ 		seg.Release()
+ 	}
+-
+ 	return mb
+ }
+ 
+ func (w *ReceivingWorker) Read(b []byte) int {
+-	mb := w.ReadMultiBuffer()
++	w.Lock()
++	defer w.Unlock()
++
++	mb := w.readMultiBuffer()
+ 	if mb.IsEmpty() {
+ 		return 0
+ 	}
+-	mb, nBytes := buf.SplitBytes(mb, b)
++	mb, n := buf.SplitBytes(mb, b)
+ 	if !mb.IsEmpty() {
+ 		w.leftOver = mb
+ 	}
+-	return nBytes
++	return n
+ }
+ 
+ func (w *ReceivingWorker) IsDataAvailable() bool {
+@@ -224,10 +319,23 @@
+ func (w *ReceivingWorker) NextNumber() uint32 {
+ 	w.RLock()
+ 	defer w.RUnlock()
++	return w.nextNumber
++}
+ 
++func (w *ReceivingWorker) acknowledgedNext() uint32 {
++	// A high numeric cumulative ACK could delete an old sender's post-wrap data.
++	if w.nextNumber >= 0x80000000 {
++		return 0
++	}
+ 	return w.nextNumber
+ }
+ 
++func (w *ReceivingWorker) AcknowledgedNext() uint32 {
++	w.RLock()
++	defer w.RUnlock()
++	return w.acknowledgedNext()
++}
++
+ func (w *ReceivingWorker) Flush(current uint32) {
+ 	w.Lock()
+ 	defer w.Unlock()
+@@ -238,8 +346,8 @@
+ func (w *ReceivingWorker) Write(seg Segment) error {
+ 	ackSeg := seg.(*AckSegment)
+ 	ackSeg.Conv = w.conn.meta.Conversation
+-	ackSeg.ReceivingNext = w.nextNumber
+-	ackSeg.ReceivingWindow = w.nextNumber + w.windowSize
++	ackSeg.ReceivingNext = w.acknowledgedNext()
++	ackSeg.ReceivingWindow = w.nextNumber + w.windowSize - uint32(len(w.leftOver))
+ 	ackSeg.Option = 0
+ 	if w.conn.State() == StateReadyToClose {
+ 		ackSeg.Option = SegmentOptionClose
+@@ -253,6 +361,5 @@
+ func (w *ReceivingWorker) UpdateNecessary() bool {
+ 	w.RLock()
+ 	defer w.RUnlock()
+-
+-	return len(w.acklist.numbers) > 0
++	return w.acklist.advertise || len(w.acklist.pending) > 0 || len(w.acklist.delivered) > 0
+ }
+diff -ruN -x .git a/transport/internet/kcp/segment.go b/transport/internet/kcp/segment.go
+--- a/transport/internet/kcp/segment.go	2026-12-05 17:28:17.631782732 +0000
++++ b/transport/internet/kcp/segment.go	2026-12-05 20:27:41.432267719 +0000
+@@ -55,32 +55,34 @@
+ 	return new(DataSegment)
+ }
+ 
+-func (s *DataSegment) parse(conv uint16, cmd Command, opt SegmentOption, buf []byte) (bool, []byte) {
++func (s *DataSegment) parse(
++	conv uint16, cmd Command, opt SegmentOption, data []byte,
++) (bool, []byte) {
+ 	s.Conv = conv
+ 	s.Option = opt
+-	if len(buf) < 15 {
++	if len(data) < 15 {
+ 		return false, nil
+ 	}
+-	s.Timestamp = binary.BigEndian.Uint32(buf)
+-	buf = buf[4:]
++	s.Timestamp = binary.BigEndian.Uint32(data)
++	data = data[4:]
+ 
+-	s.Number = binary.BigEndian.Uint32(buf)
+-	buf = buf[4:]
++	s.Number = binary.BigEndian.Uint32(data)
++	data = data[4:]
+ 
+-	s.SendingNext = binary.BigEndian.Uint32(buf)
+-	buf = buf[4:]
++	s.SendingNext = binary.BigEndian.Uint32(data)
++	data = data[4:]
+ 
+-	dataLen := int(binary.BigEndian.Uint16(buf))
+-	buf = buf[2:]
++	dataLen := int(binary.BigEndian.Uint16(data))
++	data = data[2:]
+ 
+-	if len(buf) < dataLen {
++	if len(data) < dataLen || dataLen > segmentBufferSize {
+ 		return false, nil
+ 	}
+-	s.Data().Clear()
+-	s.Data().Write(buf[:dataLen])
+-	buf = buf[dataLen:]
++	s.payload = buf.NewWithSize(int32(dataLen))
++	s.payload.Write(data[:dataLen])
++	data = data[dataLen:]
+ 
+-	return true, buf
++	return true, data
+ }
+ 
+ func (s *DataSegment) Conversation() uint16 {
+diff -ruN -x .git a/transport/internet/kcp/segment_test.go b/transport/internet/kcp/segment_test.go
+--- a/transport/internet/kcp/segment_test.go	2026-12-05 17:28:17.631782732 +0000
++++ b/transport/internet/kcp/segment_test.go	2026-12-05 20:27:43.868281040 +0000
+@@ -16,6 +16,16 @@
+ 	if len(buf) != 0 {
+ 		t.Error("buf len: ", len(buf))
+ 	}
++	large := NewDataSegment()
++	defer large.Release()
++	large.Data().Write(make([]byte, 2049))
++	raw := make([]byte, large.ByteSize())
++	large.Serialize(raw)
++	parsed, _ := ReadSegment(raw)
++	if parsed != nil {
++		parsed.Release()
++		t.Fatal("oversized data segment was accepted")
++	}
+ }
+ 
+ func TestDataSegment(t *testing.T) {
+diff -ruN -x .git a/transport/internet/kcp/sending.go b/transport/internet/kcp/sending.go
+--- a/transport/internet/kcp/sending.go	2026-12-05 17:28:17.631782732 +0000
++++ b/transport/internet/kcp/sending.go	2026-12-05 20:19:25.165554054 +0000
+@@ -57,9 +57,12 @@
+ func (sw *SendingWindow) Clear(una uint32) {
+ 	for !sw.IsEmpty() {
+ 		seg := sw.cache.Front().Value.(*DataSegment)
+-		if seg.Number >= una {
++		if !seqBefore(seg.Number, una) {
+ 			break
+ 		}
++		if seg.transmit > 0 && sw.totalInFlightSize > 0 {
++			sw.totalInFlightSize--
++		}
+ 		seg.Release()
+ 		sw.cache.Remove(sw.cache.Front())
+ 	}
+@@ -95,8 +98,8 @@
+ 	}
+ }
+ 
+-func (sw *SendingWindow) Flush(current uint32, rto uint32, maxInFlightSize uint32) {
+-	if sw.IsEmpty() {
++func (sw *SendingWindow) Flush(current, rto, maxInFlightSize uint32) {
++	if sw.IsEmpty() || maxInFlightSize == 0 {
+ 		return
+ 	}
+ 
+@@ -104,7 +107,7 @@
+ 	var inFlightSize uint32
+ 
+ 	sw.Visit(func(segment *DataSegment) bool {
+-		if current-segment.timeout >= 0x7FFFFFFF {
++		if segment.transmit > 0 && seqBefore(current, segment.timeout) {
+ 			return true
+ 		}
+ 		if segment.transmit == 0 {
+@@ -117,7 +120,9 @@
+ 
+ 		segment.Timestamp = current
+ 		segment.transmit++
+-		sw.writer.Write(segment)
++		if sw.writer.Write(segment) != nil {
++			return false
++		}
+ 		inFlightSize++
+ 		return inFlightSize < maxInFlightSize
+ 	})
+@@ -135,7 +140,7 @@
+ 
+ 	for e := sw.cache.Front(); e != nil; e = e.Next() {
+ 		seg := e.Value.(*DataSegment)
+-		if seg.Number > number {
++		if seqBefore(number, seg.Number) {
+ 			return false
+ 		} else if seg.Number == number {
+ 			if sw.totalInFlightSize > 0 {
+@@ -162,6 +167,9 @@
+ 	windowSize                 uint32
+ 	firstUnacknowledgedUpdated bool
+ 	closed                     bool
++	probeSent                  bool
++	wrapped                    bool
++	nextProbe                  uint32
+ }
+ 
+ func NewSendingWorker(kcp *Connection) *SendingWorker {
+@@ -170,7 +178,7 @@
+ 		fastResend:       2,
+ 		remoteNextNumber: 32,
+ 		controlWindow:    kcp.Config.GetSendingInFlightSize(),
+-		windowSize:       kcp.Config.GetSendingBufferSize(),
++		windowSize:       max(kcp.Config.GetSendingBufferSize(), 1),
+ 	}
+ 	worker.window = NewSendingWindow(worker, worker.OnPacketLoss)
+ 	return worker
+@@ -191,6 +199,9 @@
+ }
+ 
+ func (w *SendingWorker) ProcessReceivingNextWithoutLock(nextNumber uint32) {
++	if nextNumber-w.firstUnacknowledged > w.nextNumber-w.firstUnacknowledged {
++		return
++	}
+ 	w.window.Clear(nextNumber)
+ 	w.FindFirstUnacknowledged()
+ }
+@@ -208,6 +219,10 @@
+ }
+ 
+ func (w *SendingWorker) processAck(number uint32) bool {
++	// Legacy receivers replay pre-wrap ACK records without an epoch identifier.
++	if w.wrapped && number >= 0x80000000 {
++		return false
++	}
+ 	// number < v.firstUnacknowledged || number >= v.nextNumber
+ 	if number-w.firstUnacknowledged > 0x7FFFFFFF || number-w.nextNumber < 0x7FFFFFFF {
+ 		return false
+@@ -230,7 +245,7 @@
+ 		return
+ 	}
+ 
+-	if w.remoteNextNumber < seg.ReceivingWindow {
++	if seqBefore(w.remoteNextNumber, seg.ReceivingWindow) {
+ 		w.remoteNextNumber = seg.ReceivingWindow
+ 	}
+ 	w.ProcessReceivingNextWithoutLock(seg.ReceivingNext)
+@@ -240,16 +255,17 @@
+ 	}
+ 
+ 	var maxack uint32
+-	var maxackRemoved bool
++	var haveMaxAck, maxackRemoved bool
+ 	for _, number := range seg.NumberList {
+ 		removed := w.processAck(number)
+-		if maxack < number {
++		if !haveMaxAck || seqBefore(maxack, number) {
+ 			maxack = number
++			haveMaxAck = true
+ 			maxackRemoved = removed
+ 		}
+ 	}
+ 
+-	if maxackRemoved {
++	if maxackRemoved && (maxack != 0 || w.wrapped) {
+ 		w.window.HandleFastAck(maxack, rto)
+ 		if current-seg.Timestamp < 10000 {
+ 			w.conn.roundTrip.Update(current-seg.Timestamp, current)
+@@ -265,12 +281,15 @@
+ 		return false
+ 	}
+ 
+-	if w.window.Len() > w.windowSize {
++	serialLimit := (w.wrapped || w.nextNumber >= 0x80000000) &&
++		w.nextNumber-w.firstUnacknowledged >= w.windowSize
++	if w.window.Len() >= w.windowSize || serialLimit {
+ 		return false
+ 	}
+ 
+ 	w.window.Push(w.nextNumber, b)
+ 	w.nextNumber++
++	w.wrapped = w.wrapped || w.nextNumber == 0
+ 	return true
+ }
+ 
+@@ -314,16 +333,32 @@
+ 	}
+ 
+ 	cwnd := w.conn.Config.GetSendingInFlightSize()
+-	if cwnd > w.remoteNextNumber-w.firstUnacknowledged {
+-		cwnd = w.remoteNextNumber - w.firstUnacknowledged
++	available := cwnd
++	// A legacy ping can confirm reads beyond the last advertised receive edge.
++	if !seqBefore(w.remoteNextNumber, w.firstUnacknowledged) {
++		available = w.remoteNextNumber - w.firstUnacknowledged
++	}
++	if cwnd > available {
++		cwnd = available
+ 	}
+ 	if w.conn.Config.Congestion && cwnd > w.controlWindow {
+ 		cwnd = w.controlWindow
+ 	}
+ 
+-	cwnd *= 20 // magic
++	// Legacy burst pacing tolerates delayed receive-window advertisements.
++	cwnd *= 20
+ 
+ 	if !w.window.IsEmpty() {
++		if available == 0 {
++			if w.probeSent && seqBefore(current, w.nextProbe) {
++				w.Unlock()
++				return
++			}
++			// Legacy receivers can silently reopen after advertising a full window.
++			w.probeSent = true
++			w.nextProbe = current + w.conn.Config.GetTTIValue()
++			cwnd = 1
++		}
+ 		w.window.Flush(current, w.conn.roundTrip.Timeout(), cwnd)
+ 		w.firstUnacknowledgedUpdated = false
+ 	}
+@@ -342,7 +377,8 @@
+ 	w.Lock()
+ 	defer w.Unlock()
+ 
+-	w.window.Clear(0xFFFFFFFF)
++	w.window.Release()
++	w.window.totalInFlightSize = 0
+ }
+ 
+ func (w *SendingWorker) IsEmpty() bool {

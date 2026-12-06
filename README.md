@@ -155,7 +155,7 @@ When a pull request changes an application's upstream ref or release asset, vers
 - `xray-core`:
 
   ```bash
-  git checkout master && git pull; TAG4REL='xray-core-v24.11.11p001'
+  git checkout master && git pull; TAG4REL='xray-core-v24.11.11p002'
   git tag -fm $(git branch --sho) ${TAG4REL} && git push --force origin ${TAG4REL}
   ```
 
