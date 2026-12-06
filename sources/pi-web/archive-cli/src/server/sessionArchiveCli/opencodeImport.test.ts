@@ -16,12 +16,15 @@ import { objectOf } from "./json.js";
 import { messageRow, partRow, writeDatabase } from "./opencodeDb.testSupport.js";
 import {
   assistantData,
+  NEW_YEAR_MS,
   sessionRow,
   stepPart,
   textPart,
+  toolPart,
   userData,
 } from "./opencodeRows.testSupport.js";
 import { OpencodeSession } from "./opencodeValues.js";
+import { restoredRows } from "./restored.testSupport.js";
 
 type Data = Readonly<Record<string, unknown>>;
 type Rows = Record<"session" | "message" | "part", Data[]>;
@@ -378,6 +381,106 @@ describe("importOpencode", () => {
       expect(text.toLowerCase()).not.toContain(hidden);
     }
     expect(text).toContain("req_1");
+  });
+
+  it("rebuilds tool parts from the file (T:1189, T:1362, T:2707)", () => {
+    const row = sessionRow("ses_a", CREATED, { directory: CWD });
+    const patchText = [
+      "*** Begin Patch",
+      "*** Update File: a.py",
+      "@@",
+      "-x",
+      "+y",
+      "*** Add File: b.md",
+      "+new",
+      "*** End Patch",
+      "",
+    ].join("\n");
+    const diffOf = (name: string, hunks: string): string => {
+      const path = `${CWD}/${name}`;
+      return `Index: ${path}\n${"=".repeat(67)}\n--- ${path}\n+++ ${path}\n${hunks}`;
+    };
+    const updated = { filePath: `${CWD}/a.py`, relativePath: "a.py", type: "update" };
+    const created = { filePath: `${CWD}/b.md`, relativePath: "b.md", type: "add" };
+    const counts = { additions: 1, deletions: 1 };
+    const added = { additions: 1, deletions: 0 };
+    const head = "Success. Updated the following files:\nM a.py\nA b.md";
+    const lsp = [
+      "",
+      "",
+      "LSP errors detected in b.md, please fix:",
+      `<diagnostics file="${CWD}/b.md">`,
+      "ERROR [1:1] bad",
+      "</diagnostics>",
+    ].join("\n");
+    const first = diffOf("a.py", "@@ -1,1 +1,1 @@\n-x\n+y\n");
+    const second = diffOf("b.md", "@@ -0,0 +1,1 @@\n+new\n");
+    const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } };
+    const errors = { [`${CWD}/b.md`]: [{ range, message: "bad", severity: 1 }] };
+    // The metadata apply_patch of opencode writes: both diffs joined and the LSP errors.
+    const metadataOf = (files: readonly Data[], diagnostics: Data = {}): Data => ({
+      diff: `${first}\n${second}\n`,
+      files,
+      diagnostics,
+      truncated: false,
+    });
+    // A key grep of opencode does not declare stays in the input of the model.
+    const given = { pattern: "TODO", include: "*.py", glob: "*.md" };
+    const grep = toolPart("grep", given, "No files found", {
+      metadata: { matches: 0, truncated: false },
+      title: "TODO",
+    });
+    // apply_patch of opencode takes its whole output as the title.
+    const texts = toolPart("apply_patch", { patchText }, head + lsp, {
+      metadata: metadataOf(
+        [
+          { ...updated, diff: first, before: "x\n", after: "y\n", ...counts },
+          { ...created, diff: second, before: "", after: "new\n", ...added },
+        ],
+        errors,
+      ),
+      title: head + lsp,
+    });
+    const patches = toolPart("apply_patch", { patchText }, head, {
+      metadata: metadataOf([
+        { ...updated, patch: first, ...counts },
+        { ...created, patch: second, ...added },
+      ]),
+      title: head,
+    });
+    const parts: [string, string, Data][] = [
+      ["prt_1", "ses_a-u", textPart("go")],
+      ["prt_2", "ses_a-a", { ...grep, callID: "call_grep_1" }],
+      ["prt_3", "ses_a-a", { ...texts, callID: "call_patch_1" }],
+      ["prt_4", "ses_a-a", { ...patches, callID: "call_patch_2" }],
+      ["prt_5", "ses_a-a", stepPart(1, 1, 0)],
+    ];
+    const reply = assistantData({ finish: "tool-calls" });
+    const messages = [
+      messageRow("ses_a-u", "ses_a", CREATED + 10, userData()),
+      messageRow("ses_a-a", "ses_a", CREATED + 11, reply),
+    ];
+    const times = (index: number): Data => ({
+      time_created: NEW_YEAR_MS + index,
+      time_updated: NEW_YEAR_MS + index + 100,
+    });
+    const part = parts.map(([id, message, data], index) => ({
+      ...partRow(id, message, "ses_a", data),
+      ...times(index),
+    }));
+    const database = tree().outside("opencode.db");
+    writeDatabase(database, { session: [row], message: messages, part });
+    tree().converter({ mode: "opencode", opencode: database }).run();
+    const rebuilt = restoredRows(entriesOf(targetOf(OpencodeSession.of(row))));
+    expect(rebuilt.parts).toStrictEqual(
+      parts.map(([id, message, data], index) => ({
+        id,
+        message_id: message,
+        session_id: "ses_a",
+        ...times(index),
+        data,
+      })),
+    );
   });
 
   it.skipIf(ROOT)("stops on an archive tree it cannot list", () => {
