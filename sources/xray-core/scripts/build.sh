@@ -110,8 +110,17 @@ prepare)
   step_end
   step_begin 'geodata'
   mkdir -p resources
-  cp -f "${DOWNLOADS_DIR}/geoip.dat" resources/geoip.dat
-  cp -f "${DOWNLOADS_DIR}/dlc.dat" resources/geosite.dat
+  mkdir -p .integration
+  archive="${DOWNLOADS_DIR}/Xray-linux-64.zip"
+  unzip -p "${archive}" geoip.dat >resources/geoip.dat
+  unzip -p "${archive}" geosite.dat >resources/geosite.dat
+  unzip -p "${archive}" xray >.integration/xray-client
+  chmod 0755 .integration/xray-client
+  sha256sum --check --strict <<'SUMS'
+719260cdfc5b8d88e51a52d91cf5c9f8e89bdcc1820ba556bf1c8a10152f8496  resources/geoip.dat
+dbda1fe2eeea9cf0ea02f69be0e1db27a5034d331d78f84a1ea6770c1e9f0166  resources/geosite.dat
+SUMS
+  sha256sum --check --strict "${GRAVES_SOURCE_DIR:?}/scripts/client.sha256"
   step_end
   ;;
 test)
@@ -184,8 +193,13 @@ bin)
     # jscpd:ignore-end
   done
   ;;
+integration)
+  step_begin 'post-build VLESS/mKCP integration'
+  bash "${GRAVES_SOURCE_DIR:?}/scripts/integration.sh"
+  step_end
+  ;;
 *)
-  echo 'usage: build.sh <prepare|test|bin>' >&2
+  echo 'usage: build.sh <prepare|test|bin|integration>' >&2
   exit 1
   ;;
 esac

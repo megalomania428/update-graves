@@ -123,6 +123,15 @@ jobs:
           APK_SIGNING_CERT: ${{ contains(matrix.vars, 'APK_SIGNING_CERT') &&
             vars.APK_SIGNING_CERT || '' }}
         run: '"${RUNNER_TEMP}/graves" build'
+      - name: keep Xray integration diagnostics
+        if: always() && matrix.source == 'xray-core'
+        uses: actions/upload-artifact@v7
+        with:
+          name: xray-integration-${{ matrix.target }}
+          path: ${{ runner.temp }}/xray-integration/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
       - name: save cache
         if: matrix.cache_key != '' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6

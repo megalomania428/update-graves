@@ -5,7 +5,9 @@
 
 ## Scope
 
-The server is `v24.11.11` (`0df2446f824dd657717d29ef99b8b47cf50b2364`) with patches 001 and 002. The client is built from the same tag with patch 001 only. Its binary stays unchanged throughout verification. Tests run on `coder@coding`, Linux amd64, using Go 1.23.3.
+The historical manual runs below use `v24.11.11` (`0df2446f824dd657717d29ef99b8b47cf50b2364`) with patches 001 and 002 as server. Their client uses the same tag with patch 001 only and remains unchanged. Tests run on `coder@coding`, Linux amd64, using Go 1.23.3.
+
+The automated post-build gate uses the official unchanged `v24.11.11` Linux x64 client. Its transport has neither memory patch 002 nor any client-side workaround. The server comes from the newly built release archive.
 
 The mKCP settings are TTI 20 ms, capacities 5/20, read/write buffers 2 MiB, and SRTP or DTLS headers. MTU 1350, congestion disabled and absent seed are the tagged defaults. Upload means client to server; download means server to client.
 
@@ -55,7 +57,7 @@ GOTOOLCHAIN=go1.21.4 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
   go build -trimpath -o "${R}/bin/xray-win7-smoke.exe" ./main
 ```
 
-Targeted vet, repeated race tests and the Windows 7 compatibility cross-build pass. Other release platforms were not built. The Windows executable was not run.
+These historical checks passed targeted vet, repeated race tests and the Windows 7 compatibility cross-build. They did not build other platforms or run the Windows executable. The later automated-integration task successfully packaged all 34 platforms.
 
 ## Load stand
 
@@ -97,10 +99,77 @@ No growing live-heap or goroutine trend appears in these bounded runs. The read/
 
 Raw final results are `accepted-long-srtp.json.log`, `accepted-long-dtls.json.log`, `accepted-parallel.json.log`, `accepted-paused-reader.json.log`, `accepted-rtt-*.json` and `accepted-summary.json` under the results directory.
 
+## Automated post-build gate
+
+The recipe order is `prepare`, `test`, `bin`, then `integration`. The last step runs `scripts/integration.sh` against the extracted Linux amd64 archive, not a separately compiled test server. It fails the build before the builder can upload release assets.
+
+The pinned official ZIP supplies the legacy client and both geodata files. The extracted data hashes match the old recipe exactly; the client SHA-256 is `0f17386f051ca3534a869de4e6cadd86a5db455505a10c284bb9d5863ba0b605`.
+
+- Main transfers verify exactly 777,000,000 bytes per direction and header, followed by 120 sequential reconnects per header.
+- Three-flow cases retain 30 seconds of aggregate 88 Mbps traffic and six reconnects per header.
+- Reader-pause cases retain 12 seconds of paced payload and an eight-second consumption pause.
+- Delay relays retain 12-second transfers at 50 and 100 ms RTT, for both headers and directions.
+- All cases use the previous TTI, capacities, buffer settings, streaming hashes and bounded relay queues.
+
+SRTP and DTLS run concurrently within each scenario. Ordinary cases retain an 80.96 Mbps minimum; paused-reader cases retain their 44 Mbps minimum because elapsed time includes the deliberate pause. Cleanup drains last 30 seconds so session assertions do not confuse normal delayed teardown with leaked updaters.
+
+Artificial-RTT cases enforce payload integrity, memory, session cleanup and deadlines, but their measured rates are diagnostic only. The recipe passes `--rtt-throughput-report-only` for these cases; the CLI rejects that option without a nonzero artificial RTT. JSON retains the reference speed bounds and whether each measurement met them.
+
+The delay relay adds propagation delay with fair, bounded socket draining and a 2,048-packet queue. It imposes no bandwidth cap. Reports include actual socket receive-buffer sizes, observed UDP drops and forwarding lateness. Drop counts are lower bounds because Linux reports them only on a later received datagram.
+
+The server's post-GC live heap must remain within its initial baseline plus 32 MiB during traffic and plus 4 MiB after draining. Drained goroutines must not exceed the initial baseline plus four, and no `kcp.(*Updater).run` stack may remain. Each process also has the historical 512 MiB RSS polling guard and a hard run deadline.
+
+Reports and profiles live below `${RUNNER_TEMP}/xray-integration`, or the temporary directory outside Actions. The build workflow retains them for seven days as `xray-integration-all`; they are not release assets. Harness unit tests run in the repository-test workflow without starting Xray or transferring traffic.
+
+The 777 MB volume is a reduced post-fix integration check, not an established reproducer of the original leak. No matching long-run upstream negative control was collected. The historical 3.3 GB measurements therefore remain separate evidence rather than results attributed to this automated gate.
+
+## Harness regression checks
+
+The package-aware self-tests cover guardrails independently of real Xray traffic. Reviewer-found failures were captured before correction and passed afterward; ordinary and optimized Python runs retain the same assertions.
+
+- Live profiles require complete HTTP bodies and symbol-confirmed terminal stack roots, including elided `runtime.goexit` frames; truncated stacks cannot hide connection updaters.
+- Steady-heap sampling continues until delivery finishes, includes the final live sample and checks slow reconnect traffic as well as periodic reconnect samples.
+- Transfer setup failures and cancellation release barrier waiters while preserving the original failure reason.
+- Python and Bash track children before acting on signals; repeated signals cannot interrupt owned-process teardown, and partial cleanup can resume.
+- Archive extraction rejects missing executable permissions instead of repairing the artifact under test.
+- Relay reads and sends remain bounded and fair; finite payloads preserve order, destination and bytes, and queue overflow or truncation stays fatal.
+
+Local RTT experiments recorded kernel receive-buffer caps and UDP drops, including on client and server sockets. Several rates missed the historical floor. An experimental 100 Mbps relay cap caused queue overflows and was removed; it is not part of the final gate.
+
+The agreed RTT policy makes speed diagnostic rather than claiming that this variation was fixed. Data, memory, cleanup and timeout failures remain fatal. Wire-cap test expectations were replaced with propagation-only behavior; unrelated assertions were retained.
+
 ## Broader upstream checks
 
-The offline upstream run uses the recipe's existing network-test exclusions. Seventy packages pass, including VLESS scenarios and `infra/conf`. `app/router` cannot initialize without the pinned `geosite.dat`; its release download returns HTTP 404. The pinned GeoIP download is checksum-verified.
+The earlier manual offline run used the recipe's network-test exclusions. Seventy packages passed, including VLESS scenarios and `infra/conf`. `app/router` could not initialize because the separate pinned `geosite.dat` download returned HTTP 404. The automated recipe now extracts exactly that data from the checksum-pinned official ZIP.
 
 Full-module vet also reports existing lost-cancel, unsafe-pointer, unkeyed-literal, copied-lock and unreachable-code findings outside the modified implementation. Those files match tag plus patch 001. They were not changed to conceal unrelated failures.
 
-The full upstream suite is therefore not reported as passing. No test expectations were weakened to bypass the missing asset, and no release was published.
+The historical manual run did not pass the full suite. With the identical geodata restored from the official ZIP, the integration-test task reran the complete recipe test stage successfully, including all separately executed network tests. No upstream test expectations changed, and no release was published.
+
+## Final local workflow results
+
+All checks ran on `coder@coding`, without real Actions runs, release uploads or external review publication. Existing platform archives were reused for final traffic because the packaged Xray implementation did not change during harness remediation.
+
+### Commands and outcomes
+
+- Builder `go mod verify`, `go build ./...`, `go vet ./...` and `go test -race -count=1 -timeout=300s ./...` passed in `golang`.
+- `python3 -m unittest discover -s sources/xray-core/tests -t sources/xray-core -v` passed 71 tests; optimized Python passed the same suite.
+- Donut host tests, pi-dev container tests and the split planner tests with `--podman` passed.
+- Generic linters, the exact Ansible formatter image and the complete MegaLinter job passed. Focused Python lint, type and security checks also passed.
+- `bash scripts/build.sh test` passed with the pinned geodata; `bash scripts/build.sh bin` produced all 34 platform archives.
+- Builder `prepare` and `upload` dry-runs passed with external writes disabled. No actual release assets were uploaded.
+
+Initial lint findings were duplicate test setup, incompatible arithmetic formatting, indentation and missing dictionary terms. Shared helpers and formatting-compatible expressions fixed them without skipping checks. SchemaStore fetch failures were infrastructure errors; the final complete MegaLinter run passed.
+
+### Final packaged-server run
+
+`bash scripts/build.sh integration` passed all ten scenario/header reports in 765 seconds after heavy checks had finished. It used the final frozen harness, the packaged server and the official unchanged client. The four main transfers each verified exactly 777,000,000 bytes, and both headers completed 120 reconnects.
+
+- Main SRTP upload/download: 83.364/83.325 Mbps. Main DTLS upload/download: 82.653/83.346 Mbps. All retained the 80.96 Mbps minimum.
+- Parallel cases reached 85.667–86.233 Mbps aggregate. Reader-pause cases reached 53.029–53.868 Mbps, above their unchanged 44 Mbps minimum.
+- RTT measurements ranged from 38.923 to 83.445 Mbps. DTLS download at 100 ms measured 38.923 Mbps; its reference speed check was false and explicitly nonfatal under the agreed policy.
+- Sampled post-GC server heap ranged from 1.298 to 5.879 MiB across all phases. Peak server RSS was 38.56 MiB. Drained samples had 14–15 goroutines and no connection updater stacks.
+
+The server SHA-256 was `d6bb33b26729c0ea656501c98de4ba4932ecdfddf40563f6eb872cf953f955c2`. Every report confirmed the pinned official client hash before and after the run. Patches 001 and 002 remain unchanged.
+
+Evidence is retained on `coder@coding` under `/var/tmp/xray-integration-25422-9016`. `accepted-policy-summary.json` identifies the final raw report directory; `logs/policy-final-integration.log` records the successful run. Earlier failed experiments remain separate evidence.
