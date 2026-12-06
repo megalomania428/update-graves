@@ -6,16 +6,18 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  utimesSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ArchiveTree, brokenReader, type RunSetup } from "./archiveTree.testSupport.js";
 import type { Converter } from "./converter.js";
 import { TreeSlot } from "./entries.js";
-import { NODE_READER, type Reader } from "./fileTimes.js";
+import { NODE_READER, type Reader, timesOf } from "./fileTimes.js";
 import { Interrupted } from "./interrupt.js";
 import { objectOf } from "./json.js";
 import { messageRow, partRow, writeDatabase } from "./opencodeDb.testSupport.js";
+import { importOpencode } from "./opencodeImport.js";
 import {
   assistantData,
   NEW_YEAR_MS,
@@ -26,6 +28,7 @@ import {
   userData,
 } from "./opencodeRows.testSupport.js";
 import { OpencodeSession } from "./opencodeValues.js";
+import type { NamingOptions } from "./options.js";
 import { restoredRows } from "./restored.testSupport.js";
 
 const copyingModes = vi.hoisted(() => new Map<string, number | undefined>());
@@ -51,6 +54,9 @@ const DAY_MS = 86_400_000;
 const ROOT = process.getuid?.() === 0;
 const DEFAULT_TITLE = "New session - 2025-10-09T08:53:20.000Z";
 const MORE_MS = CREATED + 50;
+const SECOND_NS = 1_000_000_000n;
+// Whole seconds an hour after the sessions start, so the times set compare exactly.
+const MTIME = Math.floor(CREATED / 1000) + 3600;
 
 let current: ArchiveTree | undefined;
 let databases = 0;
@@ -183,6 +189,69 @@ function brokenAfterHeader(path: string): Reader {
     },
   };
 }
+
+// A pi that reads the prompt and answers with a title, as the fake pi of golden does.
+function fakePi(limit?: number): NamingOptions {
+  const script = "#!/bin/sh\ncat > /dev/null || exit 1\nprintf '%s\\n' 'fake pi title'\n";
+  const pi = tree().write(tree().outside("bin/fake-pi"), script);
+  chmodSync(pi, 0o755);
+  return { pi, model: undefined, limit, timeout: 60 };
+}
+
+// A repeated import over a pair of unnamed imported sessions: whether opencode has a
+// new message in both, whether --reverse moved them into archived-sessions/, and
+// whether the import names them or --name-limit 0 leaves them unnamed.
+interface Kept {
+  readonly changed: boolean;
+  readonly flat?: boolean;
+  readonly naming?: "named" | "unnamed";
+}
+
+interface Aged {
+  readonly path: string;
+  readonly atime: bigint;
+}
+
+// The pair gets the mode given and the mtime MTIME, the first file an access time
+// before it and the second one after it, both with half a second, as reads on relatime
+// leave them; then the import runs.
+function keptTimes(kept: Kept, mode?: number): { files: Aged[]; run: Converter } {
+  const rows = newRows();
+  const sessions = [
+    add(rows, "ses_a", { title: DEFAULT_TITLE }),
+    add(rows, "ses_b", { created: CREATED + 100, title: DEFAULT_TITLE }),
+  ];
+  importer(rows).run();
+  if (kept.flat === true) tree().converter({ mode: "reverse" }).run();
+  const files = sessions.map((session, index) => {
+    const path = kept.flat === true ? tree().flat(session.fileName) : targetOf(session);
+    if (mode !== undefined) chmodSync(path, mode);
+    const atime = MTIME + (index === 0 ? -1_000_000 : 1_000_000) + 0.5;
+    utimesSync(path, atime, MTIME);
+    return { path, atime: timesOf(path)[0] };
+  });
+  if (kept.changed) {
+    for (const session of sessions) {
+      ask(rows, session.sessionId, session.created + 50, "more");
+    }
+  }
+  const named = kept.naming === "named" ? undefined : 0;
+  const naming = kept.naming === undefined ? undefined : fakePi(named);
+  const run = importer(rows, naming === undefined ? {} : { naming });
+  run.run();
+  return { files, run };
+}
+
+// The atime part of the Python tests: T:1607 names unchanged files, T:1645 and T:1648
+// rewrite them unnamed and named, T:1731 and T:1736 rewrite them in the tree and in
+// archived-sessions/. Golden compares no atimes, so these tests pin them.
+const KEPT: readonly { label: string; kept: Kept }[] = [
+  { label: "T:1607", kept: { changed: false, naming: "named" } },
+  { label: "T:1645", kept: { changed: true, naming: "unnamed" } },
+  { label: "T:1648", kept: { changed: true, naming: "named" } },
+  { label: "T:1731", kept: { changed: true } },
+  { label: "T:1736", kept: { changed: true, flat: true } },
+];
 
 describe("importOpencode", () => {
   it("writes a new session with the time of its latest entry and a usual mode", () => {
@@ -733,6 +802,115 @@ describe("importOpencode", () => {
         data,
       })),
     );
+  });
+
+  it.each(KEPT)("keeps the access times of the files ($label)", ({ kept }) => {
+    const { files, run } = keptTimes(kept);
+    // Times first: a read moves the access time on relatime file systems.
+    const times = files.map((file) => timesOf(file.path));
+    // Python sets the times exactly; utimes() of Node misses them by under 1 µs.
+    files.forEach((file, index) => {
+      const lost = (times[index]?.[0] ?? 0n) - file.atime;
+      expect(lost).toBeGreaterThan(-1000n);
+      expect(lost).toBeLessThan(1000n);
+    });
+    if (!kept.changed) {
+      const mtimes = files.map(() => BigInt(MTIME) * SECOND_NS);
+      expect(times.map(([, mtime]) => mtime)).toEqual(mtimes);
+    }
+    expect(run.counts.get(kept.changed ? "updated" : "present")).toBe(2);
+    for (const file of files) {
+      const entries = entriesOf(file.path);
+      const messages = entries.filter((entry) => entry["type"] === "message");
+      expect(messages).toHaveLength(kept.changed ? 3 : 2);
+      const named = entries.some((entry) => entry["type"] === "session_info");
+      expect(named).toBe(kept.naming === "named");
+    }
+  });
+
+  it.skipIf(ROOT)("rewrites read-only files with their mode and times (T:1651)", () => {
+    const { files, run } = keptTimes({ changed: true, naming: "named" }, 0o444);
+    // Times first: a read moves the access time on relatime file systems.
+    const times = files.map((file) => timesOf(file.path));
+    // Python sets the times exactly; utimes() of Node misses them by under 1 µs.
+    files.forEach((file, index) => {
+      const lost = (times[index]?.[0] ?? 0n) - file.atime;
+      expect(lost).toBeGreaterThan(-1000n);
+      expect(lost).toBeLessThan(1000n);
+    });
+    expect(run.counts.get("updated")).toBe(2);
+    for (const file of files) {
+      expect(statSync(file.path).mode & 0o777).toBe(0o444);
+      const entries = entriesOf(file.path);
+      expect(entries.some((entry) => entry["type"] === "session_info")).toBe(false);
+      const messages = entries.filter((entry) => entry["type"] === "message");
+      expect(messages).toHaveLength(3);
+    }
+    const readOnly = said("warning: ").filter((line) => line.includes("read-only"));
+    expect(readOnly).toHaveLength(2);
+  });
+
+  it("updates a file without a record in a stash where it lies (T:1834)", () => {
+    const rows = newRows();
+    const session = add(rows, "ses_a");
+    importer(rows).run();
+    rmSync(slotOf(session).summary);
+    const stashed = tree().tree(`work-p--/stash/${session.fileName}`);
+    tree().write(stashed, readFileSync(targetOf(session)));
+    rmSync(targetOf(session));
+    ask(rows, "ses_a", MORE_MS, "more");
+    tree().lines.length = 0;
+    const run = importer(rows);
+    run.run();
+    const homeless = `${stashed} has no summary record, run --repair to add one`;
+    expect(said("warning: ")).toContain(`warning: ${homeless}`);
+    expect(run.counts.get("updated")).toBe(1);
+    const messages = entriesOf(stashed).filter((entry) => entry["type"] === "message");
+    expect(messages).toHaveLength(3);
+    expect(existsSync(targetOf(session))).toBe(false);
+    expect(existsSync(slotOf(session).summary)).toBe(false);
+  });
+
+  it("finishes on the next run an update whose index write failed (T:1852)", () => {
+    const rows = newRows();
+    const session = add(rows, "ses_a");
+    importer(rows).run();
+    tree().converter({ mode: "reverse" }).run();
+    const flat = tree().flat(session.fileName);
+    // As in T:1852 the record of the file lacks the name and has the old count.
+    const unnamed = indexRecords().map((record) => ({
+      ...Object.fromEntries(Object.entries(record).filter(([key]) => key !== "name")),
+      messageCount: 2,
+    }));
+    tree().index(unnamed);
+    expect(indexRecords()[0]).not.toHaveProperty("name");
+    const index = readFileSync(tree().indexPath, "utf8");
+    ask(rows, "ses_a", MORE_MS, "more");
+    const failing = (): void => {
+      const message = "ENOSPC: no space left on device, write";
+      throw Object.assign(new Error(message), { errno: -28, code: "ENOSPC" });
+    };
+    const run = importer(rows);
+    expect(() => {
+      importOpencode(run, failing);
+    }).toThrow("ENOSPC");
+    // The file is written before its record, as in Python.
+    const messages = entriesOf(flat).filter((entry) => entry["type"] === "message");
+    expect(messages).toHaveLength(3);
+    expect(readFileSync(tree().indexPath, "utf8")).toBe(index);
+    const next = importer(rows);
+    next.run();
+    expect(next.counts.get("present")).toBe(1);
+    expect(indexRecords()[0]).toMatchObject({ messageCount: 3, name: "A real title" });
+    tree().lines.length = 0;
+    const last = importer(rows);
+    const before = tree().snapshot();
+    const written = statSync(tree().indexPath, { bigint: true }).mtimeNs;
+    last.run();
+    expect(last.counts.get("present")).toBe(1);
+    expect(said("updated ")).toEqual([]);
+    expect(tree().snapshot()).toEqual(before);
+    expect(statSync(tree().indexPath, { bigint: true }).mtimeNs).toBe(written);
   });
 
   it.skipIf(ROOT)("stops on an archive tree it cannot list", () => {

@@ -44,13 +44,16 @@ interface ImportRun {
   readonly reader: OpencodeReader;
   readonly byId: ReadonlyMap<string, OpencodeSession>;
   readonly origins: Map<string, string>;
+  // The write of archived-sessions.json, which a test replaces to fail.
+  readonly write: typeof writeJson;
 }
 
 type Status = "imported" | "present" | "skipped" | "conflict";
 
 // import_opencode of Python: the sessions of the database, parents before children,
-// then a warning for each cwd PI WEB has no project for.
-export function importOpencode(context: ImportContext): void {
+// then a warning for each cwd PI WEB has no project for. A test passes write to fail
+// the write of the flat index; the dispatch does not.
+export function importOpencode(context: ImportContext, write = writeJson): void {
   const database = context.options.opencode;
   if (database === undefined) return;
   const placed = new Map<string, number>();
@@ -60,7 +63,7 @@ export function importOpencode(context: ImportContext): void {
     const byId = new Map(sessions.map((session) => [session.sessionId, session]));
     context.scanArchive();
     context.progress.start(sessions.length);
-    const run: ImportRun = { reader, byId, origins: new Map() };
+    const run: ImportRun = { reader, byId, origins: new Map(), write };
     for (const session of ancestorsFirst(sessions, byId)) {
       context.checkInterrupt();
       const cwd = importSession(context, run, session);
@@ -250,7 +253,7 @@ function importFlat(
     stale = stale || !sameJson(record, before);
   }
   if (!stale) return;
-  writeJson(context.say, indexPath, data, context.options.dryRun);
+  run.write(context.say, indexPath, data, context.options.dryRun);
   const name = basename(flat);
   context.say(
     context.past(
