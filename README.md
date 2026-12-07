@@ -205,9 +205,19 @@ Tagged release destinations are any combination of `self`, `repo` (a repository 
 
 Target `secrets` and `vars` reach only the `build and package` step and only for matrix entries that declare them: the workflow passes each supported name as `NAME: ${{ contains(matrix.secrets, 'NAME') && secrets.NAME || '' }}`, or with `matrix.vars` and `vars.NAME` for a variable. A new name is added to that step in the same way, without `toJSON(secrets)` or `secrets[...]`.
 
-LLM notes run `pi -p` in `ghcr.io/megalomania428/review-pi_dev:latest`, using the MCP gateway without warm-up and only the MCP tool: context files are attached to the prompt, so the model has no file tools that could read the mounted credentials. Context includes the application README/recipe, applied patches, changes since the previous application tag and, when available, upstream history between refs. The first release has no invented comparison. Stdout is the answer; diagnostics stay on stderr. Notes are in English and must fit `notes_limit` minus the Telegram header, counted in Unicode characters. Empty, oversized or failed answers get up to four calls separated by 3/9/15-second delays; missing credentials or exhausted retries use deterministic fallback notes. Secrets are kept in separate temporary configuration files, not context files or container arguments.
+LLM notes run `pi -p` in `ghcr.io/megalomania428/review-pi_dev:latest` with the default pi tools and the MCP gateway without warm-up. The repository root is mounted at `/workspace/repo` and the context directory at `/workspace/notes`, both writable: `--userns=keep-id` maps the runner user to the image user, and `GIT_CONFIG_*` variables mark the repository as a safe directory for Git.
 
-Optional notes environment overrides: `LLM_API=openai-responses`, `LLM_EFF=true`, `LLM_RSN=true`, `LLM_CTX=1000000`, `LLM_MAX=131072`, `LLM_LVL=max` and `NOTES_IMAGE=ghcr.io/megalomania428/review-pi_dev:latest`.
+The context directory holds the application README/recipe, applied patch copies with their repository paths, `changes.diff` and `changes.log` since the previous application tag and, when available, upstream history between refs. Only `app.md`, `patches.md` and the logs are attached; the message names both tag commits, and the model studies the diff and patches with its tools. A first release names one commit and invents no comparison.
+
+Stdout is the answer; diagnostics stay on stderr. Values of the variables from the fixed `secretNames` list in `golang/internal/notes/notes.go` are replaced with `REDACTED` in the answer: `GH_TOKEN`, `RELEASES_TOKEN`, the `LLM_*` keys, URL and name, `SEARCH_MCP_*`, `FETCH_MCP_*` and `TELEGRAM_BOT_TOKEN`. A new secret must be added to that list.
+
+The answer is in English, and only after that replacement its length is checked against `notes_limit` minus the Telegram header, counted in Unicode characters. Empty, oversized or failed answers get up to four calls separated by 3/9/15-second delays.
+
+The whole generation, including context preparation, calls and delays, is limited to `NOTES_TIMEOUT` minutes, 25 by default or for an invalid value. Missing credentials, exhausted retries or the deadline use deterministic fallback notes. Credentials are separate temporary configuration files that the model can read, not context files or container arguments.
+
+At the deadline or on cancellation during a call, the container is removed with `podman rm -ft0`, and the removal is repeated after the podman client exits, for a container created later.
+
+Optional notes environment overrides: `LLM_API=openai-responses`, `LLM_EFF=true`, `LLM_RSN=true`, `LLM_CTX=1000000`, `LLM_MAX=131072`, `LLM_LVL=max`, `NOTES_IMAGE=ghcr.io/megalomania428/review-pi_dev:latest` and `NOTES_TIMEOUT=25`.
 
 Telegram uses one Rich Message with Markdown and embedded documents, not links to release assets. Each file up to 50 MiB is attached; larger files and files beyond the 50-document limit are logged for manual upload. If no target produced assets, no post is sent and the job fails. Permanent API rejection gets one retry with fallback text and the same documents; network/5xx/429 errors use the client's normal retries. Any final failure keeps the job red. Telegram and real GitHub publication require live credentials; local checks use dry-run or mock servers.
 

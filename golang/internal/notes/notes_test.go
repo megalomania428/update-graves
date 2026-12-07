@@ -112,6 +112,24 @@ func Test_attemptNotes(t *testing.T) {
 	if err == nil || calls != 4 {
 		t.Fatalf("%d %v", calls, err)
 	}
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now())
+	defer cancelExpired()
+	calls = 0
+	_, err = attemptNotes(expired, 3,
+		func(context.Context) (string, error) { calls++; return "ok", nil })
+	if !errors.Is(err, context.DeadlineExceeded) || calls != 0 {
+		t.Fatalf("expired deadline: %d %v", calls, err)
+	}
+	timed := &expiringContext{Context: context.Background()}
+	calls = 0
+	_, err = attemptNotes(timed, 3, func(context.Context) (string, error) {
+		calls++
+		timed.expired = true
+		return " ok ", nil
+	})
+	if !errors.Is(err, context.DeadlineExceeded) || calls != 1 {
+		t.Fatalf("deadline during a call: %d %v", calls, err)
+	}
 	pause = func(context.Context, time.Duration) error { return context.Canceled }
 	if _, err := attemptNotes(
 		context.Background(),
@@ -120,7 +138,7 @@ func Test_attemptNotes(t *testing.T) {
 	); !errors.Is(
 		err,
 		context.Canceled,
-	) {
+	) || !strings.Contains(err.Error(), "empty or over-budget answer") {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -180,20 +198,28 @@ func Test_writeConfig(t *testing.T) {
 			}
 		})
 	}
-	g := &Generator{Name: "app", Tag: "app-v1", Manifest: &manifest.Manifest{}}
-	files := []string{"app.md", "patches/linux/001.patch"}
-	args := strings.Join(g.containerArgs("/context", "/config", files, 123), " ")
+	g := &Generator{Root: "/repo", Name: "app", Tag: "app-v2",
+		Manifest: &manifest.Manifest{}}
+	files := []string{"app.md", "patches.md"}
+	commits := []string{"1111111", "2222222"}
+	args := strings.Join(g.containerArgs("/context", "/config", files, commits, 123), " ")
 	for _, want := range []string{
 		"PI_MCP_CONFIG_MODE=exclusive",
-		"--tools mcp ",
-		" @app.md @patches/linux/001.patch",
+		"--userns=keep-id:uid=1000,gid=1000",
+		"-e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory " +
+			"-e GIT_CONFIG_VALUE_0=/workspace/repo",
+		"-v /repo:/workspace/repo -v /context:/workspace/notes -w /workspace/notes",
+		"commit 1111111 and the current commit 2222222",
+		" @app.md @patches.md",
 		"123 characters",
-		"/context:/workspace/notes:ro",
 		"/config/models.json:/home/coder/.pi/agent/models.json:ro",
 	} {
 		if !strings.Contains(args, want) {
 			t.Fatal(args)
 		}
+	}
+	if strings.Contains(args, "--tools") {
+		t.Fatal(args)
 	}
 	if strings.Contains(args, "secret") || strings.Contains(args, "fetch-key") {
 		t.Fatal("secret in command")
@@ -262,13 +288,20 @@ func TestGeneratorLLMCommand(t *testing.T) {
 	gitRun(t, g.Root, "add", ".")
 	gitRun(t, g.Root, "commit", "-qm", "initial")
 	gitRun(t, g.Root, "tag", "app-v1")
+	for _, key := range secretNames {
+		t.Setenv(key, "")
+	}
 	for key, value := range map[string]string{"LLM_URL": "https://llm.test",
 		"LLM_NAME": "model", "LLM_KEY": "not-a-real-key"} {
 		t.Setenv(key, value)
 	}
 	bin := t.TempDir()
+	argsFile := filepath.Join(bin, "args")
+	t.Setenv("PODMAN_ARGS", argsFile)
+	t.Setenv("PODMAN_OUT", "First release notes.")
 	script := "#!/usr/bin/env bash\nset -euo pipefail\n" +
-		"printf 'diagnostic only' >&2\nprintf 'First release notes.'\n"
+		"printf '%s\\n' \"$@\" >\"${PODMAN_ARGS}\"\n" +
+		"printf 'diagnostic only' >&2\nprintf '%s' \"${PODMAN_OUT}\"\n"
 	if err := os.WriteFile(
 		filepath.Join(bin, "podman"),
 		[]byte(script),
@@ -286,6 +319,155 @@ func TestGeneratorLLMCommand(t *testing.T) {
 	if err != nil || text != "First release notes." {
 		t.Fatalf("stdout mixed with diagnostics: %q %v", text, err)
 	}
+	commit := func(tag string) string {
+		t.Helper()
+		hash, err := ci.CommandOutput(context.Background(),
+			ci.WithCommand("git", "rev-parse", tag+"^{commit}"), ci.WithCommandDir(g.Root))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(hash)
+	}
+	check := func(want ...string) string {
+		t.Helper()
+		data, err := os.ReadFile(argsFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		args := string(data)
+		want = append(want, "\n"+g.Root+":/workspace/repo\n", ":/workspace/notes\n-w\n",
+			"\n--userns=keep-id:uid=1000,gid=1000\n", "\nGIT_CONFIG_COUNT=1\n",
+			"\nGIT_CONFIG_KEY_0=safe.directory\n", "\nGIT_CONFIG_VALUE_0=/workspace/repo\n")
+		for _, item := range want {
+			if !strings.Contains(args, item) {
+				t.Fatalf("%q is missing:\n%s", item, args)
+			}
+		}
+		for _, item := range []string{"--tools", ":/workspace/repo:ro",
+			":/workspace/notes:ro", "@patches/", "@changes.diff"} {
+			if strings.Contains(args, item) {
+				t.Fatalf("%q is present:\n%s", item, args)
+			}
+		}
+		return args
+	}
+	args := check("the current commit "+commit("app-v1"), "\n@app.md\n@patches.md\n")
+	if strings.Contains(args, "previous release commit") {
+		t.Fatal(args)
+	}
+	if err := os.WriteFile(
+		filepath.Join(g.Root, "sources", "app", "README.md"),
+		[]byte("Changed description"),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, g.Root, "add", ".")
+	gitRun(t, g.Root, "commit", "-qm", "update")
+	gitRun(t, g.Root, "tag", "-a", "-m", "app v2", "app-v2")
+	g.Tag = "app-v2"
+	t.Setenv("PODMAN_OUT", "Key not-a-real-key at https://llm.test.")
+	text, err = g.Generate(context.Background(), false)
+	if err != nil || text != "Key REDACTED at REDACTED." {
+		t.Fatalf("secrets are not redacted: %q %v", text, err)
+	}
+	between := "between the previous release commit " + commit("app-v1") +
+		" and the current commit " + commit("app-v2")
+	check(between, "\n@app.md\n@changes.log\n@patches.md\n")
+	// The client waits for the "container" output and exits only after the immediate
+	// removal, which stops the "container" half a second later. A second removal that
+	// does not wait for that exit still sees the client running.
+	calls := filepath.Join(bin, "calls")
+	named := filepath.Join(bin, "name")
+	exited := filepath.Join(bin, "exited")
+	script = strings.NewReplacer(
+		"CALLS", calls, "PID", filepath.Join(bin, "pid"), "EXITED", exited,
+		"NAMED", named,
+	).Replace(`#!/usr/bin/env bash
+set -euo pipefail
+if [[ $1 == run ]]; then
+	previous=
+	for arg in "$@"; do
+		if [[ ${previous} == --name ]]; then
+			echo "${arg}" >"NAMED"
+		fi
+		previous=${arg}
+	done
+	sleep 30 &
+	echo $! >"PID"
+	echo run >>"CALLS"
+	wait
+	exit
+fi
+client=running
+if [[ -f "EXITED" ]]; then
+	client=exited
+fi
+echo "$* client=${client}" >>"CALLS"
+if [[ -f "PID" && $3 == $(<"NAMED") ]]; then
+	container=$(<"PID")
+	rm "PID"
+	(sleep 0.5; kill "${container}") </dev/null >/dev/null 2>&1 &
+fi
+`)
+	err = os.WriteFile(filepath.Join(bin, "podman"), []byte(script), 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GITHUB_RUN_ID", "42")
+	output := commandOutput
+	commandOutput = func(ctx context.Context, opts ...ci.CommandOption) (string, error) {
+		text, err := output(ctx, opts...)
+		// Only the podman client runs with the cancelled context.
+		if ctx.Err() != nil {
+			if err := os.WriteFile(exited, nil, 0o644); err != nil {
+				t.Error(err)
+			}
+		}
+		return text, err
+	}
+	t.Cleanup(func() { commandOutput = output })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		for ctx.Err() == nil {
+			if data, _ := os.ReadFile(calls); string(data) == "run\n" {
+				cancel()
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	text, err = g.Generate(ctx, false)
+	data, readErr := os.ReadFile(calls)
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if err != nil || readErr != nil ||
+		!strings.HasSuffix(text, "without LLM release notes.") ||
+		len(lines) != 3 || lines[0] != "run" ||
+		!strings.HasSuffix(lines[1], " client=running") ||
+		!strings.HasSuffix(lines[2], " client=exited") {
+		t.Fatalf("cancelled call: %q %q %v %v", text, data, err, readErr)
+	}
+	name, err := os.ReadFile(named)
+	if err != nil || !strings.HasPrefix(string(name), "graves-notes-42-") {
+		t.Fatalf("container name: %q %v", name, err)
+	}
+	want := "rm -ft0 " + strings.TrimSpace(string(name))
+	if lines[1] != want+" client=running" || lines[2] != want+" client=exited" {
+		t.Fatalf("cancelled call, want removal of %q: %q", want, data)
+	}
+}
+
+// expiringContext reports its deadline as exceeded only after expired is set.
+type expiringContext struct {
+	context.Context
+	expired bool
+}
+
+func (c *expiringContext) Err() error {
+	if c.expired {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 func gitRun(t *testing.T, root string, args ...string) {
 	t.Helper()
@@ -418,9 +600,13 @@ func TestGenerator_makeContext(t *testing.T) {
 		t.Fatalf("%q %v", patch, err)
 	}
 	attached, err := contextFiles(first)
-	want := "app.md patches/linux/001.patch patches.md"
-	if err != nil || strings.Join(attached, " ") != want {
+	if err != nil || strings.Join(attached, " ") != "app.md patches.md" {
 		t.Fatalf("%v %v", attached, err)
+	}
+	list, err := os.ReadFile(filepath.Join(first, "patches.md"))
+	want := "1. patches/linux/001.patch (repository: sources/app/patches/001.patch)"
+	if err != nil || string(list) != want {
+		t.Fatalf("%q %v", list, err)
 	}
 	if _, err := contextFiles(filepath.Join(first, "missing")); err == nil {
 		t.Fatal("missing context directory")
@@ -437,7 +623,7 @@ func TestGenerator_makeContext(t *testing.T) {
 	}
 	if err := os.WriteFile(
 		filepath.Join(g.Root, "_shared", "tool"),
-		[]byte("shared context"),
+		[]byte("shared context\n"+strings.Repeat("large shared context line\n", 16384)),
 		0o644,
 	); err != nil {
 		t.Fatal(err)
@@ -461,6 +647,23 @@ func TestGenerator_makeContext(t *testing.T) {
 	if err != nil || !strings.Contains(string(diff), "shared context") ||
 		strings.Contains(string(diff), "out of scope") {
 		t.Fatalf("%s %v", diff, err)
+	}
+	if len(diff) < 400*1024 || strings.Contains(string(diff), "[truncated]") {
+		t.Fatalf("truncated diff: %d bytes", len(diff))
+	}
+	paths := append([]string{"sources/app"}, g.Manifest.Shared...)
+	full, err := ci.GitDiff(ctx, ci.WithGitDir(g.Root), ci.WithGitBase("app-v1"),
+		ci.WithGitHead("app-v2"), ci.WithGitPaths(paths...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(full, "Changed description") || string(diff) != full {
+		t.Fatalf("changes.diff differs from the full diff: %d and %d bytes",
+			len(diff), len(full))
+	}
+	attached, err = contextFiles(dir)
+	if err != nil || strings.Join(attached, " ") != "app.md changes.log patches.md" {
+		t.Fatalf("%v %v", attached, err)
 	}
 	app, _ = os.ReadFile(filepath.Join(dir, "app.md"))
 	if strings.Contains(string(app), "first release") {

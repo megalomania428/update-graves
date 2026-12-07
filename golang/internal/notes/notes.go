@@ -5,10 +5,13 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,6 +27,11 @@ var prompt string
 var commandOutput = ci.CommandOutput
 var pause = sleep
 var ensurePackages = ci.EnsurePackages
+
+// secretNames are the variables that .github/workflows/build.yaml fills from secrets.
+var secretNames = []string{"GH_TOKEN", "RELEASES_TOKEN", "LLM_URL", "LLM_NAME",
+	"LLM_KEY", "SEARCH_MCP_URL", "SEARCH_MCP_KEY", "FETCH_MCP_URL", "FETCH_MCP_KEY",
+	"TELEGRAM_BOT_TOKEN"}
 
 // Generator owns the context of one application's tagged release.
 type Generator struct {
@@ -136,6 +144,9 @@ func (g *Generator) Generate(ctx context.Context, dry bool) (string, error) {
 }
 func (g *Generator) generateLLM(ctx context.Context, files []string, fallback string,
 	budget int) string {
+	// The deadline leaves the prepare job time for the fallback and the releases.
+	ctx, cancel := context.WithTimeout(ctx, notesTimeout())
+	defer cancel()
 	dir, err := os.MkdirTemp("", "graves-notes-")
 	if err == nil {
 		err = os.Chmod(dir, 0o755)
@@ -169,9 +180,29 @@ func (g *Generator) generateLLM(ctx context.Context, files []string, fallback st
 		warn(err)
 		return fallback
 	}
-	args := g.containerArgs(dir, cfg, attached, budget)
+	commits, err := g.commits(ctx)
+	if err != nil {
+		warn(err)
+		return fallback
+	}
+	args := g.containerArgs(dir, cfg, attached, commits, budget)
+	name := containerName(dir)
 	text, err := attemptNotes(ctx, budget, func(ctx context.Context) (string, error) {
-		return commandOutput(ctx, ci.WithCommand("podman", args...))
+		// Killing the podman client at the deadline leaves the container running.
+		removed := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			defer close(removed)
+			removeContainer(name)
+		})
+		text, err := commandOutput(ctx, ci.WithCommand("podman", args...))
+		if !stop() {
+			<-removed
+		}
+		// The client has exited, so a container it created late is removed now.
+		if ctx.Err() != nil {
+			removeContainer(name)
+		}
+		return redact(text), err
 	})
 	if err != nil {
 		warn(err)
@@ -189,10 +220,18 @@ func attemptNotes(ctx context.Context, budget int,
 	for i, delay := range delays {
 		if i > 0 {
 			if err := pause(ctx, delay); err != nil {
-				return "", err
+				return "", errors.Join(err, last)
 			}
 		}
+		// No call starts after the deadline, even when a pause returns without waiting.
+		if err := ctx.Err(); err != nil {
+			return "", errors.Join(err, last)
+		}
 		text, err := run(ctx)
+		// An answer that finished after the deadline still yields the fallback.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", errors.Join(ctxErr, err)
+		}
 		text = strings.TrimSpace(text)
 		if err == nil && text != "" && utf8.RuneCountInString(text) <= budget {
 			return text, nil
@@ -271,7 +310,12 @@ func (g *Generator) makeContext(ctx context.Context, dir string, files []string,
 		if err := os.WriteFile(dest, data, 0o644); err != nil {
 			return err
 		}
-		list = append(list, fmt.Sprintf("%d. %s", i+1, filepath.ToSlash(rel)))
+		repo, err := filepath.Rel(g.Root, file)
+		if err != nil {
+			return err
+		}
+		list = append(list, fmt.Sprintf("%d. %s (repository: %s)", i+1,
+			filepath.ToSlash(rel), filepath.ToSlash(repo)))
 	}
 	if err := write("patches.md", strings.Join(list, "\n")); err != nil {
 		return err
@@ -288,13 +332,6 @@ func (g *Generator) makeContext(ctx context.Context, dir string, files []string,
 		ci.WithGitHead(g.Tag), ci.WithGitPaths(paths...))
 	if err != nil {
 		return err
-	}
-	if len(diff) > 300*1024 {
-		diff = diff[:300*1024]
-		for !utf8.ValidString(diff) {
-			diff = diff[:len(diff)-1]
-		}
-		diff += "\n[truncated]\n"
 	}
 	if err := write("changes.diff", diff); err != nil {
 		return err
@@ -415,22 +452,32 @@ func writeConfig(dir string) error {
 	}
 	return nil
 }
+
+// contextFiles lists the small files attached to the prompt. Patch copies and
+// changes.diff overflowed the model context, so the model reads them from the mount.
 func contextFiles(dir string) ([]string, error) {
+	attach := map[string]bool{"app.md": true, "patches.md": true, "changes.log": true,
+		"upstream.log": true}
 	var files []string
 	err := filepath.WalkDir(dir, func(file string, entry fs.DirEntry, err error) error {
 		if err != nil || !entry.Type().IsRegular() {
 			return err
 		}
 		rel, err := filepath.Rel(dir, file)
-		if err == nil && rel != "prompt.md" {
+		if err == nil && attach[filepath.ToSlash(rel)] {
 			files = append(files, filepath.ToSlash(rel))
 		}
 		return err
 	})
 	return files, err
 }
-func (g *Generator) containerArgs(dir, cfg string, files []string, budget int) []string {
-	args := []string{"run", "--rm", "--network=host", "-e", "PI_MCP_CONFIG_MODE=exclusive"}
+func (g *Generator) containerArgs(dir, cfg string, files, commits []string,
+	budget int) []string {
+	const repo = "/workspace/repo"
+	// keep-id maps the runner user to the image user, so both mounts are writable.
+	args := []string{"run", "--rm", "--network=host", "--userns=keep-id:uid=1000,gid=1000",
+		"-e", "PI_MCP_CONFIG_MODE=exclusive", "-e", "GIT_CONFIG_COUNT=1",
+		"-e", "GIT_CONFIG_KEY_0=safe.directory", "-e", "GIT_CONFIG_VALUE_0=" + repo}
 	for _, env := range builder.ProxyEnvironment() {
 		args = append(args, "-e", env)
 	}
@@ -442,19 +489,86 @@ func (g *Generator) containerArgs(dir, cfg string, files []string, budget int) [
 		args = append(args, "-v", mount)
 	}
 	version := builder.Version("release", g.Manifest)
-	message := fmt.Sprintf("Write the release notes for %s %s "+
-		"from the attached files. "+
-		"The whole answer must not exceed %d characters.", g.Name, version, budget)
-	args = append(args, "-v", dir+":/workspace/notes:ro", "-w", "/workspace/notes",
-		"--name",
-		"graves-notes-"+ci.EnvDefault("GITHUB_RUN_ID", "local")+"-"+filepath.Base(dir),
+	scope := strings.Join(append([]string{"sources/" + g.Name}, g.Manifest.Shared...), ", ")
+	message := fmt.Sprintf("Write the release notes for %s %s. ", g.Name, version)
+	if len(commits) == 2 {
+		message += fmt.Sprintf("Study the changes of %s in the Git repository %s "+
+			"between the previous release commit %s and the current commit %s. ",
+			scope, repo, commits[0], commits[1])
+	} else {
+		message += fmt.Sprintf("This is the first release: the Git repository %s has "+
+			"the current commit %s of %s and no previous release to compare. ",
+			repo, commits[0], scope)
+	}
+	message += fmt.Sprintf("The release context is in /workspace/notes. "+
+		"The whole answer must not exceed %d characters.", budget)
+	args = append(args, "-v", g.Root+":"+repo, "-v", dir+":/workspace/notes",
+		"-w", "/workspace/notes", "--name", containerName(dir),
 		ci.EnvDefault("NOTES_IMAGE", "ghcr.io/megalomania428/review-pi_dev:latest"), "pi",
 		"--mcp-config", "/home/coder/.pi/agent/mcp.json", "--no-session",
-		"--no-context-files", "--tools", "mcp",
-		"--append-system-prompt", "/workspace/notes/prompt.md", "-p", message)
-	// Attached context replaces file tools, which could read the mounted credentials.
+		"--no-context-files", "--append-system-prompt", "/workspace/notes/prompt.md",
+		"-p", message)
 	for _, file := range files {
 		args = append(args, "@"+file)
 	}
 	return args
+}
+
+// commits returns full commit hashes of the previous release tag, if any, and the tag.
+func (g *Generator) commits(ctx context.Context) ([]string, error) {
+	previous, err := ci.GitPreviousTag(ctx, ci.WithGitDir(g.Root), ci.WithGitRef(g.Tag),
+		ci.WithGitMatch(g.Name+"-*"))
+	if err != nil {
+		return nil, err
+	}
+	var commits []string
+	for _, ref := range []string{previous, g.Tag} {
+		if ref == "" {
+			continue
+		}
+		// Annotated tags resolve to tag objects without ^{commit}.
+		hash, err := commandOutput(ctx, ci.WithCommand("git", "rev-parse", "--verify",
+			"--quiet", ref+"^{commit}"), ci.WithCommandDir(g.Root))
+		if err != nil {
+			return nil, fmt.Errorf("resolve %s: %w", ref, err)
+		}
+		commits = append(commits, strings.TrimSpace(hash))
+	}
+	return commits, nil
+}
+func containerName(dir string) string {
+	run := ci.EnvDefault("GITHUB_RUN_ID", "local")
+	return "graves-notes-" + run + "-" + filepath.Base(dir)
+}
+func removeContainer(name string) {
+	// The notes deadline has already expired, so the removal gets its own one.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, err := commandOutput(ctx, ci.WithCommand("podman", "rm", "-ft0", name))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "WARNING: release notes container not removed: %v\n", err)
+	}
+}
+
+// redact replaces secret values longest first, so a secret containing another one
+// does not stay partly visible.
+func redact(text string) string {
+	var values []string
+	for _, name := range secretNames {
+		if value := os.Getenv(name); value != "" {
+			values = append(values, value)
+		}
+	}
+	slices.SortFunc(values, func(a, b string) int { return len(b) - len(a) })
+	for _, value := range values {
+		text = strings.ReplaceAll(text, value, "REDACTED")
+	}
+	return text
+}
+func notesTimeout() time.Duration {
+	minutes, err := ci.ParseIntEnv("NOTES_TIMEOUT", 25)
+	if err != nil || minutes <= 0 || minutes > int(math.MaxInt64/time.Minute) {
+		minutes = 25
+	}
+	return time.Duration(minutes) * time.Minute
 }
