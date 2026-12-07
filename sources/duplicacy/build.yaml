@@ -1,4 +1,4 @@
-# cspell:ignore gomod
+# cspell:ignore gomod freebsd riscv ppc
 ---
 upstream:
   url: https://github.com/gilbertchen/duplicacy.git
@@ -6,14 +6,48 @@ upstream:
   version: 3.3.0
   patch: 3
   patch_width: 3
+tests:
+  patches: &patches [patches]
+  cache:
+    paths: ["~/go/pkg/mod", "~/.cache/go-build"]
+    key_files: ["scripts/**", "patches/**"]
+  steps:
+    - bash scripts/build.sh prepare
+    - bash scripts/build.sh batches
+    - bash scripts/build.sh test
+# Every target renames the module in its fresh clone and restores the cache of the tests
+# job; gomod is separate, so a failed consumer check keeps the binaries published.
 targets:
-  - name: all
-    patches: [patches]
-    cache:
-      paths: ["~/go/pkg/mod", "~/.cache/go-build"]
-      key_files: ["scripts/**", "patches/**"]
+  - name: bin-1
+    patches: *patches
     steps:
-      - bash scripts/build.sh prepare
-      - bash scripts/build.sh test
-      - bash scripts/build.sh bin
+      - &prepare bash scripts/build.sh prepare
+      - >-
+        PLATFORMS_LIST='linux/amd64 linux/arm64 linux/386'
+        bash scripts/build.sh bin
+  - name: bin-2
+    patches: *patches
+    steps:
+      - *prepare
+      - >-
+        PLATFORMS_LIST='linux/arm linux/riscv64 linux/ppc64le'
+        bash scripts/build.sh bin
+  - name: bin-3
+    patches: *patches
+    steps:
+      - *prepare
+      - >-
+        PLATFORMS_LIST='darwin/amd64 darwin/arm64 windows/amd64'
+        bash scripts/build.sh bin
+  - name: bin-4
+    patches: *patches
+    steps:
+      - *prepare
+      - >-
+        PLATFORMS_LIST='windows/386 freebsd/amd64 freebsd/arm64'
+        bash scripts/build.sh bin
+  - name: gomod
+    patches: *patches
+    steps:
+      - *prepare
       - bash scripts/build.sh gomod

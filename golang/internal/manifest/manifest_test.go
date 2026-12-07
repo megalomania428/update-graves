@@ -119,6 +119,37 @@ func TestDecode(t *testing.T) {
 			"upstream.patch_width",
 		},
 		{"unknown", "  ref: v1.2.3", "  ref: v1.2.3\n  typo: true", "field typo"},
+		{"target tests", "name: linux", "name: tests", "targets[0].name"},
+		{"timeout", "    steps: [bash", "    timeout: 361\n    steps: [bash", ".timeout"},
+		{"timeout fraction", "    steps: [bash", "    timeout: 1.5\n    steps: [bash",
+			"targets[0].timeout"},
+		{"tests timeout fraction", "\ntargets:", "\ntests: {timeout: 1.5}\ntargets:",
+			"tests.timeout"},
+		{"timeout negative fraction", "    steps: [bash", "    timeout: -0.1\n    steps: [bash",
+			"targets[0].timeout"},
+		{"tests timeout negative fraction", "\ntargets:", "\ntests: {timeout: -0.1}\ntargets:",
+			"tests.timeout"},
+		{"timeout over fraction", "    steps: [bash", "    timeout: 360.9\n    steps: [bash",
+			"targets[0].timeout"},
+		{"tests timeout over fraction", "\ntargets:", "\ntests: {timeout: 360.9}\ntargets:",
+			"tests.timeout"},
+		{"timeout string", "    steps: [bash", "    timeout: soon\n    steps: [bash",
+			"targets[0].timeout"},
+		{"tests timeout string", "\ntargets:", "\ntests: {timeout: soon}\ntargets:",
+			"tests.timeout"},
+		{"timeout quoted", "    steps: [bash", "    timeout: '22'\n    steps: [bash",
+			"targets[0].timeout"},
+		{"tests timeout quoted", "\ntargets:", "\ntests: {timeout: '22'}\ntargets:",
+			"tests.timeout"},
+		{"tests name", "\ntargets:", "\ntests: {name: ''}\ntargets:", "tests.name"},
+		{"tests name x", "\ntargets:", "\ntests: {name: x}\ntargets:", "tests.name"},
+		{"tests name null", "\ntargets:", "\ntests: {name: null}\ntargets:", "tests.name"},
+		{"tests vars", "\ntargets:", "\ntests: {vars: []}\ntargets:", "tests.vars"},
+		{"tests vars null", "\ntargets:", "\ntests: {vars: null}\ntargets:", "tests.vars"},
+		{"tests vars X", "\ntargets:", "\ntests: {vars: [X]}\ntargets:", "tests.vars"},
+		{"tests vars scalar", "\ntargets:", "\ntests: {vars: X}\ntargets:", "tests.vars"},
+		{"tests secrets", "\ntargets:", "\ntests: {secrets: null}\ntargets:", "tests.secrets"},
+		{"tests secrets []", "\ntargets:", "\ntests: {secrets: []}\ntargets:", "tests.secrets"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := Decode(
@@ -145,8 +176,15 @@ func TestDecode(t *testing.T) {
 		": npm\n    steps: [echo ok]\n"
 	m, err = Decode([]byte(defaults), "defaults.yaml")
 	if err != nil || m.Release.NotesLimit != 4096 || len(m.Release.Targets) != 1 ||
-		m.Release.Targets[0].Type != "self" {
+		m.Release.Targets[0].Type != "self" || m.Targets[0].Timeout != 22 || m.Tests != nil {
 		t.Fatalf("%+v %v", m, err)
+	}
+	tested := strings.Replace(defaults, "targets:", "tests: {steps: [echo ok]}\ntargets:", 1)
+	if m, err := Decode([]byte(tested), "tests.yaml"); err != nil || m.Tests == nil ||
+		m.Tests.Name != TestsName || m.Tests.Runner != "ubuntu-24.04" || m.Tests.Timeout != 22 {
+		t.Fatalf("%+v %v", m, err)
+	} else if tests, err := m.TargetByName(TestsName); err != nil || tests != m.Tests {
+		t.Fatalf("tests section is not found by name: %v", err)
 	}
 	pinned := strings.Replace(validYAML, "  ref: v1.2.3", "  ref: "+strings.Repeat("a", 40)+
 		"\n  version: 3.3.0\n  patch_width: 3", 1)

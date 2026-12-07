@@ -7,7 +7,7 @@ set -euo pipefail
 root="${GRAVES_SOURCE_DIR:?}"
 root="${root%/sources/*}"
 case "${GRAVES_TARGET:?}" in
-lnx-app | win-prt | win-set) ;;
+lnx-app | win-prt | win-set | tests) ;;
 *)
   echo "unsupported GRAVES_TARGET: ${GRAVES_TARGET}" >&2
   exit 1
@@ -40,7 +40,7 @@ fi
 image='ghcr.io/megalomania428/rust-builder:latest'
 podman pull "${image}"
 # Separate mounts, not one: these directories are the cache.paths of build.yaml.
-cache="${HOME}/.cache/donutbrowser"
+cache="${HOME}/.cache/donut"
 mkdir -p "${cache}/cargo/registry" "${cache}/node" "${cache}/pnpm-store" \
   "${cache}/xdg" "${cache}/xwin"
 podman run --rm --network host \

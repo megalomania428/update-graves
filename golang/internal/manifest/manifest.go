@@ -20,6 +20,8 @@ type Manifest struct {
 	Shared   []string `yaml:"shared"`
 	Release  Release  `yaml:"release"`
 	Targets  []Target `yaml:"targets"`
+	// Tests is the optional tests job, run before the targets of the source.
+	Tests *Target `yaml:"tests"`
 }
 
 // Upstream pins a git ref or a release asset, the release version and the local patch
@@ -54,10 +56,11 @@ type Destination struct {
 	Chat string `yaml:"chat"`
 }
 
-// Target is one independent matrix job.
+// Target is one independent matrix job; the tests section reuses it without a name.
 type Target struct {
 	Name      string         `yaml:"name"`
 	Runner    string         `yaml:"runner"`
+	Timeout   int            `yaml:"timeout"`
 	Image     string         `yaml:"image"`
 	Patches   []string       `yaml:"patches"`
 	Downloads []ReleaseAsset `yaml:"downloads"`
@@ -119,6 +122,9 @@ func flattenGlobs(node *yaml.Node, active map[*yaml.Node]bool) ([]string, error)
 	return globs, nil
 }
 
+// TestsName is GRAVES_TARGET of the tests job and cannot name a target.
+const TestsName = "tests"
+
 var (
 	targetName     = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 	commitSHA      = regexp.MustCompile(`^[0-9a-f]{40}$`)
@@ -162,6 +168,29 @@ func Load(file string) (*Manifest, error) {
 // Decode validates manifest data, labeling every diagnostic with its origin.
 func Decode(data []byte, file string) (*Manifest, error) {
 	m := &Manifest{Release: Release{NotesLimit: 4096}}
+	var tests struct {
+		Tests struct {
+			Name    yaml.Node `yaml:"name"`
+			Secrets yaml.Node `yaml:"secrets"`
+			Vars    yaml.Node `yaml:"vars"`
+		} `yaml:"tests"`
+	}
+	// The name is always tests and the tests job gets no signing material, so these
+	// keys are errors with any value; malformed YAML is left to the strict decode.
+	if yaml.Unmarshal(data, &tests) == nil {
+		switch {
+		case tests.Tests.Name.Kind != 0:
+			return nil, fmt.Errorf("%s: tests.name: not allowed, the name is always tests",
+				file)
+		case tests.Tests.Secrets.Kind != 0:
+			return nil, fmt.Errorf("%s: tests.secrets: not allowed in tests", file)
+		case tests.Tests.Vars.Kind != 0:
+			return nil, fmt.Errorf("%s: tests.vars: not allowed in tests", file)
+		}
+	}
+	if err := checkTimeouts(data, file); err != nil {
+		return nil, err
+	}
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
 	if err := decoder.Decode(m); err != nil {
@@ -176,6 +205,9 @@ func Decode(data []byte, file string) (*Manifest, error) {
 		Targets []struct {
 			Patches yaml.Node `yaml:"patches"`
 		} `yaml:"targets"`
+		Tests struct {
+			Patches yaml.Node `yaml:"patches"`
+		} `yaml:"tests"`
 	}
 	if err := yaml.Unmarshal(data, &keys); err != nil {
 		return nil, fmt.Errorf("%s: %w", file, err)
@@ -183,10 +215,48 @@ func Decode(data []byte, file string) (*Manifest, error) {
 	for i, target := range keys.Targets {
 		m.Targets[i].patchesKey = target.Patches.Kind != 0
 	}
+	if m.Tests != nil {
+		m.Tests.patchesKey = keys.Tests.Patches.Kind != 0
+	}
 	if err := m.validate(file); err != nil {
 		return nil, err
 	}
 	return m, nil
+}
+
+// checkTimeouts rejects a timeout that is not an integer, because the strict decode
+// truncates a fraction; malformed YAML is left to the strict decode.
+func checkTimeouts(data []byte, file string) error {
+	var keys struct {
+		Targets []struct {
+			Timeout yaml.Node `yaml:"timeout"`
+		} `yaml:"targets"`
+		Tests struct {
+			Timeout yaml.Node `yaml:"timeout"`
+		} `yaml:"tests"`
+	}
+	if yaml.Unmarshal(data, &keys) != nil {
+		return nil
+	}
+	nodes := []yaml.Node{keys.Tests.Timeout}
+	fields := []string{"tests"}
+	for i, target := range keys.Targets {
+		nodes = append(nodes, target.Timeout)
+		fields = append(fields, fmt.Sprintf("targets[%d]", i))
+	}
+	for i, node := range nodes {
+		if node.Kind == yaml.AliasNode {
+			node = *node.Alias
+		}
+		tag := node.ShortTag()
+		if node.Kind == 0 || node.Kind == yaml.ScalarNode &&
+			(tag == "!!int" || tag == "!!null") {
+			continue
+		}
+		return fmt.Errorf("%s: %s.timeout: must be an integer from 1 to 360 minutes",
+			file, fields[i])
+	}
+	return nil
 }
 func (m *Manifest) validate(file string) error {
 	bad := func(field, why string) error {
@@ -239,11 +309,23 @@ func (m *Manifest) validate(file string) error {
 		if seen[t.Name] {
 			return bad(field+".name", "duplicate target name")
 		}
+		if t.Name == TestsName {
+			return bad(field+".name", "tests is reserved for the tests section")
+		}
 		seen[t.Name] = true
 		if t.Runner == "" {
 			t.Runner = "ubuntu-24.04"
 		}
 		if err := m.validateTarget(t, field, bad); err != nil {
+			return err
+		}
+	}
+	if t := m.Tests; t != nil {
+		t.Name = TestsName
+		if t.Runner == "" {
+			t.Runner = "ubuntu-24.04"
+		}
+		if err := m.validateTarget(t, "tests", bad); err != nil {
 			return err
 		}
 	}
@@ -296,6 +378,13 @@ func (m *Manifest) validateUpstream(bad func(field, why string) error) error {
 }
 func (m *Manifest) validateTarget(t *Target, field string,
 	bad func(field, why string) error) error {
+	if t.Timeout == 0 {
+		t.Timeout = 22
+	}
+	// GitHub-hosted runners stop any job after 360 minutes.
+	if t.Timeout < 1 || t.Timeout > 360 {
+		return bad(field+".timeout", "must be from 1 to 360 minutes")
+	}
 	if m.Upstream.Release != nil && t.patchesKey {
 		return bad(field+".patches", "not allowed with upstream.release")
 	}
@@ -384,8 +473,11 @@ func safeRelative(s string) bool {
 		!strings.Contains(s, "/../") && !strings.HasSuffix(s, "/..")
 }
 
-// TargetByName finds a configured target.
+// TargetByName finds a configured target or, for TestsName, the tests section.
 func (m *Manifest) TargetByName(name string) (*Target, error) {
+	if name == TestsName && m.Tests != nil {
+		return m.Tests, nil
+	}
 	for i := range m.Targets {
 		if m.Targets[i].Name == name {
 			return &m.Targets[i], nil

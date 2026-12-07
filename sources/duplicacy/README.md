@@ -1,9 +1,13 @@
 # Duplicacy with patches
 
 <!-- markdownlint-disable MD013 -->
-<!-- cspell:ignore duplicacy gilbertchen goproxy GONOSUMDB GOPRIVATE GONOPROXY dpx Keychain xattr setfattr Setxattr pipefail GOARM riscv ppc goroutines errorf keyring HMACSHA Hubic -->
+<!-- cspell:ignore duplicacy gilbertchen goproxy GONOSUMDB GOPRIVATE GONOPROXY dpx Keychain xattr setfattr Setxattr pipefail GOARM riscv ppc goroutines errorf keyring HMACSHA Hubic gomod -->
 
-Patched build of the [Duplicacy](https://github.com/gilbertchen/duplicacy) CLI, distributed in [GitHub Releases](https://github.com/megalomania428/update-graves/releases) as binaries and as a file-based GOPROXY with the Go module `duplicacy.invalid/v3`. Upstream has no tag for 3.3.0, so `build.yaml` pins commit `c8530c4d0fd4b607fd3e0fd98db359f6d7a15a19` with `version: 3.3.0`, `patch: 3` and `patch_width: 3`: the release version is `3.3.0-p003` and the Go module version is `v3.3.0-p003`. Pull requests and manual builds use `3.3.0-p003.dev.<run>.<attempt>` and the shared `v999` draft. Every build runs all upstream Go tests and integration tests before packaging, and one target publishes nothing if any of them fails.
+Patched build of the [Duplicacy](https://github.com/gilbertchen/duplicacy) CLI, distributed in [GitHub Releases](https://github.com/megalomania428/update-graves/releases) as binaries and as a file-based GOPROXY with the Go module `duplicacy.invalid/v3`.
+
+Upstream has no tag for 3.3.0, so `build.yaml` pins commit `c8530c4d0fd4b607fd3e0fd98db359f6d7a15a19` with `version: 3.3.0`, `patch: 3` and `patch_width: 3`: the release version is `3.3.0-p003` and the Go module version is `v3.3.0-p003`. Pull requests and manual builds use `3.3.0-p003.dev.<run>.<attempt>` and the shared `v999` draft.
+
+The tests job runs all upstream Go tests and integration tests, and no target is built if any of them fails. The targets `bin-1` to `bin-4` build three platforms each, listed in `PLATFORMS_LIST` of their step, and `gomod` builds the GOPROXY archive, each in a separate job that renames the module in its own clone and restores the Go caches of the tests job, so a failed consumer check of `gomod` keeps the binaries published.
 
 A release has these assets, where `<version>` is the file-name form `3_3_0-p003`:
 

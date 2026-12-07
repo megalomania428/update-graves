@@ -1,26 +1,57 @@
-# cspell:ignore xray xtls geoip
+# cspell:ignore xray xtls geoip freebsd openbsd armv mips mipsle softfloat riscv loong
 ---
 upstream:
   url: https://github.com/xtls/xray-core.git
   ref: v24.11.11
   patch: 1
   patch_width: 3
+tests:
+  patches: &patches [patches]
+  downloads:
+    - repo: v2fly/geoip
+      tag: "202411070052"
+      asset: geoip.dat
+      sha256: 719260cdfc5b8d88e51a52d91cf5c9f8e89bdcc1820ba556bf1c8a10152f8496
+    - repo: v2fly/domain-list-community
+      tag: "20241104071109"
+      asset: dlc.dat
+      sha256: dbda1fe2eeea9cf0ea02f69be0e1db27a5034d331d78f84a1ea6770c1e9f0166
+  cache:
+    paths: ["~/go/pkg/mod", "~/.cache/go-build"]
+    key_files: ["scripts/**"]
+  steps:
+    - bash scripts/build.sh prepare
+    - bash scripts/build.sh batches
+    - bash scripts/build.sh test
+# Each target builds one batch of platforms and restores the cache of the tests job.
 targets:
-  - name: all
-    patches: [patches]
-    downloads:
-      - repo: v2fly/geoip
-        tag: "202411070052"
-        asset: geoip.dat
-        sha256: 719260cdfc5b8d88e51a52d91cf5c9f8e89bdcc1820ba556bf1c8a10152f8496
-      - repo: v2fly/domain-list-community
-        tag: "20241104071109"
-        asset: dlc.dat
-        sha256: dbda1fe2eeea9cf0ea02f69be0e1db27a5034d331d78f84a1ea6770c1e9f0166
-    cache:
-      paths: ["~/go/pkg/mod", "~/.cache/go-build"]
-      key_files: ["scripts/**"]
+  - name: bin-1
+    patches: *patches
     steps:
-      - bash scripts/build.sh prepare
-      - bash scripts/build.sh test
-      - bash scripts/build.sh bin
+      - >-
+        PLATFORMS_LIST='windows-amd64 linux-amd64 linux-386 darwin-amd64
+        darwin-arm64 freebsd-386 openbsd-386' bash scripts/build.sh bin
+  - name: bin-2
+    patches: *patches
+    steps:
+      - >-
+        PLATFORMS_LIST='windows-386 freebsd-amd64 openbsd-amd64 freebsd-arm64
+        freebsd-armv7 openbsd-arm64 openbsd-armv7' bash scripts/build.sh bin
+  - name: bin-3
+    patches: *patches
+    steps:
+      - >-
+        PLATFORMS_LIST='windows-arm64 windows-armv7 linux-armv7 linux-armv6
+        linux-armv5 android-arm64 linux-arm64' bash scripts/build.sh bin
+  - name: bin-4
+    patches: *patches
+    steps:
+      - >-
+        PLATFORMS_LIST='windows7-amd64 windows7-386 linux-mips64 linux-mips64le
+        linux-mipsle linux-mipsle-softfloat linux-mips' bash scripts/build.sh bin
+  - name: bin-5
+    patches: *patches
+    steps:
+      - >-
+        PLATFORMS_LIST='linux-mips-softfloat linux-ppc64 linux-ppc64le linux-s390x
+        linux-riscv64 linux-loong64' bash scripts/build.sh bin

@@ -201,7 +201,7 @@ func prepare(ctx context.Context, root string, dry bool) error {
 }
 
 // drafts ensures one v999 draft per destination repository of the selected recipes
-// and stores its ID and repository in every matrix entry of each recipe.
+// and stores its ID and repository in every build entry of each recipe.
 func drafts(ctx context.Context, root string, selected []string, matrix *selector.Matrix,
 	dry bool) error {
 	ids := map[string]int64{}
@@ -226,7 +226,10 @@ func drafts(ctx context.Context, root string, selected []string, matrix *selecto
 		}
 		for i := range matrix.Include {
 			if matrix.Include[i].Source == name {
-				matrix.Include[i].ReleaseID, matrix.Include[i].ReleaseRepo = id, repo
+				for j := range matrix.Include[i].Builds.Include {
+					build := &matrix.Include[i].Builds.Include[j]
+					build.ReleaseID, build.ReleaseRepo = id, repo
+				}
 			}
 		}
 	}

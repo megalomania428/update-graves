@@ -125,17 +125,24 @@ func Test_prepare(t *testing.T) {
 	}
 	if _, ok := values["release_id"]; ok || values["mode"] != "draft" ||
 		values["has_jobs"] != "true" || values["telegram"] != "false" ||
-		len(matrix.Include) != 4 ||
-		matrix.Include[0].Source != "app" || matrix.Include[0].CacheKey != "" ||
-		matrix.Include[0].ReleaseRepo != "owner/bunker" ||
-		fmt.Sprint(matrix.Include[0].Secrets) != "[SIGN_KEY]" ||
-		matrix.Include[1].CacheKey == "" ||
-		matrix.Include[3].CacheKey != "" {
+		len(matrix.Include) != 3 || matrix.Include[0].Source != "app" ||
+		matrix.Include[0].HasTests || len(matrix.Include[0].Builds.Include) != 1 ||
+		len(matrix.Include[1].Builds.Include) != 2 ||
+		len(matrix.Include[2].Builds.Include) != 1 {
 		t.Fatal(values)
 	}
-	for _, e := range matrix.Include {
-		if e.ReleaseID != 0 || (e.Source != "app" && e.ReleaseRepo != "owner/repo") {
-			t.Fatal(values)
+	app := matrix.Include[0].Builds.Include[0]
+	if app.CacheKey != "" || app.ReleaseRepo != "owner/bunker" ||
+		fmt.Sprint(app.Secrets) != "[SIGN_KEY]" ||
+		matrix.Include[1].Builds.Include[0].CacheKey == "" ||
+		matrix.Include[2].Builds.Include[0].CacheKey != "" {
+		t.Fatal(values)
+	}
+	for _, p := range matrix.Include {
+		for _, e := range p.Builds.Include {
+			if e.ReleaseID != 0 || (e.Source != "app" && e.ReleaseRepo != "owner/repo") {
+				t.Fatal(values)
+			}
 		}
 	}
 	for _, line := range []string{
@@ -242,10 +249,10 @@ func Test_preparePullRequest(t *testing.T) {
 	if err := prepare(ctx, root, true); err != nil {
 		t.Fatal(err)
 	}
-	values := readOutputs(t, out)
-	if strings.Count(values["matrix"], `"source"`) != 1 ||
-		!strings.Contains(values["matrix"], `"source":"pi-web"`) {
-		t.Fatal(values)
+	var matrix selector.Matrix
+	err := json.Unmarshal([]byte(readOutputs(t, out)["matrix"]), &matrix)
+	if err != nil || len(matrix.Include) != 1 || matrix.Include[0].Source != "pi-web" {
+		t.Fatalf("%+v %v", matrix, err)
 	}
 }
 func Test_executeFetchRelease(t *testing.T) {
@@ -323,10 +330,18 @@ func TestWorkflowContract(t *testing.T) {
 		t.Fatal("branch application build")
 	}
 	jobs := build["jobs"].(map[string]any)
-	for _, jobName := range []string{"prepare", "build"} {
-		job := jobs[jobName].(map[string]any)
-		for _, raw := range job["steps"].([]any) {
-			step := raw.(map[string]any)
+	pipeline := load("pipeline.yaml")["jobs"].(map[string]any)
+	// A job calling a reusable workflow has no steps.
+	steps := func(job any) []map[string]any {
+		raw, _ := job.(map[string]any)["steps"].([]any)
+		list := make([]map[string]any, 0, len(raw))
+		for _, step := range raw {
+			list = append(list, step.(map[string]any))
+		}
+		return list
+	}
+	for _, job := range []any{jobs["prepare"], pipeline["build"]} {
+		for _, step := range steps(job) {
 			uses, _ := step["uses"].(string)
 			if !strings.HasPrefix(uses, "actions/upload-artifact@") {
 				continue
@@ -372,11 +387,9 @@ func TestWorkflowContract(t *testing.T) {
 			t.Fatal("untrusted PR guard missing")
 		}
 	}
-	for _, workflowJobs := range []map[string]any{jobs, tests} {
-		for name, rawJob := range workflowJobs {
-			job := rawJob.(map[string]any)
-			for _, raw := range job["steps"].([]any) {
-				step := raw.(map[string]any)
+	for _, workflowJobs := range []map[string]any{jobs, pipeline, tests} {
+		for name, job := range workflowJobs {
+			for _, step := range steps(job) {
 				settings, ok := step["with"].(map[string]any)
 				if ok && settings["repository"] == "megalomania428/go-lib-ci" {
 					t.Fatalf("%s checks out go-lib-ci instead of using the Go module", name)
@@ -384,30 +397,50 @@ func TestWorkflowContract(t *testing.T) {
 			}
 		}
 	}
-	for jobName, rawJob := range jobs {
-		job := rawJob.(map[string]any)
-		if env, ok := job["env"].(map[string]any); ok {
-			if _, exists := env["RELEASES_TOKEN"]; exists {
-				t.Fatalf("job %s exposes RELEASES_TOKEN to all its steps", jobName)
+	for _, workflowJobs := range []map[string]any{jobs, pipeline} {
+		for jobName, rawJob := range workflowJobs {
+			job := rawJob.(map[string]any)
+			if env, ok := job["env"].(map[string]any); ok {
+				if _, exists := env["RELEASES_TOKEN"]; exists {
+					t.Fatalf("job %s exposes RELEASES_TOKEN to all its steps", jobName)
+				}
 			}
-		}
-		for _, raw := range job["steps"].([]any) {
-			step := raw.(map[string]any)
-			name, _ := step["name"].(string)
-			env, _ := step["env"].(map[string]any)
-			_, exposed := env["RELEASES_TOKEN"]
-			allowed := name == "prepare matrix, releases and notes" ||
-				name == "fetch upstream and downloads" || name == "upload assets"
-			if exposed != allowed {
-				t.Fatalf("%s/%s: RELEASES_TOKEN exposed %t, expected %t",
-					jobName, name, exposed, allowed)
+			for _, step := range steps(job) {
+				name, _ := step["name"].(string)
+				env, _ := step["env"].(map[string]any)
+				_, exposed := env["RELEASES_TOKEN"]
+				allowed := name == "prepare matrix, releases and notes" ||
+					name == "fetch upstream and downloads" || name == "upload assets"
+				if exposed != allowed {
+					t.Fatalf("%s/%s: RELEASES_TOKEN exposed %t, expected %t",
+						jobName, name, exposed, allowed)
+				}
 			}
 		}
 	}
-	buildJob := jobs["build"].(map[string]any)
+	caller := jobs["build"].(map[string]any)
+	with, _ := caller["with"].(map[string]any)
+	if caller["uses"] != "./.github/workflows/pipeline.yaml" ||
+		caller["secrets"] != "inherit" ||
+		with["has_tests"] != "${{ matrix.has_tests }}" ||
+		with["tests"] != "${{ toJSON(matrix.tests) }}" ||
+		with["builds"] != "${{ toJSON(matrix.builds) }}" {
+		t.Fatalf("build job does not call the source pipeline: %v", caller)
+	}
+	testsJob := pipeline["tests"].(map[string]any)
+	if testsJob["if"] != "inputs.has_tests" {
+		t.Fatalf("tests job does not run when the recipe has tests: if %v",
+			testsJob["if"])
+	}
+	buildJob := pipeline["build"].(map[string]any)
+	if buildJob["needs"] != "tests" || buildJob["if"] != "${{ !cancelled() && "+
+		"(needs.tests.result == 'success' || needs.tests.result == 'skipped') }}" {
+		t.Fatalf("builds do not wait for the tests job: needs %v, if %v",
+			buildJob["needs"], buildJob["if"])
+	}
 	var packageStep map[string]any
-	for _, raw := range buildJob["steps"].([]any) {
-		if step := raw.(map[string]any); step["name"] == "build and package" {
+	for _, step := range steps(buildJob) {
+		if step["name"] == "build and package" {
 			packageStep = step
 		}
 	}
@@ -424,16 +457,25 @@ func TestWorkflowContract(t *testing.T) {
 		jobEnv["GRAVES_RELEASE_REPO"] != "${{ matrix.release_repo }}" {
 		t.Fatalf("release entry is not taken from the matrix: %v", jobEnv)
 	}
-	text, err := os.ReadFile(
-		filepath.Join("..", "..", "..", ".github", "workflows", "build.yaml"))
-	if err != nil {
-		t.Fatal(err)
+	for _, step := range steps(pipeline["tests"]) {
+		env, _ := step["env"].(map[string]any)
+		_, signKey := env["APK_SIGNING_KEY"]
+		_, signCert := env["APK_SIGNING_CERT"]
+		if signKey || signCert || step["name"] == "upload assets" {
+			t.Fatalf("tests step %v signs or uploads", step["name"])
+		}
 	}
-	for _, banned := range []string{
-		"toJSON(secrets)", "secrets[", "rev-parse", "outputs.release_id",
-	} {
-		if strings.Contains(string(text), banned) {
-			t.Fatalf("workflow contains %s", banned)
+	for _, name := range []string{"build.yaml", "pipeline.yaml"} {
+		text, err := os.ReadFile(filepath.Join("..", "..", "..", ".github", "workflows", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, banned := range []string{
+			"toJSON(secrets)", "secrets[", "rev-parse", "outputs.release_id",
+		} {
+			if strings.Contains(string(text), banned) {
+				t.Fatalf("%s contains %s", name, banned)
+			}
 		}
 	}
 }
