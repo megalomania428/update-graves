@@ -1,3 +1,5 @@
+// cspell:ignore pipefail userns
+
 // Package notes prepares release context and runs an optional release notes LLM.
 package notes
 
@@ -328,16 +330,16 @@ func (g *Generator) makeContext(ctx context.Context, dir string, files []string,
 		return nil
 	}
 	paths := append([]string{"sources/" + g.Name}, g.Manifest.Shared...)
-	diff, err := ci.GitDiff(ctx, ci.WithGitDir(g.Root), ci.WithGitBase(previous),
-		ci.WithGitHead(g.Tag), ci.WithGitPaths(paths...))
+	opts := []ci.GitOption{ci.WithGitDir(g.Root), ci.WithGitBase(previous),
+		ci.WithGitHead(g.Tag), ci.WithGitPaths(paths...)}
+	diff, err := ci.GitDiff(ctx, opts...)
 	if err != nil {
 		return err
 	}
 	if err := write("changes.diff", diff); err != nil {
 		return err
 	}
-	log, err := ci.GitLog(ctx, ci.WithGitDir(g.Root), ci.WithGitBase(previous),
-		ci.WithGitHead(g.Tag), ci.WithGitPaths(paths...))
+	log, err := ci.GitLog(ctx, opts...)
 	if err != nil {
 		return err
 	}

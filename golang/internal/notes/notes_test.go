@@ -1,4 +1,4 @@
-// cspell:ignore pipefail
+// cspell:ignore pipefail userns
 package notes
 
 import (
