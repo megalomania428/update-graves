@@ -2,7 +2,7 @@
 set -euo pipefail
 # cspell:ignore xray xtls ldflags trimpath buildid endgroup GOARCH GOARM GOMIPS GOVERSION
 # cspell:ignore softfloat geoip geosite riscv loong mips mipsle armv openbsd Vless Xtls
-# cspell:ignore QUIC GOTOOLCHAIN geodata lzma strenv
+# cspell:ignore QUIC GOTOOLCHAIN geodata lzma
 # Go releases of the official v24.11.11 binaries and of their Windows 7 builds
 GO_MAIN='go1.23.3'
 GO_WIN7='go1.21.4'
@@ -23,6 +23,7 @@ NET_TESTS=(
   './testing/scenarios TestVlessXtlsVisionReality'
 )
 # <file suffix> <GOOS> <GOARCH> [<VAR=value>...] in the order of the upstream matrix
+# shellcheck disable=SC2034 # read by _shared/helpers/batches.sh
 PLATFORMS=(
   'windows-amd64 windows amd64'
   'windows-386 windows 386'
@@ -91,107 +92,9 @@ check_go() {
     exit 1
   fi
 }
-# jscpd:ignore-start
-# pick_platforms sets SELECTED to the PLATFORMS entries named in the space-separated
-# list $1, in its order; an empty list, an unknown name or a repeat is an error.
-pick_platforms() {
-  local name entry found
-  local -a names
-  local -A seen=()
-  # A list folded or written over several lines keeps every name.
-  read -r -a names <<<"${1//$'\n'/ }"
-  if [[ "${#names[@]}" -eq 0 ]]; then
-    echo 'the platform list is empty' >&2
-    exit 1
-  fi
-  SELECTED=()
-  for name in "${names[@]}"; do
-    if [[ -n "${seen[${name}]:-}" ]]; then
-      echo "platform ${name} is listed twice" >&2
-      exit 1
-    fi
-    seen["${name}"]=1
-    found=''
-    for entry in "${PLATFORMS[@]}"; do
-      if [[ "${entry%% *}" == "${name}" ]]; then
-        found="${entry}"
-        break
-      fi
-    done
-    if [[ -z "${found}" ]]; then
-      echo "unknown platform ${name}" >&2
-      exit 1
-    fi
-    SELECTED+=("${found}")
-  done
-}
-# check_batches fails unless each bin-N target of the recipe $1 has one PLATFORMS_LIST
-# step, no other step sets it, and the lists name every platform once.
-check_batches() {
-  local table name step entry platform
-  local -i found batches=0
-  local -a fields
-  local -A count=()
-  local pattern="^ ?PLATFORMS_LIST='([^']*)' bash scripts/build\.sh bin ?\$"
-  # A # that starts a word outside quotes begins a comment: at a line start or after
-  # a space, tab or one of ;&|()<>. The regexp keeps a quoted string or an escaped
-  # character (group 1), the separator before the comment (group 2) and any other
-  # character (group 3), so only the comment is dropped.
-  local comment='(?s)(\x27[^\x27]*\x27?|"(?:\\.|[^"\\])*"?|\\.)|'
-  comment+='([ \t;&|()<>])#[^\n]*|(?m:^)#[^\n]*|(.)'
-  # Blank lines around the commands are dropped from each step as well, and a step
-  # left empty after that is skipped.
-  local keep="\$1\$2\$3"
-  # yq of the runner image parses YAML like graves does. The step must have the exact
-  # form. A line break becomes <LF>; a <LF> written in the step becomes <LF!> first,
-  # so the marker is never mixed up with the text. A null step is skipped and any
-  # other scalar is taken as its string.
-  table="$(RE="${comment}" KEEP="${keep}" yq \
-    --yaml-fix-merge-anchor-to-spec=true -r 'explode(.) |
-    ([.tests // {}] + .targets)[] | [.name // "tests"] + [(.steps // [])[] |
-    select(. != null) | to_string | sub(strenv(RE); strenv(KEEP)) |
-    select(test("^[ \t\n]*$") | not) | sub("^([ \t]*\n)+"; "") |
-    sub("[ \t\n]+$", "") | sub("[ \t]+", " ") | sub("<LF>", "<LF!>") |
-    sub("\n", "<LF>")] | join("\t")' "$1")"
-  while IFS=$'\t' read -r -a fields; do
-    name="${fields[0]}"
-    found=0
-    for step in "${fields[@]:1}"; do
-      if [[ "${step}" != *PLATFORMS_LIST* ]]; then
-        continue
-      fi
-      if [[ ! "${name}" =~ ^bin-[0-9]+$ || ! "${step}" =~ ${pattern} ]]; then
-        echo "$1: ${name}: only a bin-N step of the form" \
-          "PLATFORMS_LIST='<platforms>' bash scripts/build.sh bin may set it" >&2
-        exit 1
-      fi
-      if [[ "${BASH_REMATCH[1]}" == *'<LF!>'* ]]; then
-        echo "$1: ${name}: the platform list contains a literal <LF>" >&2
-        exit 1
-      fi
-      found+=1
-      pick_platforms "${BASH_REMATCH[1]//<LF>/ }"
-      for entry in "${SELECTED[@]}"; do
-        platform="${entry%% *}"
-        count["${platform}"]=$((${count[${platform}]:-0} + 1))
-      done
-    done
-    if [[ "${name}" =~ ^bin-[0-9]+$ && "${found}" -ne 1 ]]; then
-      echo "$1: ${name} needs exactly one PLATFORMS_LIST step, found ${found}" >&2
-      exit 1
-    fi
-    batches+=found
-  done <<<"${table}"
-  for entry in "${PLATFORMS[@]}"; do
-    platform="${entry%% *}"
-    if [[ "${count[${platform}]:-0}" -ne 1 ]]; then
-      echo "${platform} is in ${count[${platform}]:-0} batches instead of one" >&2
-      exit 1
-    fi
-  done
-  echo "${batches} batches cover all ${#PLATFORMS[@]} platforms once"
-}
-# jscpd:ignore-end
+# pick_platforms and check_batches use the PLATFORMS table above.
+# shellcheck source=/dev/null
+source "${GRAVES_SOURCE_DIR:?}/../../_shared/helpers/batches.sh"
 trap step_fail EXIT
 export GOTOOLCHAIN="${GO_MAIN}"
 case "${STAGE}" in

@@ -190,7 +190,7 @@ func TestBuildMatrix(t *testing.T) {
 	}
 	if len(matrix.Include) != 2 || matrix.Include[0].Source != "app" ||
 		matrix.Include[1].Source != "npm" || matrix.Include[0].HasTests ||
-		matrix.Include[0].Tests.Include == nil || len(matrix.Include[0].Tests.Include) != 0 {
+		matrix.Include[0].Tests != nil {
 		t.Fatal(matrix)
 	}
 	builds := matrix.Include[0].Builds.Include
@@ -284,11 +284,10 @@ func TestBuildMatrix(t *testing.T) {
 	}
 	matrix, err = BuildMatrix(root, []string{"tested"})
 	if err != nil || len(matrix.Include) != 1 || !matrix.Include[0].HasTests ||
-		len(matrix.Include[0].Tests.Include) != 1 ||
-		len(matrix.Include[0].Builds.Include) != 2 {
+		matrix.Include[0].Tests == nil || len(matrix.Include[0].Builds.Include) != 2 {
 		t.Fatalf("%v %v", matrix, err)
 	}
-	tests := matrix.Include[0].Tests.Include[0]
+	tests := *matrix.Include[0].Tests
 	bin, own := matrix.Include[0].Builds.Include[0], matrix.Include[0].Builds.Include[1]
 	if tests.Target != "tests" || !tests.CacheSave || tests.Timeout != 30 ||
 		!strings.HasPrefix(tests.CacheKey, "graves-tested-tests-v1-") {

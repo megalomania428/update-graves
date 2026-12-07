@@ -428,9 +428,11 @@ func TestWorkflowContract(t *testing.T) {
 		t.Fatalf("build job does not call the source pipeline: %v", caller)
 	}
 	testsJob := pipeline["tests"].(map[string]any)
-	if testsJob["if"] != "inputs.has_tests" {
-		t.Fatalf("tests job does not run when the recipe has tests: if %v",
-			testsJob["if"])
+	if testsJob["if"] != "inputs.has_tests" || testsJob["name"] != "tests" ||
+		testsJob["strategy"] != nil {
+		t.Fatalf("tests job is not one job run only with tests: if %v, name %v, "+
+			"strategy %v",
+			testsJob["if"], testsJob["name"], testsJob["strategy"])
 	}
 	buildJob := pipeline["build"].(map[string]any)
 	if buildJob["needs"] != "tests" || buildJob["if"] != "${{ !cancelled() && "+

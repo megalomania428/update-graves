@@ -10,7 +10,7 @@ A declarative application builder for upstream projects with local patches. Go h
 - `sources/<name>/build.yaml` – upstream ref or release asset, patch number, optional release version and patch width, optional tests job, targets with downloads, secrets, variables and time limits, and release destinations.
 - `sources/<name>/README.md` – application and patch descriptions used for release notes.
 - `sources/<name>/patches/` and `scripts/` – application-specific implementation.
-- `_shared/` – optional shared assets declared by each consuming recipe; `_shared/_all/prepare.sh` installs the packages common to every build.
+- `_shared/` – optional shared assets each consuming recipe declares; `_shared/_all/prepare.sh` installs packages common to all builds, `_shared/helpers/batches.sh` holds the batch functions of `xray-core` and `duplicacy`.
 - `golang/cmd/graves/` – the `prepare`, `fetch`, `build`, `upload` and `telegram` commands.
 - `.graves/` – ignored upstream clone or release asset, target downloads, published assets and release notes.
 
@@ -102,7 +102,9 @@ The tests job restores and saves its cache under the `tests` key. A target witho
 
 A recipe can split its build into batches: targets `bin-1`, `bin-2` and so on, each building a part of the platforms and uploading only its own assets, so the assets of the application are the union of its batches.
 
-`xray-core` and `duplicacy` name the platforms of a batch in `PLATFORMS_LIST` of its step. Their tests job fails unless every `bin-N` target has one such list and the lists together name every platform of `scripts/build.sh` exactly once.
+`xray-core` and `duplicacy` name the platforms of a batch in the last step of its `bin-N` target, written exactly as `PLATFORMS_LIST='<platforms>' bash scripts/build.sh bin`, where any run of spaces and line breaks counts as one space. Both scripts source `pick_platforms` and `check_batches` from `_shared/helpers/batches.sh`, which both recipes declare in `shared:`.
+
+Their tests job fails unless every `bin-N` target ends with exactly one such step, no other step mentions `PLATFORMS_LIST`, comments included, and the lists together name every platform of `scripts/build.sh` exactly once.
 
 ## Build step environment
 

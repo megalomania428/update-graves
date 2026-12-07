@@ -22,7 +22,9 @@ The archives carry no `geoip.dat` and `geosite.dat`. Configurations with `geoip:
 
 The tests job runs all upstream Go tests on Linux x64 with Go 1.23.3 and the geodata pinned in `build.yaml`: `geoip.dat` of `v2fly/geoip` release `202411070052` and `dlc.dat` of `v2fly/domain-list-community` release `20241104071109` as `geosite.dat`. A failed test stops all batches, except the tests that need the Internet – the DNS name server tests of `app/dns` and `TestVlessXtlsVisionReality` – whose failures only add a warning.
 
-The targets `bin-1` to `bin-5` build seven or six platforms each, listed in `PLATFORMS_LIST` of their step, in separate jobs that restore the Go caches of the tests job; the tests job fails unless these lists name every platform of `scripts/build.sh` exactly once. Both Windows 7 builds share `bin-4`, the only job that downloads Go 1.21.4.
+The targets `bin-1` to `bin-5` build seven or six platforms each in separate jobs that restore the Go caches of the tests job. Each names its platforms in its last step, written exactly as `PLATFORMS_LIST='<platforms>' bash scripts/build.sh bin`, and the tests job fails unless these lists name every platform of `scripts/build.sh` exactly once, checked by `check_batches` from `_shared/helpers/batches.sh`.
+
+Both Windows 7 builds share `bin-4`, the only job that downloads Go 1.21.4.
 
 ## Balancer strategy leastLoPi
 

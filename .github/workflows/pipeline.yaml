@@ -9,7 +9,7 @@ on:
         type: boolean
         required: true
       tests:
-        description: "include matrix of the tests job, empty without tests"
+        description: "entry of the tests job, null without tests"
         type: string
         required: true
       builds:
@@ -31,18 +31,17 @@ on:
 permissions: {}
 jobs:
   tests:
-    name: ${{ matrix.source && 'tests' }}
-    # Evaluated before the matrix, so an empty tests matrix is never expanded.
+    name: tests
+    # Evaluated before the other fields, so the null entry of a recipe without tests
+    # is never read.
     if: inputs.has_tests
-    timeout-minutes: ${{ matrix.timeout }}
-    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ fromJSON(inputs.tests).timeout }}
+    runs-on: ${{ fromJSON(inputs.tests).runner }}
     permissions:
       contents: read
-    strategy:
-      matrix: ${{ fromJson(inputs.tests) }}
     env:
-      GRAVES_SOURCE: ${{ matrix.source }}
-      GRAVES_TARGET: ${{ matrix.target }}
+      GRAVES_SOURCE: ${{ fromJSON(inputs.tests).source }}
+      GRAVES_TARGET: ${{ fromJSON(inputs.tests).target }}
       GRAVES_MODE: ${{ inputs.mode }}
       GRAVES_TAG: ${{ inputs.tag }}
     steps:
@@ -68,23 +67,23 @@ jobs:
           RELEASES_TOKEN: ${{ secrets.BUNKER_RELEASES_TOKEN }}
         run: '"${RUNNER_TEMP}/graves" fetch'
       - name: restore cache
-        if: matrix.cache_key != ''
+        if: fromJSON(inputs.tests).cache_key != ''
         id: cache
         uses: actions/cache/restore@v6
         with:
-          path: ${{ matrix.cache_paths }}
-          key: ${{ matrix.cache_key }}-${{ steps.fetch.outputs.sha }}
+          path: ${{ fromJSON(inputs.tests).cache_paths }}
+          key: ${{ fromJSON(inputs.tests).cache_key }}-${{ steps.fetch.outputs.sha }}
       # jscpd:ignore-end
       - name: run tests
         run: '"${RUNNER_TEMP}/graves" build'
       # jscpd:ignore-start
       - name: save cache
-        if: matrix.cache_key != '' && matrix.cache_save &&
-          steps.cache.outputs.cache-hit != 'true'
+        if: fromJSON(inputs.tests).cache_key != '' &&
+          fromJSON(inputs.tests).cache_save && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: ${{ matrix.cache_paths }}
-          key: ${{ matrix.cache_key }}-${{ steps.fetch.outputs.sha }}
+          path: ${{ fromJSON(inputs.tests).cache_paths }}
+          key: ${{ fromJSON(inputs.tests).cache_key }}-${{ steps.fetch.outputs.sha }}
   # jscpd:ignore-end
   build:
     name: build ${{ matrix.target }}

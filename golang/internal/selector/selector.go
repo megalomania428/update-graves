@@ -30,16 +30,16 @@ type Entry struct {
 	Vars        []string `json:"vars,omitempty"`
 }
 
-// Jobs is serialized directly as the include matrix of the tests or build jobs.
+// Jobs is serialized directly as the include matrix of the build jobs.
 type Jobs struct {
 	Include []Entry `json:"include"`
 }
 
-// Pipeline is one application of the top matrix: its tests job and its build jobs.
+// Pipeline is one application of the top matrix; Tests is nil without a tests job.
 type Pipeline struct {
 	Source   string `json:"source"`
 	HasTests bool   `json:"has_tests"`
-	Tests    Jobs   `json:"tests"`
+	Tests    *Entry `json:"tests"`
 	Builds   Jobs   `json:"builds"`
 }
 
@@ -176,14 +176,13 @@ func BuildMatrix(root string, names []string) (*Matrix, error) {
 		if err != nil {
 			return nil, err
 		}
-		p := Pipeline{Source: name, Tests: Jobs{Include: []Entry{}},
-			Builds: Jobs{Include: []Entry{}}}
+		p := Pipeline{Source: name, Builds: Jobs{Include: []Entry{}}}
 		var tests Entry
 		if m.Tests != nil {
 			if tests, err = entry(dir, name, m, m.Tests); err != nil {
 				return nil, err
 			}
-			p.HasTests, p.Tests.Include = true, []Entry{tests}
+			p.HasTests, p.Tests = true, &tests
 		}
 		for i := range m.Targets {
 			e, err := entry(dir, name, m, &m.Targets[i])
