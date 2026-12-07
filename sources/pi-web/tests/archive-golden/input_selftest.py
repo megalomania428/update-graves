@@ -129,9 +129,9 @@ def built(case: dict[str, object]) -> Path:
 
 def check_modes(root: Path, failures: list[str]) -> None:
   own = (root / 'data/own.txt').lstat()
-  if stat.S_IMODE(own.st_mode) != MODE_OWN or abs(
-    own.st_mtime_ns - TIME_NS,
-  ) > inputs.MTIME_TOLERANCE_NS:
+  if stat.S_IMODE(
+    own.st_mode,
+  ) != MODE_OWN or abs(own.st_mtime_ns - TIME_NS) > inputs.MTIME_TOLERANCE_NS:
     failures.append('modes or mtime_ns of an own file were not applied')
   if stat.S_IMODE((root / 'data/locked').lstat().st_mode) != 0:
     failures.append('a directory mode was not applied')
@@ -191,7 +191,9 @@ def check_snapshot(root: Path, failures: list[str]) -> None:
   if (locked.get('kind'), locked.get('mode')) != ('dir', '0000'):
     failures.append('the snapshot lost the kind or the mode of a hidden directory')
   inside = tree.get('data/locked/inside.txt', {})
-  if inside.get('content') != {'text': 'inside\n'}:
+  if inside.get('content') != {
+    'text': 'inside\n',
+  }:
     failures.append('the snapshot lost a file of a hidden directory')
   for name, other in (
     ('data/hard.txt', 'data/plain.txt'),
@@ -227,8 +229,10 @@ def check_named(root: Path, failures: list[str]) -> None:
     failures.append('a session without an appended entry was rewritten')
   check_ids(norms, failures)
   for label, output in (
-    ('a wrong parentId',
-      f'{ENTRY}{APPENDED}\n'.replace('"parentId":"aaaaaaaa"', '"parentId":"zz"')),
+    (
+      'a wrong parentId',
+      f'{ENTRY}{APPENDED}\n'.replace('"parentId":"aaaaaaaa"', '"parentId":"zz"'),
+    ),
     ('an invalid id', f'{ENTRY}{APPENDED}\n'.replace('b0b0b0b0', 'B0B0B0B0')),
     ('a repeated old id', f'{ENTRY}{APPENDED}\n'.replace('b0b0b0b0', 'aaaaaaaa')),
     ('a repeated header id', f'{ENTRY}{APPENDED}\n'.replace('b0b0b0b0', 'cccccccc')),
@@ -244,16 +248,23 @@ def check_named(root: Path, failures: list[str]) -> None:
 def check_ids(norms: Normalizations, failures: list[str]) -> None:
   # A UUIDv4 is the id of a converter entry; one new id twice is a difference.
   second = APPENDED.replace('"id":"b0b0b0b0"', '"id":"d1d1d1d1"').replace(
-    '"parentId":"aaaaaaaa"', '"parentId":"b0b0b0b0"',
+    '"parentId":"aaaaaaaa"',
+    '"parentId":"b0b0b0b0"',
   )
   repeated = second.replace('d1d1d1d1', 'b0b0b0b0')
   first = APPENDED.replace('b0b0b0b0', '<new-id:1>')
   chained = second.replace('d1d1d1d1', '<new-id:2>').replace('b0b0b0b0', '<new-id:1>')
   accepted = (
-    ('a UUIDv4 id', f'{ENTRY}{APPENDED.replace("b0b0b0b0", UUID)}\n',
-      f'{ENTRY}{first}\n'),
-    ('two different ids', f'{ENTRY}{APPENDED}\n{second}\n',
-      f'{ENTRY}{first}\n{chained}\n'),
+    (
+      'a UUIDv4 id',
+      f'{ENTRY}{APPENDED.replace("b0b0b0b0", UUID)}\n',
+      f'{ENTRY}{first}\n',
+    ),
+    (
+      'two different ids',
+      f'{ENTRY}{APPENDED}\n{second}\n',
+      f'{ENTRY}{first}\n{chained}\n',
+    ),
   )
   for label, output, wanted in accepted:
     try:
@@ -278,10 +289,19 @@ def check_migrated(root: Path, failures: list[str]) -> None:
   norms = Normalizations(root, SAMPLE)
   fresh = f'{RECORD}.migrated-20261201T120000Z'
   tree: dict[str, Result] = {
-    fresh: {'kind': 'file', 'links': [f'{RECORD}.migrated-20261201T120000Z.other']},
-    f'{fresh}.other': {'kind': 'file'},
-    INPUT_BACKUP: {'kind': 'file'},
-    'data/other.json.migrated-20261201T120000Z': {'kind': 'file'},
+    fresh: {
+      'kind': 'file',
+      'links': [f'{RECORD}.migrated-20261201T120000Z.other'],
+    },
+    f'{fresh}.other': {
+      'kind': 'file',
+    },
+    INPUT_BACKUP: {
+      'kind': 'file',
+    },
+    'data/other.json.migrated-20261201T120000Z': {
+      'kind': 'file',
+    },
   }
   try:
     result = norms.names(tree, STARTED, ENDED)
@@ -312,7 +332,11 @@ def check_window_edges(norms: Normalizations, failures: list[str]) -> None:
   ):
     name = f'{RECORD}.migrated-{stamp_of(ns)}'
     try:
-      kept = norms.names({name: {'kind': 'file'}}, STARTED, ENDED)
+      kept = norms.names({
+        name: {
+          'kind': 'file',
+        },
+      }, STARTED, ENDED)
     except OutputError:
       kept = None
     if (kept is not None) != accepted:
@@ -322,7 +346,11 @@ def check_window_edges(norms: Normalizations, failures: list[str]) -> None:
 def check_bad_stamps(norms: Normalizations, failures: list[str]) -> None:
   for bad in ('20260101T120000Z', '20261301T120000Z', 'wrong'):
     try:
-      norms.names({f'{RECORD}.migrated-{bad}': {'kind': 'file'}}, STARTED, ENDED)
+      norms.names({
+        f'{RECORD}.migrated-{bad}': {
+          'kind': 'file',
+        },
+      }, STARTED, ENDED)
     except OutputError:
       continue
     failures.append(f'an invalid fresh backup stamp {bad!r} was accepted')
@@ -331,8 +359,14 @@ def check_bad_stamps(norms: Normalizations, failures: list[str]) -> None:
 def check_nested(norms: Normalizations, failures: list[str]) -> None:
   nested = f'{RECORD}.migrated-old/notes.txt'
   try:
-    if norms.names({nested: {'kind': 'file'}}, STARTED, ENDED) != {
-      nested: {'kind': 'file'},
+    if norms.names({
+      nested: {
+        'kind': 'file',
+      },
+    }, STARTED, ENDED) != {
+      nested: {
+        'kind': 'file',
+      },
     }:
       failures.append('a file below a directory named like a backup was renamed')
   except OutputError as error:
@@ -342,22 +376,60 @@ def check_nested(norms: Normalizations, failures: list[str]) -> None:
 def check_rejected(failures: list[str]) -> None:
   # A case that cannot be built is an error of the runner, not a silent skip.
   cases = (
-    ('a time of a missing file', {'mtime_ns': {'data/missing.txt': TIME_NS}}),
-    ('a time equal to INPUT_NS', {'mtime_ns': {'data/own.txt': inputs.INPUT_NS}}),
-    ('a hard link of a symlink', {'hardlinks': {'data/hard.txt': 'data/soft.txt'}}),
-    ('a file inside a symlink', {
-      'symlinks': {'data/ln': 'locked'},
-      'files': {**FILES, 'data/ln/x': 'x\n'},
+    ('a time of a missing file', {
+      'mtime_ns': {
+        'data/missing.txt': TIME_NS,
+      },
     }),
-    ('a file and a directory of one path', {'dirs': ['data/plain.txt']}),
-    ('an escaping path', {'files': {**FILES, '../escape.txt': 'x\n'}}),
-    ('a symlink with an empty target', {'symlinks': {'data/empty': ''}}),
-    ('a mode of a symlink', {'modes': {'data/soft.txt': '0444'}}),
+    ('a time equal to INPUT_NS', {
+      'mtime_ns': {
+        'data/own.txt': inputs.INPUT_NS,
+      },
+    }),
+    ('a hard link of a symlink', {
+      'hardlinks': {
+        'data/hard.txt': 'data/soft.txt',
+      },
+    }),
+    (
+      'a file inside a symlink',
+      {
+        'symlinks': {
+          'data/ln': 'locked',
+        },
+        'files': {
+          **FILES,
+          'data/ln/x': 'x\n',
+        },
+      },
+    ),
+    ('a file and a directory of one path', {
+      'dirs': ['data/plain.txt'],
+    }),
+    ('an escaping path', {
+      'files': {
+        **FILES,
+        '../escape.txt': 'x\n',
+      },
+    }),
+    ('a symlink with an empty target', {
+      'symlinks': {
+        'data/empty': '',
+      },
+    }),
+    ('a mode of a symlink', {
+      'modes': {
+        'data/soft.txt': '0444',
+      },
+    }),
   )
   for label, change in cases:
     root = Path(tempfile.mkdtemp(prefix='archive-golden-reject-'))
     try:
-      inputs.build(root, {**SAMPLE, **change})
+      inputs.build(root, {
+        **SAMPLE,
+        **change,
+      })
     except (inputs.CaseError, OSError):
       continue
     else:
@@ -366,7 +438,7 @@ def check_rejected(failures: list[str]) -> None:
       inputs.remove_tree(root)
 
 
-def skip(program: Path, runner: Runner, check: Check) -> bool:
+def skip(command: tuple[str, ...], runner: Runner, check: Check) -> bool:
   # A case that needs permissions is skipped from root and checked otherwise.
   root = Path(tempfile.mkdtemp(prefix='archive-golden-skip-'))
   try:
@@ -377,21 +449,27 @@ def skip(program: Path, runner: Runner, check: Check) -> bool:
       'args': ['--reverse', '--data-dir', 'data'],
       'dirs': ['data'],
       'env': {},
-      'files': {'data/plain.txt': 'plain\n'},
-      'modes': {'data/plain.txt': '0000'},
+      'files': {
+        'data/plain.txt': 'plain\n',
+      },
+      'modes': {
+        'data/plain.txt': '0000',
+      },
       'needs_permissions': True,
     }
     (cases / 'perm' / 'case.json').write_text(json.dumps(case), encoding='utf-8')
-    python = (sys.executable, '-B', str(program))
     if os.geteuid() == 0:
-      result = runner(cases, '--capture', '--', *python)
+      result = runner(cases, '--capture', '--', *command)
       skipped = check('skip from root', result, 0, 'SKIP perm')
       return skipped and not (cases / 'perm' / 'expected.json').exists()
     if not check(
-      'permissions', runner(cases, '--capture', '--', *python), 0, 'captured perm',
+      'permissions',
+      runner(cases, '--capture', '--', *command),
+      0,
+      'captured perm',
     ):
       return False
-    return check('permissions', runner(cases, '--', *python), 0, 'ok perm')
+    return check('permissions', runner(cases, '--', *command), 0, 'ok perm')
   finally:
     inputs.remove_tree(root)
 
@@ -410,7 +488,14 @@ def check_fake(root: Path, failures: list[str]) -> None:
     text, mode = inputs.fake_pi(variant)
     case_root = root / f'{variant}-{limit}'
     case_root.mkdir()
-    inputs.build(case_root, {'files': {name: text}, 'modes': {name: mode}})
+    inputs.build(case_root, {
+      'files': {
+        name: text,
+      },
+      'modes': {
+        name: mode,
+      },
+    })
     try:
       result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
         [str(case_root / name)],
@@ -438,7 +523,10 @@ def recorded_mtime(path: Path) -> object:
 
 
 def check_window(
-  cases: Path, runner: Runner, check: Check, failures: list[str],
+  cases: Path,
+  runner: Runner,
+  check: Check,
+  failures: list[str],
 ) -> bool:
   # A case whose own mtime overlaps the run is refused, not compared as `<now>`.
   case_dir = cases / 'window'
@@ -447,13 +535,19 @@ def check_window(
     'args': ['--reverse', '--data-dir', 'data'],
     'dirs': ['data'],
     'env': {},
-    'files': {'data/plain.txt': 'plain\n'},
-    'mtime_ns': {'data/plain.txt': time.time_ns()},
+    'files': {
+      'data/plain.txt': 'plain\n',
+    },
+    'mtime_ns': {
+      'data/plain.txt': time.time_ns(),
+    },
   }
   (case_dir / 'case.json').write_text(json.dumps(case), encoding='utf-8')
   python = (sys.executable, '-B', '-c', 'raise SystemExit(0)')
   window_passed = check(
-    'window', runner(cases, '--capture', '--case', 'window', '--', *python), 2,
+    'window',
+    runner(cases, '--capture', '--case', 'window', '--', *python),
+    2,
     'overlaps the actual run window',
   )
   shutil.rmtree(case_dir)
@@ -464,13 +558,17 @@ def check_window(
   (past / 'case.json').write_text(
     json.dumps({
       **case,
-      'mtime_ns': {'data/plain.txt': TIME_NS},
+      'mtime_ns': {
+        'data/plain.txt': TIME_NS,
+      },
     }),
     encoding='utf-8',
   )
   past_passed = check(
-    'past', runner(cases, '--capture', '--case', 'past', '--', *python),
-    0, 'captured past',
+    'past',
+    runner(cases, '--capture', '--case', 'past', '--', *python),
+    0,
+    'captured past',
   )
   stamp = recorded_mtime(past / 'expected.json')
   if not isinstance(stamp, int) or isinstance(stamp, bool) or abs(
@@ -492,7 +590,9 @@ def check_late(cases: Path, runner: Runner, check: Check) -> bool:
     'args': ['--reverse', '--data-dir', 'data'],
     'dirs': ['data'],
     'env': {},
-    'files': {'data/plain.txt': 'plain\n'},
+    'files': {
+      'data/plain.txt': 'plain\n',
+    },
   }
   case_file = case_dir / 'case.json'
   case_file.write_text(json.dumps(case), encoding='utf-8')
@@ -502,7 +602,12 @@ def check_late(cases: Path, runner: Runner, check: Check) -> bool:
     check('late capture', runner(cases, '--capture', *select), 0, 'captured late'),
   ]
   # Past the start plus the margin of the runner, before the end plus the margin.
-  case['mtime_ns'] = {'data/plain.txt': time.time_ns() + (wait + 1) * NS}
+  windows = wait + 1
+  margin_ns = windows * NS
+  latest = time.time_ns() + margin_ns
+  case['mtime_ns'] = {
+    'data/plain.txt': latest,
+  }
   case_file.write_text(json.dumps(case), encoding='utf-8')
   passed.append(
     check('late window', runner(cases, *select), 2, 'overlaps the actual run window'),
@@ -517,8 +622,12 @@ def session_case(header: str, *, bom: bool) -> dict[str, object]:
     'args': [],
     'dirs': ['data'],
     'env': {},
-    'files': {'data/a.jsonl': f'\ufeff{text}' if bom else text},
-    'named_sessions': {'data/a.jsonl': 'data/a.jsonl'},
+    'files': {
+      'data/a.jsonl': f'\ufeff{text}' if bom else text,
+    },
+    'named_sessions': {
+      'data/a.jsonl': 'data/a.jsonl',
+    },
   }
 
 
@@ -542,7 +651,8 @@ def check_bom(cases: Path, runner: Runner, check: Check, header: str) -> list[bo
   # A BOM does not hide the header: its id is taken, and nothing is rewritten.
   case_dir = cases / 'session'
   (case_dir / 'case.json').write_text(
-    json.dumps(session_case(header, bom=True)), encoding='utf-8',
+    json.dumps(session_case(header, bom=True)),
+    encoding='utf-8',
   )
   select = ('--case', 'session', '--')
   repeat, nothing = append_program(header), append_program()
@@ -550,7 +660,9 @@ def check_bom(cases: Path, runner: Runner, check: Check, header: str) -> list[bo
   passed = [
     check(label, runner(cases, '--capture', *select, *repeat), 1, 'non-unique'),
     check(
-      'BOM without a new entry', runner(cases, '--capture', *select, *nothing), 0,
+      'BOM without a new entry',
+      runner(cases, '--capture', *select, *nothing),
+      0,
       'captured session',
     ),
     check(label, runner(cases, *select, *repeat), 1, 'non-unique'),
@@ -586,7 +698,9 @@ def check_session(cases: Path, runner: Runner, check: Check) -> bool:
   expected.unlink(missing_ok=True)
   passed.append(
     check(
-      'capture of a repeated id', runner(cases, '--capture', *select, *same), 1,
+      'capture of a repeated id',
+      runner(cases, '--capture', *select, *same),
+      1,
       'non-unique',
     ),
   )
@@ -603,11 +717,19 @@ def check_keys(cases: Path, runner: Runner, check: Check) -> bool:
   # A key that no code reads is a broken fixture, not a case without the key.
   case_dir = cases / 'typo'
   case_dir.mkdir()
-  case = {'args': [], 'dirs': ['data'], 'env': {}, 'files': {}, 'mode': {}}
+  case = {
+    'args': [],
+    'dirs': ['data'],
+    'env': {},
+    'files': {},
+    'mode': {},
+  }
   (case_dir / 'case.json').write_text(json.dumps(case), encoding='utf-8')
   python = (sys.executable, '-B', '-c', 'raise SystemExit(0)')
   passed = check(
-    'unknown key', runner(cases, '--capture', '--case', 'typo', '--', *python), 2,
+    'unknown key',
+    runner(cases, '--capture', '--case', 'typo', '--', *python),
+    2,
     "unknown keys ['mode']",
   )
   shutil.rmtree(case_dir)
@@ -633,7 +755,9 @@ def check_backup(cases: Path, runner: Runner, check: Check) -> bool:
     'args': ['--reverse', '--data-dir', 'data'],
     'dirs': ['data'],
     'env': {},
-    'files': {RECORD: '{"sessions":[]}\n'},
+    'files': {
+      RECORD: '{"sessions":[]}\n',
+    },
     'migrated_indexes': [RECORD],
   }
   (case_dir / 'case.json').write_text(json.dumps(case), encoding='utf-8')
@@ -648,7 +772,9 @@ def check_backup(cases: Path, runner: Runner, check: Check) -> bool:
   expected.unlink(missing_ok=True)
   passed.append(
     check(
-      'capture of a wrong date', runner(cases, '--capture', *select, *bad), 1,
+      'capture of a wrong date',
+      runner(cases, '--capture', *select, *bad),
+      1,
       'invalid migrated',
     ),
   )

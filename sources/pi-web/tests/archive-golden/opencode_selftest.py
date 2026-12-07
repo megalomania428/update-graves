@@ -1,8 +1,5 @@
 # Independent checks of the opencode databases and the history of golden cases.
 
-# The generator is compared with OpencodeDb of the regression tests row by row, with
-# the storage class of every value.
-
 # Built databases, history steps and pinned times are read back with sqlite3, os.lstat
 # and the bytes of files, not with the snapshot of the runner.
 
@@ -10,13 +7,12 @@
 
 # The modules of this directory are scripts, not a package.
 
-# cspell:ignore executemany opencode lstat readlink selftest typeof utime
+# cspell:ignore opencode lstat prj proj readlink sandboxes selftest utime vcs worktree
 # ruff: noqa: INP001
 from __future__ import annotations
 
 import json
 import os
-import runpy
 import shutil
 import sqlite3
 import stat
@@ -27,28 +23,18 @@ import time
 from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 # MegaLinter runs pyright with no search path to the modules of this directory.
 import inputs  # pyright: ignore[reportMissingImports]
-import opencode_sql  # pyright: ignore[reportMissingImports]
 from databases import DATABASE_MARK, Databases  # pyright: ignore[reportMissingImports]
-from history import History, history_program  # pyright: ignore[reportMissingImports]
+from history import History  # pyright: ignore[reportMissingImports]
 from input_selftest import built  # pyright: ignore[reportMissingImports]
 from normalizations import OutputError  # pyright: ignore[reportMissingImports]
 
 if TYPE_CHECKING:
-  from types import ModuleType
-
   from inputs import Result  # pyright: ignore[reportMissingImports]
 
-HERE = Path(__file__).resolve().parent
-REGRESSION = HERE.parent / 'test_convert_session_archive.py'
-FIXTURE = (
-  HERE.parents[1] / 'archive-cli' / 'src' / 'server' / 'sessionArchiveCli' / 'fixtures'
-  / 'schema.sql'
-)
 Completed = subprocess.CompletedProcess[str]
 Runner = Callable[..., Completed]
 Check = Callable[[str, Completed, int, str], bool]
@@ -80,37 +66,46 @@ TABLES = sorted((
   'session_message',
   'session_share',
 ))
-# The variables ConvertTestCase.use_sessions sets: the reference reads nothing else.
+# The variables of the import cases: the command reads nothing else.
 ENV = {
   'PI_WEB_AGENT_DIR': '{root}/agent',
   'PI_WEB_AGENT_SESSION_DIR': '{root}/sessions-a',
   'PI_WEB_CONFIG': '{root}/config.json',
 }
 IMPORT = ['--data-dir', 'data', '--opencode', '{root}/opencode.db']
-INT64_MAX = 2**63 - 1
-INT64_MIN = -(2**63)
-# Values of every storage class; the literal of each must store what binding stores.
-VALUES: tuple[object, ...] = (
-  "it's",
-  '\u0444\U0001f600',
-  'a\0b',
-  'line\r\n',
-  '',
-  None,
-  0,
-  -1,
-  INT64_MAX,
-  INT64_MIN,
-  1.5,
-  -0.25,
-  0.1,
-  1e300,
-  5e-324,
-  True,
-  b'',
-  b'\x00\xff',
+# The tables of opencode 1.15.13 the command reads, as the SQL of the cases creates
+# them: without indexes, foreign keys and NOT NULL.
+SCHEMA = (
+  'CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT, vcs TEXT, name TEXT,'
+  ' time_created INTEGER, time_updated INTEGER, sandboxes TEXT);\n'
+  'CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT,'
+  ' slug TEXT, directory TEXT, title TEXT, version TEXT, share_url TEXT,'
+  ' time_created INTEGER, time_updated INTEGER, time_archived INTEGER);\n'
+  'CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER,'
+  ' time_updated INTEGER, data TEXT);\n'
+  'CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT,'
+  ' time_created INTEGER, time_updated INTEGER, data TEXT);\n'
+  'CREATE TABLE todo (session_id TEXT, content TEXT, status TEXT, priority TEXT,'
+  ' position INTEGER, time_created INTEGER, time_updated INTEGER);\n'
+  'CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT,'
+  ' time_created INTEGER, time_updated INTEGER, data TEXT);\n'
+  'CREATE TABLE session_share (session_id TEXT PRIMARY KEY, id TEXT, secret TEXT,'
+  ' url TEXT, time_created INTEGER, time_updated INTEGER);\n'
 )
-REFUSED: tuple[object, ...] = (float('nan'), float('inf'), 2**63, '\ud800', object())
+# The start of the session ses_a, in 2025 as in the cases.
+BASE_MS = 1_760_000_000_000
+USER: dict[str, object] = {
+  'role': 'user',
+  'model': {
+    'providerID': 'p',
+    'modelID': 'm1',
+  },
+}
+ANSWER: dict[str, object] = {
+  'role': 'assistant',
+  'providerID': 'p',
+  'modelID': 'm1',
+}
 READ = (
   'import pathlib, sqlite3\n'
   "uri = pathlib.Path('alias.db').resolve().as_uri() + '?mode=ro&immutable=1'\n"
@@ -158,30 +153,6 @@ CHANGES = (
 )
 
 
-class Rows(Protocol):
-  # The calls OpencodeDb and OpencodeSql share.
-  def session(
-    self, session_id: str, offset: int, parent: str | None = None, **fields: object,
-  ) -> None:
-    ...
-
-  def insert(self, table: str, row: dict[str, object]) -> None:
-    ...
-
-  def message(
-    self,
-    session_id: str,
-    message_id: str,
-    offset: int,
-    data: dict[str, object],
-    parts: list[dict[str, object]] | None = None,
-  ) -> None:
-    ...
-
-  def exchange(self, session_id: str, offset: int) -> None:
-    ...
-
-
 def say(text: str) -> None:
   sys.stdout.write(f'{text}\n')
 
@@ -190,159 +161,79 @@ def program(code: str) -> tuple[str, ...]:
   return sys.executable, '-B', '-c', code
 
 
-def load_regression() -> SimpleNamespace:
-  # The tests define no dataclass, so their globals need no entry in sys.modules.
-  return SimpleNamespace(**runpy.run_path(str(REGRESSION), run_name='archive_regression'))
-
-
-def fill(rows: Rows, helpers: ModuleType | SimpleNamespace) -> None:
-  # The same calls on both builders, with text, numbers, NULL and nested JSON.
-  base = helpers.BASE_MS
-  rows.session('ses_a', 0)
-  rows.session(
-    'ses_b', 100, 'ses_a',
-    title="it's \u0444 \U0001f600",
-    share_url='https://share.example/s/abc123',
-    time_archived=base + 500,
+def row(table: str, *values: str | int | None) -> str:
+  # An INSERT in the column order of SCHEMA; no text here holds a single quote.
+  items = ', '.join(
+    'NULL' if value is None else f"'{value}'" if isinstance(value, str) else str(value)
+    for value in values
   )
-  rows.exchange('ses_a', 10)
-  rows.message(
-    'ses_b', 'ses_b-u', 110, helpers.user_data('m2'), [
-      helpers.text('a\nb'),
-      helpers.tool('bash', {'command': 'ls'}),
-      helpers.tool('read', {'filePath': '/x'}, None, status='error'),
-    ],
+  return f'INSERT INTO {table} VALUES ({items});\n'  # noqa: S608  # nosec B608
+
+
+def message(message_id: str, created_ms: int, data: dict[str, object], words: str) -> str:
+  # A message of ses_a with one text part, timed as opencode times them.
+  part = {
+    'type': 'text',
+    'text': words,
+  }
+  return row(
+    'message',
+    message_id,
+    'ses_a',
+    created_ms,
+    created_ms + 2,
+    json.dumps(data),
+  ) + row(
+    'part',
+    f'prt_{message_id}',
+    message_id,
+    'ses_a',
+    created_ms,
+    created_ms + 1,
+    json.dumps(part),
   )
-  rows.message('ses_b', 'ses_b-a', 111, helpers.assistant_data(cost=0.25))
-  rows.insert('project', {
-    'id': 'prj_a',
-    'worktree': helpers.CWD,
-    'vcs': 'git',
-    'name': None,
-    'time_created': base,
-    'time_updated': base + 1,
-    'sandboxes': '[]',
-  })
-  rows.insert('todo', {
-    'session_id': 'ses_b',
-    'content': 'x',
-    'status': 'pending',
-    'priority': 'high',
-    'position': 0,
-    'time_created': base,
-    'time_updated': base,
-  })
-  rows.insert('session_message', {
-    'id': 'evt_1',
-    'session_id': 'ses_b',
-    'type': 'kind',
-    'time_created': base + 120,
-    'time_updated': base + 120,
-    'data': json.dumps({'a': [1, 2.5, None, True]}),
-  })
-  rows.insert('session_share', {
-    'session_id': 'ses_b',
-    'id': 'shr_1',
-    'secret': 'secret',  # nosec B105
-    'url': 'https://share.example/s/abc123',
-    'time_created': base,
-    'time_updated': base,
-  })
-
-
-def contents(path: Path) -> list[object]:
-  # Tables, columns and rows with the storage class of every value, in rowid order.
-  uri = f'{path.as_uri()}?mode=ro&immutable=1'
-  found: list[object] = []
-  with closing(sqlite3.connect(uri, uri=True)) as connection:
-    names = [
-      str(row[0])
-      for row in connection.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
-      )
-    ]
-    tables = {
-      name: connection.execute(f'PRAGMA table_info({name})').fetchall()
-      for name in names
-    }
-    # Text as bytes: invalid UTF-8 or a NUL must not hide a difference.
-    connection.text_factory = bytes
-    for name, columns in tables.items():
-      kinds = ', '.join(f'typeof({column[1]}), {column[1]}' for column in columns)
-      sql = f'SELECT {kinds} FROM {name} ORDER BY rowid'  # noqa: S608  # nosec B608
-      found.append([name, columns, connection.execute(sql).fetchall()])
-  return found
-
-
-def check_generator(failures: list[str]) -> None:
-  regression = load_regression()
-  failures.extend(
-    f'{name} of the generator differs from the regression tests'
-    for name in ('BASE_MS', 'CWD', 'OTHER_CWD')
-    if getattr(regression, name) != getattr(opencode_sql, name)
-  )
-  root = Path(tempfile.mkdtemp(prefix='archive-golden-sql-'))
-  try:
-    expected = regression.OpencodeDb(root / 'expected.db')
-    fill(expected, regression)
-    rows = opencode_sql.OpencodeSql()
-    fill(rows, opencode_sql)
-    inputs.run_sql(root / 'actual.db', rows.database())
-    if contents(root / 'expected.db') != contents(root / 'actual.db'):
-      failures.append('the SQL of the generator gives another database than OpencodeDb')
-  finally:
-    shutil.rmtree(root, ignore_errors=True)
-
-
-def check_literals(failures: list[str]) -> None:
-  root = Path(tempfile.mkdtemp(prefix='archive-golden-literal-'))
-  try:
-    path = root / 'values.db'
-    invalid = opencode_sql.literal(opencode_sql.Raw("CAST(X'ff' AS TEXT)"))
-    script = (
-      'CREATE TABLE v (n INTEGER PRIMARY KEY, x);\n'
-      'CREATE TABLE w (n INTEGER PRIMARY KEY, x);\n'
-      f'CREATE TABLE r AS SELECT {invalid} AS x;\n'
-    )
-    rows = ', '.join(f'({opencode_sql.literal(value)})' for value in VALUES)
-    script += f'INSERT INTO v (x) VALUES {rows};\n'  # noqa: S608  # nosec B608
-    inputs.run_sql(path, script)
-    with closing(sqlite3.connect(path)) as connection:
-      bound_values = [(value,) for value in VALUES]
-      connection.executemany('INSERT INTO w (x) VALUES (?)', bound_values)
-      connection.commit()
-      connection.text_factory = bytes
-      written = connection.execute('SELECT typeof(x), x FROM v ORDER BY n').fetchall()
-      bound = connection.execute('SELECT typeof(x), x FROM w ORDER BY n').fetchall()
-      raw = connection.execute('SELECT typeof(x), x FROM r').fetchall()
-    if written != bound:
-      failures.append('an SQL literal stores another value or class than binding')
-    if raw != [(b'text', b'\xff')]:
-      failures.append('a raw SQL expression was not taken as is')
-  finally:
-    shutil.rmtree(root, ignore_errors=True)
-  for value in REFUSED:
-    try:
-      opencode_sql.literal(value)
-    except (ValueError, TypeError):
-      continue
-    failures.append(f'{value!r} got an SQL literal')
 
 
 def sample_sql() -> str:
-  rows = opencode_sql.OpencodeSql()
-  rows.session('ses_a', 0)
-  rows.exchange('ses_a', 10)
-  return rows.database()
+  # ses_a with an exchange ten milliseconds after its start: a user message saying hi
+  # and the answer one millisecond later.
+  session = row(
+    'session',
+    'ses_a',
+    'prj_a',
+    None,
+    'quick-falcon',
+    '/work/proj-a',
+    'A real title',
+    '1.2.16',
+    None,
+    BASE_MS,
+    BASE_MS + 1,
+    None,
+  )
+  return (
+    SCHEMA + session + message('ses_a-u', BASE_MS + 10, USER, 'hi') +
+    message('ses_a-a', BASE_MS + EXCHANGE_END_MS, ANSWER, 'hello')
+  )
 
 
 def check_inputs(failures: list[str]) -> None:
   case: dict[str, object] = {
-    'files': {WAL: ''},
-    'databases': {DB: sample_sql()},
-    'symlinks': {ALIAS: DB},
-    'modes': {DB: '0444'},
-    'mtime_ns': {DB: TIME_NS},
+    'files': {
+      WAL: '',
+    },
+    'databases': {
+      DB: sample_sql(),
+    },
+    'symlinks': {
+      ALIAS: DB,
+    },
+    'modes': {
+      DB: '0444',
+    },
+    'mtime_ns': {
+      DB: TIME_NS,
+    },
   }
   root = built(case)
   try:
@@ -356,15 +247,13 @@ def check_inputs(failures: list[str]) -> None:
     uri = f'{(root / DB).as_uri()}?mode=ro&immutable=1'
     with closing(sqlite3.connect(uri, uri=True)) as connection:
       tables = sorted(
-        row[0] for row in connection.execute(
-          "SELECT name FROM sqlite_master WHERE type = 'table'",
-        )
+        row[0] for row in
+        connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
       )
       counts = [
         connection.execute(
           f'SELECT count(*) FROM {table}',  # noqa: S608  # nosec B608
-        ).fetchone()[0]
-        for table in ('session', 'message', 'part')
+        ).fetchone()[0] for table in ('session', 'message', 'part')
       ]
     if tables != TABLES or counts != [1, 2, 2]:
       failures.append(f'a built database has the tables {tables} and rows {counts}')
@@ -377,9 +266,16 @@ def check_inputs(failures: list[str]) -> None:
 def check_kept_journals(failures: list[str]) -> None:
   # SQLite deletes a non-empty `-wal` of a database it creates: the case gets it as is.
   case: dict[str, object] = {
-    'files': {WAL: WAL_TEXT, SHM: ''},
-    'databases': {DB: sample_sql()},
-    'mtime_ns': {WAL: TIME_NS},
+    'files': {
+      WAL: WAL_TEXT,
+      SHM: '',
+    },
+    'databases': {
+      DB: sample_sql(),
+    },
+    'mtime_ns': {
+      WAL: TIME_NS,
+    },
   }
   try:
     root = built(case)
@@ -387,7 +283,10 @@ def check_kept_journals(failures: list[str]) -> None:
     failures.append(f'a non-empty journal file of a database was refused: {error}')
     return
   try:
-    expected = {WAL: (WAL_TEXT.encode(), TIME_NS), SHM: (b'', inputs.INPUT_NS)}
+    expected = {
+      WAL: (WAL_TEXT.encode(), TIME_NS),
+      SHM: (b'', inputs.INPUT_NS),
+    }
     for name, (content, ns) in expected.items():
       if not (root / name).is_file() or (root / name).read_bytes() != content:
         failures.append(f'the input file {name} next to a database was changed')
@@ -400,39 +299,106 @@ def check_kept_journals(failures: list[str]) -> None:
 def check_rejected(failures: list[str]) -> None:
   empty = 'SELECT 1;'
   rejected: tuple[tuple[str, dict[str, object]], ...] = (
-    ('a database that is also a file', {'files': {DB: ''}, 'databases': {DB: empty}}),
-    ('a database in root_files', {
-      'files': {'a.txt': ''},
-      'databases': {DB: empty},
-      'root_files': [DB],
+    (
+      'a database that is also a file',
+      {
+        'files': {
+          DB: '',
+        },
+        'databases': {
+          DB: empty,
+        },
+      },
+    ),
+    (
+      'a database in root_files',
+      {
+        'files': {
+          'a.txt': '',
+        },
+        'databases': {
+          DB: empty,
+        },
+        'root_files': [DB],
+      },
+    ),
+    ('SQL that is no text', {
+      'databases': {
+        DB: 1,
+      },
     }),
-    ('SQL that is no text', {'databases': {DB: 1}}),
-    ('broken SQL', {'databases': {DB: 'CREATE TABLE;'}}),
-    ('a database time equal to HISTORY_NS', {
-      'databases': {DB: empty},
-      'mtime_ns': {DB: inputs.HISTORY_NS},
+    ('broken SQL', {
+      'databases': {
+        DB: 'CREATE TABLE;',
+      },
     }),
-    ('a file at a journal of a database', {
-      'files': {f'{DB}-journal': ''},
-      'databases': {DB: empty},
-    }),
-    ('a directory at a journal of a database', {
-      'dirs': [f'{DB}-wal'],
-      'databases': {DB: empty},
-    }),
-    ('a symlink at a journal of a database', {
-      'symlinks': {f'{DB}-shm': 'elsewhere'},
-      'databases': {DB: empty},
-    }),
-    ('a file at a journal of a database in the WAL mode', {
-      'files': {f'{DB}-wal': 'x'},
-      'databases': {DB: 'PRAGMA journal_mode=WAL; CREATE TABLE t (a);'},
-    }),
-    ('a hard link at a journal of a database', {
-      'files': {'a.txt': ''},
-      'hardlinks': {f'{DB}-journal': 'a.txt'},
-      'databases': {DB: empty},
-    }),
+    (
+      'a database time equal to HISTORY_NS',
+      {
+        'databases': {
+          DB: empty,
+        },
+        'mtime_ns': {
+          DB: inputs.HISTORY_NS,
+        },
+      },
+    ),
+    (
+      'a file at a journal of a database',
+      {
+        'files': {
+          f'{DB}-journal': '',
+        },
+        'databases': {
+          DB: empty,
+        },
+      },
+    ),
+    (
+      'a directory at a journal of a database',
+      {
+        'dirs': [f'{DB}-wal'],
+        'databases': {
+          DB: empty,
+        },
+      },
+    ),
+    (
+      'a symlink at a journal of a database',
+      {
+        'symlinks': {
+          f'{DB}-shm': 'elsewhere',
+        },
+        'databases': {
+          DB: empty,
+        },
+      },
+    ),
+    (
+      'a file at a journal of a database in the WAL mode',
+      {
+        'files': {
+          f'{DB}-wal': 'x',
+        },
+        'databases': {
+          DB: 'PRAGMA journal_mode=WAL; CREATE TABLE t (a);',
+        },
+      },
+    ),
+    (
+      'a hard link at a journal of a database',
+      {
+        'files': {
+          'a.txt': '',
+        },
+        'hardlinks': {
+          f'{DB}-journal': 'a.txt',
+        },
+        'databases': {
+          DB: empty,
+        },
+      },
+    ),
   )
   for label, case in rejected:
     root = Path(tempfile.mkdtemp(prefix='archive-golden-db-reject-'))
@@ -461,19 +427,62 @@ def mtime(path: Path) -> int:
 def steps_case() -> dict[str, object]:
   return {
     'dirs': ['data'],
-    'files': {'data/a.txt': 'a\n', 'data/b.txt': 'b\n', 'data/gone.txt': ''},
-    'databases': {OPENCODE: opencode_sql.schema()},
+    'files': {
+      'data/a.txt': 'a\n',
+      'data/b.txt': 'b\n',
+      'data/gone.txt': '',
+    },
+    'databases': {
+      OPENCODE: SCHEMA,
+    },
     # A mode apart from any umask: the copy must keep it.
-    'modes': {'data/b.txt': '0640'},
+    'modes': {
+      'data/b.txt': '0640',
+    },
     'history': [
-      {'run': {'args': []}},
-      {'write': {'path': 'data/new/w.txt', 'text': '{root}/x', 'root': True}},
-      {'move': {'from': 'data/a.txt', 'to': 'data/moved/a.txt'}},
-      {'copy': {'from': 'data/b.txt', 'to': 'data/copy.txt'}},
-      {'remove': 'data/gone.txt'},
-      {'modes': {'data/b.txt': '0600'}},
-      {'mtime_ns': {'data/copy.txt': TIME_NS}},
-      {'sql': {'database': OPENCODE, 'text': "INSERT INTO todo (content) VALUES ('x');"}},
+      {
+        'run': {
+          'args': [],
+        },
+      },
+      {
+        'write': {
+          'path': 'data/new/w.txt',
+          'text': '{root}/x',
+          'root': True,
+        },
+      },
+      {
+        'move': {
+          'from': 'data/a.txt',
+          'to': 'data/moved/a.txt',
+        },
+      },
+      {
+        'copy': {
+          'from': 'data/b.txt',
+          'to': 'data/copy.txt',
+        },
+      },
+      {
+        'remove': 'data/gone.txt',
+      },
+      {
+        'modes': {
+          'data/b.txt': '0600',
+        },
+      },
+      {
+        'mtime_ns': {
+          'data/copy.txt': TIME_NS,
+        },
+      },
+      {
+        'sql': {
+          'database': OPENCODE,
+          'text': "INSERT INTO todo (content) VALUES ('x');",
+        },
+      },
     ],
   }
 
@@ -491,21 +500,31 @@ def check_steps(failures: list[str]) -> None:
   try:
     History(root, case, Databases(root, case), writer).replay(history_env(root))
     data = root / 'data'
+    written = (data / 'new' / 'w.txt').read_text(encoding='utf-8')
+    written_ns = mtime(data / 'new' / 'w.txt')
+    copied = (data / 'copy.txt').read_text(encoding='utf-8')
+    copied_mode = stat.S_IMODE((data / 'copy.txt').lstat().st_mode)
     found = {
-      'pinned': mtime(data / 'now.txt') == inputs.HISTORY_NS,
-      'data time': mtime(data / 'old.txt') == OLD_NS,
-      'write': (data / 'new' / 'w.txt').read_text(encoding='utf-8') == f'{root}/x'
-      and mtime(data / 'new' / 'w.txt') == inputs.HISTORY_NS,
-      'move': not (data / 'a.txt').exists()
-      and (data / 'moved' / 'a.txt').read_text(encoding='utf-8') == 'a\n'
-      and mtime(data / 'moved' / 'a.txt') == inputs.INPUT_NS,
-      'copy': (data / 'copy.txt').read_text(encoding='utf-8') == 'b\n'
-      and stat.S_IMODE((data / 'copy.txt').lstat().st_mode) == MODE_SHARED,
-      'remove': not os.path.lexists(data / 'gone.txt'),
-      'modes': stat.S_IMODE((data / 'b.txt').lstat().st_mode) == MODE_PRIVATE,
-      'mtime_ns': mtime(data / 'copy.txt') == TIME_NS,
-      'sql': todo_count(root / OPENCODE) == 1
-      and mtime(root / OPENCODE) == inputs.HISTORY_NS,
+      'pinned':
+        mtime(data / 'now.txt') == inputs.HISTORY_NS,
+      'data time':
+        mtime(data / 'old.txt') == OLD_NS,
+      'write':
+        written == f'{root}/x' and written_ns == inputs.HISTORY_NS,
+      'move':
+        not (data / 'a.txt').exists() and
+        (data / 'moved' / 'a.txt').read_text(encoding='utf-8') == 'a\n' and
+        mtime(data / 'moved' / 'a.txt') == inputs.INPUT_NS,
+      'copy':
+        copied == 'b\n' and copied_mode == MODE_SHARED,
+      'remove':
+        not os.path.lexists(data / 'gone.txt'),
+      'modes':
+        stat.S_IMODE((data / 'b.txt').lstat().st_mode) == MODE_PRIVATE,
+      'mtime_ns':
+        mtime(data / 'copy.txt') == TIME_NS,
+      'sql':
+        todo_count(root / OPENCODE) == 1 and mtime(root / OPENCODE) == inputs.HISTORY_NS,
     }
     failures.extend(
       f'the history step {name} went wrong' for name, ok in found.items() if not ok
@@ -518,18 +537,29 @@ def check_steps(failures: list[str]) -> None:
 def check_modes_order(failures: list[str]) -> None:
   # A closed directory and a path below it, in either order of the keys.
   for keys in (('data', 'data/a.txt'), ('data/a.txt', 'data')):
-    modes = {'data': '0000', 'data/a.txt': '0444'}
+    modes = {
+      'data': '0000',
+      'data/a.txt': '0444',
+    }
     case: dict[str, object] = {
       'dirs': ['data'],
-      'files': {'data/a.txt': ''},
-      'databases': {OPENCODE: opencode_sql.schema()},
-      'history': [{'modes': {key: modes[key] for key in keys}}],
+      'files': {
+        'data/a.txt': '',
+      },
+      'databases': {
+        OPENCODE: SCHEMA,
+      },
+      'history': [{
+        'modes': {
+          key: modes[key]
+          for key in keys
+        },
+      }],
     }
     root = built(case)
     try:
-      History(root, case, Databases(root, case), program('pass')).replay(
-        history_env(root),
-      )
+      History(root, case, Databases(root, case),
+              program('pass')).replay(history_env(root))
     except (inputs.CaseError, OSError) as error:
       failures.append(f'the modes step with the keys {keys} was refused: {error}')
     else:
@@ -565,8 +595,14 @@ def check_refused_runs(failures: list[str]) -> None:
   ):
     case: dict[str, object] = {
       'dirs': ['data'],
-      'databases': {OPENCODE: opencode_sql.schema()},
-      'history': [{'run': {'args': []}}],
+      'databases': {
+        OPENCODE: SCHEMA,
+      },
+      'history': [{
+        'run': {
+          'args': [],
+        },
+      }],
     }
     root = built(case)
     try:
@@ -579,12 +615,6 @@ def check_refused_runs(failures: list[str]) -> None:
       failures.append(f'{label} in a history was accepted')
     finally:
       inputs.remove_tree(root)
-
-
-def check_fixture(failures: list[str]) -> None:
-  # The copy for vitest, while the archive-cli copy lives next to this directory.
-  if FIXTURE.exists() and FIXTURE.read_bytes() != opencode_sql.SCHEMA.read_bytes():
-    failures.append(f'{FIXTURE} differs from schema.sql, run fixtures.py')
 
 
 def write_case(cases: Path, name: str, case: dict[str, object]) -> Path:
@@ -604,19 +634,33 @@ def recorded_tree(case_dir: Path) -> dict[str, Result]:
 
 def check_unchanged(cases: Path, runner: Runner, check: Check) -> bool:
   # A read keeps a case passing; each change of a database or a journal fails it.
-  case_dir = write_case(cases, 'db', {
-    'args': [],
-    'dirs': [],
-    'env': {},
-    'files': {WAL: ''},
-    'databases': {DB: sample_sql()},
-    'hardlinks': {HARD: DB},
-    'symlinks': {ALIAS: DB},
-  })
+  case_dir = write_case(
+    cases,
+    'db',
+    {
+      'args': [],
+      'dirs': [],
+      'env': {},
+      'files': {
+        WAL: '',
+      },
+      'databases': {
+        DB: sample_sql(),
+      },
+      'hardlinks': {
+        HARD: DB,
+      },
+      'symlinks': {
+        ALIAS: DB,
+      },
+    },
+  )
   select = ('--case', 'db', '--')
   passed = [
     check(
-      'database capture', runner(cases, '--capture', *select, *program('pass')), 0,
+      'database capture',
+      runner(cases, '--capture', *select, *program('pass')),
+      0,
       'captured db',
     ),
   ]
@@ -624,7 +668,9 @@ def check_unchanged(cases: Path, runner: Runner, check: Check) -> bool:
   for name in (DB, HARD):
     entry = tree.get(name, {})
     content, recorded = entry.get('content'), entry.get('mtime')
-    if content != {'database': DATABASE_MARK} or recorded != '<input>':
+    if content != {
+      'database': DATABASE_MARK,
+    } or recorded != '<input>':
       say(f'FAIL db: the database {name} was recorded as {entry!r}')
       passed.append(False)
   result = runner(cases, *select, *program(READ))
@@ -642,17 +688,27 @@ def check_unchanged(cases: Path, runner: Runner, check: Check) -> bool:
 
 def check_wal_input(cases: Path, runner: Runner, check: Check) -> bool:
   # A non-empty `-wal` is an input like any file: kept by the build, watched by the run.
-  case_dir = write_case(cases, 'db-wal', {
-    'args': [],
-    'dirs': [],
-    'env': {},
-    'files': {WAL: WAL_TEXT},
-    'databases': {DB: sample_sql()},
-  })
+  case_dir = write_case(
+    cases,
+    'db-wal',
+    {
+      'args': [],
+      'dirs': [],
+      'env': {},
+      'files': {
+        WAL: WAL_TEXT,
+      },
+      'databases': {
+        DB: sample_sql(),
+      },
+    },
+  )
   select = ('--case', 'db-wal', '--')
   passed = [
     check(
-      'wal capture', runner(cases, '--capture', *select, *program('pass')), 0,
+      'wal capture',
+      runner(cases, '--capture', *select, *program('pass')),
+      0,
       'captured db-wal',
     ),
     check('wal again', runner(cases, *select, *program('pass')), 0, 'ok db-wal'),
@@ -664,20 +720,34 @@ def check_wal_input(cases: Path, runner: Runner, check: Check) -> bool:
 def check_unwatched(cases: Path, runner: Runner, check: Check) -> bool:
   # A symlink to no database is the command's to change, and a database in a locked
   # directory is watched without a failure of the runner.
-  case_dir = write_case(cases, 'db-more', {
-    'args': [],
-    'dirs': ['locked'],
-    'env': {},
-    'files': {'note.txt': ''},
-    'databases': {LOCKED: opencode_sql.schema()},
-    'symlinks': {'note.lnk': 'note.txt'},
-    'modes': {'locked': '0000'},
-  })
+  case_dir = write_case(
+    cases,
+    'db-more',
+    {
+      'args': [],
+      'dirs': ['locked'],
+      'env': {},
+      'files': {
+        'note.txt': '',
+      },
+      'databases': {
+        LOCKED: SCHEMA,
+      },
+      'symlinks': {
+        'note.lnk': 'note.txt',
+      },
+      'modes': {
+        'locked': '0000',
+      },
+    },
+  )
   select = ('--case', 'db-more', '--')
   unlink = program("import os\nos.remove('note.lnk')\n")
   passed = [
     check(
-      'unwatched capture', runner(cases, '--capture', *select, *unlink), 0,
+      'unwatched capture',
+      runner(cases, '--capture', *select, *unlink),
+      0,
       'captured db-more',
     ),
     check('unwatched again', runner(cases, *select, *unlink), 0, 'ok db-more'),
@@ -693,40 +763,67 @@ def check_unwatched(cases: Path, runner: Runner, check: Check) -> bool:
 
 
 def history_case(final: list[str], code: int = 0) -> dict[str, object]:
-  rows = opencode_sql.OpencodeSql()
-  rows.session('ses_a', 0)
-  rows.exchange('ses_a', 10)
-  database = rows.database()
-  rows.message(
-    'ses_a', 'ses_a-u2', 30, opencode_sql.user_data(), [opencode_sql.text('again')],
-  )
+  # The import of sample_sql() and then a user message opencode added 30 ms after the
+  # start of ses_a.
+  added = message('ses_a-u2', BASE_MS + 30, USER, 'again')
   return {
-    'args': final,
+    'args':
+      final,
     'dirs': ['data'],
-    'env': ENV,
+    'env':
+      ENV,
     'files': {},
-    'databases': {OPENCODE: database},
+    'databases': {
+      OPENCODE: sample_sql(),
+    },
     'history': [
-      {'run': {'args': IMPORT, 'exit': code}},
-      {'sql': {'database': OPENCODE, 'text': rows.take()}},
+      {
+        'run': {
+          'args': IMPORT,
+          'exit': code,
+        },
+      },
+      {
+        'sql': {
+          'database': OPENCODE,
+          'text': added,
+        },
+      },
     ],
   }
 
 
+def near(labels: list[object], ns: int) -> bool:
+  # The only recorded time, within the tolerance of the runner: Node sets a time from
+  # seconds as a double.
+  if len(labels) != 1:
+    return False
+  label = labels[0]
+  return isinstance(label, int) and abs(label - ns) <= inputs.MTIME_TOLERANCE_NS
+
+
 def check_recorded_history(case_dir: Path) -> bool:
   tree = recorded_tree(case_dir)
-  times = {name: entry.get('mtime') for name, entry in tree.items()}
+  times = {
+    name: entry.get('mtime')
+    for name, entry in tree.items()
+  }
+  exchange_end_ms = BASE_MS + EXCHANGE_END_MS
   found = {
-    'the database': times.get(OPENCODE) == '<history>'
-    and tree.get(OPENCODE, {}).get('content') == {'database': DATABASE_MARK},
-    'a pinned file': any(
-      label == '<history>' for name, label in times.items() if name != OPENCODE
-    ),
+    'the database':
+      times.get(OPENCODE) == '<history>' and tree.get(OPENCODE, {}).get('content') == {
+        'database': DATABASE_MARK,
+      },
+    'a pinned file':
+      any(label == '<history>' for name, label in times.items() if name != OPENCODE),
     # The import sets the time of the latest entry, the answer of history_case.
-    'a session time from data': [
-      label for name, label in times.items() if name.endswith('.jsonl')
-    ] == [(opencode_sql.BASE_MS + EXCHANGE_END_MS) * NS_PER_MS],
-    'no time of the compared call': '<now>' not in times.values(),
+    'a session time from data':
+      near(
+        [label for name, label in times.items() if name.endswith('.jsonl')],
+        exchange_end_ms * NS_PER_MS,
+      ),
+    'no time of the compared call':
+      '<now>' not in times.values(),
   }
   missing = [name for name, ok in found.items() if not ok]
   if missing:
@@ -734,27 +831,46 @@ def check_recorded_history(case_dir: Path) -> bool:
   return not missing
 
 
-def touch_pinned() -> tuple[str, ...]:
+def touch_pinned() -> str:
   # Rewrites the time of every pinned file but the database, keeping its bytes.
-  return program(
+  return (
     'import os\n'
     "for top, _, names in os.walk('.'):\n"
     '  for name in names:\n'
     '    path = os.path.join(top, name)\n'
     f'    pinned = os.lstat(path).st_mtime_ns == {inputs.HISTORY_NS}\n'
     f"    if pinned and name != '{OPENCODE}':\n"
-    '      os.utime(path)\n',
+    '      os.utime(path)\n'
   )
 
 
-def check_history(cases: Path, runner: Runner, check: Check) -> bool:
-  # The reference plays the history before any command, for a capture and a check.
+def split(command: tuple[str, ...], code: str) -> tuple[str, ...]:
+  # The command for a call with arguments, as the history of history_case makes, and
+  # the code for the compared call of a case without arguments.
+  start = (
+    'import subprocess, sys\n'
+    'if sys.argv[1:]:\n'
+    f'  command = [*{list(command)!r}, *sys.argv[1:]]\n'
+    '  sys.exit(subprocess.run(command, check=False).returncode)\n'
+  )
+  return program(start + code)
+
+
+def check_history(
+  cases: Path,
+  runner: Runner,
+  check: Check,
+  command: tuple[str, ...],
+) -> bool:
+  # The command plays the history before the compared call, for a capture and a check.
   case_dir = write_case(cases, 'history', history_case([]))
   select = ('--case', 'history', '--')
-  keep = program('pass')
+  keep = split(command, 'pass')
   passed = [
     check(
-      'history capture', runner(cases, '--capture', *select, *keep), 0,
+      'history capture',
+      runner(cases, '--capture', *select, *keep),
+      0,
       'captured history',
     ),
     check('history again', runner(cases, *select, *keep), 0, 'ok history'),
@@ -762,27 +878,31 @@ def check_history(cases: Path, runner: Runner, check: Check) -> bool:
   passed.extend((
     check_recorded_history(case_dir),
     check(
-      'history time rewritten', runner(cases, *select, *touch_pinned()), 1,
+      'history time rewritten',
+      runner(cases, *select, *split(command, touch_pinned())),
+      1,
       "expected '<history>'",
     ),
   ))
   shutil.rmtree(case_dir)
   update = write_case(cases, 'update', history_case(IMPORT))
-  reference = tuple(history_program())
   select = ('--case', 'update', '--')
   passed.extend((
     check(
-      'update capture', runner(cases, '--capture', *select, *reference), 0,
+      'update capture',
+      runner(cases, '--capture', *select, *command),
+      0,
       'captured update',
     ),
-    check('update again', runner(cases, *select, *reference), 0, 'ok update'),
+    check('update again', runner(cases, *select, *command), 0, 'ok update'),
   ))
   shutil.rmtree(update)
   failed = write_case(cases, 'history-exit', history_case([], 3))
   passed.append(
     check(
       'history exit',
-      runner(cases, '--capture', '--case', 'history-exit', '--', *keep), 1,
+      runner(cases, '--capture', '--case', 'history-exit', '--', *keep),
+      1,
       'exited 0, expected 3',
     ),
   )
@@ -814,30 +934,54 @@ def check_history_files(cases: Path, runner: Runner, check: Check) -> bool:
   for label, history, extra, run in (
     (
       'history-index',
-      [{'write': {'path': index, 'text': '{"sessions":[]}\n'}}],
-      {'migrated_indexes': [index]},
+      [{
+        'write': {
+          'path': index,
+          'text': '{"sessions":[]}\n',
+        },
+      }],
+      {
+        'migrated_indexes': [index],
+      },
       program('pass'),
     ),
     (
       'history-named',
-      [{'write': {'path': source, 'text': session}}],
-      {'named_sessions': {named: source}},
+      [{
+        'write': {
+          'path': source,
+          'text': session,
+        },
+      }],
+      {
+        'named_sessions': {
+          named: source,
+        },
+      },
       append,
     ),
   ):
-    case_dir = write_case(cases, label, {
-      'args': [],
-      'dirs': ['data'],
-      'env': {},
-      'files': {},
-      'databases': {OPENCODE: opencode_sql.schema()},
-      'history': history,
-      **extra,
-    })
+    case_dir = write_case(
+      cases,
+      label,
+      {
+        'args': [],
+        'dirs': ['data'],
+        'env': {},
+        'files': {},
+        'databases': {
+          OPENCODE: SCHEMA,
+        },
+        'history': history,
+        **extra,
+      },
+    )
     select = ('--case', label, '--')
     passed.extend((
       check(
-        f'{label} capture', runner(cases, '--capture', *select, *run), 0,
+        f'{label} capture',
+        runner(cases, '--capture', *select, *run),
+        0,
         f'captured {label}',
       ),
       check(f'{label} again', runner(cases, *select, *run), 0, f'ok {label}'),
@@ -853,69 +997,210 @@ def check_broken(cases: Path, runner: Runner, check: Check) -> bool:
     'dirs': ['data'],
     'env': {},
     'files': {},
-    'databases': {OPENCODE: opencode_sql.schema()},
+    'databases': {
+      OPENCODE: SCHEMA,
+    },
   }
   passed: list[bool] = []
   for label, change, text in (
-    ('history step with two keys', {
-      'history': [{'run': {'args': []}, 'remove': 'data/x'}],
-    }, 'one key'),
-    ('unknown history step', {'history': [{'rename': {}}]}, "unknown key 'rename'"),
-    ('naming in a history', {
-      'history': [{'run': {'args': ['--name-unnamed', '--data-dir', 'data']}}],
-    }, '--name-unnamed'),
-    ('abbreviated naming in a history', {
-      'history': [{'run': {'args': ['--name-u', '--data-dir', 'data']}}],
-    }, '--name-unnamed'),
-    ('abbreviated naming with a value in a history', {
-      'history': [{'run': {'args': ['--name-unn=1', '--data-dir', 'data']}}],
-    }, '--name-unnamed'),
-    ('SQL of no database', {
-      'history': [{'sql': {'database': 'other.db', 'text': 'SELECT 1;'}}],
-    }, 'is not a database'),
-    ('write through a symlink', {
-      'symlinks': {'link': 'data'},
-      'history': [{'write': {'path': 'link/x.txt', 'text': ''}}],
-    }, 'goes through the symlink'),
-    ('write onto a database', {
-      'history': [{'write': {'path': OPENCODE, 'text': ''}}],
-    }, 'holds a database'),
-    ('move of a directory with a database', {
-      'databases': {'data/inner.db': opencode_sql.schema()},
-      'history': [{'move': {'from': 'data', 'to': 'moved'}}],
-    }, 'holds a database'),
-    ('move of a symlink to a database', {
-      'symlinks': {'link': OPENCODE},
-      'history': [{'move': {'from': 'link', 'to': 'moved'}}],
-    }, 'symlink to a database'),
-    ('removal of a symlink to a database', {
-      'symlinks': {'link': OPENCODE},
-      'history': [{'remove': 'link'}],
-    }, 'symlink to a database'),
-    ('move of a directory with a symlink to a database', {
-      'symlinks': {'data/link': f'../{OPENCODE}'},
-      'history': [{'move': {'from': 'data', 'to': 'moved'}}],
-    }, 'symlink to a database'),
-    ('move of a relative symlink onto a database', {
-      'dirs': ['data', 'sub'],
-      'symlinks': {'sub/alias.db': OPENCODE},
-      'history': [{'move': {'from': 'sub/alias.db', 'to': 'alias.db'}}],
-    }, 'symlink to a database'),
-    ('move of a symlink out of a closed directory', {
-      'dirs': ['data', 'sub'],
-      'symlinks': {'sub/alias.db': f'../{OPENCODE}'},
-      'modes': {'sub': '0000'},
-      'history': [
-        {'modes': {'sub': '0755'}},
-        {'move': {'from': 'sub/alias.db', 'to': 'alias.db'}},
-      ],
-    }, 'symlink to a database'),
-    ('move onto an existing path', {
-      'files': {'data/a.txt': '', 'data/b.txt': ''},
-      'history': [{'move': {'from': 'data/a.txt', 'to': 'data/b.txt'}}],
-    }, 'the target exists'),
+    (
+      'history step with two keys',
+      {
+        'history': [{
+          'run': {
+            'args': [],
+          },
+          'remove': 'data/x',
+        }],
+      },
+      'one key',
+    ),
+    ('unknown history step', {
+      'history': [{
+        'rename': {},
+      }],
+    }, "unknown key 'rename'"),
+    (
+      'naming in a history',
+      {
+        'history': [{
+          'run': {
+            'args': ['--name-unnamed', '--data-dir', 'data'],
+          },
+        }],
+      },
+      '--name-unnamed',
+    ),
+    (
+      'naming with a value in a history',
+      {
+        'history': [{
+          'run': {
+            'args': ['--name-unnamed=1', '--data-dir', 'data'],
+          },
+        }],
+      },
+      '--name-unnamed',
+    ),
+    (
+      'SQL of no database',
+      {
+        'history': [{
+          'sql': {
+            'database': 'other.db',
+            'text': 'SELECT 1;',
+          },
+        }],
+      },
+      'is not a database',
+    ),
+    (
+      'write through a symlink',
+      {
+        'symlinks': {
+          'link': 'data',
+        },
+        'history': [{
+          'write': {
+            'path': 'link/x.txt',
+            'text': '',
+          },
+        }],
+      },
+      'goes through the symlink',
+    ),
+    (
+      'write onto a database',
+      {
+        'history': [{
+          'write': {
+            'path': OPENCODE,
+            'text': '',
+          },
+        }],
+      },
+      'holds a database',
+    ),
+    (
+      'move of a directory with a database',
+      {
+        'databases': {
+          'data/inner.db': SCHEMA,
+        },
+        'history': [{
+          'move': {
+            'from': 'data',
+            'to': 'moved',
+          },
+        }],
+      },
+      'holds a database',
+    ),
+    (
+      'move of a symlink to a database',
+      {
+        'symlinks': {
+          'link': OPENCODE,
+        },
+        'history': [{
+          'move': {
+            'from': 'link',
+            'to': 'moved',
+          },
+        }],
+      },
+      'symlink to a database',
+    ),
+    (
+      'removal of a symlink to a database',
+      {
+        'symlinks': {
+          'link': OPENCODE,
+        },
+        'history': [{
+          'remove': 'link',
+        }],
+      },
+      'symlink to a database',
+    ),
+    (
+      'move of a directory with a symlink to a database',
+      {
+        'symlinks': {
+          'data/link': f'../{OPENCODE}',
+        },
+        'history': [{
+          'move': {
+            'from': 'data',
+            'to': 'moved',
+          },
+        }],
+      },
+      'symlink to a database',
+    ),
+    (
+      'move of a relative symlink onto a database',
+      {
+        'dirs': ['data', 'sub'],
+        'symlinks': {
+          'sub/alias.db': OPENCODE,
+        },
+        'history': [{
+          'move': {
+            'from': 'sub/alias.db',
+            'to': 'alias.db',
+          },
+        }],
+      },
+      'symlink to a database',
+    ),
+    (
+      'move of a symlink out of a closed directory',
+      {
+        'dirs': ['data', 'sub'],
+        'symlinks': {
+          'sub/alias.db': f'../{OPENCODE}',
+        },
+        'modes': {
+          'sub': '0000',
+        },
+        'history': [
+          {
+            'modes': {
+              'sub': '0755',
+            },
+          },
+          {
+            'move': {
+              'from': 'sub/alias.db',
+              'to': 'alias.db',
+            },
+          },
+        ],
+      },
+      'symlink to a database',
+    ),
+    (
+      'move onto an existing path',
+      {
+        'files': {
+          'data/a.txt': '',
+          'data/b.txt': '',
+        },
+        'history': [{
+          'move': {
+            'from': 'data/a.txt',
+            'to': 'data/b.txt',
+          },
+        }],
+      },
+      'the target exists',
+    ),
   ):
-    case_dir = write_case(cases, 'broken', {**base, **change})
+    case_dir = write_case(cases, 'broken', {
+      **base,
+      **change,
+    })
     result = runner(cases, '--capture', '--case', 'broken', '--', *program('pass'))
     passed.append(check(label, result, 2, text))
     shutil.rmtree(case_dir)
@@ -924,35 +1209,55 @@ def check_broken(cases: Path, runner: Runner, check: Check) -> bool:
 
 
 def check_window(
-  cases: Path, runner: Runner, check: Check, base: dict[str, object],
+  cases: Path,
+  runner: Runner,
+  check: Check,
+  base: dict[str, object],
 ) -> bool:
   # The history window opens two seconds before its start, which comes later than the
   # call by the start of the runner: a time ahead stays inside whatever the delay is.
-  case_dir = write_case(cases, 'broken', {
-    **base,
-    'files': {'data/plain.txt': ''},
-    'mtime_ns': {'data/plain.txt': time.time_ns() + AHEAD_NS},
-    'history': [{'modes': {'data': '0755'}}],
-  })
+  case_dir = write_case(
+    cases,
+    'broken',
+    {
+      **base,
+      'files': {
+        'data/plain.txt': '',
+      },
+      'mtime_ns': {
+        'data/plain.txt': time.time_ns() + AHEAD_NS,
+      },
+      'history': [{
+        'modes': {
+          'data': '0755',
+        },
+      }],
+    },
+  )
   result = runner(cases, '--capture', '--case', 'broken', '--', *program('pass'))
   shutil.rmtree(case_dir)
   return check(
-    'history over a fixed time', result, 2, 'overlaps the history window',
+    'history over a fixed time',
+    result,
+    2,
+    'overlaps the history window',
   )
 
 
-def opencode_probe(cases: Path, runner: Runner, check: Check) -> bool:
+def opencode_probe(
+  cases: Path,
+  runner: Runner,
+  check: Check,
+  command: tuple[str, ...],
+) -> bool:
   # Prints the result of every independent check of databases and histories.
   failures: list[str] = []
-  check_generator(failures)
-  check_literals(failures)
   check_inputs(failures)
   check_steps(failures)
   check_modes_order(failures)
-  check_fixture(failures)
   runs = (
     check_unchanged(cases, runner, check),
-    check_history(cases, runner, check),
+    check_history(cases, runner, check, command),
     check_history_files(cases, runner, check),
     check_broken(cases, runner, check),
   )

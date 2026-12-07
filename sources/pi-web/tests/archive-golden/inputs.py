@@ -65,7 +65,10 @@ def path_map(case: dict[str, object], key: str) -> dict[Path, object]:
   if not isinstance(raw, dict):
     message = f'{key} is not an object'
     raise CaseError(message)
-  paths = {relative_path(name): value for name, value in raw.items()}
+  paths = {
+    relative_path(name): value
+    for name, value in raw.items()
+  }
   if len(paths) != len(raw):
     message = f'{key} names one path twice'
     raise CaseError(message)
@@ -117,7 +120,9 @@ def needs_permissions(case: dict[str, object]) -> bool:
 
 
 def check_links(
-  files: set[Path], hard: dict[Path, Path], soft: dict[Path, object],
+  files: set[Path],
+  hard: dict[Path, Path],
+  soft: dict[Path, object],
 ) -> None:
   if len(files | hard.keys() | soft.keys()) != len(files) + len(hard) + len(soft):
     message = 'a path is both a file, a hard link and a symlink of the case'
@@ -128,7 +133,9 @@ def check_links(
 
 
 def check_journals(
-  databases: dict[Path, object], files: dict[Path, object], taken: set[Path],
+  databases: dict[Path, object],
+  files: dict[Path, object],
+  taken: set[Path],
 ) -> None:
   # The commit of the SQL deletes a `-journal` left in place. A regular `-wal` or `-shm`
   # file of the case is fine, it is written after the database.
@@ -182,7 +189,11 @@ def check_rollback(path: Path, sidecars: list[Path]) -> None:
 
 
 def write_file(
-  root: Path, name: Path, value: object, marked: set[Path], times: dict[Path, object],
+  root: Path,
+  name: Path,
+  value: object,
+  marked: set[Path],
+  times: dict[Path, object],
 ) -> None:
   text = text_of(value, f'files[{name}]')
   if name in marked:
@@ -201,12 +212,13 @@ def write_regular(
   times: dict[Path, object],
 ) -> None:
   kept = {
-    name: [
-      other for suffix in SIDECARS[1:] if (other := Path(f'{name}{suffix}')) in files
-    ]
+    name:
+      [other for suffix in SIDECARS[1:] if (other := Path(f'{name}{suffix}')) in files]
     for name in databases
   }
-  late = {other for others in kept.values() for other in others}
+  late = {other
+          for others in kept.values()
+          for other in others}
   for name, value in files.items():
     if name not in late:
       write_file(root, name, value, marked, times)
@@ -225,7 +237,8 @@ def build(root: Path, case: dict[str, object]) -> None:
   files = path_map(case, 'files')
   databases = path_map(case, 'databases')
   hard = {
-    path: relative_path(source) for path, source in path_map(case, 'hardlinks').items()
+    path: relative_path(source)
+    for path, source in path_map(case, 'hardlinks').items()
   }
   soft = path_map(case, 'symlinks')
   marked = set(path_list(case, 'root_files'))
@@ -250,9 +263,10 @@ def build(root: Path, case: dict[str, object]) -> None:
   for name, source in hard.items():
     os.link(root / source, root / name)
   for name, target in soft.items():
-    (root / name).symlink_to(
-      text_of(target, f'symlinks[{name}]').replace(ROOT_SLOT, str(root)),
-    )
+    # editorconfig-checker-disable
+    (root /
+     name).symlink_to(text_of(target, f'symlinks[{name}]').replace(ROOT_SLOT, str(root)))
+    # editorconfig-checker-enable
   # Deep paths first: a directory that loses u+x hides the entries below it.
   for name in sorted(modes, key=lambda path: (len(path.parts), str(path)), reverse=True):
     (root / name).chmod(mode_of(modes[name]))

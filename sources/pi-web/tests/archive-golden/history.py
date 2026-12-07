@@ -1,8 +1,8 @@
-# History of a case: what the reference made of the inputs before the compared call.
+# History of a case: what the command made of the inputs before the compared call.
 
 # `history` of case.json is a list of steps, each an object with one key.
 
-# - `run`: a call of the history program with `args`, `env` over the env of the case
+# - `run`: a call of the tested command with `args`, `env` over the env of the case
 #   and the expected `exit`, 0 by default; `{root}` works as in the case;
 
 # - `sql`: `database`, a path of `databases`, and `text`, SQL to run on that file;
@@ -22,8 +22,9 @@
 # A time taken from data, such as the mtime of an imported session, stays as it is:
 # the generator dates rows from BASE_MS of 2025, far outside the window.
 
-# Calls with random results are refused: --name-unnamed, also abbreviated as the
-# reference accepts it, and a forward run that keeps a flat index as `.migrated-<UTC>`.
+# Calls with random results are refused: --name-unnamed, also with `=`, and a forward
+# run that keeps a flat index as `.migrated-<UTC>`. The command takes no abbreviations,
+# so an abbreviated flag stops the history with exit code 2.
 # A case gives such files as inputs with fixed ids.
 
 # A step after which the symlinks to a database are other than after the build is
@@ -39,11 +40,8 @@ import os
 import shutil
 import stat
 import subprocess  # ruff: ignore[suspicious-subprocess-import]  # nosec B404
-import sys
 import time
 from contextlib import closing
-from functools import cache
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 # MegaLinter runs pyright with no search path to the modules of this directory.
@@ -65,11 +63,10 @@ from normalizations import OutputError  # pyright: ignore[reportMissingImports]
 
 if TYPE_CHECKING:
   from collections.abc import Sequence
+  from pathlib import Path
 
   from databases import Databases  # pyright: ignore[reportMissingImports]
 
-HERE = Path(__file__).resolve().parent
-SCRIPT = HERE.parents[1] / 'scripts' / 'convert-session-archive.py'
 TIMEOUT_SECONDS = 300
 NAMING = '--name-unnamed'
 BACKUP = '.migrated-'
@@ -90,45 +87,9 @@ PAIR_KEYS = frozenset(('from', 'to'))
 Step = tuple[str, str, object]
 
 
-def history_program() -> list[str]:
-  # The program of every `run` step, in one place: step 080 replaces the reference.
-  return [sys.executable, '-B', str(SCRIPT)]
-
-
-@cache
-def reference_options() -> frozenset[str]:
-  # The options the argparse of the reference lists in its help, one per line.
-  try:
-    result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
-      [*history_program(), '--help'],
-      env={'PATH': os.environ.get('PATH', os.defpath), 'COLUMNS': '200'},
-      capture_output=True,
-      text=True,
-      timeout=TIMEOUT_SECONDS,
-      check=True,
-    )  # nosec B603
-  except (OSError, subprocess.SubprocessError) as error:
-    message = f'cannot read the options of the reference: {error}'
-    raise CaseError(message) from error
-  found: set[str] = set()
-  for line in result.stdout.splitlines():
-    if line.startswith('  -'):
-      found.update(
-        part.split()[0] for part in line.strip().split('  ')[0].split(', ') if part
-      )
-  return frozenset(found)
-
-
 def names_unnamed(arg: str) -> bool:
-  # Whether argparse takes the argument for NAMING: exactly, with `=`, or as the only
-  # long option it is the beginning of.
-  option = arg.partition('=')[0]
-  if not option.startswith('--') or option == '--':
-    return False
-  if option == NAMING:
-    return True
-  options = reference_options()
-  return [name for name in options if name.startswith(option)] == [NAMING]
+  # Whether the command takes the argument for NAMING: exactly or with `=`.
+  return arg.partition('=')[0] == NAMING
 
 
 def fields(value: object, label: str, keys: frozenset[str]) -> dict[str, object]:
@@ -139,7 +100,10 @@ def fields(value: object, label: str, keys: frozenset[str]) -> dict[str, object]
   if unknown:
     message = f'{label} has unknown keys {unknown}'
     raise CaseError(message)
-  return {str(key): item for key, item in value.items()}
+  return {
+    str(key): item
+    for key, item in value.items()
+  }
 
 
 def mapping(value: object, label: str) -> dict[str, object]:
@@ -155,7 +119,7 @@ def step_of(value: object, number: int) -> Step:
   if not isinstance(value, dict) or len(value) != 1:
     message = f'{label} is not an object with one key'
     raise CaseError(message)
-  ((kind, item),) = value.items()
+  ((kind, item), ) = value.items()
   if kind not in STEP_KEYS:
     message = f'{label} has the unknown key {kind!r}'
     raise CaseError(message)
@@ -168,11 +132,11 @@ class History:
     root: Path,
     case: dict[str, object],
     databases: Databases,
-    program: Sequence[str] | None = None,
+    program: Sequence[str],
   ) -> None:
     self.root = root
     self.databases = databases
-    self.program = list(program) if program is not None else history_program()
+    self.program = list(program)
     raw = case.get('history', [])
     if not isinstance(raw, list):
       message = 'history is not a list'
@@ -241,7 +205,8 @@ class History:
 
   def names(self) -> set[str]:
     with closing(entries(self.root)) as walked:
-      return {path.relative_to(self.root).as_posix() for path, _ in walked}
+      return {path.relative_to(self.root).as_posix()
+              for path, _ in walked}
 
   def run(self, label: str, _kind: str, value: object, env: dict[str, str]) -> None:
     spec = fields(value, label, RUN_KEYS)
@@ -343,7 +308,9 @@ class History:
         raise CaseError(message)
       found.append((relative_path(name), path, mode_of(mode)))
     for _, path, mode in sorted(
-      found, key=lambda item: (len(item[0].parts), str(item[0])), reverse=True,
+      found,
+      key=lambda item: (len(item[0].parts), str(item[0])),
+      reverse=True,
     ):
       path.chmod(mode)
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Golden test of pi-web-archive: runs a command on every case of cases/ and compares
-# its exit code, final counters and file tree with the ones convert-session-archive.py
-# gave, which --capture stores in expected.json.
+# its exit code, final counters and file tree with expected.json, which --capture
+# wrote from convert-session-archive.py until the command replaced it.
 
 # cspell:ignore nosec mkdtemp rglob lstat readlink IMODE ISDIR ISLNK ISREG
 from __future__ import annotations
@@ -146,7 +146,10 @@ def mtime_of(ns: int, started: int, ended: int) -> int | str:
 
 
 def content_of(
-  path: Path, root: Path, mode: int, norms: Normalizations,
+  path: Path,
+  root: Path,
+  mode: int,
+  norms: Normalizations,
 ) -> dict[str, object]:
   with accessible(path, mode, stat.S_IRUSR):
     raw = path.read_bytes()
@@ -241,7 +244,9 @@ def snapshot(
         entry['mtime'] = mtime_of(info.st_mtime_ns, started, ended)
         if name in databases:
           # The bytes depend on the SQLite version; Databases.check proves them kept.
-          entry['content'] = {'database': DATABASE_MARK}
+          entry['content'] = {
+            'database': DATABASE_MARK,
+          }
         else:
           entry['content'] = content_of(path, root, stat.S_IMODE(info.st_mode), norms)
       else:
@@ -274,7 +279,10 @@ def marker_size(path: Path) -> int:
 
 
 def interrupted_run(
-  command: list[str], root: Path, env: dict[str, str], marker: Path,
+  command: list[str],
+  root: Path,
+  env: dict[str, str],
+  marker: Path,
 ) -> int:
   # Ctrl+C of a terminal: SIGINT to the process group of the call, which also reaches
   # a pi it runs, once the call has made the marker, such as fake-pi.stdin.
@@ -326,7 +334,10 @@ def interrupted_run(
 
 
 def call(
-  command: list[str], root: Path, env: dict[str, str], marker: object,
+  command: list[str],
+  root: Path,
+  env: dict[str, str],
+  marker: object,
 ) -> tuple[int, dict[str, int] | None]:
   # The exit code and the final counters of the compared call. The script stops on
   # Ctrl+C with a trace instead of its report, so the counters of an interrupted call
@@ -349,7 +360,7 @@ def run_case(case_dir: Path, case: Result, program: Sequence[str]) -> Result:
   try:
     build(root, case)
     databases = Databases(root, case)
-    history = History(root, case, databases)
+    history = History(root, case, databases, program)
     env = {
       'PATH': os.environ.get('PATH', os.defpath),
       'HOME': str(root / 'home'),
@@ -500,7 +511,10 @@ def write_json(path: Path, value: object) -> None:
 
 
 def check_case(
-  case_dir: Path, case: Result, program: Sequence[str], deviation: Result | None,
+  case_dir: Path,
+  case: Result,
+  program: Sequence[str],
+  deviation: Result | None,
 ) -> bool:
   expected_path = case_dir / EXPECTED_NAME
   expected = load_json(expected_path)

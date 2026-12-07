@@ -76,7 +76,10 @@ def opened(root: Path) -> Generator[None, None, None]:
 class Databases:
   def __init__(self, root: Path, case: dict[str, object]) -> None:
     self.root = root
-    sources = {name.as_posix() for name in path_map(case, 'databases')}
+    # editorconfig-checker-disable
+    sources = {name.as_posix()
+               for name in path_map(case, 'databases')}
+    # editorconfig-checker-enable
     hard = {
       name.as_posix()
       for name, source in path_map(case, 'hardlinks').items()
@@ -92,7 +95,8 @@ class Databases:
     # Every symlink of the tree that resolves to a database, through any chain. All the
     # directories are opened for the walk: a closed one would hide the link below it.
     with opened(self.root):
-      real = {(self.root / name).resolve() for name in self.names}
+      real = {(self.root / name).resolve()
+              for name in self.names}
       found = {
         path.relative_to(self.root).as_posix()
         for top, dirs, files in os.walk(self.root)

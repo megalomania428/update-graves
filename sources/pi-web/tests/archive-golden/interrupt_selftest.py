@@ -132,63 +132,86 @@ def interrupt_probe(cases: Path, runner: Runner, check: Check) -> bool:
   stopped = program(1, CHILD)
   passed = [
     check(
-      'interrupt capture', runner(cases, '--capture', *select, *stopped), 0,
+      'interrupt capture',
+      runner(cases, '--capture', *select, *stopped),
+      0,
       f'captured {CASE}',
     ),
     # The counters of a stopped call are no difference.
     check(
-      'interrupt counters', runner(cases, *select, *program(2, CHILD)), 0,
+      'interrupt counters',
+      runner(cases, *select, *program(2, CHILD)),
+      0,
       f'ok {CASE}',
     ),
     check(
-      'interrupt without marker', runner(cases, *select, *program(1, 'pass\n')),
-      2, 'ended before it made the interrupt marker',
+      'interrupt without marker',
+      runner(cases, *select, *program(1, 'pass\n')),
+      2,
+      'ended before it made the interrupt marker',
     ),
   ]
   exit_code, counts, tree = recorded(case_dir / 'expected.json')
   if exit_code != SIGINT_EXIT or counts is not None or not tree >= NOTES:
     say(f'FAIL interrupt: recorded exit {exit_code!r}, counts {counts!r}, tree {tree!r}')
     passed.append(False)
-  case_file.write_text(json.dumps({**case, 'files': {MARKER: ''}}), encoding='utf-8')
+  case_file.write_text(json.dumps({
+    **case,
+    'files': {
+      MARKER: '',
+    },
+  }), encoding='utf-8')
   passed.append(
     check(
-      'interrupt marker before the call', runner(cases, *select, *stopped), 2,
+      'interrupt marker before the call',
+      runner(cases, *select, *stopped),
+      2,
       'exists before the call',
     ),
   )
   case_file.write_text(json.dumps(case), encoding='utf-8')
   # A capture keeps the expected result of an earlier one that differs.
   (case_dir / 'expected.json').unlink(missing_ok=True)
-  passed.append(check(
-    'interrupt slow marker capture',
-    runner(cases, '--capture', *select, *program(1, SLOW_CHILD)), 0, f'captured {CASE}',
-  ))
+  passed.append(
+    check(
+      'interrupt slow marker capture',
+      runner(cases, '--capture', *select, *program(1, SLOW_CHILD)),
+      0,
+      f'captured {CASE}',
+    ),
+  )
   if marker_text(case_dir / 'expected.json') != FULL_TEXT:
     say('FAIL interrupt slow marker: the recorded marker is not the whole text')
     passed.append(False)
   passed.append(
     check(
-      'interrupt slow marker', runner(cases, *select, *program(1, SLOW_CHILD)), 0,
+      'interrupt slow marker',
+      runner(cases, *select, *program(1, SLOW_CHILD)),
+      0,
       f'ok {CASE}',
     ),
   )
   quick = program(1, QUICK_CHILD)
   # The compare runs on the expected result of the slow marker, the capture
   # needs none: the runner captures only a case that has no expected result.
-  for name, flags in (('compare', ()), ('capture', ('--capture',))):
+  for name, flags in (('compare', ()), ('capture', ('--capture', ))):
     if name == 'capture':
       (case_dir / 'expected.json').unlink(missing_ok=True)
     passed.append(
       check(
-        f'interrupt call ended first {name}', runner(cases, *flags, *select, *quick),
-        2, 'ended before the interrupt',
+        f'interrupt call ended first {name}',
+        runner(cases, *flags, *select, *quick),
+        2,
+        'ended before the interrupt',
       ),
     )
   (case_dir / 'expected.json').unlink(missing_ok=True)
   passed.append(
     check(
       'interrupt ignored in runner',
-      ignoring_runner(cases, '--capture', *select, *stopped), 0, f'captured {CASE}',
+      ignoring_runner(cases, '--capture', *select, *stopped),
+      0,
+      f'captured {CASE}',
     ),
   )
   exit_code, _, tree = recorded(case_dir / 'expected.json')

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# Self-test of the golden runner: it must pass convert-session-archive.py against the
-# results it captured from it and fail the same program broken in every compared part.
+# Self-test of the golden runner: it must pass the command it is given against the
+# results it captured from it and fail the same command broken in every compared part.
 
 # cspell:ignore nosec mkdtemp selftest
 from __future__ import annotations
@@ -26,7 +26,6 @@ if TYPE_CHECKING:
 
 HERE = Path(__file__).resolve().parent
 RUNNER = HERE / 'run.py'
-SCRIPT = HERE.parents[1] / 'scripts' / 'convert-session-archive.py'
 CASE = 'keep'
 KEPT = Path('data') / 'keep.txt'
 COPY = Path('data') / 'copy.txt'
@@ -175,7 +174,7 @@ def check(name: str, result: Completed, code: int, text: str) -> bool:
   return passed
 
 
-def selftest() -> bool:
+def selftest(command: tuple[str, ...]) -> bool:
   root = Path(tempfile.mkdtemp(prefix='archive-golden-selftest-'))
   try:
     cases = root / 'cases'
@@ -195,13 +194,12 @@ def selftest() -> bool:
     (root / 'deviations').mkdir()
     first = root / 'deviations' / 'a.json'
     first.write_text('[]\n', encoding='utf-8')
-    python = (sys.executable, '-B', str(SCRIPT))
     results = [
-      check('capture', runner(cases, '--capture', '--', *python), 0, 'captured keep'),
-      check('unchanged', runner(cases, '--deviations', '--', *python), 0, 'ok keep'),
+      check('capture', runner(cases, '--capture', '--', *command), 0, 'captured keep'),
+      check('unchanged', runner(cases, '--deviations', '--', *command), 0, 'ok keep'),
     ]
     for kind, text in BREAKS.items():
-      result = runner(cases, '--', *broken(kind), *python)
+      result = runner(cases, '--', *broken(kind), *command)
       results.append(check(kind, result, 1, text))
     deviation = [{
       'case': CASE,
@@ -211,16 +209,16 @@ def selftest() -> bool:
       },
     }]
     first.write_text(json.dumps(deviation), encoding='utf-8')
-    result = runner(cases, '--deviations', '--', *broken('exit'), *python)
+    result = runner(cases, '--deviations', '--', *broken('exit'), *command)
     results.append(check('deviation', result, 0, 'ok keep'))
-    result = runner(cases, '--', *broken('exit'), *python)
+    result = runner(cases, '--', *broken('exit'), *command)
     results.append(check('no deviation', result, 1, 'exit:'))
     first.write_text(json.dumps(deviation * 2), encoding='utf-8')
-    result = runner(cases, '--deviations', '--', *python)
+    result = runner(cases, '--deviations', '--', *command)
     results.append(check('repeated deviation', result, 2, 'more than one deviation'))
     first.write_text(json.dumps(deviation), encoding='utf-8')
     (root / 'deviations' / 'b.json').write_text(json.dumps(deviation), encoding='utf-8')
-    result = runner(cases, '--deviations', '--', *python)
+    result = runner(cases, '--deviations', '--', *command)
     results.append(check('deviation in two files', result, 2, 'more than one deviation'))
     (root / 'deviations' / 'b.json').unlink()
     typo = dict(deviation[0], extra='typo')
@@ -233,14 +231,14 @@ def selftest() -> bool:
       ('deviation expecting more', extra, 'expects more than'),
     ):
       first.write_text(json.dumps([entry]), encoding='utf-8')
-      result = runner(cases, '--deviations', '--', *python)
+      result = runner(cases, '--deviations', '--', *command)
       results.append(check(name, result, 2, text))
     for kind in SAME:
-      result = runner(cases, '--', *broken(kind), *python)
+      result = runner(cases, '--', *broken(kind), *command)
       results.append(check(kind, result, 0, 'ok keep'))
-    results.extend((probe(cases, runner, check), skip(SCRIPT, runner, check)))
+    results.extend((probe(cases, runner, check), skip(command, runner, check)))
     results.extend((
-      opencode_probe(cases, runner, check),
+      opencode_probe(cases, runner, check, command),
       interrupt_probe(cases, runner, check),
     ))
     return all(results)
@@ -252,11 +250,17 @@ def main(argv: Sequence[str] | None = None) -> int:
   parser = argparse.ArgumentParser(description='Self-test of the golden runner.')
   kinds = sorted(BREAKS.keys() | REWRITES.keys())
   parser.add_argument('--wrap', choices=kinds, help='run as a changed program')
-  parser.add_argument('program', nargs='*', help='with --wrap: the program to break')
+  parser.add_argument(
+    'program',
+    nargs='*',
+    help='the command to test, with --wrap the program to break',
+  )
   options = parser.parse_args(argv)
+  if not options.program:
+    parser.error('the command to test is missing')
   if options.wrap is not None:
     return wrap(options.wrap, options.program)
-  return 0 if selftest() else 1
+  return 0 if selftest(tuple(options.program)) else 1
 
 
 if __name__ == '__main__':

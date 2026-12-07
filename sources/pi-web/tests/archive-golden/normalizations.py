@@ -91,7 +91,10 @@ def canonical_id(line: str, start: int, end: int) -> str:
 
 
 def check_new(
-  record: dict[str, object], ids: list[object], prior: set[object], parent: object,
+  record: dict[str, object],
+  ids: list[object],
+  prior: set[object],
+  parent: object,
 ) -> None:
   entry_id = record.get('id')
   if not isinstance(entry_id, str) or not ENTRY_ID.fullmatch(entry_id):
@@ -113,14 +116,11 @@ def canon_entries(original: str, output: str) -> str:
     # Nothing was appended: keep the literal comparison, an in-place rewrite of an
     # existing entry must not turn into an accepted difference.
     return output
-  ids = [
-    record['id'] for _, record in after
-    if isinstance(record.get('id'), str)
-  ]
-  prior = {
-    record['id'] for _, record in before
-    if isinstance(record.get('id'), str)
-  }
+  ids = [record['id'] for _, record in after if isinstance(record.get('id'), str)]
+  # editorconfig-checker-disable
+  prior = {record['id']
+           for _, record in before if isinstance(record.get('id'), str)}
+  # editorconfig-checker-enable
   lines = output.split('\n')
   parent: str | None = None
   tokens: dict[str, str] = {}
@@ -156,9 +156,9 @@ def migrated_name(name: str, started: int, ended: int) -> str | None:
     parsed = datetime.strptime(stamp, '%Y%m%dT%H%M%SZ').replace(tzinfo=UTC)
   except ValueError:
     return None
-  if parsed.isoformat(timespec='seconds')[:19].translate(
-    str.maketrans('', '', '-:'),
-  ) + 'Z' != stamp:
+  dashes = str.maketrans('', '', '-:')
+  second_text = parsed.isoformat(timespec='seconds')[:19]
+  if f'{second_text.translate(dashes)}Z' != stamp:
     return None
   second = int(parsed.timestamp())
   return f'<utc>{suffix}' if started // NS <= second <= ended // NS else None
@@ -189,7 +189,10 @@ class Normalizations:
       if index.name != 'archived-sessions.json' or index not in files:
         message = f'migrated_indexes lists {index}, which is no input index file'
         raise CaseError(message)
-    sources = {target: relative_path(source) for target, source in sessions.items()}
+    sources = {
+      target: relative_path(source)
+      for target, source in sessions.items()
+    }
     for target, source in sources.items():
       if target.suffix != '.jsonl' or source.suffix != '.jsonl' or source not in files:
         message = f'named_sessions maps {target} to {source}, which is no input session'
@@ -219,10 +222,8 @@ class Normalizations:
 
   def names(self, tree: dict[str, Result], started: int, ended: int) -> dict[str, Result]:
     # Renames the fresh backups of the declared indexes, keeping every other name.
-    prefixes = {
-      index.as_posix() + '.migrated-'
-      for index in self.indexes
-    }
+    prefixes = {index.as_posix() + '.migrated-'
+                for index in self.indexes}
     renamed: dict[str, str] = {}
     for name, entry in tree.items():
       if name in self.existing or entry.get('kind') != 'file':
@@ -246,6 +247,9 @@ class Normalizations:
       links = entry.get('links')
       if isinstance(links, list):
         names = (str(other) for other in links)
-        item = {**entry, 'links': sorted(renamed.get(other, other) for other in names)}
+        item = {
+          **entry,
+          'links': sorted(renamed.get(other, other) for other in names),
+        }
       result[key] = item
     return result
