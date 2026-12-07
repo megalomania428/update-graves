@@ -1,0 +1,45 @@
+{
+  "args": [
+    "--data-dir",
+    "data",
+    "--opencode",
+    "{root}/opencode.db"
+  ],
+  "databases": {
+    "opencode.db": "/* tsqllint-disable set-ansi set-quoted-identifier set-transaction-isolation-level */\n/* tsqllint-disable data-compression schema-qualify */\n-- The T-SQL rules above do not apply to SQLite: it has no schemas, compression, SET.\n\n-- The tables of opencode 1.15.13 that convert-session-archive.py reads, exactly as\n-- OpencodeDb of tests/test_convert_session_archive.py creates them.\n\n-- Unlike opencode, without indexes, foreign keys and NOT NULL.\n\n-- cspell:ignore opencode sandboxes tsqllint vcs worktree\nCREATE TABLE project (\n  id TEXT PRIMARY KEY,\n  worktree TEXT,\n  vcs TEXT,\n  name TEXT,\n  time_created INTEGER,\n  time_updated INTEGER,\n  sandboxes TEXT\n);\nCREATE TABLE session (\n  id TEXT PRIMARY KEY,\n  project_id TEXT,\n  parent_id TEXT,\n  slug TEXT,\n  directory TEXT,\n  title TEXT,\n  version TEXT,\n  share_url TEXT,\n  time_created INTEGER,\n  time_updated INTEGER,\n  time_archived INTEGER\n);\nCREATE TABLE message (\n  id TEXT PRIMARY KEY,\n  session_id TEXT,\n  time_created INTEGER,\n  time_updated INTEGER,\n  data TEXT\n);\nCREATE TABLE part (\n  id TEXT PRIMARY KEY,\n  message_id TEXT,\n  session_id TEXT,\n  time_created INTEGER,\n  time_updated INTEGER,\n  data TEXT\n);\nCREATE TABLE todo (\n  session_id TEXT,\n  content TEXT,\n  status TEXT,\n  priority TEXT,\n  position INTEGER,\n  time_created INTEGER,\n  time_updated INTEGER\n);\nCREATE TABLE session_message (\n  id TEXT PRIMARY KEY,\n  session_id TEXT,\n  type TEXT,\n  time_created INTEGER,\n  time_updated INTEGER,\n  data TEXT\n);\nCREATE TABLE session_share (\n  session_id TEXT PRIMARY KEY,\n  id TEXT,\n  secret TEXT,\n  url TEXT,\n  time_created INTEGER,\n  time_updated INTEGER\n);\nINSERT INTO session (id, parent_id, project_id, slug, directory, title, version, share_url, time_archived, time_created, time_updated) VALUES ('ses_a', NULL, 'prj_a', 'quick-falcon', '/work/proj-a', 'A real title', '1.2.16', NULL, NULL, 1760000000000, 1760000000001);\nINSERT INTO message (id, session_id, time_created, time_updated, data) VALUES ('ses_a-u', 'ses_a', 1760000000010, 1760000000012, '{\"role\": \"user\", \"model\": {\"providerID\": \"p\", \"modelID\": \"m1\"}}');\nINSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES ('prt_00001', 'ses_a-u', 'ses_a', 1760000000010, 1760000000011, '{\"type\": \"text\", \"text\": \"hi\"}');\nINSERT INTO message (id, session_id, time_created, time_updated, data) VALUES ('ses_a-a', 'ses_a', 1760000000011, 1760000000013, '{\"role\": \"assistant\", \"providerID\": \"p\", \"modelID\": \"m1\"}');\nINSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES ('prt_00002', 'ses_a-a', 'ses_a', 1760000000011, 1760000000012, '{\"type\": \"text\", \"text\": \"hello\"}');\n"
+  },
+  "dirs": [
+    "data"
+  ],
+  "env": {
+    "PI_WEB_AGENT_DIR": "{root}/agent",
+    "PI_WEB_AGENT_SESSION_DIR": "{root}/sessions-a",
+    "PI_WEB_CONFIG": "{root}/config.json"
+  },
+  "files": {},
+  "history": [
+    {
+      "run": {
+        "args": [
+          "--data-dir",
+          "data",
+          "--opencode",
+          "{root}/opencode.db"
+        ]
+      }
+    },
+    {
+      "write": {
+        "path": "data/archived-projects/work-proj-a--/2025/10/09/2025-10-09T08-53-20-000Z_ses_a.jsonl",
+        "root": false,
+        "text": "{\"type\":\"session\",\"version\":3,\"id\":\"ses_a\",\"timestamp\":\"2025-10-09T08:53:20.000Z\",\"cwd\":\"/work/proj-a\"}\n{\"type\":\"custom\",\"id\":\"5d352536\",\"parentId\":null,\"timestamp\":\"2025-10-09T08:53:20.000Z\",\"customType\":\"opencode-import.session\",\"data\":{\"sessionID\":\"ses_a\",\"session\":{\"id\":\"ses_a\",\"project_id\":\"prj_a\",\"parent_id\":null,\"slug\":\"quick-falcon\",\"directory\":\"/work/proj-a\",\"title\":\"A real title\",\"version\":\"1.2.16\",\"time_created\":1760000000000,\"time_updated\":1760000000001,\"time_archived\":null},\"project\":null,\"todos\":[]}}\n{\"type\":\"session_info\",\"id\":\"8db55465\",\"parentId\":\"5d352536\",\"timestamp\":\"2025-10-09T08:53:20.000Z\",\"name\":\"A real title\"}\n{\"type\":\"model_change\",\"id\":\"ddab79ef\",\"parentId\":\"8db55465\",\"timestamp\":\"2025-10-09T08:53:20.010Z\",\"provider\":\"p\",\"modelId\":\"m1\"}\n{\"type\":\"message\",\"id\":\"8233fb82\",\"parentId\":\"ddab79ef\",\"timestamp\":\"2025-10-09T08:53:20.010Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"timestamp\":1760000000010}}\n{\"type\":\"custom\",\"id\":\"a9d036bd\",\"parentId\":\"8233fb82\",\"timestamp\":\"2025-10-09T08:53:20.010Z\",\"customType\":\"opencode-import.message\",\"data\":{\"messageID\":\"ses_a-u\",\"message\":{\"time_created\":1760000000010,\"time_updated\":1760000000012},\"data\":{\"role\":\"user\",\"model\":{\"providerID\":\"p\",\"modelID\":\"m1\"}},\"parts\":[{\"partID\":\"prt_00001\",\"part\":{\"time_created\":1760000000010,\"time_updated\":1760000000011},\"data\":{\"type\":\"text\"},\"moved\":[{\"from\":[\"text\"],\"entry\":\"8233fb82\",\"to\":[\"message\",\"content\",0,\"text\"]}]}]}}\n{\"type\":\"message\",\"id\":\"53cda4fe\",\"parentId\":\"a9d036bd\",\"timestamp\":\"2025-10-09T08:53:20.011Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}],\"api\":\"opencode\",\"provider\":\"p\",\"model\":\"m1\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0.0}},\"stopReason\":\"stop\",\"timestamp\":1760000000011}}\n{\"type\":\"custom\",\"id\":\"dc53d379\",\"parentId\":\"53cda4fe\",\"timestamp\":\"2025-10-09T08:53:20.011Z\",\"customType\":\"opencode-import.message\",\"data\":{\"messageID\":\"ses_a-a\",\"message\":{\"time_created\":1760000000011,\"time_updated\":1760000000013},\"data\":{\"role\":\"assistant\",\"providerID\":\"p\",\"modelID\":\"m1\"},\"parts\":[{\"partID\":\"prt_00002\",\"part\":{\"time_created\":1760000000011,\"time_updated\":1760000000012},\"data\":{\"type\":\"text\"},\"moved\":[{\"from\":[\"text\"],\"entry\":\"53cda4fe\",\"to\":[\"message\",\"content\",0,\"text\"]}]}]}}\n{\"type\":\"thinking_level_change\",\"id\":\"7c1d2e3f\",\"parentId\":\"dc53d379\",\"timestamp\":\"2025-10-10T08:53:20.000Z\",\"thinkingLevel\":\"medium\"}\n{\"type\":\"message\",\"id\":\"8d2e3f40\",\"parentId\":\"7c1d2e3f\",\"timestamp\":\"2025-10-10T08:53:21.000Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"go on\"}],\"timestamp\":1760086401000}}\n{\"type\":\"message\",\"id\":\"9e3f4051\",\"parentId\":\"8d2e3f40\",\"timestamp\":\"2025-10-10T08:53:22.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"api\":\"anthropic-messages\",\"provider\":\"anthropic\",\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input\":1,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":2,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"stop\",\"timestamp\":1760086402000}}\n"
+      }
+    },
+    {
+      "sql": {
+        "database": "opencode.db",
+        "text": "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES ('ses_a-u2', 'ses_a', 1760000000030, 1760000000032, '{\"role\": \"user\", \"model\": {\"providerID\": \"p\", \"modelID\": \"m1\"}}');\nINSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES ('prt_00003', 'ses_a-u2', 'ses_a', 1760000000030, 1760000000031, '{\"type\": \"text\", \"text\": \"more\"}');\n"
+      }
+    }
+  ]
+}
