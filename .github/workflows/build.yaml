@@ -1,4 +1,4 @@
-# cspell:ignore dependabot gomod gocache gomodcache
+# cspell:ignore dependabot
 ---
 name: build
 on:
@@ -69,80 +69,23 @@ jobs:
           if-no-files-found: error
           retention-days: 1
   build:
-    name: build ${{ matrix.source }}/${{ matrix.target }}
+    name: ${{ matrix.source }}
     needs: prepare
     if: needs.prepare.outputs.has_jobs == 'true'
-    timeout-minutes: 111
-    runs-on: ${{ matrix.runner }}
     permissions:
       contents: write
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
-    env:
-      GRAVES_SOURCE: ${{ matrix.source }}
-      GRAVES_TARGET: ${{ matrix.target }}
-      GRAVES_MODE: ${{ needs.prepare.outputs.mode }}
-      GRAVES_TAG: ${{ needs.prepare.outputs.tag }}
-      GRAVES_RELEASE_ID: ${{ matrix.release_id }}
-      GRAVES_RELEASE_REPO: ${{ matrix.release_repo }}
-    steps:
-      # jscpd:ignore-start
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          fetch-tags: true
-          persist-credentials: false
-      - uses: actions/setup-go@v7
-        with:
-          cache: false
-          check-latest: false
-          go-version-file: golang/go.mod
-      # jscpd:ignore-end
-      - name: build graves
-        env:
-          GOMODCACHE: ${{ runner.temp }}/graves-gomod
-          GOCACHE: ${{ runner.temp }}/graves-gocache
-        run: go -C golang build -o "${RUNNER_TEMP}/graves" ./cmd/graves
-      - name: fetch upstream and downloads
-        id: fetch
-        env:
-          RELEASES_TOKEN: ${{ secrets.BUNKER_RELEASES_TOKEN }}
-        run: '"${RUNNER_TEMP}/graves" fetch'
-      - name: restore cache
-        if: matrix.cache_key != ''
-        id: cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ${{ matrix.cache_paths }}
-          key: ${{ matrix.cache_key }}-${{ steps.fetch.outputs.sha }}
-      - name: build and package
-        env:
-          APK_SIGNING_KEY: ${{ contains(matrix.secrets, 'APK_SIGNING_KEY') &&
-            secrets.APK_SIGNING_KEY || '' }}
-          APK_SIGNING_CERT: ${{ contains(matrix.vars, 'APK_SIGNING_CERT') &&
-            vars.APK_SIGNING_CERT || '' }}
-        run: '"${RUNNER_TEMP}/graves" build'
-      - name: save cache
-        if: matrix.cache_key != '' && steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ${{ matrix.cache_paths }}
-          key: ${{ matrix.cache_key }}-${{ steps.fetch.outputs.sha }}
-      - name: upload assets
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASES_TOKEN: ${{ secrets.BUNKER_RELEASES_TOKEN }}
-        run: '"${RUNNER_TEMP}/graves" upload'
-      - name: keep assets for telegram
-        if: needs.prepare.outputs.telegram == 'true'
-        uses: actions/upload-artifact@v7
-        with:
-          name: out-${{ matrix.source }}-${{ matrix.target }}
-          path: .graves/out/
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 1
+    uses: ./.github/workflows/pipeline.yaml
+    with:
+      has_tests: ${{ matrix.has_tests }}
+      tests: ${{ toJSON(matrix.tests) }}
+      builds: ${{ toJSON(matrix.builds) }}
+      mode: ${{ needs.prepare.outputs.mode }}
+      tag: ${{ needs.prepare.outputs.tag }}
+      telegram: ${{ needs.prepare.outputs.telegram }}
+    secrets: inherit
   telegram:
     name: telegram
     needs:

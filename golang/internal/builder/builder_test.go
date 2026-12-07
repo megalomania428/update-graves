@@ -126,6 +126,18 @@ func TestBuilder_Build(t *testing.T) {
 	if strings.Contains(env, "GRAVES_UPSTREAM_ASSET") {
 		t.Fatal("git upstream has no asset")
 	}
+	t.Setenv("GRAVES_OUT_DIR", b.WorkDir("out"))
+	if err := os.RemoveAll(b.WorkDir("out")); err != nil {
+		t.Fatal(err)
+	}
+	b.Target.Name = manifest.TestsName
+	b.Target.Steps = []string{`[[ -z "${GRAVES_OUT_DIR+set}" ]]`}
+	if err := b.Build(context.Background()); err != nil {
+		t.Fatalf("tests run with GRAVES_OUT_DIR or packaging: %v", err)
+	}
+	if strings.Contains(strings.Join(b.Environment(), "\n"), "GRAVES_OUT_DIR") {
+		t.Fatal("tests environment has GRAVES_OUT_DIR")
+	}
 	t.Setenv("HTTPS_PROXY", "http://proxy.test") // DevSkim: ignore DS137138
 	if !strings.Contains(
 		strings.Join(ProxyEnvironment(), "\n"),
@@ -264,6 +276,18 @@ func TestBuilderContainerCommand(t *testing.T) {
 	key, err := os.ReadFile(filepath.Join(b.WorkDir("out"), "key.txt"))
 	if err != nil || string(key) != "secret-value" {
 		t.Fatalf("%q %v", key, err)
+	}
+	b.Target.Name, b.Target.Secrets = manifest.TestsName, nil
+	b.Target.Steps = []string{"true"}
+	if err := b.Build(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	data, err = os.ReadFile(log)
+	unset := strings.Index(string(data), "--unsetenv\nGRAVES_OUT_DIR\n")
+	image := strings.Index(string(data), "\ntest-image\n")
+	if err != nil || unset < 0 || image < 0 || unset > image ||
+		strings.Contains(string(data), "GRAVES_OUT_DIR=") {
+		t.Fatalf("tests image gets GRAVES_OUT_DIR: %s %v", data, err)
 	}
 }
 func writeFile(t *testing.T, name, data string) {

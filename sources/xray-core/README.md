@@ -20,7 +20,9 @@ rm -rf "${T}"; (exit "${rc}")
 
 The archives carry no `geoip.dat` and `geosite.dat`. Configurations with `geoip:` or `geosite:` rules need them in the directory of the binary or, if `XRAY_LOCATION_ASSET` is set, in its directory instead of the directory of the binary; outside Windows Xray-core also looks in `/usr/local/share/xray`, `/usr/share/xray` and `/opt/share/xray`, in this order, when the file is not in the first directory.
 
-Before packaging, every build runs all upstream Go tests on Linux x64 with Go 1.23.3 and the geodata pinned in `build.yaml`: `geoip.dat` of `v2fly/geoip` release `202411070052` and `dlc.dat` of `v2fly/domain-list-community` release `20241104071109` as `geosite.dat`. A failed test fails the build and publishes nothing, except the tests that need the Internet – the DNS name server tests of `app/dns` and `TestVlessXtlsVisionReality` – whose failures only add a warning to the build.
+The tests job runs all upstream Go tests on Linux x64 with Go 1.23.3 and the geodata pinned in `build.yaml`: `geoip.dat` of `v2fly/geoip` release `202411070052` and `dlc.dat` of `v2fly/domain-list-community` release `20241104071109` as `geosite.dat`. A failed test stops all batches, except the tests that need the Internet – the DNS name server tests of `app/dns` and `TestVlessXtlsVisionReality` – whose failures only add a warning.
+
+The targets `bin-1` to `bin-5` build seven or six platforms each, listed in `PLATFORMS_LIST` of their step, in separate jobs that restore the Go caches of the tests job; the tests job fails unless these lists name every platform of `scripts/build.sh` exactly once. Both Windows 7 builds share `bin-4`, the only job that downloads Go 1.21.4.
 
 ## Balancer strategy leastLoPi
 

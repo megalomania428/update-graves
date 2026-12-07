@@ -11,7 +11,8 @@ release:
       repo: update-bunker
 targets:
   - name: lnx-app
-    patches: [patches/common]
+    patches: &common-patches [patches/common]
+    timeout: &timeout 111
     cache: &cache
       paths:
         - ~/.cache/donut/cargo/registry/cache
@@ -27,6 +28,7 @@ targets:
       - bash scripts/build.sh
   - name: win-prt
     patches: &windows-patches [patches/windows, patches/common]
+    timeout: *timeout
     cache: &windows-cache
       <<: *cache
       key_files:
@@ -35,5 +37,11 @@ targets:
     steps: *steps
   - name: win-set
     patches: *windows-patches
+    timeout: *timeout
     cache: *windows-cache
     steps: *steps
+# Linux only, with the common patches; the tests job saves its own cache.
+tests:
+  patches: *common-patches
+  cache: *cache
+  steps: *steps

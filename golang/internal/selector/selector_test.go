@@ -188,20 +188,25 @@ func TestBuildMatrix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(matrix.Include) != 4 || matrix.Include[0].Source != "app" ||
-		matrix.Include[0].Target != "linux" ||
-		matrix.Include[1].Target != "windows" ||
-		matrix.Include[2].Source != "npm" {
+	if len(matrix.Include) != 2 || matrix.Include[0].Source != "app" ||
+		matrix.Include[1].Source != "npm" || matrix.Include[0].HasTests ||
+		matrix.Include[0].Tests.Include == nil || len(matrix.Include[0].Tests.Include) != 0 {
 		t.Fatal(matrix)
 	}
-	first := matrix.Include[0]
+	builds := matrix.Include[0].Builds.Include
+	if len(builds) != 2 || builds[0].Target != "linux" || builds[1].Target != "windows" ||
+		len(matrix.Include[1].Builds.Include) != 2 {
+		t.Fatal(matrix)
+	}
+	first := builds[0]
 	if !strings.HasPrefix(first.CacheKey, "graves-app-linux-v1-") ||
-		first.CachePaths != "~/.cache/app\n.graves/upstream/desktop" ||
-		first.Runner != "ubuntu-24.04" {
+		first.CachePaths != "~/.cache/app\n.graves/upstream/desktop" || !first.CacheSave ||
+		first.Runner != "ubuntu-24.04" || first.Timeout != 22 {
 		t.Fatal(first)
 	}
-	if matrix.Include[2].CacheKey != "" || matrix.Include[2].CachePaths != "" {
-		t.Fatal(matrix.Include[2])
+	npm := matrix.Include[1].Builds.Include[0]
+	if npm.CacheKey != "" || npm.CachePaths != "" || npm.CacheSave {
+		t.Fatal(npm)
 	}
 	recipe := filepath.Join(root, "sources", "app", "build.yaml")
 	data, err := os.ReadFile(recipe)
@@ -213,7 +218,7 @@ func TestBuildMatrix(t *testing.T) {
 		t.Fatal(err)
 	}
 	changed, err := BuildMatrix(root, []string{"app"})
-	if err != nil || changed.Include[0].CacheKey == first.CacheKey {
+	if err != nil || changed.Include[0].Builds.Include[0].CacheKey == first.CacheKey {
 		t.Fatalf("recipe change kept cache key: %v %v", changed, err)
 	}
 	empty, err := BuildMatrix(root, nil)
@@ -223,14 +228,16 @@ func TestBuildMatrix(t *testing.T) {
 	if _, err := BuildMatrix(root, []string{"missing"}); err == nil {
 		t.Fatal("missing manifest")
 	}
-	for _, e := range matrix.Include {
-		data, err := json.Marshal(e)
-		if err != nil || e.Secrets != nil || e.Vars != nil {
-			t.Fatalf("%+v %v", e, err)
-		}
-		for _, key := range []string{"secrets", "vars", "release_id", "release_repo"} {
-			if strings.Contains(string(data), `"`+key+`"`) {
-				t.Fatalf("empty %s is not omitted: %s", key, data)
+	for _, p := range matrix.Include {
+		for _, e := range p.Builds.Include {
+			data, err := json.Marshal(e)
+			if err != nil || e.Secrets != nil || e.Vars != nil {
+				t.Fatalf("%+v %v", e, err)
+			}
+			for _, key := range []string{"secrets", "vars", "release_id", "release_repo"} {
+				if strings.Contains(string(data), `"`+key+`"`) {
+					t.Fatalf("empty %s is not omitted: %s", key, data)
+				}
 			}
 		}
 	}
@@ -248,10 +255,10 @@ func TestBuildMatrix(t *testing.T) {
 		t.Fatal(err)
 	}
 	matrix, err = BuildMatrix(root, []string{"bunker"})
-	if err != nil || len(matrix.Include) != 1 {
+	if err != nil || len(matrix.Include) != 1 || len(matrix.Include[0].Builds.Include) != 1 {
 		t.Fatalf("%v %v", matrix, err)
 	}
-	e := matrix.Include[0]
+	e := matrix.Include[0].Builds.Include[0]
 	if !strings.HasPrefix(e.CacheKey, "graves-bunker-android-sources-app-") ||
 		!reflect.DeepEqual(e.Secrets, []string{"SIGN_KEY"}) ||
 		!reflect.DeepEqual(e.Vars, []string{"SIGN_CERT"}) {
@@ -261,6 +268,39 @@ func TestBuildMatrix(t *testing.T) {
 	if err != nil || !strings.Contains(string(data), `"secrets":["SIGN_KEY"]`) ||
 		!strings.Contains(string(data), `"vars":["SIGN_CERT"]`) {
 		t.Fatalf("%s %v", data, err)
+	}
+	tested := filepath.Join(root, "sources", "tested")
+	if err := os.MkdirAll(tested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data = []byte("upstream: {url: u, ref: v1, patch: 0}\ntests:\n  timeout: 30\n" +
+		"  cache: {paths: ['~/go/pkg/mod'], key_files: ['scripts/**']}\n" +
+		"  steps: [echo test]\ntargets:\n  - name: bin-1\n    steps: [echo ok]\n" +
+		"  - name: own\n    timeout: 111\n" +
+		"    cache: {paths: ['~/.cache/own'], key_files: ['scripts/**']}\n" +
+		"    steps: [echo ok]\n")
+	if err := os.WriteFile(filepath.Join(tested, "build.yaml"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	matrix, err = BuildMatrix(root, []string{"tested"})
+	if err != nil || len(matrix.Include) != 1 || !matrix.Include[0].HasTests ||
+		len(matrix.Include[0].Tests.Include) != 1 ||
+		len(matrix.Include[0].Builds.Include) != 2 {
+		t.Fatalf("%v %v", matrix, err)
+	}
+	tests := matrix.Include[0].Tests.Include[0]
+	bin, own := matrix.Include[0].Builds.Include[0], matrix.Include[0].Builds.Include[1]
+	if tests.Target != "tests" || !tests.CacheSave || tests.Timeout != 30 ||
+		!strings.HasPrefix(tests.CacheKey, "graves-tested-tests-v1-") {
+		t.Fatalf("%+v", tests)
+	}
+	if bin.CacheKey != tests.CacheKey || bin.CachePaths != "~/go/pkg/mod" || bin.CacheSave ||
+		bin.Timeout != 22 {
+		t.Fatalf("build does not restore the tests cache only: %+v", bin)
+	}
+	if !strings.HasPrefix(own.CacheKey, "graves-tested-own-v1-") || !own.CacheSave ||
+		own.CachePaths != "~/.cache/own" || own.Timeout != 111 {
+		t.Fatalf("%+v", own)
 	}
 }
 func TestCacheDigest(t *testing.T) {

@@ -7,7 +7,7 @@ A declarative application builder for upstream projects with local patches. Go h
 
 ## Layout
 
-- `sources/<name>/build.yaml` – upstream ref or release asset, optional release version, patch number and its optional width, build targets with their downloads, secrets and variables, and release destinations.
+- `sources/<name>/build.yaml` – upstream ref or release asset, patch number, optional release version and patch width, optional tests job, targets with downloads, secrets, variables and time limits, and release destinations.
 - `sources/<name>/README.md` – application and patch descriptions used for release notes.
 - `sources/<name>/patches/` and `scripts/` – application-specific implementation.
 - `_shared/` – optional shared assets declared by each consuming recipe; `_shared/_all/prepare.sh` installs the packages common to every build.
@@ -54,10 +54,20 @@ release:
       chat: "@channel"
   # Unicode characters, header included; default 4096, must exceed 200.
   notes_limit: 4096
+# Optional tests job run before the targets: target fields without name, secrets and vars.
+tests:
+  patches: [patches/common]
+  cache:
+    paths: ["~/go/pkg/mod", "~/.cache/go-build"]
+    key_files: ["scripts/**"]
+  steps:
+    - bash scripts/build.sh test
 targets:
   - name: linux
     # Optional; defaults to ubuntu-24.04.
     runner: ubuntu-24.04
+    # Optional job limit in minutes, from 1 to 360; defaults to 22.
+    timeout: 22
     # Optional; without an image, steps run directly on the runner.
     image: ""
     # Optional; directories applied in order, files sorted by name.
@@ -84,17 +94,27 @@ Target names must match `[a-z0-9][a-z0-9_-]*` and be unique. At least one target
 
 Cache keys include the application, target, upstream ref or release tag, the first 16 hex characters of SHA256 over sorted unique paths of `build.yaml` and matching `key_files`, NUL separators and contents, and the pin that fetch writes to its `sha` output: the upstream commit SHA, so a moved branch never restores stale sources, or the SHA256 of the release asset. `key_files` supports recursive `**` and flattens nested sequences in order, so an item `*alias` extends an anchored list of another target, while a list containing itself is an error; cache paths are passed as a multiline string to Actions. Fetch happens before restoring the exact cache key.
 
+The optional `tests` section describes the tests job of the recipe with the target fields `runner`, `image`, `patches`, `downloads`, `cache`, `steps` and `timeout`; `name`, `secrets` and `vars` are errors there. The job runs with `GRAVES_TARGET=tests`, so no target can be named `tests`, gets no `GRAVES_OUT_DIR` and publishes nothing.
+
+`timeout` limits the tests job and every build job in minutes, from 1 to 360, and defaults to 22.
+
+The tests job restores and saves its cache under the `tests` key. A target without its own `cache` in a recipe whose tests job has one only restores that cache and never saves it, so every batch of the application starts from what the tests job compiled; a target with its own `cache` restores and saves it as before.
+
+A recipe can split its build into batches: targets `bin-1`, `bin-2` and so on, each building a part of the platforms and uploading only its own assets, so the assets of the application are the union of its batches.
+
+`xray-core` and `duplicacy` name the platforms of a batch in `PLATFORMS_LIST` of its step. Their tests job fails unless every `bin-N` target has one such list and the lists together name every platform of `scripts/build.sh` exactly once.
+
 ## Build step environment
 
 Each step runs as `bash -euo pipefail -c <command>` from the absolute source directory, inheriting the builder's environment. An `image` runs the same command in Podman with host networking, the repository mounted at the same absolute path, `GRAVES_*` values and configured proxy variables. Secrets and variables declared by the target must be non-empty before the first step; a container receives them as `-e <name>`, so their values never appear in Podman arguments.
 
 - `GRAVES_NAME` – application directory name.
-- `GRAVES_TARGET` – target name.
+- `GRAVES_TARGET` – target name, or `tests` in the tests job.
 - `GRAVES_SOURCE_DIR` – absolute `sources/<name>` directory.
 - `GRAVES_UPSTREAM_DIR` – absolute `.graves/upstream`: the clone with patches or the directory of the release asset.
 - `GRAVES_UPSTREAM_ASSET` – absolute path of the downloaded `upstream.release` asset, set only for such a recipe.
 - `GRAVES_DOWNLOADS_DIR` – absolute `.graves/downloads` with the target `downloads`, recreated empty by every fetch.
-- `GRAVES_OUT_DIR` – absolute `.graves/out`, where steps place outputs.
+- `GRAVES_OUT_DIR` – absolute `.graves/out`, where steps place outputs; not set in the tests job.
 - `GRAVES_UPSTREAM_REF` – the ref from `build.yaml`, or the tag of `upstream.release`.
 - `GRAVES_MODE` – `release` or `draft`.
 - `GRAVES_TAG` – release tag, empty in draft builds.
@@ -161,7 +181,13 @@ When a pull request changes an application's upstream ref or release asset, vers
 
 Internal pull requests build only applications changed under `sources/<name>/` or their declared shared assets, using `git diff --name-only origin/<base>...HEAD`. Deleted recipes are skipped. A change only to common Go/workflow code builds nothing. Manual workflow `build` accepts a `sources` input containing space- or comma-separated names and builds a draft. Branch pushes never build applications. Fork/dependabot pull requests run neither builds nor repository checks. The repository test schedule runs tests and linters, never application rebuilds.
 
-Draft builds share the `v999` draft of the current repository, except a recipe without `self` and with at least one `repo` destination: its draft is created and filled in the first such repository. `prepare` creates one draft per destination repository of the selected recipes and passes its ID and repository to every matrix entry as `release_id` and `release_repo`, and upload checks that the repository of its entry is the draft destination of the recipe. Identical asset names are replaced, while unrelated and older assets remain until manually removed. Drafts never publish to Telegram. Each successful matrix job uploads its own artifacts; a failed job uploads nothing, other successful jobs remain published and the workflow stays red. Release notes do not add a partial-build notice.
+Draft builds share the `v999` draft of the current repository, except a recipe without `self` and with at least one `repo` destination: its draft is created and filled in the first such repository.
+
+`prepare` creates one draft per destination repository of the selected recipes and passes its ID and repository to every build entry of the matrix as `release_id` and `release_repo`, and upload checks that the repository of its entry is the draft destination of the recipe.
+
+Identical asset names are replaced, while unrelated and older assets remain until manually removed. Drafts never publish to Telegram. Each successful matrix job uploads its own artifacts; a failed job uploads nothing, other successful jobs remain published and the workflow stays red. Release notes do not add a partial-build notice.
+
+The build workflow runs `prepare`, then one call of `.github/workflows/pipeline.yaml` per selected application from a matrix, then `telegram`. A call runs the tests job of its application, when the recipe has one, and only after its success the matrix of the application's build jobs; without tests the builds start at once. A failed tests job skips only the builds of its own application, and secrets reach the call through `secrets: inherit`.
 
 ## Destinations and secrets
 

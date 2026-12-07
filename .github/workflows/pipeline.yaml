@@ -1,0 +1,168 @@
+# cspell:ignore gomod gocache gomodcache
+---
+name: pipeline
+on:
+  workflow_call:
+    inputs:
+      has_tests:
+        description: "true when the recipe declares a tests job"
+        type: boolean
+        required: true
+      tests:
+        description: "include matrix of the tests job, empty without tests"
+        type: string
+        required: true
+      builds:
+        description: "include matrix of the build jobs"
+        type: string
+        required: true
+      mode:
+        description: "draft or release"
+        type: string
+        required: true
+      tag:
+        description: "release tag, empty in drafts"
+        type: string
+        required: true
+      telegram:
+        description: "true when assets are kept for the telegram job"
+        type: string
+        required: true
+permissions: {}
+jobs:
+  tests:
+    name: ${{ matrix.source && 'tests' }}
+    # Evaluated before the matrix, so an empty tests matrix is never expanded.
+    if: inputs.has_tests
+    timeout-minutes: ${{ matrix.timeout }}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      matrix: ${{ fromJson(inputs.tests) }}
+    env:
+      GRAVES_SOURCE: ${{ matrix.source }}
+      GRAVES_TARGET: ${{ matrix.target }}
+      GRAVES_MODE: ${{ inputs.mode }}
+      GRAVES_TAG: ${{ inputs.tag }}
+    steps:
+      # jscpd:ignore-start
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          cache: false
+          check-latest: false
+          go-version-file: golang/go.mod
+      - name: build graves
+        env:
+          GOMODCACHE: ${{ runner.temp }}/graves-gomod
+          GOCACHE: ${{ runner.temp }}/graves-gocache
+        run: go -C golang build -o "${RUNNER_TEMP}/graves" ./cmd/graves
+      - name: fetch upstream and downloads
+        id: fetch
+        env:
+          RELEASES_TOKEN: ${{ secrets.BUNKER_RELEASES_TOKEN }}
+        run: '"${RUNNER_TEMP}/graves" fetch'
+      - name: restore cache
+        if: matrix.cache_key != ''
+        id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ matrix.cache_paths }}
+          key: ${{ matrix.cache_key }}-${{ steps.fetch.outputs.sha }}
+      # jscpd:ignore-end
+      - name: run tests
+        run: '"${RUNNER_TEMP}/graves" build'
+      # jscpd:ignore-start
+      - name: save cache
+        if: matrix.cache_key != '' && matrix.cache_save &&
+          steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ matrix.cache_paths }}
+          key: ${{ matrix.cache_key }}-${{ steps.fetch.outputs.sha }}
+  # jscpd:ignore-end
+  build:
+    name: build ${{ matrix.target }}
+    needs: tests
+    # Skipped tests mean a recipe without tests; failed or cancelled ones stop builds.
+    if: ${{ !cancelled() && (needs.tests.result == 'success' ||
+      needs.tests.result == 'skipped') }}
+    timeout-minutes: ${{ matrix.timeout }}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(inputs.builds) }}
+    env:
+      GRAVES_SOURCE: ${{ matrix.source }}
+      GRAVES_TARGET: ${{ matrix.target }}
+      GRAVES_MODE: ${{ inputs.mode }}
+      GRAVES_TAG: ${{ inputs.tag }}
+      GRAVES_RELEASE_ID: ${{ matrix.release_id }}
+      GRAVES_RELEASE_REPO: ${{ matrix.release_repo }}
+    steps:
+      # jscpd:ignore-start
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          cache: false
+          check-latest: false
+          go-version-file: golang/go.mod
+      - name: build graves
+        env:
+          GOMODCACHE: ${{ runner.temp }}/graves-gomod
+          GOCACHE: ${{ runner.temp }}/graves-gocache
+        run: go -C golang build -o "${RUNNER_TEMP}/graves" ./cmd/graves
+      - name: fetch upstream and downloads
+        id: fetch
+        env:
+          RELEASES_TOKEN: ${{ secrets.BUNKER_RELEASES_TOKEN }}
+        run: '"${RUNNER_TEMP}/graves" fetch'
+      - name: restore cache
+        if: matrix.cache_key != ''
+        id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ matrix.cache_paths }}
+          key: ${{ matrix.cache_key }}-${{ steps.fetch.outputs.sha }}
+      # jscpd:ignore-end
+      - name: build and package
+        env:
+          APK_SIGNING_KEY: ${{ contains(matrix.secrets, 'APK_SIGNING_KEY') &&
+            secrets.APK_SIGNING_KEY || '' }}
+          APK_SIGNING_CERT: ${{ contains(matrix.vars, 'APK_SIGNING_CERT') &&
+            vars.APK_SIGNING_CERT || '' }}
+        run: '"${RUNNER_TEMP}/graves" build'
+      # jscpd:ignore-start
+      - name: save cache
+        if: matrix.cache_key != '' && matrix.cache_save &&
+          steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ matrix.cache_paths }}
+          key: ${{ matrix.cache_key }}-${{ steps.fetch.outputs.sha }}
+      # jscpd:ignore-end
+      - name: upload assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASES_TOKEN: ${{ secrets.BUNKER_RELEASES_TOKEN }}
+        run: '"${RUNNER_TEMP}/graves" upload'
+      - name: keep assets for telegram
+        if: inputs.telegram == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: out-${{ matrix.source }}-${{ matrix.target }}
+          path: .graves/out/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1

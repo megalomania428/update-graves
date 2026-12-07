@@ -15,22 +15,37 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Entry is one application and target pair in the Actions matrix.
+// Entry is the tests job or one build job of an application in an Actions matrix.
 type Entry struct {
 	Source      string   `json:"source"`
 	Target      string   `json:"target"`
 	Runner      string   `json:"runner"`
+	Timeout     int      `json:"timeout"`
 	CacheKey    string   `json:"cache_key"`
 	CachePaths  string   `json:"cache_paths"`
+	CacheSave   bool     `json:"cache_save"`
 	ReleaseID   int64    `json:"release_id,omitempty"`
 	ReleaseRepo string   `json:"release_repo,omitempty"`
 	Secrets     []string `json:"secrets,omitempty"`
 	Vars        []string `json:"vars,omitempty"`
 }
 
-// Matrix is serialized directly as a GitHub Actions include matrix.
-type Matrix struct {
+// Jobs is serialized directly as the include matrix of the tests or build jobs.
+type Jobs struct {
 	Include []Entry `json:"include"`
+}
+
+// Pipeline is one application of the top matrix: its tests job and its build jobs.
+type Pipeline struct {
+	Source   string `json:"source"`
+	HasTests bool   `json:"has_tests"`
+	Tests    Jobs   `json:"tests"`
+	Builds   Jobs   `json:"builds"`
+}
+
+// Matrix is serialized directly as the GitHub Actions include matrix of applications.
+type Matrix struct {
+	Include []Pipeline `json:"include"`
 }
 
 // Discover returns existing source directories that contain build.yaml.
@@ -150,8 +165,9 @@ func sortedNames(set map[string]bool) []string {
 }
 
 // BuildMatrix keeps source order sorted and target order as declared in each recipe.
+// A target without its own cache only restores the cache of the tests job.
 func BuildMatrix(root string, names []string) (*Matrix, error) {
-	matrix := &Matrix{Include: []Entry{}}
+	matrix := &Matrix{Include: []Pipeline{}}
 	names = append([]string(nil), names...)
 	sort.Strings(names)
 	for _, name := range names {
@@ -160,24 +176,49 @@ func BuildMatrix(root string, names []string) (*Matrix, error) {
 		if err != nil {
 			return nil, err
 		}
-		for _, target := range m.Targets {
-			e := Entry{Source: name, Target: target.Name, Runner: target.Runner,
-				Secrets: target.Secrets, Vars: target.Vars}
-			if target.Cache != nil {
-				// Patches and steps come from the recipe, so it is always hashed.
-				globs := append([]string{"build.yaml"}, target.Cache.KeyFiles...)
-				digest, err := CacheDigest(dir, globs)
-				if err != nil {
-					return nil, err
-				}
-				e.CacheKey = fmt.Sprintf("graves-%s-%s-%s-%s", name, target.Name,
-					m.Upstream.PinnedRef(), digest)
-				e.CachePaths = strings.Join(target.Cache.Paths, "\n")
+		p := Pipeline{Source: name, Tests: Jobs{Include: []Entry{}},
+			Builds: Jobs{Include: []Entry{}}}
+		var tests Entry
+		if m.Tests != nil {
+			if tests, err = entry(dir, name, m, m.Tests); err != nil {
+				return nil, err
 			}
-			matrix.Include = append(matrix.Include, e)
+			p.HasTests, p.Tests.Include = true, []Entry{tests}
 		}
+		for i := range m.Targets {
+			e, err := entry(dir, name, m, &m.Targets[i])
+			if err != nil {
+				return nil, err
+			}
+			if m.Targets[i].Cache == nil {
+				e.CacheKey, e.CachePaths = tests.CacheKey, tests.CachePaths
+			}
+			p.Builds.Include = append(p.Builds.Include, e)
+		}
+		matrix.Include = append(matrix.Include, p)
 	}
 	return matrix, nil
+}
+
+// entry describes one job of the recipe; only a job with its own cache saves it.
+func entry(dir, name string, m *manifest.Manifest,
+	target *manifest.Target) (Entry, error) {
+	e := Entry{Source: name, Target: target.Name, Runner: target.Runner,
+		Timeout: target.Timeout, Secrets: target.Secrets, Vars: target.Vars}
+	if target.Cache == nil {
+		return e, nil
+	}
+	// Patches and steps come from the recipe, so it is always hashed.
+	globs := append([]string{"build.yaml"}, target.Cache.KeyFiles...)
+	digest, err := CacheDigest(dir, globs)
+	if err != nil {
+		return Entry{}, err
+	}
+	e.CacheKey = fmt.Sprintf("graves-%s-%s-%s-%s", name, target.Name,
+		m.Upstream.PinnedRef(), digest)
+	e.CachePaths = strings.Join(target.Cache.Paths, "\n")
+	e.CacheSave = true
+	return e, nil
 }
 
 // CacheDigest hashes sorted, unique file paths and contents, supporting ** globs.

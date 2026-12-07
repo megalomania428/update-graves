@@ -218,11 +218,15 @@ func (b *Builder) Environment() []string {
 	version := Version(b.Mode, b.Manifest)
 	env := []string{"GRAVES_NAME=" + b.Name, "GRAVES_TARGET=" + b.Target.Name,
 		"GRAVES_SOURCE_DIR=" + b.SourceDir(), "GRAVES_UPSTREAM_DIR=" + b.WorkDir("upstream"),
-		"GRAVES_DOWNLOADS_DIR=" + b.WorkDir("downloads"), "GRAVES_OUT_DIR=" + b.WorkDir("out"),
+		"GRAVES_DOWNLOADS_DIR=" + b.WorkDir("downloads"),
 		"GRAVES_UPSTREAM_REF=" + b.Manifest.Upstream.PinnedRef(),
 		"GRAVES_MODE=" + b.Mode, "GRAVES_TAG=" + tag,
 		"GRAVES_VERSION=" + version, "GRAVES_FILE_VERSION=" + FileVersion(version),
 		"GRAVES_RUN=" + Run()}
+	// The tests job publishes nothing, so it has no output directory.
+	if b.Target.Name != manifest.TestsName {
+		env = append(env, "GRAVES_OUT_DIR="+b.WorkDir("out"))
+	}
 	if r := b.Manifest.Upstream.Release; r != nil {
 		env = append(env, "GRAVES_UPSTREAM_ASSET="+filepath.Join(b.WorkDir("upstream"),
 			r.Asset))
@@ -280,13 +284,23 @@ func (b *Builder) Build(ctx context.Context) error {
 			for _, env := range declared {
 				args = append(args, "-e", env)
 			}
+			if b.Target.Name == manifest.TestsName {
+				// The image may set GRAVES_OUT_DIR itself.
+				args = append(args, "--unsetenv", "GRAVES_OUT_DIR")
+			}
 			args = append(args, b.Target.Image, "bash", "-euo", "pipefail", "-c", step)
+		} else if b.Target.Name == manifest.TestsName {
+			// Host steps inherit the environment of graves, which may set GRAVES_OUT_DIR.
+			name, args = "env", append([]string{"-u", "GRAVES_OUT_DIR", name}, args...)
 		}
 		err := ci.RunCommand(ctx, ci.WithCommand(name, args...),
 			ci.WithCommandDir(b.SourceDir()), ci.WithCommandEnv(b.Environment()...))
 		if err != nil {
 			return fmt.Errorf("%s/%s step %d: %w", b.Name, b.Target.Name, i+1, err)
 		}
+	}
+	if b.Target.Name == manifest.TestsName {
+		return nil
 	}
 	return b.Package()
 }

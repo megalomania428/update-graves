@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 # cspell:ignore nullglob msvc xwin nsis lzma libdonutbrowser appimage rustup rustc
-# cspell:ignore RUSTFLAGS donutbrowser
+# cspell:ignore RUSTFLAGS donutbrowser metainfo endgroup
 # Runs in the toolchain image from the upstream clone: builds GRAVES_TARGET and
-# leaves its only asset in GRAVES_OUT_DIR.
+# leaves its only asset in GRAVES_OUT_DIR, or runs the upstream tests for tests.
 upstream="${GRAVES_UPSTREAM_DIR:?}"
-out="${GRAVES_OUT_DIR:?}"
 target_dir="${upstream}/src-tauri/target"
 name="donutbrowser-${GRAVES_FILE_VERSION:?}"
 # build.rs embeds BUILD_TAG as the application version.
@@ -64,7 +63,10 @@ clean_own() {
   rm -rf "${target_dir}/appimage"
 }
 clean_own
-mkdir -p "${out}"
+if [[ "${GRAVES_TARGET:?}" != 'tests' ]]; then
+  out="${GRAVES_OUT_DIR:?}"
+  mkdir -p "${out}"
+fi
 pnpm install --frozen-lockfile
 case "${GRAVES_TARGET:?}" in
 lnx-app)
@@ -122,6 +124,65 @@ win-prt | win-set)
       "${portable}")
     rm -rf "${work}"
   fi
+  ;;
+tests)
+  # The sidecars the upstream lint-rs workflow prepares before pnpm test: a debug
+  # donut-proxy, which the proxy tests run too, and the verified Xray-core.
+  host="$(rustc -vV | sed -n 's|host: ||p')"
+  (cd src-tauri && cargo build --bin donut-proxy)
+  mkdir -p src-tauri/binaries
+  cp -v src-tauri/target/debug/donut-proxy "src-tauri/binaries/donut-proxy-${host}"
+  node src-tauri/download-xray.mjs --target "${host}"
+  # Skipped in cargo test --lib: two fail with patches 002/003, one needs non-root.
+  lib_skip='--skip tests::test_no_unused_tauri_commands'
+  lib_skip+=' --skip mcp_server::tests::send_feedback_checks_its_arguments'
+  lib_skip+='_and_shows_the_person_what_was_sent'
+  lib_skip+=' --skip profile::password::tests::a_seal_that_fails_keeps_the_copy'
+  lib_skip+='_for_the_next_launch_to_seal'
+  # The scripts of the upstream pnpm test chain, one by one; a check that cannot pass
+  # here stays commented out with its cause.
+  checks=(
+    'pnpm test:themes'
+    'pnpm test:tips'
+    'pnpm test:window-decorations'
+    'pnpm test:cookie-bot-limits'
+    'pnpm test:cookie-bot-outcomes'
+    'pnpm test:recipes'
+    'pnpm test:agent-console'
+    'pnpm test:api-examples'
+    'pnpm test:backend-errors'
+    'pnpm test:i18n-parity'
+    'pnpm test:proxy-string'
+    'pnpm test:proxy-type'
+    'pnpm test:proxy-first-hop-claims'
+    'pnpm test:profile-search'
+    'pnpm test:palette-search'
+    'pnpm test:ui-sounds'
+    'pnpm test:schedules'
+    'pnpm test:team-activity'
+    'pnpm test:table-tools'
+    'pnpm test:motion'
+    'pnpm test:donut-lab'
+    'pnpm test:profile-store'
+    'pnpm test:licenses'
+    'pnpm test:xray-packaging'
+    'pnpm test:appimage-metainfo'
+    "cd src-tauri && cargo test --lib -- --exact ${lib_skip}"
+    'cd src-tauri && cargo test --test donut_proxy_integration'
+    'cd src-tauri && cargo test --test vpn_integration'
+    'pnpm test:sync-e2e'
+  )
+  for check in "${checks[@]}"; do
+    echo "::group::tests: ${check}"
+    start="${SECONDS}"
+    if ! bash -euo pipefail -c "${check}"; then
+      echo '::endgroup::'
+      echo "::error::tests: ${check} failed after $((SECONDS - start))s"
+      exit 1
+    fi
+    echo '::endgroup::'
+    echo "tests: ${check} done in $((SECONDS - start))s"
+  done
   ;;
 *)
   echo "unsupported GRAVES_TARGET: ${GRAVES_TARGET}" >&2
