@@ -1,6 +1,6 @@
 diff -ruN -x .git a/src/client/src/api/parsers.ts b/src/client/src/api/parsers.ts
---- a/src/client/src/api/parsers.ts	2026-11-27 16:05:21.318512567 +0000
-+++ b/src/client/src/api/parsers.ts	2026-11-27 17:31:59.677497219 +0000
+--- a/src/client/src/api/parsers.ts	2026-12-07 14:43:57.966469269 +0000
++++ b/src/client/src/api/parsers.ts	2026-12-07 14:43:58.178474504 +0000
 @@ -2,6 +2,7 @@
  import { parseMachineStatusSnapshot, type MachineStatusSnapshot, type MachineStatusUiEvent } from "../../../shared/machineStatus";
  import type { JsonValue, PiPackageInfo, PiPackageInstallableSuggestion, PiPackageMutationAction, PiPackageMutationResponse, PiPackageScope, PiPackagesResponse, SessionActivity, SessionStartupProgressEvent, SessionTreeForkResult, SessionTreeNavigateResult, SessionTreeNode, SessionTreeNodeKind, SessionTreeSnapshot, WorkspaceProviderDiagnostic, WorkspaceProviderDiagnosticCode, WorkspaceProviderResolution, WorkspaceProviderResolutionStatus, WorkspaceProviderTier } from "../../../shared/apiTypes";
@@ -65,8 +65,8 @@ diff -ruN -x .git a/src/client/src/api/parsers.ts b/src/client/src/api/parsers.t
    const value = record[key];
    if (value === undefined) return undefined;
 diff -ruN -x .git a/src/client/src/chatMessages.ts b/src/client/src/chatMessages.ts
---- a/src/client/src/chatMessages.ts	2026-11-27 16:05:21.298512111 +0000
-+++ b/src/client/src/chatMessages.ts	2026-11-27 17:31:28.696631282 +0000
+--- a/src/client/src/chatMessages.ts	2026-12-07 14:43:57.938468577 +0000
++++ b/src/client/src/chatMessages.ts	2026-12-07 15:54:09.157434463 +0000
 @@ -12,7 +12,9 @@
  
  export function withMessageMeta(line: ChatLine, rawMessage: unknown): ChatLine {
@@ -121,7 +121,7 @@ diff -ruN -x .git a/src/client/src/chatMessages.ts b/src/client/src/chatMessages
    };
 diff -ruN -x .git a/src/client/src/chatTranscript.toolInput.test.ts b/src/client/src/chatTranscript.toolInput.test.ts
 --- a/src/client/src/chatTranscript.toolInput.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/client/src/chatTranscript.toolInput.test.ts	2026-11-28 01:08:02.767158064 +0000
++++ b/src/client/src/chatTranscript.toolInput.test.ts	2026-12-07 14:43:58.178474504 +0000
 @@ -0,0 +1,214 @@
 +import { describe, expect, it } from "vitest";
 +import type { ToolInputOperation } from "../../shared/apiTypes";
@@ -338,8 +338,8 @@ diff -ruN -x .git a/src/client/src/chatTranscript.toolInput.test.ts b/src/client
 +  });
 +});
 diff -ruN -x .git a/src/client/src/chatTranscript.ts b/src/client/src/chatTranscript.ts
---- a/src/client/src/chatTranscript.ts	2026-11-27 16:05:21.302512202 +0000
-+++ b/src/client/src/chatTranscript.ts	2026-11-28 01:04:49.382454206 +0000
+--- a/src/client/src/chatTranscript.ts	2026-12-07 14:43:57.942468676 +0000
++++ b/src/client/src/chatTranscript.ts	2026-12-07 15:54:09.157434463 +0000
 @@ -1,10 +1,12 @@
  import type { SessionStreamSnapshot } from "./api";
  import { appendText, appendThinking, askUserRecordFromToolDetails, normalizeMessage, normalizeMessages, previewFromDetails, summarizeArgs, textMessage } from "./chatMessages";
@@ -577,8 +577,8 @@ diff -ruN -x .git a/src/client/src/chatTranscript.ts b/src/client/src/chatTransc
    const { toolCallId, toolName, text, isError, content, details, presentation, endedAt, usage } = result;
    const updated = updateToolExecution(messages, toolCallId, (part) => {
 diff -ruN -x .git a/src/client/src/chatTranscriptStore.ts b/src/client/src/chatTranscriptStore.ts
---- a/src/client/src/chatTranscriptStore.ts	2026-11-27 16:05:21.278511655 +0000
-+++ b/src/client/src/chatTranscriptStore.ts	2026-11-27 17:31:59.677497219 +0000
+--- a/src/client/src/chatTranscriptStore.ts	2026-12-07 14:43:57.910467886 +0000
++++ b/src/client/src/chatTranscriptStore.ts	2026-12-07 14:43:58.178474504 +0000
 @@ -1,6 +1,6 @@
  import { normalizeMessages } from "./chatMessages";
  import type { SessionStreamSnapshot } from "./api";
@@ -599,9 +599,24 @@ diff -ruN -x .git a/src/client/src/chatTranscriptStore.ts b/src/client/src/chatT
    /**
     * Seed the join-time in-flight partial assistant message on top of the
     * committed history view. Returns a new in-memory message list; the raw
+diff -ruN -x .git a/src/client/src/components/FormattedText.ts b/src/client/src/components/FormattedText.ts
+--- a/src/client/src/components/FormattedText.ts	2026-12-07 14:43:57.926468281 +0000
++++ b/src/client/src/components/FormattedText.ts	2026-12-07 14:44:14.202870193 +0000
+@@ -25,8 +25,10 @@
+   private textExtended = false;
+   private textStreaming = false;
+ 
++  // Text that extends the previous one is rendered once during a stream, so
++  // caching it would only evict the Markdown of finished messages.
+   override render() {
+-    return html`<div class="formatted" dir="auto" @click=${this.onFormattedClick} @dblclick=${selectInlineCodeOnDoubleClick}>${unsafeHTML(toSafeMarkdownHtml(this.text))}</div>`;
++    return html`<div class="formatted" dir="auto" @click=${this.onFormattedClick} @dblclick=${selectInlineCodeOnDoubleClick}>${unsafeHTML(toSafeMarkdownHtml(this.text, { cache: !this.textExtended }))}</div>`;
+   }
+ 
+   override willUpdate(changed: Map<PropertyKey, unknown>): void {
 diff -ruN -x .git a/src/client/src/components/shared.ts b/src/client/src/components/shared.ts
---- a/src/client/src/components/shared.ts	2026-11-27 16:05:21.306512293 +0000
-+++ b/src/client/src/components/shared.ts	2026-11-27 17:31:28.696631282 +0000
+--- a/src/client/src/components/shared.ts	2026-12-07 14:43:57.950468874 +0000
++++ b/src/client/src/components/shared.ts	2026-12-07 15:54:09.161434561 +0000
 @@ -48,6 +48,8 @@
    toolName: string;
    summary: string;
@@ -629,7 +644,7 @@ diff -ruN -x .git a/src/client/src/components/shared.ts b/src/client/src/compone
    source?: "compaction" | "branch_summary";
 diff -ruN -x .git a/src/client/src/controllers/sessionController.toolInput.test.ts b/src/client/src/controllers/sessionController.toolInput.test.ts
 --- a/src/client/src/controllers/sessionController.toolInput.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/client/src/controllers/sessionController.toolInput.test.ts	2026-11-27 19:50:18.043468145 +0000
++++ b/src/client/src/controllers/sessionController.toolInput.test.ts	2026-12-07 15:35:40.209867862 +0000
 @@ -0,0 +1,193 @@
 +import { describe, expect, it, vi } from "vitest";
 +import type { ToolInputOperation } from "../../../shared/apiTypes";
@@ -681,7 +696,7 @@ diff -ruN -x .git a/src/client/src/controllers/sessionController.toolInput.test.
 +}
 +
 +describe("SessionController streamed tool input", () => {
-+  it("applies tool input once per animation frame", async () => {
++  it("applies the first tool input after a pause on the next frame, batched", async () => {
 +    const h = setup([idle]);
 +    await h.controller.selectSession(oldSession, { updateUrl: false });
 +    const before = h.state().messages;
@@ -693,7 +708,7 @@ diff -ruN -x .git a/src/client/src/controllers/sessionController.toolInput.test.
 +    expect(h.state().messages).toEqual([{ role: "tool", streamId, parts: [{ type: "toolExecution", toolCallId: "call-1", toolName: "write", summary: "a.txt", args: { path: "a.txt", content: "one\ntwo" }, status: "pending", inputRevision: 3 }] }]);
 +  });
 +
-+  it("applies queued input before a message.end of the same frame", async () => {
++  it("applies queued input before a message.end that arrives before the flush", async () => {
 +    const h = setup([idle]);
 +    await h.controller.selectSession(oldSession, { updateUrl: false });
 +    h.socket.emit(input("call-1", 1, { op: "set", args: { path: "a.txt", content: "one\n" } }, 1));
@@ -824,22 +839,466 @@ diff -ruN -x .git a/src/client/src/controllers/sessionController.toolInput.test.
 +    await selecting;
 +  });
 +});
+diff -ruN -x .git a/src/client/src/controllers/sessionController.transcriptPacing.test.ts b/src/client/src/controllers/sessionController.transcriptPacing.test.ts
+--- a/src/client/src/controllers/sessionController.transcriptPacing.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/client/src/controllers/sessionController.transcriptPacing.test.ts	2026-12-07 15:54:16.581617762 +0000
+@@ -0,0 +1,424 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { initialAppState } from "../appState";
++import { ChatTranscriptStore } from "../chatTranscriptStore";
++import type { ChatLine } from "../components/shared";
++import type { SessionUiEvent } from "../sessionSocket";
++import { SessionController } from "./sessionController";
++import { defaultApi, EmitSocket, emptyPage, oldSession, replacementSession, runPendingAnimationFrames, sessionLookupId, status, workspace, type AppState } from "./sessionController.testSupport";
++
++let now = 0;
++
++beforeEach(() => {
++  now = 0;
++  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
++  vi.spyOn(performance, "now").mockImplementation(() => now);
++});
++
++afterEach(() => {
++  vi.restoreAllMocks();
++  vi.useRealTimers();
++});
++
++// The controller reads its clock from performance.now, so the clock and the fake
++// timers move together.
++async function advance(ms: number): Promise<void> {
++  now += ms;
++  await vi.advanceTimersByTimeAsync(ms);
++}
++
++function delta(text: string, seq: number): SessionUiEvent {
++  return { type: "assistant.delta", text, seq };
++}
++
++function toolInput(revision: number, seq: number): SessionUiEvent {
++  return {
++    type: "tool.input",
++    streamId: "stream-1",
++    toolCallId: "call-1",
++    toolName: "write",
++    revision,
++    operation: { op: "set", args: { path: "a.txt", content: `v${String(revision)}` } },
++    seq,
++  };
++}
++
++function transcriptOf(events: SessionUiEvent[]): ChatLine[] {
++  const store = new ChatTranscriptStore({ read: () => undefined, write: () => undefined });
++  return events.reduce<ChatLine[]>((messages, event) => {
++    if (event.type === "tool.input") return store.applyToolInput(messages, event).messages;
++    return store.applyLiveEvent(messages, event) ?? messages;
++  }, []);
++}
++
++async function setup() {
++  const socket = new EmitSocket();
++  let state: AppState = { ...initialAppState(), selectedWorkspace: workspace, sessions: [oldSession, replacementSession] };
++  let messageWrites = 0;
++  const controller = new SessionController(
++    () => state,
++    (patch) => {
++      if (patch.messages !== undefined) messageWrites += 1;
++      state = { ...state, ...patch };
++    },
++    () => undefined,
++    undefined,
++    {
++      socket,
++      transcripts: new ChatTranscriptStore({ read: () => undefined, write: () => undefined }),
++      api: {
++        ...defaultApi,
++        messages: () => Promise.resolve(emptyPage),
++        status: (session) => Promise.resolve(status(sessionLookupId(session))),
++        streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
++        thinkingLevels: () => Promise.resolve({ levels: [] }),
++      },
++    },
++  );
++  await controller.selectSession(oldSession, { updateUrl: false });
++  return { controller, socket, state: () => state, messageWrites: () => messageWrites };
++}
++
++// The stub keeps listeners by event name, so only the named event reaches them.
++function stubDocument(isHidden: () => boolean) {
++  const listeners = new Map<string, Set<() => void>>();
++  const document = {
++    get hidden() { return isHidden(); },
++    addEventListener: (type: string, listener: () => void) => {
++      listeners.set(type, (listeners.get(type) ?? new Set()).add(listener));
++    },
++    removeEventListener: (type: string, listener: () => void) => { listeners.get(type)?.delete(listener); },
++  };
++  const dispatch = (type: string) => { for (const listener of [...(listeners.get(type) ?? [])]) listener(); };
++  return { document, dispatch };
++}
++
++// A browser spends renderMs on style, layout and paint after the frame callback and
++// before the measuring timeout fires.
++async function renderFirst(h: Awaited<ReturnType<typeof setup>>, event: SessionUiEvent, renderMs = 0): Promise<void> {
++  h.socket.emit(event);
++  runPendingAnimationFrames();
++  now += renderMs;
++  await advance(0);
++}
++
++describe("SessionController streamed transcript pacing", () => {
++  it("renders the first streamed event after a pause on the next frame", async () => {
++    const h = await setup();
++    const first = delta("one", 1);
++    const second = delta(" two", 2);
++    h.socket.emit(first);
++    expect(h.state().messages).toEqual([]);
++    runPendingAnimationFrames();
++    expect(h.state().messages).toEqual(transcriptOf([first]));
++    await advance(0);
++    await advance(333);
++    h.socket.emit(second);
++    runPendingAnimationFrames();
++    expect(h.state().messages).toEqual(transcriptOf([first, second]));
++  });
++
++  it("applies the events of an interval in one flush no earlier than 333 ms after the last render", async () => {
++    const h = await setup();
++    const first = delta("one", 1);
++    const second = delta(" two", 2);
++    const third = delta(" three", 3);
++    await renderFirst(h, first);
++    const rendered = h.state().messages;
++    const writes = h.messageWrites();
++    h.socket.emit(second);
++    runPendingAnimationFrames();
++    await advance(332);
++    h.socket.emit(third);
++    runPendingAnimationFrames();
++    expect(h.state().messages).toBe(rendered);
++    await advance(1);
++    expect(h.state().messages).toEqual(transcriptOf([first, second, third]));
++    expect(h.messageWrites()).toBe(writes + 1);
++  });
++
++  it("stretches the interval to four durations of a long last render", async () => {
++    const h = await setup();
++    const first = delta("one", 1);
++    const second = delta(" two", 2);
++    await renderFirst(h, first, 200);
++    const rendered = h.state().messages;
++    h.socket.emit(second);
++    runPendingAnimationFrames();
++    await advance(799);
++    expect(h.state().messages).toBe(rendered);
++    await advance(1);
++    expect(h.state().messages).toEqual(transcriptOf([first, second]));
++  });
++
++  it("applies the queued events at once before an infrequent event", async () => {
++    const h = await setup();
++    const first = delta("one", 1);
++    const second = delta(" two", 2);
++    const append: SessionUiEvent = { type: "message.append", message: { role: "assistant", content: "next" }, seq: 3 };
++    await renderFirst(h, first);
++    h.socket.emit(second);
++    h.socket.emit(append);
++    const applied = h.state().messages;
++    expect(applied).toEqual(transcriptOf([first, second, append]));
++    expect(applied).not.toEqual(transcriptOf([first, append, second]));
++    await advance(333);
++    runPendingAnimationFrames();
++    expect(h.state().messages).toBe(applied);
++  });
++
++  it("makes a streamed event wait after an infrequent event rendered the transcript", async () => {
++    const h = await setup();
++    const append: SessionUiEvent = { type: "message.append", message: { role: "assistant", content: "first" }, seq: 1 };
++    const next = delta("two", 2);
++    h.socket.emit(append);
++    const appended = h.state().messages;
++    expect(appended).toEqual(transcriptOf([append]));
++    runPendingAnimationFrames();
++    await advance(0);
++    h.socket.emit(next);
++    runPendingAnimationFrames();
++    await advance(332);
++    expect(h.state().messages).toBe(appended);
++    await advance(1);
++    expect(h.state().messages).toEqual(transcriptOf([append, next]));
++  });
++
++  it("applies a streamed event on the next frame after an infrequent event that left the transcript unchanged", async () => {
++    const h = await setup();
++    const unknownTool: SessionUiEvent = { type: "tool.update", toolName: "bash", toolCallId: "missing", text: "x", seq: 1 };
++    const next = delta("one", 2);
++    h.socket.emit(unknownTool);
++    expect(h.state().messages).toEqual([]);
++    runPendingAnimationFrames();
++    h.socket.emit(next);
++    runPendingAnimationFrames();
++    expect(h.state().messages).toEqual(transcriptOf([next]));
++  });
++
++  it("does not delay a streamed event after an unchanged infrequent event once the interval has passed", async () => {
++    const h = await setup();
++    const first = delta("one", 1);
++    const unknownTool: SessionUiEvent = { type: "tool.update", toolName: "bash", toolCallId: "missing", text: "x", seq: 2 };
++    const next = delta(" two", 3);
++    await renderFirst(h, first);
++    await advance(1000);
++    h.socket.emit(unknownTool);
++    runPendingAnimationFrames();
++    h.socket.emit(next);
++    runPendingAnimationFrames();
++    expect(h.state().messages).toEqual(transcriptOf([first, next]));
++  });
++
++  it("drops the measure of a render that the page hid before its frame", async () => {
++    let hidden = false;
++    const { document, dispatch } = stubDocument(() => hidden);
++    vi.stubGlobal("document", document);
++    const h = await setup();
++    const first = delta("one", 1);
++    const second = delta(" two", 2);
++    const third = delta(" three", 3);
++    const fourth = delta(" four", 4);
++    await renderFirst(h, first);
++    h.socket.emit(second);
++    await advance(333);
++    expect(h.state().messages).toEqual(transcriptOf([first, second]));
++    hidden = true;
++    dispatch("visibilitychange");
++    await advance(30_000);
++    h.socket.emit(third);
++    hidden = false;
++    dispatch("visibilitychange");
++    runPendingAnimationFrames();
++    expect(h.state().messages).toEqual(transcriptOf([first, second, third]));
++    await advance(0);
++    h.socket.emit(fourth);
++    await advance(333);
++    expect(h.state().messages).toEqual(transcriptOf([first, second, third, fourth]));
++  });
++
++  it("counts at most a second of a render that blocked the main thread after a frame flush", async () => {
++    const h = await setup();
++    const first = delta("one", 1);
++    const second = delta(" two", 2);
++    h.socket.emit(first);
++    runPendingAnimationFrames();
++    now += 5000;
++    await advance(0);
++    const rendered = h.state().messages;
++    h.socket.emit(second);
++    runPendingAnimationFrames();
++    await advance(3999);
++    expect(h.state().messages).toBe(rendered);
++    await advance(1);
++    expect(h.state().messages).toEqual(transcriptOf([first, second]));
++  });
++
++  it("counts at most a second of a render that blocked the main thread after a timer flush", async () => {
++    const h = await setup();
++    const first = delta("one", 1);
++    const second = delta(" two", 2);
++    const third = delta(" three", 3);
++    await renderFirst(h, first);
++    h.socket.emit(second);
++    await advance(333);
++    runPendingAnimationFrames();
++    now += 5000;
++    await advance(0);
++    const rendered = h.state().messages;
++    expect(rendered).toEqual(transcriptOf([first, second]));
++    h.socket.emit(third);
++    runPendingAnimationFrames();
++    await advance(3999);
++    expect(h.state().messages).toBe(rendered);
++    await advance(1);
++    expect(h.state().messages).toEqual(transcriptOf([first, second, third]));
++  });
++
++  it("keeps the interval when an infrequent event leaves the transcript unchanged inside it", async () => {
++    const h = await setup();
++    const first = delta("one", 1);
++    const unknownTool: SessionUiEvent = { type: "tool.update", toolName: "bash", toolCallId: "missing", text: "x", seq: 2 };
++    const second = delta(" two", 3);
++    await advance(100);
++    await renderFirst(h, first);
++    const rendered = h.state().messages;
++    await advance(100);
++    h.socket.emit(unknownTool);
++    h.socket.emit(second);
++    runPendingAnimationFrames();
++    await advance(232);
++    expect(h.state().messages).toBe(rendered);
++    await advance(1);
++    expect(h.state().messages).toEqual(transcriptOf([first, second]));
++  });
++
++  it("measures a timer flush through a frame and stretches the next interval", async () => {
++    const h = await setup();
++    const first = delta("one", 1);
++    const second = delta(" two", 2);
++    const third = delta(" three", 3);
++    await renderFirst(h, first);
++    h.socket.emit(second);
++    await advance(333);
++    runPendingAnimationFrames();
++    now += 200;
++    await advance(0);
++    const rendered = h.state().messages;
++    expect(rendered).toEqual(transcriptOf([first, second]));
++    h.socket.emit(third);
++    await advance(799);
++    expect(h.state().messages).toBe(rendered);
++    await advance(1);
++    expect(h.state().messages).toEqual(transcriptOf([first, second, third]));
++  });
++
++  it("measures an infrequent event that changed the transcript and stretches the next interval", async () => {
++    const h = await setup();
++    const first = delta("one", 1);
++    const append: SessionUiEvent = { type: "message.append", message: { role: "assistant", content: "next" }, seq: 2 };
++    const next = delta(" two", 3);
++    await renderFirst(h, first);
++    await advance(1000);
++    h.socket.emit(append);
++    await advance(0);
++    runPendingAnimationFrames();
++    now += 200;
++    await advance(0);
++    const rendered = h.state().messages;
++    expect(rendered).toEqual(transcriptOf([first, append]));
++    h.socket.emit(next);
++    await advance(799);
++    expect(h.state().messages).toBe(rendered);
++    await advance(1);
++    expect(h.state().messages).toEqual(transcriptOf([first, append, next]));
++  });
++
++  it("starts no measure for a timer flush on a hidden page and counts the interval from the last measure", async () => {
++    let hidden = false;
++    const { document, dispatch } = stubDocument(() => hidden);
++    vi.stubGlobal("document", document);
++    const h = await setup();
++    const first = delta("one", 1);
++    const second = delta(" two", 2);
++    const third = delta(" three", 3);
++    await renderFirst(h, first);
++    hidden = true;
++    dispatch("visibilitychange");
++    h.socket.emit(second);
++    await advance(333);
++    expect(h.state().messages).toEqual(transcriptOf([first, second]));
++    await advance(30_000);
++    hidden = false;
++    dispatch("visibilitychange");
++    h.socket.emit(third);
++    runPendingAnimationFrames();
++    expect(h.state().messages).toEqual(transcriptOf([first, second, third]));
++  });
++
++  it("applies the events that arrived during a measure in one flush an interval after it ended", async () => {
++    const h = await setup();
++    const first = delta("one", 1);
++    const second = delta(" two", 2);
++    const third = delta(" three", 3);
++    h.socket.emit(first);
++    runPendingAnimationFrames();
++    const rendered = h.state().messages;
++    const writes = h.messageWrites();
++    h.socket.emit(second);
++    h.socket.emit(third);
++    runPendingAnimationFrames();
++    expect(h.state().messages).toBe(rendered);
++    now += 50;
++    await advance(0);
++    await advance(332);
++    expect(h.state().messages).toBe(rendered);
++    await advance(1);
++    expect(h.state().messages).toEqual(transcriptOf([first, second, third]));
++    expect(h.messageWrites()).toBe(writes + 1);
++  });
++
++  it("holds tool input with the streamed events of an interval and applies them in arrival order", async () => {
++    const h = await setup();
++    const first = delta("one", 1);
++    const second = delta(" two", 2);
++    const input = toolInput(1, 3);
++    const third = delta(" three", 4);
++    await renderFirst(h, first);
++    const rendered = h.state().messages;
++    h.socket.emit(second);
++    h.socket.emit(input);
++    h.socket.emit(third);
++    runPendingAnimationFrames();
++    await advance(332);
++    expect(h.state().messages).toBe(rendered);
++    await advance(1);
++    const applied = h.state().messages;
++    expect(applied).toEqual(transcriptOf([first, second, input, third]));
++    expect(applied).not.toEqual(transcriptOf([first, second, third, input]));
++  });
++
++  it("renders the first event of a newly selected session on the next frame after a session change during a measure", async () => {
++    const h = await setup();
++    const first = delta("one", 1);
++    const other = delta("other", 1);
++    h.socket.emit(first);
++    runPendingAnimationFrames();
++    await h.controller.selectSession(replacementSession, { updateUrl: false });
++    h.socket.emit(other);
++    runPendingAnimationFrames();
++    expect(h.state().messages).toEqual(transcriptOf([other]));
++  });
++
++  it("applies status and activity on the next frame while streamed events wait", async () => {
++    const h = await setup();
++    await renderFirst(h, delta("one", 1));
++    const rendered = h.state().messages;
++    h.socket.emit(delta(" two", 2));
++    h.socket.emit({ type: "status.update", status: { ...status(oldSession.id), isStreaming: true, messageCount: 42 } });
++    h.socket.emit({ type: "activity.update", activity: { sessionId: oldSession.id, phase: "active", label: "streaming", at: "t1" } });
++    runPendingAnimationFrames();
++    expect(h.state().status?.messageCount).toBe(42);
++    expect(h.state().activity?.label).toBe("streaming");
++    expect(h.state().messages).toBe(rendered);
++  });
++});
 diff -ruN -x .git a/src/client/src/controllers/sessionController.ts b/src/client/src/controllers/sessionController.ts
---- a/src/client/src/controllers/sessionController.ts	2026-11-27 16:05:21.322512657 +0000
-+++ b/src/client/src/controllers/sessionController.ts	2026-11-27 19:50:18.043468145 +0000
-@@ -20,6 +20,8 @@
+--- a/src/client/src/controllers/sessionController.ts	2026-12-07 14:43:57.970469368 +0000
++++ b/src/client/src/controllers/sessionController.ts	2026-12-07 15:35:32.213672531 +0000
+@@ -20,6 +20,19 @@
  import { TrailingRefreshCoordinator } from "./trailingRefreshCoordinator";
  
  const MESSAGE_PAGE_SIZE = 100;
 +/** Minimum wait before missed tool input may ask for another snapshot after a failed one. */
 +const TOOL_INPUT_GAP_RETRY_MS = 1000;
++/** Shortest wait between transcript renders of streamed events. */
++const TRANSCRIPT_RENDER_MIN_INTERVAL_MS = 333;
++/** Streamed events wait this many durations of the last transcript render, so rendering takes at most a fifth of the time. */
++const TRANSCRIPT_RENDER_COST_FACTOR = 4;
++/** Longest transcript render that counts, so a blocked main thread cannot stretch the interval. */
++const TRANSCRIPT_RENDER_MAX_COUNTED_MS = 1000;
++
++interface TranscriptRenderMeasure {
++  frame: number | undefined;
++  timer: ReturnType<typeof setTimeout> | undefined;
++}
  
  export interface SessionEventSocket {
    connect(
-@@ -138,6 +140,10 @@
+@@ -138,6 +151,15 @@
    private pendingStatusBySession = new Map<string, SessionStatus>();
    private pendingActivityBySession = new Map<string, SessionActivity>();
    private pendingFrame: number | undefined;
++  private flushTranscriptOnFrame = false;
++  private pendingTranscriptTimer: ReturnType<typeof setTimeout> | undefined;
++  private pendingTranscriptRenderMeasure: TranscriptRenderMeasure | undefined;
++  private lastTranscriptRenderEnd: number | undefined;
++  private lastTranscriptRenderMs = 0;
 +  /** Calls whose missed input revision already asked for the current snapshot refresh. */
 +  private readonly toolInputGaps = new Set<string>();
 +  /** Pending reset of the gap accounting after a failed refresh; gaps meanwhile ask for nothing. */
@@ -847,7 +1306,7 @@ diff -ruN -x .git a/src/client/src/controllers/sessionController.ts b/src/client
    private pendingSessionStartSeq = 0;
    private pendingQueuedSendSeq = 0;
    private readonly pendingSessionStarts = new Map<string, PendingSessionStart>();
-@@ -1177,12 +1183,17 @@
+@@ -1177,12 +1199,17 @@
          target, events: [],
        };
        this.selectedRefreshBuffer = buffer;
@@ -867,7 +1326,7 @@ diff -ruN -x .git a/src/client/src/controllers/sessionController.ts b/src/client
          ]);
          if (!this.isCurrentRefreshTarget(target)) return;
          const page = streamSnapshot.messagePage ?? await this.api.messages(
-@@ -1207,13 +1218,21 @@
+@@ -1207,13 +1234,21 @@
            selectionSeq: target.selectionSeq,
            partialJson: selectedRefreshPartialJson(streamSnapshot),
          };
@@ -889,7 +1348,7 @@ diff -ruN -x .git a/src/client/src/controllers/sessionController.ts b/src/client
        }
      });
    }
-@@ -1230,6 +1249,8 @@
+@@ -1230,6 +1265,8 @@
    private isUnchangedSelectedRefresh(target: SelectedSessionRefreshTarget, key: string, page: MessagePage, status: SessionStatus, streamSnapshot: SessionStreamSnapshot): boolean {
      const last = this.lastAppliedSelectedRefresh;
      if (last?.selectionSeq !== target.selectionSeq) return false;
@@ -898,32 +1357,200 @@ diff -ruN -x .git a/src/client/src/controllers/sessionController.ts b/src/client
      if (selectedRefreshPartialJson(streamSnapshot) !== last.partialJson) return false;
      if (!isHistoryTailSlice(this.transcripts.rawHistoryPage(key), page)) return false;
      if (JSON.stringify(status) !== JSON.stringify(this.getState().status)) return false;
-@@ -1880,8 +1901,19 @@
-       const events = this.pendingTranscriptEvents;
-       this.pendingTranscriptEvents = [];
-       let messages = this.getState().messages;
--      for (const event of events) messages = this.transcripts.applyLiveEvent(messages, event) ?? messages;
-+      let gap = false;
-+      for (const event of events) {
-+        if (event.type === "tool.input") {
-+          const applied = this.transcripts.applyToolInput(messages, event);
-+          messages = applied.messages;
-+          if (applied.gap && this.markToolInputGap(event.toolCallId)) gap = true;
-+        } else {
-+          messages = this.transcripts.applyLiveEvent(messages, event) ?? messages;
-+        }
-+      }
-       if (messages !== this.getState().messages) this.setState({ messages });
-+      // A missed revision is repaired by one shared snapshot, never by guessing.
-+      if (gap) void this.refreshSelectedSession(undefined, { silent: true });
+@@ -1684,12 +1721,9 @@
+     // so live content streams directly on top of the seeded partial.
+     if (this.isStreamEventBelowWatermark(event)) return;
+ 
+-    // Status and activity arrive once per token (the server republishes them on
+-    // every transcript event). Buffer them alongside high-frequency transcript
+-    // deltas so the host component renders at most once per animation frame
+-    // instead of once per token. Coalescing these here is what keeps the prompt
+-    // editor's DOM stable during streaming, so in-progress touch gestures (e.g.
+-    // the iOS long-press edit/paste callout) are not interrupted by a re-render.
++    // Status and activity coalesce to one render per animation frame, which keeps
++    // the prompt editor's DOM, and so iOS touch gestures, stable during streaming.
++    // Streamed transcript events render on their own slower clock.
+     if (event.type === "status.update") {
+       this.queueStatusUpdate(event.status);
+       return;
+@@ -1703,6 +1737,8 @@
+       return;
      }
+ 
++    // The queue and this event render together, so they count as one transcript render.
++    const started = performance.now();
+     this.flushPendingUpdates();
+     // Ask frames are applied after the buffered status they were published with,
+     // so the card follows the daemon's own open/close order.
+@@ -1722,9 +1758,11 @@
+       this.applyClosedDialog(event.dialogId, event.reason, event.answer, event.closedAt);
+       return;
+     }
+-    const transcript = this.transcripts.applyLiveEvent(this.getState().messages, event);
++    const previous = this.getState().messages;
++    const transcript = this.transcripts.applyLiveEvent(previous, event);
+     if (transcript) {
+       this.setState({ messages: transcript });
++      if (transcript !== previous) this.measureTranscriptRender(started, false);
+     } else if (event.type === "session.name") {
+       this.applySessionName(event.sessionId, event.name);
+     }
+@@ -1732,7 +1770,7 @@
+ 
+   private queueTranscriptEvent(event: SessionUiEvent): void {
+     this.pendingTranscriptEvents.push(event);
+-    this.schedulePendingFlush();
++    this.scheduleTranscriptFlush();
+   }
+ 
+   private queueStatusUpdate(status: SessionStatus): void {
+@@ -1865,24 +1903,49 @@
+     if (this.pendingFrame !== undefined) return;
+     this.pendingFrame = requestAnimationFrame(() => {
+       this.pendingFrame = undefined;
+-      this.flushPendingUpdates();
++      if (this.flushTranscriptOnFrame) this.flushPendingTranscript(true);
++      this.flushPendingLiveState();
+     });
+   }
+ 
+-  // Apply buffered transcript deltas, activity, and status in one task. Activity
+-  // is applied before status to mirror the server's publish order, so an idle
+-  // status can clear the now-stale active activity it supersedes. Status and
+-  // activity are last-write-wins per session, so iterating the maps applies only
+-  // the latest buffered value per session. These writes run in a single task, so
+-  // Lit batches them into one render.
++  // Apply buffered transcript events, activity, and status in one task, so Lit
++  // batches them into one render.
+   flushPendingUpdates(): void {
+-    if (this.pendingTranscriptEvents.length > 0) {
+-      const events = this.pendingTranscriptEvents;
+-      this.pendingTranscriptEvents = [];
+-      let messages = this.getState().messages;
+-      for (const event of events) messages = this.transcripts.applyLiveEvent(messages, event) ?? messages;
+-      if (messages !== this.getState().messages) this.setState({ messages });
++    this.flushPendingTranscript(false);
++    this.flushPendingLiveState();
++  }
++
++  private flushPendingTranscript(inFrame: boolean): void {
++    this.flushTranscriptOnFrame = false;
++    if (this.pendingTranscriptTimer !== undefined) clearTimeout(this.pendingTranscriptTimer);
++    this.pendingTranscriptTimer = undefined;
++    if (this.pendingTranscriptEvents.length === 0) return;
++    const started = performance.now();
++    const events = this.pendingTranscriptEvents;
++    this.pendingTranscriptEvents = [];
++    let messages = this.getState().messages;
++    let gap = false;
++    for (const event of events) {
++      if (event.type === "tool.input") {
++        const applied = this.transcripts.applyToolInput(messages, event);
++        messages = applied.messages;
++        if (applied.gap && this.markToolInputGap(event.toolCallId)) gap = true;
++      } else {
++        messages = this.transcripts.applyLiveEvent(messages, event) ?? messages;
++      }
+     }
++    if (messages !== this.getState().messages) {
++      this.setState({ messages });
++      this.measureTranscriptRender(started, inFrame);
++    }
++    // A missed revision is repaired by one shared snapshot, never by guessing.
++    if (gap) void this.refreshSelectedSession(undefined, { silent: true });
++  }
++
++  // Activity is applied before status to mirror the server's publish order, so an
++  // idle status can clear the now-stale active activity it supersedes. Both are
++  // last-write-wins per session, so only the latest buffered value applies.
++  private flushPendingLiveState(): void {
      if (this.pendingActivityBySession.size > 0) {
        const activities = Array.from(this.pendingActivityBySession.values());
-@@ -1899,11 +1931,30 @@
+       this.pendingActivityBySession.clear();
+@@ -1895,15 +1958,109 @@
+     }
+   }
+ 
++  // The first streamed event after a pause renders on the next frame; later ones
++  // wait until the last render ended an interval ago.
++  private scheduleTranscriptFlush(): void {
++    if (this.flushTranscriptOnFrame || this.pendingTranscriptTimer !== undefined) return;
++    // A render still being measured schedules the flush when its measurement ends.
++    if (this.pendingTranscriptRenderMeasure !== undefined) return;
++    const interval = Math.max(TRANSCRIPT_RENDER_MIN_INTERVAL_MS, TRANSCRIPT_RENDER_COST_FACTOR * this.lastTranscriptRenderMs);
++    const wait = this.lastTranscriptRenderEnd === undefined ? 0 : this.lastTranscriptRenderEnd + interval - performance.now();
++    if (wait <= 0) {
++      this.flushTranscriptOnFrame = true;
++      this.schedulePendingFlush();
++      return;
++    }
++    this.pendingTranscriptTimer = setTimeout(() => {
++      this.pendingTranscriptTimer = undefined;
++      this.flushPendingTranscript(false);
++    }, Math.ceil(wait));
++  }
++
++  // A timeout queued from a frame callback runs after that frame's style, layout,
++  // and paint, so the measured duration covers the browser's work too.
++  private measureTranscriptRender(started: number, inFrame: boolean): void {
++    this.cancelTranscriptRenderMeasure();
++    // A hidden page runs no frames, so the measure would end only when it is shown again.
++    if (typeof document !== "undefined" && document.hidden) return;
++    const measure: TranscriptRenderMeasure = { frame: undefined, timer: undefined };
++    this.pendingTranscriptRenderMeasure = measure;
++    if (typeof document !== "undefined") document.addEventListener("visibilitychange", this.onVisibilityChange);
++    const finish = () => {
++      measure.timer = setTimeout(() => {
++        this.pendingTranscriptRenderMeasure = undefined;
++        this.unwatchVisibility();
++        const ended = performance.now();
++        this.lastTranscriptRenderMs = Math.min(ended - started, TRANSCRIPT_RENDER_MAX_COUNTED_MS);
++        this.lastTranscriptRenderEnd = ended;
++        if (this.pendingTranscriptEvents.length > 0) this.scheduleTranscriptFlush();
++      }, 0);
++    };
++    if (inFrame) {
++      finish();
++      return;
++    }
++    measure.frame = requestAnimationFrame(() => {
++      measure.frame = undefined;
++      finish();
++    });
++  }
++
++  // A measure the page hid before its frame would count the hidden time, so drop it
++  // and let the waiting events schedule from the last measured render.
++  private readonly onVisibilityChange = (): void => {
++    if (!document.hidden || this.pendingTranscriptRenderMeasure === undefined) return;
++    this.cancelTranscriptRenderMeasure();
++    if (this.pendingTranscriptEvents.length > 0) this.scheduleTranscriptFlush();
++  };
++
++  private cancelTranscriptRenderMeasure(): void {
++    const measure = this.pendingTranscriptRenderMeasure;
++    if (measure === undefined) return;
++    this.pendingTranscriptRenderMeasure = undefined;
++    this.unwatchVisibility();
++    if (measure.frame !== undefined) cancelAnimationFrame(measure.frame);
++    if (measure.timer !== undefined) clearTimeout(measure.timer);
++  }
++
++  private unwatchVisibility(): void {
++    if (typeof document !== "undefined") document.removeEventListener("visibilitychange", this.onVisibilityChange);
++  }
++
+   private clearPendingUpdates(): void {
      this.pendingTranscriptEvents = [];
      this.pendingStatusBySession.clear();
      this.pendingActivityBySession.clear();
 +    this.clearToolInputGaps();
++    this.flushTranscriptOnFrame = false;
++    if (this.pendingTranscriptTimer !== undefined) clearTimeout(this.pendingTranscriptTimer);
++    this.pendingTranscriptTimer = undefined;
++    this.cancelTranscriptRenderMeasure();
++    // The next selection starts after a pause, so its first streamed event renders at once.
++    this.lastTranscriptRenderEnd = undefined;
      if (this.pendingFrame === undefined) return;
      cancelAnimationFrame(this.pendingFrame);
      this.pendingFrame = undefined;
@@ -950,7 +1577,7 @@ diff -ruN -x .git a/src/client/src/controllers/sessionController.ts b/src/client
    // Watermark filter for join-time exactly-once application. An event is below
    // the watermark when it belongs to the selected session's seeded snapshot
    // (`seq <= watermark.seq`); such events are already reflected in the committed
-@@ -2064,7 +2115,8 @@
+@@ -2064,7 +2221,8 @@
  }
  
  function isHighFrequencyTranscriptEvent(event: SessionUiEvent): boolean {
@@ -960,9 +1587,66 @@ diff -ruN -x .git a/src/client/src/controllers/sessionController.ts b/src/client
  }
  
  function isSessionNotFoundError(error: unknown): boolean {
+diff -ruN -x .git a/src/client/src/formatting/markdown.test.ts b/src/client/src/formatting/markdown.test.ts
+--- a/src/client/src/formatting/markdown.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/client/src/formatting/markdown.test.ts	2026-12-07 14:44:14.202870193 +0000
+@@ -0,0 +1,25 @@
++// @vitest-environment happy-dom
++
++import { marked } from "marked";
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { toSafeMarkdownHtml } from "./markdown";
++
++describe("toSafeMarkdownHtml", () => {
++  afterEach(() => {
++    vi.restoreAllMocks();
++  });
++
++  it("neither reads nor writes the cache with cache: false and caches without options", () => {
++    const parse = vi.spyOn(marked, "parse");
++    const text = "uncached **streaming** text";
++    const html = toSafeMarkdownHtml(text, { cache: false });
++    expect(toSafeMarkdownHtml(text, { cache: false })).toBe(html);
++    expect(parse).toHaveBeenCalledTimes(2);
++    expect(toSafeMarkdownHtml(text)).toBe(html);
++    expect(parse).toHaveBeenCalledTimes(3);
++    expect(toSafeMarkdownHtml(text)).toBe(html);
++    expect(parse).toHaveBeenCalledTimes(3);
++    expect(toSafeMarkdownHtml(text, { cache: false })).toBe(html);
++    expect(parse).toHaveBeenCalledTimes(4);
++  });
++});
+diff -ruN -x .git a/src/client/src/formatting/markdown.ts b/src/client/src/formatting/markdown.ts
+--- a/src/client/src/formatting/markdown.ts	2026-12-07 14:43:57.874466997 +0000
++++ b/src/client/src/formatting/markdown.ts	2026-12-07 14:44:14.202870193 +0000
+@@ -7,15 +7,18 @@
+ const markdownHtmlCache = new Map<string, string>();
+ const inlineMarkdownHtmlCache = new Map<string, string>();
+ 
+-export function toSafeMarkdownHtml(text: string): string {
+-  const cached = markdownHtmlCache.get(text);
++export function toSafeMarkdownHtml(text: string, options: { cache?: boolean } = {}): string {
++  const useCache = options.cache !== false;
++  const cached = useCache ? markdownHtmlCache.get(text) : undefined;
+   if (cached !== undefined) return cached;
+   const html = marked.parse(text, { async: false, breaks: true, gfm: true, renderer });
+   const safeHtml = sanitizeHtml(html);
+-  markdownHtmlCache.set(text, safeHtml);
+-  if (markdownHtmlCache.size > MAX_MARKDOWN_CACHE_ENTRIES) {
+-    const oldest = markdownHtmlCache.keys().next().value;
+-    if (oldest !== undefined) markdownHtmlCache.delete(oldest);
++  if (useCache) {
++    markdownHtmlCache.set(text, safeHtml);
++    if (markdownHtmlCache.size > MAX_MARKDOWN_CACHE_ENTRIES) {
++      const oldest = markdownHtmlCache.keys().next().value;
++      if (oldest !== undefined) markdownHtmlCache.delete(oldest);
++    }
+   }
+   return safeHtml;
+ }
 diff -ruN -x .git a/src/client/src/sessionSocket.toolInput.test.ts b/src/client/src/sessionSocket.toolInput.test.ts
 --- a/src/client/src/sessionSocket.toolInput.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/client/src/sessionSocket.toolInput.test.ts	2026-11-27 17:33:45.800441022 +0000
++++ b/src/client/src/sessionSocket.toolInput.test.ts	2026-12-07 14:43:58.182474602 +0000
 @@ -0,0 +1,43 @@
 +import { describe, expect, it } from "vitest";
 +import { parseSessionSocketEvent } from "./sessionSocket";
@@ -1008,8 +1692,8 @@ diff -ruN -x .git a/src/client/src/sessionSocket.toolInput.test.ts b/src/client/
 +  });
 +});
 diff -ruN -x .git a/src/server/browserMessageProjection.ts b/src/server/browserMessageProjection.ts
---- a/src/server/browserMessageProjection.ts	2026-11-27 16:05:20.590495982 +0000
-+++ b/src/server/browserMessageProjection.ts	2026-11-27 17:30:43.583364386 +0000
+--- a/src/server/browserMessageProjection.ts	2026-12-07 14:42:53.712882444 +0000
++++ b/src/server/browserMessageProjection.ts	2026-12-07 14:43:58.182474602 +0000
 @@ -26,7 +26,9 @@
  }
  
@@ -1022,8 +1706,8 @@ diff -ruN -x .git a/src/server/browserMessageProjection.ts b/src/server/browserM
    return message === event.message ? event : { ...event, message };
  }
 diff -ruN -x .git a/src/server/sessions/piSessionService.lifecycle.test.ts b/src/server/sessions/piSessionService.lifecycle.test.ts
---- a/src/server/sessions/piSessionService.lifecycle.test.ts	2026-11-27 16:05:21.306512293 +0000
-+++ b/src/server/sessions/piSessionService.lifecycle.test.ts	2026-11-27 19:55:11.738550283 +0000
+--- a/src/server/sessions/piSessionService.lifecycle.test.ts	2026-12-07 14:43:57.954468973 +0000
++++ b/src/server/sessions/piSessionService.lifecycle.test.ts	2026-12-07 15:54:09.149434265 +0000
 @@ -1520,15 +1520,12 @@
  
    it("projects the in-flight partial and matches the event watermark mid-stream", async () => {
@@ -1116,8 +1800,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.lifecycle.test.ts b/src
        await f.service.dispose();
      }
 diff -ruN -x .git a/src/server/sessions/piSessionService.messages.test.ts b/src/server/sessions/piSessionService.messages.test.ts
---- a/src/server/sessions/piSessionService.messages.test.ts	2026-11-27 16:05:21.310512384 +0000
-+++ b/src/server/sessions/piSessionService.messages.test.ts	2026-11-27 19:55:11.734550186 +0000
+--- a/src/server/sessions/piSessionService.messages.test.ts	2026-12-07 14:43:57.954468973 +0000
++++ b/src/server/sessions/piSessionService.messages.test.ts	2026-12-07 14:43:58.182474602 +0000
 @@ -71,13 +71,13 @@
      });
  
@@ -1152,7 +1836,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.messages.test.ts b/src/
    });
 diff -ruN -x .git a/src/server/sessions/piSessionService.toolInput.test.ts b/src/server/sessions/piSessionService.toolInput.test.ts
 --- a/src/server/sessions/piSessionService.toolInput.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/server/sessions/piSessionService.toolInput.test.ts	2026-11-27 19:49:48.030745228 +0000
++++ b/src/server/sessions/piSessionService.toolInput.test.ts	2026-12-07 15:54:09.165434660 +0000
 @@ -0,0 +1,331 @@
 +import { afterEach, describe, expect, it, vi } from "vitest";
 +import type { SessionUiEvent } from "../../shared/apiTypes.js";
@@ -1486,8 +2170,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.toolInput.test.ts b/src
 +  });
 +});
 diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/sessions/piSessionService.ts
---- a/src/server/sessions/piSessionService.ts	2026-11-27 16:05:21.326512749 +0000
-+++ b/src/server/sessions/piSessionService.ts	2026-11-27 19:49:44.662664112 +0000
+--- a/src/server/sessions/piSessionService.ts	2026-12-07 14:43:57.978469565 +0000
++++ b/src/server/sessions/piSessionService.ts	2026-12-07 15:54:09.165434660 +0000
 @@ -1,3 +1,4 @@
 +import { randomUUID } from "node:crypto";
  import { statSync } from "node:fs";
@@ -1814,7 +2498,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    if (typeof value === "string") return value;
 diff -ruN -x .git a/src/server/sessions/publishedAssistantStream.ts b/src/server/sessions/publishedAssistantStream.ts
 --- a/src/server/sessions/publishedAssistantStream.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/server/sessions/publishedAssistantStream.ts	2026-11-27 17:30:35.199128115 +0000
++++ b/src/server/sessions/publishedAssistantStream.ts	2026-12-07 14:43:58.186474702 +0000
 @@ -0,0 +1,126 @@
 +import type { ToolInputOperation } from "../../shared/apiTypes.js";
 +import { applyToolInputSplice, diffToolInput } from "../../shared/toolInputStream.js";
@@ -1943,8 +2627,8 @@ diff -ruN -x .git a/src/server/sessions/publishedAssistantStream.ts b/src/server
 +  return typeof property === "string" ? property : undefined;
 +}
 diff -ruN -x .git a/src/shared/apiTypes.ts b/src/shared/apiTypes.ts
---- a/src/shared/apiTypes.ts	2026-11-27 16:05:21.310512384 +0000
-+++ b/src/shared/apiTypes.ts	2026-11-27 17:30:43.583364386 +0000
+--- a/src/shared/apiTypes.ts	2026-12-07 14:43:57.958469071 +0000
++++ b/src/shared/apiTypes.ts	2026-12-07 14:43:58.186474702 +0000
 @@ -1331,7 +1331,11 @@
   */
  export interface SessionStreamSnapshot {
@@ -2000,7 +2684,7 @@ diff -ruN -x .git a/src/shared/apiTypes.ts b/src/shared/apiTypes.ts
    | { type: "tool.end"; toolName: string; toolCallId: string; text: string; isError: boolean; content?: unknown; details?: unknown; at?: string }
 diff -ruN -x .git a/src/shared/toolInputStream.test.ts b/src/shared/toolInputStream.test.ts
 --- a/src/shared/toolInputStream.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/shared/toolInputStream.test.ts	2026-11-27 17:33:01.367212437 +0000
++++ b/src/shared/toolInputStream.test.ts	2026-12-07 14:43:58.186474702 +0000
 @@ -0,0 +1,86 @@
 +import { describe, expect, it } from "vitest";
 +import { applyToolInputSplice, diffToolInput } from "./toolInputStream";
@@ -2090,7 +2774,7 @@ diff -ruN -x .git a/src/shared/toolInputStream.test.ts b/src/shared/toolInputStr
 +});
 diff -ruN -x .git a/src/shared/toolInputStream.ts b/src/shared/toolInputStream.ts
 --- a/src/shared/toolInputStream.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/shared/toolInputStream.ts	2026-11-27 17:30:35.199128115 +0000
++++ b/src/shared/toolInputStream.ts	2026-12-07 14:43:58.186474702 +0000
 @@ -0,0 +1,124 @@
 +import type { ToolInputPathSegment } from "./apiTypes.js";
 +
