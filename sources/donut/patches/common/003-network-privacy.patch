@@ -1,7 +1,32 @@
+diff -ruN -x .git a/e2e/coverage-map.mjs b/e2e/coverage-map.mjs
+--- a/e2e/coverage-map.mjs	2026-12-08 03:10:20.383668238 +0000
++++ b/e2e/coverage-map.mjs	2026-12-08 03:10:35.756045876 +0000
+@@ -235,9 +235,7 @@
+       "network_capture::list_network_requests",
+       "network_capture::get_network_request",
+       "open_url_with_profile",
+-      "check_missing_binaries",
+       "check_missing_geoip_database",
+-      "ensure_all_binaries_exist",
+       "ensure_active_browsers_downloaded",
+       "update_wayfern_config",
+       "generate_sample_fingerprint",
+diff -ruN -x .git a/e2e/tests/browser.test.mjs b/e2e/tests/browser.test.mjs
+--- a/e2e/tests/browser.test.mjs	2026-12-08 02:29:15.959299207 +0000
++++ b/e2e/tests/browser.test.mjs	2026-12-08 03:10:35.796046859 +0000
+@@ -277,8 +277,6 @@
+       }),
+       true,
+     );
+-    assert.deepEqual(await app.invoke("check_missing_binaries"), []);
+-    assert.deepEqual(await app.invoke("ensure_all_binaries_exist"), []);
+     assert.deepEqual(await app.invoke("ensure_active_browsers_downloaded"), []);
+     assert.deepEqual(await app.invoke("get_supported_browsers"), ["wayfern"]);
+     assert.equal(
 diff -ruN -x .git a/e2e/tests/integrations.test.mjs b/e2e/tests/integrations.test.mjs
---- a/e2e/tests/integrations.test.mjs	2026-11-28 17:10:04.075766785 +0000
-+++ b/e2e/tests/integrations.test.mjs	2026-11-28 17:19:37.815382011 +0000
-@@ -1415,13 +1415,7 @@
+--- a/e2e/tests/integrations.test.mjs	2026-12-08 03:10:20.383668238 +0000
++++ b/e2e/tests/integrations.test.mjs	2026-12-08 03:10:20.511671383 +0000
+@@ -1474,13 +1474,7 @@
        await assertContract(app, "clear_all_version_cache_and_refetch", {
          answers: (value) => assert.equal(value, null),
        });
@@ -17,8 +42,8 @@ diff -ruN -x .git a/e2e/tests/integrations.test.mjs b/e2e/tests/integrations.tes
          notificationId: "missing-e2e-notification",
        });
 diff -ruN -x .git a/e2e/tests/ui.test.mjs b/e2e/tests/ui.test.mjs
---- a/e2e/tests/ui.test.mjs	2026-11-28 17:10:04.079766900 +0000
-+++ b/e2e/tests/ui.test.mjs	2026-11-28 17:19:47.735640865 +0000
+--- a/e2e/tests/ui.test.mjs	2026-12-08 03:10:20.391668435 +0000
++++ b/e2e/tests/ui.test.mjs	2026-12-08 03:10:20.515671481 +0000
 @@ -3200,7 +3200,13 @@
        const body = await app.bodyText();
        if (process.platform !== "darwin") {
@@ -35,8 +60,8 @@ diff -ruN -x .git a/e2e/tests/ui.test.mjs b/e2e/tests/ui.test.mjs
  
        // Setup and the optional product tour are still unfinished, so a crash
 diff -ruN -x .git a/src/app/page.tsx b/src/app/page.tsx
---- a/src/app/page.tsx	2026-11-28 17:10:04.079766900 +0000
-+++ b/src/app/page.tsx	2026-11-28 17:15:29.420803623 +0000
+--- a/src/app/page.tsx	2026-12-08 03:10:20.395668534 +0000
++++ b/src/app/page.tsx	2026-12-08 03:10:20.515671481 +0000
 @@ -1028,73 +1028,12 @@
      }, [reducedMotion, t]),
    );
@@ -164,8 +189,8 @@ diff -ruN -x .git a/src/app/page.tsx b/src/app/page.tsx
      profiles.length,
    ]);
 diff -ruN -x .git a/src/components/create-profile-dialog.tsx b/src/components/create-profile-dialog.tsx
---- a/src/components/create-profile-dialog.tsx	2026-11-28 17:10:04.083767016 +0000
-+++ b/src/components/create-profile-dialog.tsx	2026-11-28 17:14:47.483670599 +0000
+--- a/src/components/create-profile-dialog.tsx	2026-12-08 03:10:20.399668632 +0000
++++ b/src/components/create-profile-dialog.tsx	2026-12-08 03:10:20.519671580 +0000
 @@ -553,9 +553,15 @@
    };
  
@@ -203,8 +228,8 @@ diff -ruN -x .git a/src/components/create-profile-dialog.tsx b/src/components/cr
            )}
  
 diff -ruN -x .git a/src/components/onboarding/scenes.tsx b/src/components/onboarding/scenes.tsx
---- a/src/components/onboarding/scenes.tsx	2026-11-28 17:10:03.355746028 +0000
-+++ b/src/components/onboarding/scenes.tsx	2026-11-28 17:14:39.307448791 +0000
+--- a/src/components/onboarding/scenes.tsx	2026-12-08 02:29:16.107302782 +0000
++++ b/src/components/onboarding/scenes.tsx	2026-12-08 03:10:20.519671580 +0000
 @@ -595,7 +595,7 @@
    phase,
    progress,
@@ -215,8 +240,8 @@ diff -ruN -x .git a/src/components/onboarding/scenes.tsx b/src/components/onboar
    progress: number;
  }) {
 diff -ruN -x .git a/src/components/welcome-dialog.tsx b/src/components/welcome-dialog.tsx
---- a/src/components/welcome-dialog.tsx	2026-11-28 17:10:03.387746951 +0000
-+++ b/src/components/welcome-dialog.tsx	2026-11-28 17:14:34.839327449 +0000
+--- a/src/components/welcome-dialog.tsx	2026-12-08 02:29:16.139303555 +0000
++++ b/src/components/welcome-dialog.tsx	2026-12-08 03:10:20.519671580 +0000
 @@ -455,6 +455,20 @@
        break;
  
@@ -239,8 +264,8 @@ diff -ruN -x .git a/src/components/welcome-dialog.tsx b/src/components/welcome-d
          body = (
            <>
 diff -ruN -x .git a/src/hooks/use-browser-setup.ts b/src/hooks/use-browser-setup.ts
---- a/src/hooks/use-browser-setup.ts	2026-11-28 17:10:03.391747066 +0000
-+++ b/src/hooks/use-browser-setup.ts	2026-11-28 17:40:59.535776393 +0000
+--- a/src/hooks/use-browser-setup.ts	2026-12-08 02:29:16.139303555 +0000
++++ b/src/hooks/use-browser-setup.ts	2026-12-08 03:10:20.519671580 +0000
 @@ -16,7 +16,12 @@
    error?: string;
  }
@@ -274,8 +299,8 @@ diff -ruN -x .git a/src/hooks/use-browser-setup.ts b/src/hooks/use-browser-setup
        setDownloadedBytes(0);
        setTotalBytes(null);
 diff -ruN -x .git a/src/hooks/use-update-notifications.tsx b/src/hooks/use-update-notifications.tsx
---- a/src/hooks/use-update-notifications.tsx	2026-11-28 17:10:03.399747297 +0000
-+++ b/src/hooks/use-update-notifications.tsx	2026-11-28 17:14:19.774917653 +0000
+--- a/src/hooks/use-update-notifications.tsx	2026-12-08 02:29:16.147303748 +0000
++++ b/src/hooks/use-update-notifications.tsx	2026-12-08 03:10:20.519671580 +0000
 @@ -1,7 +1,10 @@
  import { invoke } from "@tauri-apps/api/core";
  import { useCallback, useRef, useState } from "react";
@@ -297,8 +322,8 @@ diff -ruN -x .git a/src/hooks/use-update-notifications.tsx b/src/hooks/use-updat
      if (isCheckingForUpdates.current) {
        console.log("Already checking for updates, skipping duplicate call");
 diff -ruN -x .git a/src/hooks/use-version-updater.ts b/src/hooks/use-version-updater.ts
---- a/src/hooks/use-version-updater.ts	2026-11-28 17:10:03.399747297 +0000
-+++ b/src/hooks/use-version-updater.ts	2026-11-28 17:20:01.524000241 +0000
+--- a/src/hooks/use-version-updater.ts	2026-12-08 02:29:16.147303748 +0000
++++ b/src/hooks/use-version-updater.ts	2026-12-08 03:10:20.519671580 +0000
 @@ -2,7 +2,10 @@
  import { listen } from "@tauri-apps/api/event";
  import { useCallback, useEffect, useRef, useState } from "react";
@@ -344,8 +369,8 @@ diff -ruN -x .git a/src/hooks/use-version-updater.ts b/src/hooks/use-version-upd
          });
        } else {
 diff -ruN -x .git a/src/lib/browser-utils.ts b/src/lib/browser-utils.ts
---- a/src/lib/browser-utils.ts	2026-11-28 17:10:03.427748104 +0000
-+++ b/src/lib/browser-utils.ts	2026-11-28 17:14:08.922621768 +0000
+--- a/src/lib/browser-utils.ts	2026-12-08 02:29:16.175304425 +0000
++++ b/src/lib/browser-utils.ts	2026-12-08 03:10:20.519671580 +0000
 @@ -22,6 +22,8 @@
  
  export { getCurrentOS } from "@/lib/platform";
@@ -356,8 +381,8 @@ diff -ruN -x .git a/src/lib/browser-utils.ts b/src/lib/browser-utils.ts
   * Map internal browser names to display names
   */
 diff -ruN -x .git a/src/lib/mcp.ts b/src/lib/mcp.ts
---- a/src/lib/mcp.ts	2026-11-28 17:10:03.431748219 +0000
-+++ b/src/lib/mcp.ts	2026-11-28 17:15:45.201228032 +0000
+--- a/src/lib/mcp.ts	2026-12-08 02:29:16.179304522 +0000
++++ b/src/lib/mcp.ts	2026-12-08 03:10:20.519671580 +0000
 @@ -1,5 +1,5 @@
  /** Where an agent points to drive this browser through Donut cloud. */
 -export const REMOTE_MCP_URL = "https://api.donutbrowser.com/api/mcp";
@@ -366,8 +391,8 @@ diff -ruN -x .git a/src/lib/mcp.ts b/src/lib/mcp.ts
  /**
   * fx refuses a literal Authorization header in its config and reads the
 diff -ruN -x .git a/src-tauri/src/api_client.rs b/src-tauri/src/api_client.rs
---- a/src-tauri/src/api_client.rs	2026-11-28 17:10:03.251743030 +0000
-+++ b/src-tauri/src/api_client.rs	2026-11-28 17:53:20.306184090 +0000
+--- a/src-tauri/src/api_client.rs	2026-12-08 02:29:16.015300560 +0000
++++ b/src-tauri/src/api_client.rs	2026-12-08 03:10:20.519671580 +0000
 @@ -156,12 +156,6 @@
        .as_secs()
    }
@@ -413,8 +438,8 @@ diff -ruN -x .git a/src-tauri/src/api_client.rs b/src-tauri/src/api_client.rs
      &self,
      browser: &str,
 diff -ruN -x .git a/src-tauri/src/app_auto_updater.rs b/src-tauri/src/app_auto_updater.rs
---- a/src-tauri/src/app_auto_updater.rs	2026-11-28 17:10:04.071766670 +0000
-+++ b/src-tauri/src/app_auto_updater.rs	2026-11-28 17:15:49.697348768 +0000
+--- a/src-tauri/src/app_auto_updater.rs	2026-12-08 03:10:20.375668042 +0000
++++ b/src-tauri/src/app_auto_updater.rs	2026-12-08 03:10:20.523671678 +0000
 @@ -118,7 +118,7 @@
  /// Donut's copy of the newest stable and nightly releases, which the cloud
  /// reads from GitHub with a token. It still answers when GitHub refuses an
@@ -425,8 +450,8 @@ diff -ruN -x .git a/src-tauri/src/app_auto_updater.rs b/src-tauri/src/app_auto_u
  const SOURCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
  /// How long after a check the next one runs.
 diff -ruN -x .git a/src-tauri/src/auto_updater.rs b/src-tauri/src/auto_updater.rs
---- a/src-tauri/src/auto_updater.rs	2026-11-28 17:10:03.255743145 +0000
-+++ b/src-tauri/src/auto_updater.rs	2026-11-28 17:13:45.233973888 +0000
+--- a/src-tauri/src/auto_updater.rs	2026-12-08 02:29:16.019300657 +0000
++++ b/src-tauri/src/auto_updater.rs	2026-12-08 03:10:20.523671678 +0000
 @@ -1,4 +1,6 @@
 -use crate::browser_version_manager::{BrowserVersionInfo, BrowserVersionManager};
 +use crate::browser_version_manager::{
@@ -458,8 +483,8 @@ diff -ruN -x .git a/src-tauri/src/auto_updater.rs b/src-tauri/src/auto_updater.r
      // Check for browser updates and trigger auto-downloads
      let started = std::time::Instant::now();
 diff -ruN -x .git a/src-tauri/src/browser_version_manager.rs b/src-tauri/src/browser_version_manager.rs
---- a/src-tauri/src/browser_version_manager.rs	2026-11-28 17:10:03.259743260 +0000
-+++ b/src-tauri/src/browser_version_manager.rs	2026-11-28 17:41:04.447898702 +0000
+--- a/src-tauri/src/browser_version_manager.rs	2026-12-08 02:29:16.019300657 +0000
++++ b/src-tauri/src/browser_version_manager.rs	2026-12-08 03:10:20.523671678 +0000
 @@ -2,6 +2,8 @@
  use serde::{Deserialize, Serialize};
  use std::collections::HashSet;
@@ -651,9 +676,9 @@ diff -ruN -x .git a/src-tauri/src/browser_version_manager.rs b/src-tauri/src/bro
  static BROWSER_VERSION_SERVICE: std::sync::LazyLock<BrowserVersionManager> =
    std::sync::LazyLock::new(BrowserVersionManager::new);
 diff -ruN -x .git a/src-tauri/src/cloud_auth.rs b/src-tauri/src/cloud_auth.rs
---- a/src-tauri/src/cloud_auth.rs	2026-11-28 17:10:04.099767477 +0000
-+++ b/src-tauri/src/cloud_auth.rs	2026-11-28 17:12:52.372517582 +0000
-@@ -13,7 +13,8 @@
+--- a/src-tauri/src/cloud_auth.rs	2026-12-08 03:10:20.419669123 +0000
++++ b/src-tauri/src/cloud_auth.rs	2026-12-08 03:10:20.523671678 +0000
+@@ -14,7 +14,8 @@
  use crate::settings_manager::{SettingsManager, StoredMcpRemoteKey};
  use crate::sync;
  
@@ -664,9 +689,199 @@ diff -ruN -x .git a/src-tauri/src/cloud_auth.rs b/src-tauri/src/cloud_auth.rs
  
  const LOCAL_SUBSCRIPTION_LIMIT: i64 = 9_007_199_254_740_991;
 diff -ruN -x .git a/src-tauri/src/downloaded_browsers_registry.rs b/src-tauri/src/downloaded_browsers_registry.rs
---- a/src-tauri/src/downloaded_browsers_registry.rs	2026-11-28 17:10:03.267743491 +0000
-+++ b/src-tauri/src/downloaded_browsers_registry.rs	2026-11-28 17:16:25.330302822 +0000
-@@ -1503,14 +1503,7 @@
+--- a/src-tauri/src/downloaded_browsers_registry.rs	2026-12-08 02:29:16.027300849 +0000
++++ b/src-tauri/src/downloaded_browsers_registry.rs	2026-12-08 03:10:35.768046171 +0000
+@@ -4,7 +4,6 @@
+ use std::path::PathBuf;
+ use std::sync::Mutex;
+ 
+-use crate::geoip_downloader::GeoIPDownloader;
+ use crate::profile::{BrowserProfile, ProfileManager};
+ 
+ #[derive(Debug, Serialize, Deserialize, Clone)]
+@@ -23,7 +22,6 @@
+   data: Mutex<RegistryData>,
+   profile_manager: &'static ProfileManager,
+   auto_updater: &'static crate::auto_updater::AutoUpdater,
+-  geoip_downloader: &'static GeoIPDownloader,
+ }
+ 
+ /// Filename suffixes that identify a *downloaded artifact* — the container we
+@@ -69,7 +67,6 @@
+       data: Mutex::new(RegistryData::default()),
+       profile_manager: ProfileManager::instance(),
+       auto_updater: crate::auto_updater::AutoUpdater::instance(),
+-      geoip_downloader: GeoIPDownloader::instance(),
+     }
+   }
+ 
+@@ -876,165 +873,6 @@
+     Ok(consolidated)
+   }
+ 
+-  /// Check if browser binaries exist for all profiles and return missing binaries
+-  pub async fn check_missing_binaries(
+-    &self,
+-  ) -> Result<Vec<(String, String, String)>, Box<dyn std::error::Error + Send + Sync>> {
+-    use crate::browser::{create_browser, BrowserType};
+-    // Get all profiles
+-    let profiles = self
+-      .profile_manager
+-      .list_profiles()
+-      .map_err(|e| format!("Failed to list profiles: {e}"))?;
+-    let mut missing_binaries = Vec::new();
+-
+-    for profile in profiles {
+-      let browser_type = match BrowserType::from_str(&profile.browser) {
+-        Ok(bt) => bt,
+-        Err(_) => {
+-          note_unsupported_browser(&profile.browser);
+-          continue;
+-        }
+-      };
+-
+-      let browser = create_browser(browser_type.clone());
+-
+-      let binaries_dir = crate::app_dirs::binaries_dir();
+-
+-      // Check if the version is downloaded
+-      if !browser.is_version_downloaded(&profile.version, &binaries_dir) {
+-        missing_binaries.push((profile.name, profile.browser, profile.version));
+-      }
+-    }
+-
+-    Ok(missing_binaries)
+-  }
+-
+-  /// Automatically download missing binaries for all profiles
+-  pub async fn ensure_all_binaries_exist(
+-    &self,
+-    app_handle: &tauri::AppHandle,
+-  ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+-    // First, clean up any stale registry entries
+-    let _ = self.verify_and_cleanup_stale_entries();
+-
+-    // Consolidate browser versions - keep only latest version per browser
+-    let _ = self.consolidate_browser_versions(app_handle);
+-
+-    let missing_binaries = self.check_missing_binaries().await?;
+-    let mut downloaded = Vec::new();
+-
+-    for (profile_name, browser, version) in missing_binaries {
+-      // A failed download logs itself.
+-      if crate::downloader::download_browser(app_handle.clone(), browser.clone(), version.clone())
+-        .await
+-        .is_ok()
+-      {
+-        downloaded.push(format!(
+-          "{browser} {version} (for profile '{profile_name}')"
+-        ));
+-
+-        // After successful download, update profiles that use this browser to the new version
+-        match self
+-          .update_profiles_to_version(app_handle, &browser, &version)
+-          .await
+-        {
+-          Ok(updated_profiles) => {
+-            if !updated_profiles.is_empty() {
+-              log::info!(
+-                "Profiles moved to downloaded browser count={} browser={browser} version={version}",
+-                updated_profiles.len()
+-              );
+-            }
+-          }
+-          Err(e) => {
+-            log::error!(
+-              "Moving profiles to downloaded browser failed browser={browser} version={version} err=\"{e}\""
+-            );
+-          }
+-        }
+-      }
+-    }
+-
+-    // Check if GeoIP database is missing for Wayfern profiles
+-    if self.geoip_downloader.check_missing_geoip_database()? {
+-      match self
+-        .geoip_downloader
+-        .download_geoip_database(app_handle)
+-        .await
+-      {
+-        Ok(_) => {
+-          downloaded.push("GeoIP database".to_string());
+-        }
+-        Err(e) => {
+-          log::error!(
+-            "GeoIP database download failed err=\"{}\"",
+-            crate::log_redaction::text(&e.to_string())
+-          );
+-          // Don't fail the entire operation if GeoIP download fails
+-        }
+-      }
+-    }
+-
+-    Ok(downloaded)
+-  }
+-
+-  /// Update all profiles using a specific browser to a new version
+-  async fn update_profiles_to_version(
+-    &self,
+-    app_handle: &tauri::AppHandle,
+-    browser: &str,
+-    version: &str,
+-  ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+-    let profiles = self
+-      .profile_manager
+-      .list_profiles()
+-      .map_err(|e| format!("Failed to list profiles: {e}"))?;
+-
+-    let mut updated_profiles = Vec::new();
+-
+-    for profile in profiles {
+-      if profile.browser == browser && profile.version != version {
+-        // Check if profile is currently running
+-        if profile.process_id.is_some() {
+-          log::debug!(
+-            "Version update deferred, browser running profile={} version={}",
+-            profile.id,
+-            profile.version
+-          );
+-          continue;
+-        }
+-
+-        // Update the profile version
+-        match self.profile_manager.update_profile_version(
+-          app_handle,
+-          &profile.id.to_string(),
+-          version,
+-        ) {
+-          Ok(_) => {
+-            updated_profiles.push(format!(
+-              "profile {} {} -> {}",
+-              profile.id, profile.version, version
+-            ));
+-
+-            // Save registry after each profile update to ensure consistency
+-            if let Err(e) = self.save() {
+-              log::warn!("Registry save failed err=\"{e}\"");
+-            }
+-          }
+-          Err(e) => {
+-            log::warn!(
+-              "Profile browser update failed profile={} to={version} err=\"{e}\"",
+-              profile.id
+-            );
+-          }
+-        }
+-      }
+-    }
+-
+-    Ok(updated_profiles)
+-  }
+-
+   /// Cleanup unused binaries based on active and running profiles
+   pub fn cleanup_unused_binaries(
+     &self,
+@@ -1503,14 +1341,7 @@
  pub async fn ensure_active_browsers_downloaded(
    app_handle: tauri::AppHandle,
  ) -> Result<Vec<String>, String> {
@@ -682,9 +897,41 @@ diff -ruN -x .git a/src-tauri/src/downloaded_browsers_registry.rs b/src-tauri/sr
    let registry = DownloadedBrowsersRegistry::instance();
    let version_manager = crate::browser_version_manager::BrowserVersionManager::instance();
    let mut downloaded = Vec::new();
+@@ -1644,31 +1475,3 @@
+   let registry = DownloadedBrowsersRegistry::instance();
+   registry.is_browser_downloaded(&browser_str, &version)
+ }
+-
+-#[tauri::command]
+-pub async fn check_missing_binaries() -> Result<Vec<(String, String, String)>, String> {
+-  let registry = DownloadedBrowsersRegistry::instance();
+-  registry
+-    .check_missing_binaries()
+-    .await
+-    .map_err(|e| format!("Failed to check missing binaries: {e}"))
+-}
+-
+-#[tauri::command]
+-pub async fn ensure_all_binaries_exist(
+-  app_handle: tauri::AppHandle,
+-) -> Result<Vec<String>, String> {
+-  #[cfg(feature = "e2e")]
+-  if crate::e2e_automation_enabled()
+-    && std::env::var_os("DONUT_E2E_DISABLE_STARTUP_NETWORK").is_some()
+-  {
+-    log::debug!("E2E: skipping proactive binary and GeoIP downloads");
+-    return Ok(Vec::new());
+-  }
+-
+-  let registry = DownloadedBrowsersRegistry::instance();
+-  registry
+-    .ensure_all_binaries_exist(&app_handle)
+-    .await
+-    .map_err(|e| format!("Failed to ensure all binaries exist: {e}"))
+-}
 diff -ruN -x .git a/src-tauri/src/feedback.rs b/src-tauri/src/feedback.rs
---- a/src-tauri/src/feedback.rs	2026-11-28 17:10:03.271743606 +0000
-+++ b/src-tauri/src/feedback.rs	2026-11-28 17:15:55.013491420 +0000
+--- a/src-tauri/src/feedback.rs	2026-12-08 02:29:16.031300947 +0000
++++ b/src-tauri/src/feedback.rs	2026-12-08 03:10:20.527671776 +0000
 @@ -256,14 +256,13 @@
  }
  
@@ -703,9 +950,19 @@ diff -ruN -x .git a/src-tauri/src/feedback.rs b/src-tauri/src/feedback.rs
    #[cfg(not(feature = "e2e"))]
    {
 diff -ruN -x .git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
---- a/src-tauri/src/lib.rs	2026-11-28 17:10:04.103767592 +0000
-+++ b/src-tauri/src/lib.rs	2026-11-28 17:13:51.750152384 +0000
-@@ -2866,7 +2866,9 @@
+--- a/src-tauri/src/lib.rs	2026-12-08 03:10:20.427669319 +0000
++++ b/src-tauri/src/lib.rs	2026-12-08 03:10:35.760045975 +0000
+@@ -263,8 +263,7 @@
+ };
+ 
+ use downloaded_browsers_registry::{
+-  check_missing_binaries, ensure_active_browsers_downloaded, ensure_all_binaries_exist,
+-  get_downloaded_browser_versions,
++  ensure_active_browsers_downloaded, get_downloaded_browser_versions,
+ };
+ 
+ use downloader::{cancel_download, download_browser};
+@@ -2854,7 +2853,9 @@
          });
        }
  
@@ -716,7 +973,7 @@ diff -ruN -x .git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
          // Initialize and start background version updater
          let app_handle = app.handle().clone();
          tauri::async_runtime::spawn(async move {
-@@ -2972,7 +2974,9 @@
+@@ -2960,7 +2961,9 @@
            }
            wayfern_identity_storage::request_conversion_pass();
  
@@ -727,9 +984,19 @@ diff -ruN -x .git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
              auto_updater::check_for_updates_with_progress(handle).await;
            }
          });
+@@ -3584,9 +3587,7 @@
+       scan_folder_for_profiles,
+       scan_profile_archive,
+       cleanup_profile_import_scratch,
+-      check_missing_binaries,
+       check_missing_geoip_database,
+-      ensure_all_binaries_exist,
+       ensure_active_browsers_downloaded,
+       create_stored_proxy,
+       get_stored_proxies,
 diff -ruN -x .git a/src-tauri/src/mcp_remote.rs b/src-tauri/src/mcp_remote.rs
---- a/src-tauri/src/mcp_remote.rs	2026-11-28 17:10:03.279743837 +0000
-+++ b/src-tauri/src/mcp_remote.rs	2026-11-28 17:41:09.364021106 +0000
+--- a/src-tauri/src/mcp_remote.rs	2026-12-08 02:29:16.039301139 +0000
++++ b/src-tauri/src/mcp_remote.rs	2026-12-08 03:10:20.527671776 +0000
 @@ -986,14 +986,18 @@
    use super::*;
  
@@ -752,8 +1019,8 @@ diff -ruN -x .git a/src-tauri/src/mcp_remote.rs b/src-tauri/src/mcp_remote.rs
        request
          .headers()
 diff -ruN -x .git a/src-tauri/src/sync/client.rs b/src-tauri/src/sync/client.rs
---- a/src-tauri/src/sync/client.rs	2026-11-28 17:10:03.307744644 +0000
-+++ b/src-tauri/src/sync/client.rs	2026-11-28 17:16:08.821861428 +0000
+--- a/src-tauri/src/sync/client.rs	2026-12-08 03:10:20.439669615 +0000
++++ b/src-tauri/src/sync/client.rs	2026-12-08 03:10:20.527671776 +0000
 @@ -23,6 +23,21 @@
  /// only when nothing arrives for a full minute.
  const READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -776,7 +1043,7 @@ diff -ruN -x .git a/src-tauri/src/sync/client.rs b/src-tauri/src/sync/client.rs
  #[derive(Clone)]
  pub struct SyncClient {
    client: Client,
-@@ -42,7 +57,7 @@
+@@ -47,7 +62,7 @@
          // real request report it, rather than making this constructor fallible
          // for a condition no caller can act on.
          .unwrap_or_default(),
@@ -786,8 +1053,8 @@ diff -ruN -x .git a/src-tauri/src/sync/client.rs b/src-tauri/src/sync/client.rs
      }
    }
 diff -ruN -x .git a/src-tauri/src/sync/preflight.rs b/src-tauri/src/sync/preflight.rs
---- a/src-tauri/src/sync/preflight.rs	2026-11-28 17:10:03.311744759 +0000
-+++ b/src-tauri/src/sync/preflight.rs	2026-11-28 17:16:17.850102949 +0000
+--- a/src-tauri/src/sync/preflight.rs	2026-12-08 02:29:16.067301816 +0000
++++ b/src-tauri/src/sync/preflight.rs	2026-12-08 03:10:20.531671874 +0000
 @@ -83,7 +83,7 @@
  
  /// Ask the sync server about itself, then verify the storage host it names.
@@ -798,8 +1065,8 @@ diff -ruN -x .git a/src-tauri/src/sync/preflight.rs b/src-tauri/src/sync/preflig
      return SyncServerCheck::default();
    }
 diff -ruN -x .git a/src-tauri/src/sync/subscription.rs b/src-tauri/src/sync/subscription.rs
---- a/src-tauri/src/sync/subscription.rs	2026-11-28 17:10:03.315744875 +0000
-+++ b/src-tauri/src/sync/subscription.rs	2026-11-28 17:16:12.357956062 +0000
+--- a/src-tauri/src/sync/subscription.rs	2026-12-08 03:10:20.443669713 +0000
++++ b/src-tauri/src/sync/subscription.rs	2026-12-08 03:10:20.531671874 +0000
 @@ -124,7 +124,7 @@
    ) -> Self {
      Self {
@@ -810,8 +1077,8 @@ diff -ruN -x .git a/src-tauri/src/sync/subscription.rs b/src-tauri/src/sync/subs
        source,
        running: Arc::new(AtomicBool::new(false)),
 diff -ruN -x .git a/src-tauri/src/version_updater.rs b/src-tauri/src/version_updater.rs
---- a/src-tauri/src/version_updater.rs	2026-11-28 17:10:03.319744990 +0000
-+++ b/src-tauri/src/version_updater.rs	2026-11-28 17:59:15.562998344 +0000
+--- a/src-tauri/src/version_updater.rs	2026-12-08 02:29:16.075302009 +0000
++++ b/src-tauri/src/version_updater.rs	2026-12-08 03:10:20.531671874 +0000
 @@ -9,6 +9,7 @@
  
  use crate::auto_updater::AutoUpdater;

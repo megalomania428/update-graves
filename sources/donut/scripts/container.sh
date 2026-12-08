@@ -133,12 +133,6 @@ tests)
   mkdir -p src-tauri/binaries
   cp -v src-tauri/target/debug/donut-proxy "src-tauri/binaries/donut-proxy-${host}"
   node src-tauri/download-xray.mjs --target "${host}"
-  # Skipped in cargo test --lib: two fail with patches 002/003, one needs non-root.
-  lib_skip='--skip tests::test_no_unused_tauri_commands'
-  lib_skip+=' --skip mcp_server::tests::send_feedback_checks_its_arguments'
-  lib_skip+='_and_shows_the_person_what_was_sent'
-  lib_skip+=' --skip profile::password::tests::a_seal_that_fails_keeps_the_copy'
-  lib_skip+='_for_the_next_launch_to_seal'
   # The scripts of the upstream pnpm test chain, one by one; a check that cannot pass
   # here stays commented out with its cause.
   checks=(
@@ -167,7 +161,7 @@ tests)
     'pnpm test:licenses'
     'pnpm test:xray-packaging'
     'pnpm test:appimage-metainfo'
-    "cd src-tauri && cargo test --lib -- --exact ${lib_skip}"
+    'cd src-tauri && cargo test --lib'
     'cd src-tauri && cargo test --test donut_proxy_integration'
     'cd src-tauri && cargo test --test vpn_integration'
     'pnpm test:sync-e2e'

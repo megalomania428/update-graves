@@ -43,7 +43,12 @@ podman pull "${image}"
 cache="${HOME}/.cache/donut"
 mkdir -p "${cache}/cargo/registry" "${cache}/node" "${cache}/pnpm-store" \
   "${cache}/xdg" "${cache}/xwin"
-podman run --rm --network host \
+# The tests job runs as the runner user: upstream tests of refused writes fail as root.
+userns=()
+if [[ "${GRAVES_TARGET}" == 'tests' ]]; then
+  userns=(--userns=keep-id)
+fi
+podman run --rm --network host "${userns[@]}" \
   -v "${root}:${root}" \
   -v "${cache}/cargo/registry:/usr/local/cargo/registry" \
   -v "${cache}/node:/cache/node" \

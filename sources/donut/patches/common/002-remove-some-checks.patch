@@ -1,6 +1,35 @@
+diff -ruN -x .git a/e2e/coverage-map.mjs b/e2e/coverage-map.mjs
+--- a/e2e/coverage-map.mjs	2026-12-08 02:29:15.087278143 +0000
++++ b/e2e/coverage-map.mjs	2026-12-08 03:09:44.778793610 +0000
+@@ -46,7 +46,6 @@
+       "delete_profile",
+       "clone_profile",
+       "create_browser_profile_new",
+-      "profile_generation_limiter::get_profile_creation_allowance",
+       "list_browser_profiles",
+       "get_all_tags",
+       "update_profile_proxy",
+@@ -275,7 +274,6 @@
+       "start_mcp_remote_bridge",
+       "stop_mcp_remote_bridge",
+       "get_mcp_remote_status",
+-      "get_remote_control_entitlement",
+       "get_mcp_remote_credential",
+       "rotate_mcp_remote_credential",
+       "forget_mcp_remote_credential",
+@@ -325,9 +323,7 @@
+     suite: "integrations",
+     level: "contract",
+     commands: [
+-      "get_commercial_trial_status",
+       "acknowledge_trial_expiration",
+-      "has_acknowledged_trial_expiration",
+       "cloud_auth::cloud_exchange_device_code",
+       "cloud_auth::cloud_get_user",
+       "cloud_auth::cloud_refresh_profile",
 diff -ruN -x .git a/e2e/tests/entities.test.mjs b/e2e/tests/entities.test.mjs
---- a/e2e/tests/entities.test.mjs	2026-11-29 13:02:52.236764736 +0000
-+++ b/e2e/tests/entities.test.mjs	2026-11-29 13:02:52.844779554 +0000
+--- a/e2e/tests/entities.test.mjs	2026-12-08 02:29:15.091278240 +0000
++++ b/e2e/tests/entities.test.mjs	2026-12-08 05:48:20.996396464 +0000
 @@ -1751,7 +1751,7 @@
    });
  });
@@ -122,34 +151,37 @@ diff -ruN -x .git a/e2e/tests/entities.test.mjs b/e2e/tests/entities.test.mjs
    await withApp(
      "entities-launch-args-pro",
      async (app) => {
-@@ -2785,38 +2783,44 @@
+@@ -2785,38 +2783,25 @@
    );
  });
  
 -test("the hourly profile allowance counts from a window that survives a restart", async () => {
 +test("creation stays unlimited across failures and restart", async () => {
++  const request = {
++    name: "Not generated",
++    browserStr: "wayfern",
++    version: "150.0.7871.100",
++    releaseType: "stable",
++    proxyId: null,
++    vpnId: null,
++    wayfernConfig: {},
++    groupId: null,
++    ephemeral: false,
++    dnsBlocklist: null,
++    launchHook: null,
++  };
    await withApp("entities-generation-allowance", async (app) => {
 -    // Signed out is the free plan: warned past its allowance, never refused,
 -    // and with no profiles yet the allowance is eight an hour.
 -    assert.deepEqual(await app.invoke("get_profile_creation_allowance"), {
-+    // JSON transports the backend's u64::MAX as a JavaScript number.
-+    const unlimited = Number("18446744073709551615");
-+    const allowance = {
-       enforcement: "soft",
+-      enforcement: "soft",
 -      per_hour: 8,
-+      per_hour: unlimited,
-       used: 0,
-       retry_after_secs: null,
+-      used: 0,
+-      retry_after_secs: null,
 -      remaining: 8,
-+      remaining: unlimited,
-       close_a_browser: false,
+-      close_a_browser: false,
 -    });
-+    };
-+    assert.deepEqual(
-+      await app.invoke("get_profile_creation_allowance"),
-+      allowance,
-+    );
- 
+-
 -    // A generation that makes no fingerprint gives its slot back: this suite
 -    // has no Wayfern binary, so the generation itself fails.
 -    await app.invokeError("create_browser_profile_new", {
@@ -171,29 +203,12 @@ diff -ruN -x .git a/e2e/tests/entities.test.mjs b/e2e/tests/entities.test.mjs
 -      "a failed generation is not counted",
 +    // No local quota bypasses the real requirement for a browser binary.
 +    assert.match(
-+      await app.invokeError("create_browser_profile_new", {
-+        name: "Not generated",
-+        browserStr: "wayfern",
-+        version: "150.0.7871.100",
-+        releaseType: "stable",
-+        proxyId: null,
-+        vpnId: null,
-+        wayfernConfig: {},
-+        groupId: null,
-+        ephemeral: false,
-+        dnsBlocklist: null,
-+        launchHook: null,
-+      }),
++      await app.invokeError("create_browser_profile_new", request),
 +      /"code":"WAYFERN_FINGERPRINT_GENERATION_FAILED"/,
-+    );
-+    assert.deepEqual(
-+      await app.invoke("get_profile_creation_allowance"),
-+      allowance,
-+      "a failed generation cannot consume local capacity",
      );
  
      const now = Math.floor(Date.now() / 1000);
-@@ -2829,23 +2833,17 @@
+@@ -2829,23 +2814,16 @@
              now - 4_000,
              ...Array.from({ length: 8 }, (_, i) => now - 600 + i),
            ],
@@ -205,7 +220,7 @@ diff -ruN -x .git a/e2e/tests/entities.test.mjs b/e2e/tests/entities.test.mjs
        }),
      );
      await app.start();
- 
+-
 -    const full = await app.invoke("get_profile_creation_allowance");
 -    assert.equal(full.enforcement, "soft");
 -    assert.equal(full.per_hour, 8);
@@ -215,17 +230,17 @@ diff -ruN -x .git a/e2e/tests/entities.test.mjs b/e2e/tests/entities.test.mjs
 -    assert.ok(
 -      full.retry_after_secs > 2_900 && full.retry_after_secs <= 3_000,
 -      `retry_after_secs ${full.retry_after_secs}`,
-+    assert.deepEqual(
-+      await app.invoke("get_profile_creation_allowance"),
-+      allowance,
-+      "persisted generation history cannot restrict local creation",
++    assert.match(
++      await app.invokeError("create_browser_profile_new", request),
++      /"code":"WAYFERN_FINGERPRINT_GENERATION_FAILED"/,
++      "creation still reaches fingerprint generation after a restart",
      );
    });
  });
 diff -ruN -x .git a/e2e/tests/integrations.test.mjs b/e2e/tests/integrations.test.mjs
---- a/e2e/tests/integrations.test.mjs	2026-11-29 13:02:52.236764736 +0000
-+++ b/e2e/tests/integrations.test.mjs	2026-11-29 13:23:26.066758018 +0000
-@@ -1147,18 +1147,8 @@
+--- a/e2e/tests/integrations.test.mjs	2026-12-08 02:29:15.091278240 +0000
++++ b/e2e/tests/integrations.test.mjs	2026-12-08 03:09:44.778793610 +0000
+@@ -1147,19 +1147,6 @@
        "stopping must clear the persisted opt-in, or the next launch re-opens the bridge the user just switched off",
      );
  
@@ -241,12 +256,11 @@ diff -ruN -x .git a/e2e/tests/integrations.test.mjs b/e2e/tests/integrations.tes
 -      "get_remote_control_entitlement",
 -    );
 -    assert.match(entitlementError, /INTERNAL_ERROR|Not logged in/);
-+    // Local entitlement skips the cloud; bridge and credential authentication remain.
-+    assert.equal(await app.invoke("get_remote_control_entitlement"), true);
- 
+-
      // The remote MCP credential, the `dmk_` key agents present to the remote
      // endpoint. A fresh desktop holds none, and reports exactly that: the
-@@ -1236,7 +1226,7 @@
+     // shape is `{ present, token_prefix }` with no plaintext anywhere in it.
+@@ -1236,7 +1223,7 @@
    );
  });
  
@@ -255,7 +269,7 @@ diff -ruN -x .git a/e2e/tests/integrations.test.mjs b/e2e/tests/integrations.tes
    await withApp(
      "integrations-rate-limit",
      async (app) => {
-@@ -1256,13 +1246,7 @@
+@@ -1256,13 +1243,7 @@
        const apiBase = `http://127.0.0.1:${apiPort}`;
        const missingProfileId = "00000000-0000-0000-0000-000000000000";
  
@@ -270,7 +284,7 @@ diff -ruN -x .git a/e2e/tests/integrations.test.mjs b/e2e/tests/integrations.tes
        const run = () =>
          jsonRequest(`${apiBase}/v1/profiles/${missingProfileId}/run`, {
            method: "POST",
-@@ -1271,10 +1255,10 @@
+@@ -1271,10 +1252,10 @@
          });
        assert.equal((await run()).response.status, 404);
        assert.equal((await run()).response.status, 404);
@@ -285,7 +299,7 @@ diff -ruN -x .git a/e2e/tests/integrations.test.mjs b/e2e/tests/integrations.tes
        const listed = await jsonRequest(`${apiBase}/v1/profiles`, {
          method: "GET",
          token: saved.api_token,
-@@ -1286,7 +1270,7 @@
+@@ -1286,7 +1267,7 @@
      {
        extraEnv: {
          DONUT_E2E_REQUESTS_PER_HOUR: "2",
@@ -294,7 +308,7 @@ diff -ruN -x .git a/e2e/tests/integrations.test.mjs b/e2e/tests/integrations.tes
        },
      },
    );
-@@ -1298,7 +1282,10 @@
+@@ -1298,7 +1279,10 @@
      async (app) => {
        assert.equal(await app.invoke("cloud_get_user"), null);
        assert.equal(await app.invoke("cloud_get_proxy_usage"), null);
@@ -306,7 +320,7 @@ diff -ruN -x .git a/e2e/tests/integrations.test.mjs b/e2e/tests/integrations.tes
        assert.deepEqual(await app.invoke("get_team_locks"), []);
        assert.equal(
          await app.invoke("get_team_lock_status", {
-@@ -1358,40 +1345,95 @@
+@@ -1358,40 +1342,95 @@
  
        assert.equal(await app.invoke("check_for_app_updates"), null);
        assert.equal(await app.invoke("check_for_app_updates_manual"), null);
@@ -415,7 +429,7 @@ diff -ruN -x .git a/e2e/tests/integrations.test.mjs b/e2e/tests/integrations.tes
        await assertContract(app, "cloud_refresh_wayfern_token", {
          // Compared against the value the harness injected, NOT matched against
          // a hex shape. Under the `e2e` feature this command returns
-@@ -1407,6 +1449,10 @@
+@@ -1407,6 +1446,10 @@
            ),
        });
  
@@ -426,9 +440,20 @@ diff -ruN -x .git a/e2e/tests/integrations.test.mjs b/e2e/tests/integrations.tes
        await assertContract(app, "trigger_manual_version_update", {
          answers: (report) => {
            assert.ok(
+@@ -1778,10 +1821,7 @@
+         );
+       }
+ 
+-      const trial = await app.invoke("get_commercial_trial_status");
+-      assert.ok(trial && typeof trial === "object");
+       await app.invoke("acknowledge_trial_expiration");
+-      assert.equal(await app.invoke("has_acknowledged_trial_expiration"), true);
+       await app.invoke("cloud_logout");
+       assert.equal(await app.invoke("cloud_get_user"), null);
+     },
 diff -ruN -x .git a/e2e/tests/ui.test.mjs b/e2e/tests/ui.test.mjs
---- a/e2e/tests/ui.test.mjs	2026-11-29 13:02:52.240764834 +0000
-+++ b/e2e/tests/ui.test.mjs	2026-11-29 13:02:52.848779652 +0000
+--- a/e2e/tests/ui.test.mjs	2026-12-08 02:29:15.095278336 +0000
++++ b/e2e/tests/ui.test.mjs	2026-12-08 03:09:56.263075713 +0000
 @@ -256,9 +256,7 @@
          { description: "More options closes" },
        );
@@ -705,19 +730,20 @@ diff -ruN -x .git a/e2e/tests/ui.test.mjs b/e2e/tests/ui.test.mjs
    await withApp(
      "ui-profile-hourly-limit",
      async (app) => {
-@@ -7124,8 +7149,7 @@
+@@ -7124,63 +7149,50 @@
          );
        };
  
 -      // Free: past the allowance the dialog warns, and one profile can
 -      // still be created, but not a batch.
+-      await stubCommand(app, "get_profile_creation_allowance", {
+-        enforcement: "soft",
+-        per_hour: 8,
+-        used: 8,
+-        retry_after_secs: 1_200,
+-        remaining: 0,
+-      });
 +      // Stale soft-quota data must not warn or restrict the batch size.
-       await stubCommand(app, "get_profile_creation_allowance", {
-         enforcement: "soft",
-         per_hour: 8,
-@@ -7134,15 +7158,20 @@
-         remaining: 0,
-       });
        await openProfileCreation(app);
 -      await app.waitForText(en.createProfile.hourlyLimit.warningTitle);
 -      await app.waitForText(en.createProfile.hourlyLimit.warning);
@@ -737,12 +763,15 @@ diff -ruN -x .git a/e2e/tests/ui.test.mjs b/e2e/tests/ui.test.mjs
  
 -      // Every browser seat taken: Create waits for a browser to close, and
 -      // its tooltip says so without naming a number.
+-      await stubCommand(app, "get_profile_creation_allowance", {
+-        enforcement: "soft",
+-        per_hour: 8,
+-        used: 0,
+-        retry_after_secs: null,
+-        remaining: 8,
+-        close_a_browser: true,
+-      });
 +      // An old plan-seat refusal must not disable local creation.
-       await stubCommand(app, "get_profile_creation_allowance", {
-         enforcement: "soft",
-         per_hour: 8,
-@@ -7153,18 +7182,20 @@
-       });
        await openProfileCreation(app);
        await app.fillSelector("#profile-name", "Seat profile");
 -      await app.waitFor(async () => (await createDisabled()) === true, {
@@ -765,12 +794,14 @@ diff -ruN -x .git a/e2e/tests/ui.test.mjs b/e2e/tests/ui.test.mjs
        await closeDialog();
  
 -      // Solo at its cap: Create is disabled and the dialog says why and when.
+-      await stubCommand(app, "get_profile_creation_allowance", {
+-        enforcement: "hard",
+-        per_hour: 10,
+-        used: 10,
+-        retry_after_secs: 1_200,
+-        remaining: 0,
+-      });
 +      // Stale hard-quota data must not disable creation or show a countdown.
-       await stubCommand(app, "get_profile_creation_allowance", {
-         enforcement: "hard",
-         per_hour: 10,
-@@ -7174,13 +7205,16 @@
-       });
        await openProfileCreation(app);
        await app.fillSelector("#profile-name", "Capped profile");
 -      await app.waitFor(async () => (await createDisabled()) === true, {
@@ -792,7 +823,7 @@ diff -ruN -x .git a/e2e/tests/ui.test.mjs b/e2e/tests/ui.test.mjs
        );
        assert.equal(
          await app.execute(
-@@ -7188,12 +7222,12 @@
+@@ -7188,47 +7200,29 @@
            [en.createProfile.hourlyLimit.warningTitle],
          ),
          false,
@@ -804,11 +835,17 @@ diff -ruN -x .git a/e2e/tests/ui.test.mjs b/e2e/tests/ui.test.mjs
        await closeDialog();
  
 -      // Solo with three left: the stepper stops at three and says why.
+-      await stubCommand(app, "get_profile_creation_allowance", {
+-        enforcement: "hard",
+-        per_hour: 10,
+-        used: 7,
+-        retry_after_secs: null,
+-        remaining: 3,
+-      });
 +      // A remaining count from the old quota must not clamp the batch stepper.
-       await stubCommand(app, "get_profile_creation_allowance", {
-         enforcement: "hard",
-         per_hour: 10,
-@@ -7207,21 +7241,17 @@
+       await openProfileCreation(app);
+       await app.fillSelector("#profile-name", "Three left");
+       for (let i = 0; i < 2; i += 1) {
          await app.clickSelector('[data-slot="profile-count-more"]');
        }
        await app.waitFor(async () => (await stepper()).value === "3", {
@@ -831,11 +868,18 @@ diff -ruN -x .git a/e2e/tests/ui.test.mjs b/e2e/tests/ui.test.mjs
  
 -      // Pro: nothing in the footer moves from one profile to a hundred,
 -      // and a hundred is the most one batch makes.
+-      await stubCommand(app, "get_profile_creation_allowance", {
+-        enforcement: "hard",
+-        per_hour: 100,
+-        used: 0,
+-        retry_after_secs: null,
+-        remaining: 100,
+-      });
 +      // The per-batch safety cap and stable footer do not depend on subscription state.
-       await stubCommand(app, "get_profile_creation_allowance", {
-         enforcement: "hard",
-         per_hour: 100,
-@@ -7713,7 +7743,7 @@
+       await openProfileCreation(app);
+       await app.fillSelector("#profile-name", "Many");
+       await app.waitFor(async () => (await createDisabled()) === false, {
+@@ -7713,7 +7707,7 @@
    });
  });
  
@@ -844,7 +888,7 @@ diff -ruN -x .git a/e2e/tests/ui.test.mjs b/e2e/tests/ui.test.mjs
    await withApp("ui-account-sync-choice", async (app) => {
      await app.waitForText("No profiles yet");
      const own = en.account.ownServer;
-@@ -7731,19 +7761,27 @@
+@@ -7731,19 +7725,27 @@
        });
        await stubCommand(app, "restart_sync_service", null);
        await signInAs(app, "ui-account-sync-choice", "free", "inactive");
@@ -875,8 +919,8 @@ diff -ruN -x .git a/e2e/tests/ui.test.mjs b/e2e/tests/ui.test.mjs
  
        await app.clickTextIn(SYNC_SOURCE_LINE, "shared.example.test", {
 diff -ruN -x .git a/src/app/page.tsx b/src/app/page.tsx
---- a/src/app/page.tsx	2026-11-29 13:02:52.380768246 +0000
-+++ b/src/app/page.tsx	2026-11-29 13:02:52.852779749 +0000
+--- a/src/app/page.tsx	2026-12-08 02:29:15.227281524 +0000
++++ b/src/app/page.tsx	2026-12-08 03:09:25.146311366 +0000
 @@ -382,7 +382,8 @@
    // every plan until Solo, which buys 20 cloud backups and deliberately has no
    // fingerprint editing — so deriving sync from the fingerprint capability put a
@@ -888,8 +932,8 @@ diff -ruN -x .git a/src/app/page.tsx b/src/app/page.tsx
  
    // Feature tips and the paid-plan welcome wait for a settled app: not the
 diff -ruN -x .git a/src/components/account-page.tsx b/src/components/account-page.tsx
---- a/src/components/account-page.tsx	2026-11-29 13:02:52.384768343 +0000
-+++ b/src/components/account-page.tsx	2026-11-29 13:02:52.852779749 +0000
+--- a/src/components/account-page.tsx	2026-12-08 02:29:15.227281524 +0000
++++ b/src/components/account-page.tsx	2026-12-08 03:09:25.150311464 +0000
 @@ -90,11 +90,9 @@
    const remoteHoursVisible = isLoggedIn && canUseCookieBot(user);
    const showTeamUsage = remoteHoursVisible && isTeamOwner(user);
@@ -905,8 +949,8 @@ diff -ruN -x .git a/src/components/account-page.tsx b/src/components/account-pag
      user?.teamRole === "owner"
        ? t("sync.team.roleOwner")
 diff -ruN -x .git a/src/components/agent-page.tsx b/src/components/agent-page.tsx
---- a/src/components/agent-page.tsx	2026-11-29 13:02:52.384768343 +0000
-+++ b/src/components/agent-page.tsx	2026-11-29 13:02:52.852779749 +0000
+--- a/src/components/agent-page.tsx	2026-12-08 02:29:15.227281524 +0000
++++ b/src/components/agent-page.tsx	2026-12-08 03:09:25.150311464 +0000
 @@ -632,33 +632,13 @@
                  value="recipes"
                  className="mt-3 min-h-0 flex-1 flex-col data-[state=active]:flex"
@@ -949,8 +993,8 @@ diff -ruN -x .git a/src/components/agent-page.tsx b/src/components/agent-page.ts
  
                <AnimatedTabsContent
 diff -ruN -x .git a/src/components/agent-recipes.tsx b/src/components/agent-recipes.tsx
---- a/src/components/agent-recipes.tsx	2026-11-29 13:02:52.388768441 +0000
-+++ b/src/components/agent-recipes.tsx	2026-11-29 13:02:52.852779749 +0000
+--- a/src/components/agent-recipes.tsx	2026-12-08 02:29:15.227281524 +0000
++++ b/src/components/agent-recipes.tsx	2026-12-08 03:09:25.150311464 +0000
 @@ -53,6 +53,8 @@
  interface AgentRecipesProps {
    /** Running profiles are the ones a recording can be made from. */
@@ -1042,8 +1086,8 @@ diff -ruN -x .git a/src/components/agent-recipes.tsx b/src/components/agent-reci
            {isSaving ? t("common.buttons.saving") : t("common.buttons.save")}
          </RippleButton>
 diff -ruN -x .git a/src/components/cookie-bot-page.tsx b/src/components/cookie-bot-page.tsx
---- a/src/components/cookie-bot-page.tsx	2026-11-29 13:02:52.392768538 +0000
-+++ b/src/components/cookie-bot-page.tsx	2026-11-29 13:02:52.852779749 +0000
+--- a/src/components/cookie-bot-page.tsx	2026-12-08 02:29:15.235281718 +0000
++++ b/src/components/cookie-bot-page.tsx	2026-12-08 03:09:25.150311464 +0000
 @@ -37,7 +37,6 @@
  } from "@/components/ui/dialog";
  import { FadingScrollArea } from "@/components/ui/fading-scroll-area";
@@ -1086,8 +1130,8 @@ diff -ruN -x .git a/src/components/cookie-bot-page.tsx b/src/components/cookie-b
      </div>
    );
 diff -ruN -x .git a/src/components/create-profile-dialog.tsx b/src/components/create-profile-dialog.tsx
---- a/src/components/create-profile-dialog.tsx	2026-11-29 13:02:52.396768636 +0000
-+++ b/src/components/create-profile-dialog.tsx	2026-11-29 13:02:52.852779749 +0000
+--- a/src/components/create-profile-dialog.tsx	2026-12-08 02:29:15.235281718 +0000
++++ b/src/components/create-profile-dialog.tsx	2026-12-08 03:09:25.150311464 +0000
 @@ -11,7 +11,6 @@
    LuCheck,
    LuChevronDown,
@@ -1341,8 +1385,8 @@ diff -ruN -x .git a/src/components/create-profile-dialog.tsx b/src/components/cr
    "flex items-center gap-2 rounded-lg bg-foreground/4 px-3 py-2 text-xs text-muted-foreground";
  
 diff -ruN -x .git a/src/components/integrations-dialog.tsx b/src/components/integrations-dialog.tsx
---- a/src/components/integrations-dialog.tsx	2026-11-29 13:02:52.400768733 +0000
-+++ b/src/components/integrations-dialog.tsx	2026-11-29 13:02:52.856779846 +0000
+--- a/src/components/integrations-dialog.tsx	2026-12-08 02:29:15.243281911 +0000
++++ b/src/components/integrations-dialog.tsx	2026-12-08 03:09:25.150311464 +0000
 @@ -174,26 +174,8 @@
    }
  
@@ -1432,8 +1476,8 @@ diff -ruN -x .git a/src/components/integrations-dialog.tsx b/src/components/inte
                      <div className="flex flex-col gap-4 pt-3">
                        <SettingsPanel className="divide-y divide-foreground/6 py-3">
 diff -ruN -x .git a/src/components/profile-data-table.tsx b/src/components/profile-data-table.tsx
---- a/src/components/profile-data-table.tsx	2026-11-29 13:02:52.408768928 +0000
-+++ b/src/components/profile-data-table.tsx	2026-11-29 13:02:52.856779846 +0000
+--- a/src/components/profile-data-table.tsx	2026-12-08 02:29:15.247282008 +0000
++++ b/src/components/profile-data-table.tsx	2026-12-08 03:09:25.154311562 +0000
 @@ -4849,13 +4849,13 @@
              )}
              <DropdownMenuItem
@@ -1450,8 +1494,8 @@ diff -ruN -x .git a/src/components/profile-data-table.tsx b/src/components/profi
              {onBulkDelete && (
                <>
 diff -ruN -x .git a/src/components/profile-sync-dialog.tsx b/src/components/profile-sync-dialog.tsx
---- a/src/components/profile-sync-dialog.tsx	2026-11-29 13:02:52.412769026 +0000
-+++ b/src/components/profile-sync-dialog.tsx	2026-11-29 13:02:52.856779846 +0000
+--- a/src/components/profile-sync-dialog.tsx	2026-12-08 02:29:15.251282104 +0000
++++ b/src/components/profile-sync-dialog.tsx	2026-12-08 03:09:25.154311562 +0000
 @@ -17,7 +17,7 @@
  import { Label } from "@/components/ui/label";
  import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
@@ -1478,8 +1522,8 @@ diff -ruN -x .git a/src/components/profile-sync-dialog.tsx b/src/components/prof
    const [isSyncing, setIsSyncing] = useState(false);
    const [syncMode, setSyncMode] = useState<SyncMode>(
 diff -ruN -x .git a/src/components/settings-dialog.tsx b/src/components/settings-dialog.tsx
---- a/src/components/settings-dialog.tsx	2026-11-29 13:02:52.420769221 +0000
-+++ b/src/components/settings-dialog.tsx	2026-11-29 13:02:52.856779846 +0000
+--- a/src/components/settings-dialog.tsx	2026-12-08 02:29:15.259282297 +0000
++++ b/src/components/settings-dialog.tsx	2026-12-08 03:09:25.154311562 +0000
 @@ -349,9 +349,7 @@
    const { user: cloudUser } = useCloudAuth();
    // Encryption is available to everyone except team members who aren't owners
@@ -1501,8 +1545,8 @@ diff -ruN -x .git a/src/components/settings-dialog.tsx b/src/components/settings
      <span className="text-right text-[11px] leading-tight text-muted-foreground">
        {t("appFeedback.appliesImmediately")}
 diff -ruN -x .git a/src/components/wayfern-config-form.tsx b/src/components/wayfern-config-form.tsx
---- a/src/components/wayfern-config-form.tsx	2026-11-29 13:02:52.440769708 +0000
-+++ b/src/components/wayfern-config-form.tsx	2026-11-29 13:02:52.856779846 +0000
+--- a/src/components/wayfern-config-form.tsx	2026-12-08 02:29:15.275282684 +0000
++++ b/src/components/wayfern-config-form.tsx	2026-12-08 03:09:25.154311562 +0000
 @@ -36,7 +36,6 @@
    SelectValue,
  } from "@/components/ui/select";
@@ -1522,8 +1566,8 @@ diff -ruN -x .git a/src/components/wayfern-config-form.tsx b/src/components/wayf
      <div className="space-y-3">
        <div className="flex items-center justify-between gap-2">
 diff -ruN -x .git a/src/hooks/use-commercial-trial.ts b/src/hooks/use-commercial-trial.ts
---- a/src/hooks/use-commercial-trial.ts	2026-11-29 13:02:52.444769806 +0000
-+++ b/src/hooks/use-commercial-trial.ts	2026-11-29 13:02:52.860779944 +0000
+--- a/src/hooks/use-commercial-trial.ts	2026-12-08 02:29:15.279282781 +0000
++++ b/src/hooks/use-commercial-trial.ts	2026-12-08 03:09:25.154311562 +0000
 @@ -1,6 +1,3 @@
 -import { invoke } from "@tauri-apps/api/core";
 -import { useCallback, useEffect, useState } from "react";
@@ -1595,8 +1639,8 @@ diff -ruN -x .git a/src/hooks/use-commercial-trial.ts b/src/hooks/use-commercial
 +  return LOCAL_TRIAL;
  }
 diff -ruN -x .git a/src/lib/entitlements.ts b/src/lib/entitlements.ts
---- a/src/lib/entitlements.ts	2026-11-29 13:02:52.484770780 +0000
-+++ b/src/lib/entitlements.ts	2026-11-29 13:02:52.860779944 +0000
+--- a/src/lib/entitlements.ts	2026-12-08 02:29:15.335284133 +0000
++++ b/src/lib/entitlements.ts	2026-12-08 03:09:25.158311660 +0000
 @@ -1,197 +1,47 @@
  import type { CloudUser, Entitlements } from "@/types";
  
@@ -1838,8 +1882,8 @@ diff -ruN -x .git a/src/lib/entitlements.ts b/src/lib/entitlements.ts
      (user?.teamRole === "owner" || user?.teamRole === "admin")
    );
 diff -ruN -x .git a/src/lib/tips.test.mjs b/src/lib/tips.test.mjs
---- a/src/lib/tips.test.mjs	2026-11-29 13:02:52.492770975 +0000
-+++ b/src/lib/tips.test.mjs	2026-11-29 13:02:52.860779944 +0000
+--- a/src/lib/tips.test.mjs	2026-12-08 02:29:15.347284424 +0000
++++ b/src/lib/tips.test.mjs	2026-12-08 03:09:25.158311660 +0000
 @@ -4,6 +4,7 @@
  import test from "node:test";
  import { fileURLToPath } from "node:url";
@@ -1864,8 +1908,8 @@ diff -ruN -x .git a/src/lib/tips.test.mjs b/src/lib/tips.test.mjs
  
  test("a plan tip needs an active plan with that capability", () => {
 diff -ruN -x .git a/src/types.ts b/src/types.ts
---- a/src/types.ts	2026-11-29 13:02:52.496771073 +0000
-+++ b/src/types.ts	2026-11-29 13:02:52.860779944 +0000
+--- a/src/types.ts	2026-12-08 02:29:15.347284424 +0000
++++ b/src/types.ts	2026-12-08 03:09:25.158311660 +0000
 @@ -120,12 +120,8 @@
  }
  
@@ -1926,8 +1970,8 @@ diff -ruN -x .git a/src/types.ts b/src/types.ts
  }
  
 diff -ruN -x .git a/src-tauri/src/api_server.rs b/src-tauri/src/api_server.rs
---- a/src-tauri/src/api_server.rs	2026-11-29 13:02:52.296766199 +0000
-+++ b/src-tauri/src/api_server.rs	2026-11-29 13:02:52.864780041 +0000
+--- a/src-tauri/src/api_server.rs	2026-12-08 02:29:15.147279592 +0000
++++ b/src-tauri/src/api_server.rs	2026-12-08 03:09:25.162311759 +0000
 @@ -10,7 +10,7 @@
      ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
      DefaultBodyLimit, Path, Query, State,
@@ -2722,8 +2766,8 @@ diff -ruN -x .git a/src-tauri/src/api_server.rs b/src-tauri/src/api_server.rs
      }
  
 diff -ruN -x .git a/src-tauri/src/automation_rate_limiter.rs b/src-tauri/src/automation_rate_limiter.rs
---- a/src-tauri/src/automation_rate_limiter.rs	2026-11-29 13:02:52.300766296 +0000
-+++ b/src-tauri/src/automation_rate_limiter.rs	2026-11-29 13:02:52.864780041 +0000
+--- a/src-tauri/src/automation_rate_limiter.rs	2026-12-08 02:29:15.151279688 +0000
++++ b/src-tauri/src/automation_rate_limiter.rs	2026-12-08 03:09:25.162311759 +0000
 @@ -1,18 +1,3 @@
 -use std::collections::{HashMap, VecDeque};
 -use std::sync::{LazyLock, Mutex};
@@ -2934,8 +2978,8 @@ diff -ruN -x .git a/src-tauri/src/automation_rate_limiter.rs b/src-tauri/src/aut
    }
  }
 diff -ruN -x .git a/src-tauri/src/browser_runner.rs b/src-tauri/src/browser_runner.rs
---- a/src-tauri/src/browser_runner.rs	2026-11-29 13:02:52.300766296 +0000
-+++ b/src-tauri/src/browser_runner.rs	2026-11-29 13:02:52.864780041 +0000
+--- a/src-tauri/src/browser_runner.rs	2026-12-08 02:29:15.151279688 +0000
++++ b/src-tauri/src/browser_runner.rs	2026-12-08 03:09:25.162311759 +0000
 @@ -762,6 +762,7 @@
          .as_ref()
          .is_err_and(|e| e.to_string().contains("\"WAYFERN_CROSS_OS_REQUIRES_PLAN\""));
@@ -2945,8 +2989,8 @@ diff -ruN -x .git a/src-tauri/src/browser_runner.rs b/src-tauri/src/browser_runn
            .wayfern_token_after_refusal(None)
            .await
 diff -ruN -x .git a/src-tauri/src/cloud_api.rs b/src-tauri/src/cloud_api.rs
---- a/src-tauri/src/cloud_api.rs	2026-11-29 13:02:52.304766394 +0000
-+++ b/src-tauri/src/cloud_api.rs	2026-11-29 13:07:10.039017259 +0000
+--- a/src-tauri/src/cloud_api.rs	2026-12-08 02:29:15.155279785 +0000
++++ b/src-tauri/src/cloud_api.rs	2026-12-08 03:09:25.162311759 +0000
 @@ -60,8 +60,7 @@
          if let Some(payload) = body {
            builder = builder.json(&payload);
@@ -2958,8 +3002,8 @@ diff -ruN -x .git a/src-tauri/src/cloud_api.rs b/src-tauri/src/cloud_api.rs
            .map_err(|e| format!("reach backend: {e}"))?;
          let status = response.status().as_u16();
 diff -ruN -x .git a/src-tauri/src/cloud_auth.rs b/src-tauri/src/cloud_auth.rs
---- a/src-tauri/src/cloud_auth.rs	2026-11-29 13:02:52.304766394 +0000
-+++ b/src-tauri/src/cloud_auth.rs	2026-11-29 13:21:12.227499215 +0000
+--- a/src-tauri/src/cloud_auth.rs	2026-12-08 02:29:15.155279785 +0000
++++ b/src-tauri/src/cloud_auth.rs	2026-12-08 03:09:25.162311759 +0000
 @@ -1,3 +1,4 @@
 +//! Cloud auth and service metadata are decoded from marked offline HTTP fixtures.
  use chrono::Utc;
@@ -4099,7 +4143,7 @@ diff -ruN -x .git a/src-tauri/src/cloud_auth.rs b/src-tauri/src/cloud_auth.rs
    #[test]
 diff -ruN -x .git a/src-tauri/src/cloud_debug.rs b/src-tauri/src/cloud_debug.rs
 --- a/src-tauri/src/cloud_debug.rs	1970-01-01 00:00:00.000000000 +0000
-+++ b/src-tauri/src/cloud_debug.rs	2026-11-29 13:26:45.395612237 +0000
++++ b/src-tauri/src/cloud_debug.rs	2026-12-08 03:09:25.166311857 +0000
 @@ -0,0 +1,183 @@
 +//! Offline metadata fixtures preserve HTTP decoding without contacting cloud services.
 +use axum::http::{header::CONTENT_TYPE, HeaderValue, StatusCode};
@@ -4284,9 +4328,126 @@ diff -ruN -x .git a/src-tauri/src/cloud_debug.rs b/src-tauri/src/cloud_debug.rs
 +  };
 +  Ok(response(StatusCode::OK, body))
 +}
+diff -ruN -x .git a/src-tauri/src/commercial_license.rs b/src-tauri/src/commercial_license.rs
+--- a/src-tauri/src/commercial_license.rs	2026-12-08 02:29:15.155279785 +0000
++++ b/src-tauri/src/commercial_license.rs	2026-12-08 03:09:44.526787419 +0000
+@@ -1,23 +1,12 @@
+-use serde::{Deserialize, Serialize};
+-use std::time::{SystemTime, UNIX_EPOCH};
+ use tauri::AppHandle;
+ 
+-use crate::events;
+ use crate::settings_manager::SettingsManager;
+ 
+-const TRIAL_DURATION_SECONDS: u64 = 14 * 24 * 60 * 60; // 2 weeks
++#[cfg(test)]
++use std::time::{SystemTime, UNIX_EPOCH};
+ 
+-#[derive(Debug, Clone, Serialize, Deserialize)]
+-#[serde(tag = "type")]
+-pub enum TrialStatus {
+-  Active {
+-    remaining_seconds: u64,
+-    days_remaining: u64,
+-    hours_remaining: u64,
+-    minutes_remaining: u64,
+-  },
+-  Expired,
+-}
++#[cfg(test)]
++const TRIAL_DURATION_SECONDS: u64 = 14 * 24 * 60 * 60; // 2 weeks
+ 
+ pub struct CommercialLicenseManager;
+ 
+@@ -26,6 +15,7 @@
+     &COMMERCIAL_LICENSE_MANAGER
+   }
+ 
++  #[cfg(test)]
+   fn get_current_timestamp() -> u64 {
+     SystemTime::now()
+       .duration_since(UNIX_EPOCH)
+@@ -33,61 +23,6 @@
+       .as_secs()
+   }
+ 
+-  pub async fn get_trial_status(&self, app_handle: &AppHandle) -> Result<TrialStatus, String> {
+-    let first_launch = self.get_or_set_first_launch(app_handle).await?;
+-    let now = Self::get_current_timestamp();
+-
+-    if now < first_launch {
+-      // Clock was set back, treat as expired
+-      return Ok(TrialStatus::Expired);
+-    }
+-
+-    let elapsed = now - first_launch;
+-
+-    if elapsed >= TRIAL_DURATION_SECONDS {
+-      Ok(TrialStatus::Expired)
+-    } else {
+-      let remaining = TRIAL_DURATION_SECONDS - elapsed;
+-      let days = remaining / (24 * 60 * 60);
+-      let hours = (remaining % (24 * 60 * 60)) / (60 * 60);
+-      let minutes = (remaining % (60 * 60)) / 60;
+-
+-      Ok(TrialStatus::Active {
+-        remaining_seconds: remaining,
+-        days_remaining: days,
+-        hours_remaining: hours,
+-        minutes_remaining: minutes,
+-      })
+-    }
+-  }
+-
+-  async fn get_or_set_first_launch(&self, _app_handle: &AppHandle) -> Result<u64, String> {
+-    let settings_manager = SettingsManager::instance();
+-    let mut settings = settings_manager
+-      .load_settings()
+-      .map_err(|e| format!("Failed to load settings: {e}"))?;
+-
+-    if let Some(timestamp) = settings.first_launch_timestamp {
+-      return Ok(timestamp);
+-    }
+-
+-    // First launch - record the timestamp
+-    let now = Self::get_current_timestamp();
+-    settings.first_launch_timestamp = Some(now);
+-    settings_manager
+-      .save_settings(&settings)
+-      .map_err(|e| format!("Failed to save settings: {e}"))?;
+-
+-    log::info!("First launch recorded at={now}");
+-
+-    // Emit event to notify frontend
+-    if let Err(e) = events::emit("first-launch-recorded", now) {
+-      log::warn!("Event not emitted event=first-launch-recorded err=\"{e}\"");
+-    }
+-
+-    Ok(now)
+-  }
+-
+   pub async fn acknowledge_expiration(&self, _app_handle: &AppHandle) -> Result<(), String> {
+     let settings_manager = SettingsManager::instance();
+     let mut settings = settings_manager
+@@ -102,15 +37,6 @@
+     log::info!("Commercial trial expiration acknowledged");
+     Ok(())
+   }
+-
+-  pub fn has_acknowledged(&self, _app_handle: &AppHandle) -> Result<bool, String> {
+-    let settings_manager = SettingsManager::instance();
+-    let settings = settings_manager
+-      .load_settings()
+-      .map_err(|e| format!("Failed to load settings: {e}"))?;
+-
+-    Ok(settings.commercial_trial_acknowledged)
+-  }
+ }
+ 
+ static COMMERCIAL_LICENSE_MANAGER: CommercialLicenseManager = CommercialLicenseManager;
 diff -ruN -x .git a/src-tauri/src/cookie_bot.rs b/src-tauri/src/cookie_bot.rs
---- a/src-tauri/src/cookie_bot.rs	2026-11-29 13:02:52.308766491 +0000
-+++ b/src-tauri/src/cookie_bot.rs	2026-11-29 13:02:52.868780139 +0000
+--- a/src-tauri/src/cookie_bot.rs	2026-12-08 02:29:15.159279882 +0000
++++ b/src-tauri/src/cookie_bot.rs	2026-12-08 03:09:25.166311857 +0000
 @@ -1039,7 +1039,7 @@
  
  pub async fn report_enrolled_profiles() {
@@ -4297,8 +4458,8 @@ diff -ruN -x .git a/src-tauri/src/cookie_bot.rs b/src-tauri/src/cookie_bot.rs
    }
    let list = match list_schedules(None).await {
 diff -ruN -x .git a/src-tauri/src/cookie_bot_exit.rs b/src-tauri/src/cookie_bot_exit.rs
---- a/src-tauri/src/cookie_bot_exit.rs	2026-11-29 13:02:52.308766491 +0000
-+++ b/src-tauri/src/cookie_bot_exit.rs	2026-11-29 13:02:52.868780139 +0000
+--- a/src-tauri/src/cookie_bot_exit.rs	2026-12-08 02:29:15.159279882 +0000
++++ b/src-tauri/src/cookie_bot_exit.rs	2026-12-08 03:09:25.166311857 +0000
 @@ -363,7 +363,7 @@
  
  async fn tick() {
@@ -4309,8 +4470,8 @@ diff -ruN -x .git a/src-tauri/src/cookie_bot_exit.rs b/src-tauri/src/cookie_bot_
    }
    let Ok(list) = crate::cookie_bot::list_schedules(None).await else {
 diff -ruN -x .git a/src-tauri/src/launch_gate.rs b/src-tauri/src/launch_gate.rs
---- a/src-tauri/src/launch_gate.rs	2026-11-29 13:02:52.320766783 +0000
-+++ b/src-tauri/src/launch_gate.rs	2026-11-29 13:02:52.868780139 +0000
+--- a/src-tauri/src/launch_gate.rs	2026-12-08 02:29:15.167280075 +0000
++++ b/src-tauri/src/launch_gate.rs	2026-12-08 03:09:25.166311857 +0000
 @@ -255,7 +255,7 @@
    Err(mismatch_error(&result, &token))
  }
@@ -4439,9 +4600,17 @@ diff -ruN -x .git a/src-tauri/src/launch_gate.rs b/src-tauri/src/launch_gate.rs
  
    #[tokio::test]
 diff -ruN -x .git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
---- a/src-tauri/src/lib.rs	2026-11-29 13:02:52.320766783 +0000
-+++ b/src-tauri/src/lib.rs	2026-11-29 13:24:19.060048469 +0000
-@@ -202,6 +202,7 @@
+--- a/src-tauri/src/lib.rs	2026-12-08 02:29:15.171280171 +0000
++++ b/src-tauri/src/lib.rs	2026-12-08 03:09:44.778793610 +0000
+@@ -164,7 +164,6 @@
+ mod process_report;
+ mod profile;
+ mod profile_dns;
+-mod profile_generation_limiter;
+ mod profile_import;
+ mod profile_importer;
+ mod profile_statuses;
+@@ -202,6 +201,7 @@
  mod autostart;
  mod cloud_api;
  pub mod cloud_auth;
@@ -4449,7 +4618,34 @@ diff -ruN -x .git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
  mod cloud_errors;
  mod commercial_license;
  mod cookie_bot;
-@@ -912,18 +913,9 @@
+@@ -732,26 +732,12 @@
+ }
+ 
+ #[tauri::command]
+-async fn get_commercial_trial_status(
+-  app_handle: tauri::AppHandle,
+-) -> Result<commercial_license::TrialStatus, String> {
+-  commercial_license::CommercialLicenseManager::instance()
+-    .get_trial_status(&app_handle)
+-    .await
+-}
+-
+-#[tauri::command]
+ async fn acknowledge_trial_expiration(app_handle: tauri::AppHandle) -> Result<(), String> {
+   commercial_license::CommercialLicenseManager::instance()
+     .acknowledge_expiration(&app_handle)
+     .await
+ }
+ 
+-#[tauri::command]
+-fn has_acknowledged_trial_expiration(app_handle: tauri::AppHandle) -> Result<bool, String> {
+-  commercial_license::CommercialLicenseManager::instance().has_acknowledged(&app_handle)
+-}
+-
+ #[derive(serde::Deserialize)]
+ #[serde(rename_all = "lowercase")]
+ enum IntegrationTarget {
+@@ -912,20 +898,6 @@
    mcp_remote::status()
  }
  
@@ -4459,17 +4655,18 @@ diff -ruN -x .git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
 -/// one is a network call, and the UI must not block the status line on it. The
 -/// local entitlements cache cannot answer this for a team member, and the
 -/// socket cannot answer it at all, see `fetch_remote_control_entitlement`.
- #[tauri::command]
- async fn get_remote_control_entitlement() -> Result<bool, String> {
+-#[tauri::command]
+-async fn get_remote_control_entitlement() -> Result<bool, String> {
 -  cloud_auth::CLOUD_AUTH
 -    .fetch_remote_control_entitlement()
 -    .await
 -    .map_err(|e| backend_error_with_detail("INTERNAL_ERROR", e))
-+  Ok(true)
- }
- 
+-}
+-
  // ---------------------------------------------------------------------------
-@@ -1097,6 +1089,13 @@
+ // Remote MCP credential
+ //
+@@ -1097,6 +1069,13 @@
  /// on purpose, gets no key. Best effort: a failure is logged and the page
  /// still offers Create.
  pub(crate) async fn restore_mcp_credential_after_sign_in() {
@@ -4483,7 +4680,30 @@ diff -ruN -x .git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
    match mcp_key_left_with_session() {
      Ok(true) => {}
      Ok(false) => return,
-@@ -3969,11 +3968,34 @@
+@@ -3708,9 +3687,7 @@
+       check_wayfern_terms_accepted,
+       check_wayfern_downloaded,
+       accept_wayfern_terms,
+-      get_commercial_trial_status,
+       acknowledge_trial_expiration,
+-      has_acknowledged_trial_expiration,
+       list_mcp_agents,
+       add_mcp_to_agent,
+       remove_mcp_from_agent,
+@@ -3728,12 +3705,10 @@
+       start_mcp_remote_bridge,
+       stop_mcp_remote_bridge,
+       get_mcp_remote_status,
+-      get_remote_control_entitlement,
+       get_mcp_remote_credential,
+       rotate_mcp_remote_credential,
+       forget_mcp_remote_credential,
+       refresh_mcp_agents,
+-      profile_generation_limiter::get_profile_creation_allowance,
+       // VPN commands
+       import_vpn_config,
+       list_vpn_configs,
+@@ -3969,11 +3944,34 @@
        super::mcp_key_display_prefix("dmk_abcdefghijklmnopqrstuvwxyz"),
        "dmk_abcdefgh"
      );
@@ -4519,8 +4739,8 @@ diff -ruN -x .git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
      let label = super::mcp_remote_key_label();
      assert!(label.starts_with("Donut Browser on "), "{label}");
 diff -ruN -x .git a/src-tauri/src/mcp_server.rs b/src-tauri/src/mcp_server.rs
---- a/src-tauri/src/mcp_server.rs	2026-11-29 13:02:52.328766979 +0000
-+++ b/src-tauri/src/mcp_server.rs	2026-11-29 13:02:52.876780334 +0000
+--- a/src-tauri/src/mcp_server.rs	2026-12-08 02:29:15.179280365 +0000
++++ b/src-tauri/src/mcp_server.rs	2026-12-08 03:09:44.938797540 +0000
 @@ -21,9 +21,6 @@
    PerceptionStats, PickedElement, ResolveOptions, ViewportTarget, WayfernError, WayfernSession,
  };
@@ -5545,7 +5765,32 @@ diff -ruN -x .git a/src-tauri/src/mcp_server.rs b/src-tauri/src/mcp_server.rs
      let profile_id = arguments
        .get("profile_id")
        .and_then(|v| v.as_str())
-@@ -14943,7 +14556,7 @@
+@@ -13024,6 +12637,8 @@
+ mod tests {
+   use super::*;
+ 
++  static CONSOLE_SESSIONS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
++
+   #[test]
+   fn an_engine_plan_refusal_is_explained_by_a_device_refusal() {
+     let engine = || {
+@@ -14750,6 +14365,7 @@
+ 
+   #[tokio::test]
+   async fn the_session_map_is_bounded() {
++    let _console = CONSOLE_SESSIONS.write().await;
+     // Nothing evicts a session except an explicit `end_session`, and no
+     // first-party client sends one, so without a cap the map grows for the
+     // life of the process. The oldest is evicted rather than the newest
+@@ -14785,6 +14401,7 @@
+ 
+   #[tokio::test]
+   async fn the_cap_evicts_what_is_idle_not_what_is_busy() {
++    let _console = CONSOLE_SESSIONS.write().await;
+     // Evicting by CREATION time threw out the wrong session every time: a
+     // long-lived agent's is by definition the oldest, so a wall of abandoned
+     // sessions from closed browser tabs would evict the one client actually
+@@ -14943,7 +14560,7 @@
    }
  
    #[test]
@@ -5554,7 +5799,7 @@ diff -ruN -x .git a/src-tauri/src/mcp_server.rs b/src-tauri/src/mcp_server.rs
      let request = |method: &str, name: Option<&str>| McpRequest {
        jsonrpc: "2.0".to_string(),
        id: Some(serde_json::json!(1)),
-@@ -14990,15 +14603,13 @@
+@@ -14990,15 +14607,13 @@
      ] {
        assert!(
          McpServer::is_automation_tool_call(&request("tools/call", Some(name))),
@@ -5572,7 +5817,7 @@ diff -ruN -x .git a/src-tauri/src/mcp_server.rs b/src-tauri/src/mcp_server.rs
        "set_cookie_bot_schedule",
        "delete_cookie_bot_schedule",
        "list_cookie_bot_schedules",
-@@ -15013,7 +14624,7 @@
+@@ -15013,7 +14628,7 @@
      ] {
        assert!(
          !McpServer::is_automation_tool_call(&request("tools/call", Some(name))),
@@ -5581,7 +5826,7 @@ diff -ruN -x .git a/src-tauri/src/mcp_server.rs b/src-tauri/src/mcp_server.rs
        );
      }
  
-@@ -16092,7 +15703,7 @@
+@@ -16092,7 +15707,7 @@
    }
  
    #[tokio::test]
@@ -5590,7 +5835,7 @@ diff -ruN -x .git a/src-tauri/src/mcp_server.rs b/src-tauri/src/mcp_server.rs
      let server = McpServer::new();
      let advertised: Vec<String> = server.get_tools().into_iter().map(|t| t.name).collect();
      let production = include_str!("mcp_server.rs")
-@@ -16127,8 +15738,8 @@
+@@ -16127,8 +15742,8 @@
          .unwrap_or_else(|| panic!("{tool} is not dispatched"));
        let arm = &arm[..arm.find("\n      }").unwrap_or(arm.len())];
        assert!(
@@ -5601,9 +5846,25 @@ diff -ruN -x .git a/src-tauri/src/mcp_server.rs b/src-tauri/src/mcp_server.rs
        );
        // Every one of them takes a profile id and nothing from this disk, so
        // the bridge is allowed to call them.
+@@ -16200,6 +15815,7 @@
+ 
+   #[tokio::test]
+   async fn an_agent_and_the_person_can_talk_through_the_bridge() {
++    let _console = CONSOLE_SESSIONS.read().await;
+     let server = McpServer::new();
+     server.mark_engine_ready_for_tests();
+     let call = |session: Option<String>, body: serde_json::Value| {
+@@ -16340,6 +15956,7 @@
+ 
+   #[tokio::test]
+   async fn send_feedback_checks_its_arguments_and_shows_the_person_what_was_sent() {
++    let _console = CONSOLE_SESSIONS.read().await;
+     let server = McpServer::new();
+     server.mark_engine_ready_for_tests();
+     let send = |session: &str, id: u64, arguments: serde_json::Value| {
 diff -ruN -x .git a/src-tauri/src/profile/manager.rs b/src-tauri/src/profile/manager.rs
---- a/src-tauri/src/profile/manager.rs	2026-11-29 13:02:52.336767174 +0000
-+++ b/src-tauri/src/profile/manager.rs	2026-11-29 13:02:52.876780334 +0000
+--- a/src-tauri/src/profile/manager.rs	2026-12-08 02:29:15.183280461 +0000
++++ b/src-tauri/src/profile/manager.rs	2026-12-08 03:09:25.174312053 +0000
 @@ -425,30 +425,6 @@
        // Generate a device if the profile has neither a legacy payload nor an
        // identity.
@@ -5688,9 +5949,9 @@ diff -ruN -x .git a/src-tauri/src/profile/manager.rs b/src-tauri/src/profile/man
    // subscription) cancels creation with a translatable error.
    crate::validate_profile_network(proxy_id.as_deref(), vpn_id.as_deref()).await?;
 diff -ruN -x .git a/src-tauri/src/profile_generation_limiter.rs b/src-tauri/src/profile_generation_limiter.rs
---- a/src-tauri/src/profile_generation_limiter.rs	2026-11-29 13:02:52.336767174 +0000
-+++ b/src-tauri/src/profile_generation_limiter.rs	2026-11-29 13:02:52.876780334 +0000
-@@ -1,453 +1,103 @@
+--- a/src-tauri/src/profile_generation_limiter.rs	2026-12-08 02:29:15.187280558 +0000
++++ b/src-tauri/src/profile_generation_limiter.rs	1970-01-01 00:00:00.000000000 +0000
+@@ -1,453 +0,0 @@
 -//! How many profiles with a freshly generated fingerprint an account creates
 -//! per hour.
 -//!
@@ -5721,30 +5982,29 @@ diff -ruN -x .git a/src-tauri/src/profile_generation_limiter.rs b/src-tauri/src/
 -/// The identity generations are counted under while nobody is signed in.
 -const SIGNED_OUT: &str = "local";
 -
-+use serde::Serialize;
- #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
- #[serde(rename_all = "lowercase")]
- pub enum Enforcement {
+-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+-#[serde(rename_all = "lowercase")]
+-pub enum Enforcement {
 -  /// Past the cap, creation is refused.
 -  Hard,
 -  /// Past the allowance, the user is warned.
-   Soft,
- }
+-  Soft,
+-}
 -
- #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
- pub struct Allowance {
-   pub enforcement: Enforcement,
-   pub per_hour: u64,
+-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+-pub struct Allowance {
+-  pub enforcement: Enforcement,
+-  pub per_hour: u64,
 -  /// Generations in the last hour.
-   pub used: u64,
+-  pub used: u64,
 -  /// Seconds until enough of them leave the window to allow one more, once
 -  /// `used` has reached `per_hour`.
-   pub retry_after_secs: Option<u64>,
+-  pub retry_after_secs: Option<u64>,
 -  /// How many profiles one batch makes before it stops at the allowance.
-   pub remaining: u64,
+-  pub remaining: u64,
 -  /// No fingerprint can be generated until a running browser is closed.
-   pub close_a_browser: bool,
- }
+-  pub close_a_browser: bool,
+-}
 -
 -#[derive(Debug, Clone, PartialEq, Eq)]
 -pub enum GenerationOutcome {
@@ -5954,8 +6214,8 @@ diff -ruN -x .git a/src-tauri/src/profile_generation_limiter.rs b/src-tauri/src/
 -  save(&log);
 -}
 -
- #[tauri::command]
- pub async fn get_profile_creation_allowance() -> Allowance {
+-#[tauri::command]
+-pub async fn get_profile_creation_allowance() -> Allowance {
 -  let policy = policy().await;
 -  let mut allowance = GENERATION_LOG
 -    .lock()
@@ -5968,21 +6228,14 @@ diff -ruN -x .git a/src-tauri/src/profile_generation_limiter.rs b/src-tauri/src/
 -    );
 -  if let Some(profiles) = policy.profiles {
 -    allowance.remaining = free_batch_room(profiles, allowance.used);
-+  Allowance {
-+    enforcement: Enforcement::Soft,
-+    per_hour: u64::MAX,
-+    used: 0,
-+    retry_after_secs: None,
-+    remaining: u64::MAX,
-+    close_a_browser: false,
-   }
+-  }
 -  allowance.close_a_browser = no_seat_left(policy.running_browsers, running_wayfern_browsers());
 -  allowance
- }
+-}
 -
- #[cfg(test)]
- mod tests {
-   use super::*;
+-#[cfg(test)]
+-mod tests {
+-  use super::*;
 -
 -  const NOW: u64 = 1_800_000_000;
 -
@@ -5992,13 +6245,7 @@ diff -ruN -x .git a/src-tauri/src/profile_generation_limiter.rs b/src-tauri/src/
 -    for i in 0..PRO_PER_HOUR {
 -      let allowance = log.allowance("user-a", Enforcement::Hard, PRO_PER_HOUR, NOW + i);
 -      assert_eq!(allowance.used, i);
-+  #[tokio::test]
-+  async fn the_hundred_and_first_generation_has_no_local_cap() {
-+    for _ in 0..101 {
-+      let allowance = get_profile_creation_allowance().await;
-+      assert_eq!(allowance.per_hour, u64::MAX);
-+      assert_eq!(allowance.remaining, u64::MAX);
-       assert_eq!(allowance.retry_after_secs, None);
+-      assert_eq!(allowance.retry_after_secs, None);
 -      log.record("user-a", NOW + i);
 -    }
 -
@@ -6070,8 +6317,8 @@ diff -ruN -x .git a/src-tauri/src/profile_generation_limiter.rs b/src-tauri/src/
 -      (5_000, 2),
 -    ] {
 -      assert_eq!(free_per_hour(profiles), per_hour, "{profiles} profiles");
-     }
-   }
+-    }
+-  }
 -
 -  #[test]
 -  fn a_free_batch_stops_where_its_allowance_shrinks() {
@@ -6100,21 +6347,7 @@ diff -ruN -x .git a/src-tauri/src/profile_generation_limiter.rs b/src-tauri/src/
 -    );
 -    for i in 3..12 {
 -      log.record("user-a", NOW + i);
-+  #[tokio::test]
-+  async fn the_allowance_has_no_rolling_window() {
-+    let first = get_profile_creation_allowance().await;
-+    let next = get_profile_creation_allowance().await;
-+    assert_eq!(first, next);
-+    assert_eq!(next.retry_after_secs, None);
-+    assert_eq!(next.used, 0);
-+  }
-+  #[tokio::test]
-+  async fn repeated_allowance_reads_never_add_a_wait() {
-+    for _ in 0..10 {
-+      let allowance = get_profile_creation_allowance().await;
-+      assert_eq!(allowance.enforcement, Enforcement::Soft);
-+      assert_eq!(allowance.retry_after_secs, None);
-     }
+-    }
 -    assert_eq!(
 -      log
 -        .allowance("user-a", Enforcement::Hard, SOLO_PER_HOUR, NOW + 20)
@@ -6170,59 +6403,11 @@ diff -ruN -x .git a/src-tauri/src/profile_generation_limiter.rs b/src-tauri/src/
 -        .used,
 -      1
 -    );
-+  }
-+  #[tokio::test]
-+  async fn the_allowance_needs_no_account_window() {
-+    let allowance = get_profile_creation_allowance().await;
-+    assert_eq!(allowance.per_hour, u64::MAX);
-+    assert_eq!(allowance.used, 0);
-+  }
-+  #[tokio::test]
-+  async fn the_allowance_does_not_shrink() {
-+    for _ in 0..8 {
-+      assert_eq!(get_profile_creation_allowance().await.per_hour, u64::MAX);
-+    }
-+  }
-+  #[tokio::test]
-+  async fn a_batch_keeps_all_its_local_room() {
-+    for _ in 0..7 {
-+      assert_eq!(get_profile_creation_allowance().await.remaining, u64::MAX);
-+    }
-+  }
-+  #[tokio::test]
-+  async fn a_batch_never_uses_up_its_local_allowance() {
-+    let before = get_profile_creation_allowance().await;
-+    let after = get_profile_creation_allowance().await;
-+    assert_eq!(before.remaining, u64::MAX);
-+    assert_eq!(after.remaining, u64::MAX);
-+  }
-+  #[tokio::test]
-+  async fn a_failed_generation_needs_no_local_slot_back() {
-+    let allowance = get_profile_creation_allowance().await;
-+    assert_eq!(allowance.used, 0);
-+    assert_eq!(allowance.remaining, u64::MAX);
-+    assert_eq!(allowance.retry_after_secs, None);
-+  }
-+  #[tokio::test]
-+  async fn a_headless_browser_needs_no_local_plan_seat() {
-+    let allowance = get_profile_creation_allowance().await;
-+    assert!(!allowance.close_a_browser);
-+  }
-+  #[tokio::test]
-+  async fn the_allowance_serializes_without_a_persisted_window() {
-+    let allowance = get_profile_creation_allowance().await;
-+    let value = serde_json::to_value(allowance).unwrap();
-+    assert_eq!(value["enforcement"], "soft");
-+    assert_eq!(value["per_hour"], u64::MAX);
-+    assert_eq!(value["remaining"], u64::MAX);
-+    assert_eq!(value["used"], 0);
-+    assert!(value["retry_after_secs"].is_null());
-+    assert_eq!(value["close_a_browser"], false);
-   }
- }
+-  }
+-}
 diff -ruN -x .git a/src-tauri/src/profile_importer.rs b/src-tauri/src/profile_importer.rs
---- a/src-tauri/src/profile_importer.rs	2026-11-29 13:02:52.340767271 +0000
-+++ b/src-tauri/src/profile_importer.rs	2026-11-29 13:02:52.876780334 +0000
+--- a/src-tauri/src/profile_importer.rs	2026-12-08 02:29:15.191280655 +0000
++++ b/src-tauri/src/profile_importer.rs	2026-12-08 03:09:25.178312152 +0000
 @@ -871,22 +871,6 @@
        }
      }
@@ -6255,8 +6440,8 @@ diff -ruN -x .git a/src-tauri/src/profile_importer.rs b/src-tauri/src/profile_im
    importer
      .import_profiles_cancellable(
 diff -ruN -x .git a/src-tauri/src/profile_templates.rs b/src-tauri/src/profile_templates.rs
---- a/src-tauri/src/profile_templates.rs	2026-11-29 13:02:52.340767271 +0000
-+++ b/src-tauri/src/profile_templates.rs	2026-11-29 13:02:52.876780334 +0000
+--- a/src-tauri/src/profile_templates.rs	2026-12-08 02:29:15.191280655 +0000
++++ b/src-tauri/src/profile_templates.rs	2026-12-08 03:09:25.178312152 +0000
 @@ -444,16 +444,6 @@
      serde_json::json!({ "code": "BROWSER_NOT_DOWNLOADED", "params": { "browser": "Wayfern" } })
        .to_string()
@@ -6299,8 +6484,8 @@ diff -ruN -x .git a/src-tauri/src/profile_templates.rs b/src-tauri/src/profile_t
        .create_profile_with_group(
          app_handle,
 diff -ruN -x .git a/src-tauri/src/remote_session.rs b/src-tauri/src/remote_session.rs
---- a/src-tauri/src/remote_session.rs	2026-11-29 13:02:52.352767564 +0000
-+++ b/src-tauri/src/remote_session.rs	2026-11-29 13:02:52.880780431 +0000
+--- a/src-tauri/src/remote_session.rs	2026-12-08 02:29:15.199280848 +0000
++++ b/src-tauri/src/remote_session.rs	2026-12-08 03:09:25.182312250 +0000
 @@ -1344,9 +1344,7 @@
    }
  }
@@ -6326,8 +6511,8 @@ diff -ruN -x .git a/src-tauri/src/remote_session.rs b/src-tauri/src/remote_sessi
      .list_profiles()
      .map_err(|e| crate::backend_error_with_detail("INTERNAL_ERROR", e))?
 diff -ruN -x .git a/src-tauri/src/sync/account_server.rs b/src-tauri/src/sync/account_server.rs
---- a/src-tauri/src/sync/account_server.rs	2026-11-29 13:02:52.352767564 +0000
-+++ b/src-tauri/src/sync/account_server.rs	2026-11-29 13:02:52.880780431 +0000
+--- a/src-tauri/src/sync/account_server.rs	2026-12-08 02:29:15.199280848 +0000
++++ b/src-tauri/src/sync/account_server.rs	2026-12-08 03:09:25.182312250 +0000
 @@ -1,4 +1,4 @@
 -//! Where a device syncs: Donut cloud, a signed-in paid account's own
 +//! Where a device syncs: Donut cloud, a signed-in account's own
@@ -6355,8 +6540,8 @@ diff -ruN -x .git a/src-tauri/src/sync/account_server.rs b/src-tauri/src/sync/ac
      SyncSourceKind::SelfHosted => {
        if team_seat {
 diff -ruN -x .git a/src-tauri/src/sync/client.rs b/src-tauri/src/sync/client.rs
---- a/src-tauri/src/sync/client.rs	2026-11-29 13:02:52.352767564 +0000
-+++ b/src-tauri/src/sync/client.rs	2026-11-29 13:24:19.064048566 +0000
+--- a/src-tauri/src/sync/client.rs	2026-12-08 02:29:15.199280848 +0000
++++ b/src-tauri/src/sync/client.rs	2026-12-08 03:09:25.182312250 +0000
 @@ -32,6 +32,11 @@
  
  impl SyncClient {
@@ -6395,8 +6580,8 @@ diff -ruN -x .git a/src-tauri/src/sync/client.rs b/src-tauri/src/sync/client.rs
 +  }
 +}
 diff -ruN -x .git a/src-tauri/src/sync/encryption.rs b/src-tauri/src/sync/encryption.rs
---- a/src-tauri/src/sync/encryption.rs	2026-11-29 13:02:52.356767661 +0000
-+++ b/src-tauri/src/sync/encryption.rs	2026-11-29 13:02:52.880780431 +0000
+--- a/src-tauri/src/sync/encryption.rs	2026-12-08 02:29:15.203280945 +0000
++++ b/src-tauri/src/sync/encryption.rs	2026-12-08 03:09:25.182312250 +0000
 @@ -293,12 +293,15 @@
    let _ = crate::events::emit("sync-password-changed", ());
  }
@@ -6417,8 +6602,8 @@ diff -ruN -x .git a/src-tauri/src/sync/encryption.rs b/src-tauri/src/sync/encryp
      }
    }
 diff -ruN -x .git a/src-tauri/src/sync/encryption_tests.rs b/src-tauri/src/sync/encryption_tests.rs
---- a/src-tauri/src/sync/encryption_tests.rs	2026-11-29 13:02:52.356767661 +0000
-+++ b/src-tauri/src/sync/encryption_tests.rs	2026-11-29 13:02:52.880780431 +0000
+--- a/src-tauri/src/sync/encryption_tests.rs	2026-12-08 02:29:15.203280945 +0000
++++ b/src-tauri/src/sync/encryption_tests.rs	2026-12-08 03:09:25.182312250 +0000
 @@ -1,6 +1,24 @@
  use super::*;
  
@@ -6445,8 +6630,8 @@ diff -ruN -x .git a/src-tauri/src/sync/encryption_tests.rs b/src-tauri/src/sync/
    let key = [42u8; 32];
    let plaintext = b"Hello, World!";
 diff -ruN -x .git a/src-tauri/src/sync/engine.rs b/src-tauri/src/sync/engine.rs
---- a/src-tauri/src/sync/engine.rs	2026-11-29 13:02:52.356767661 +0000
-+++ b/src-tauri/src/sync/engine.rs	2026-11-29 13:02:52.880780431 +0000
+--- a/src-tauri/src/sync/engine.rs	2026-12-08 02:29:15.203280945 +0000
++++ b/src-tauri/src/sync/engine.rs	2026-12-08 03:09:25.182312250 +0000
 @@ -542,10 +542,11 @@
  
  /// Check if sync is configured (cloud or self-hosted)
@@ -6464,8 +6649,8 @@ diff -ruN -x .git a/src-tauri/src/sync/engine.rs b/src-tauri/src/sync/engine.rs
    }
    let manager = SettingsManager::instance();
 diff -ruN -x .git a/src-tauri/src/sync/subscription.rs b/src-tauri/src/sync/subscription.rs
---- a/src-tauri/src/sync/subscription.rs	2026-11-29 13:02:52.360767759 +0000
-+++ b/src-tauri/src/sync/subscription.rs	2026-11-29 13:24:19.060048469 +0000
+--- a/src-tauri/src/sync/subscription.rs	2026-12-08 02:29:15.207281041 +0000
++++ b/src-tauri/src/sync/subscription.rs	2026-12-08 03:09:25.182312250 +0000
 @@ -333,6 +333,9 @@
      running: &Arc<AtomicBool>,
      connected: &mut bool,
@@ -6507,8 +6692,8 @@ diff -ruN -x .git a/src-tauri/src/sync/subscription.rs b/src-tauri/src/sync/subs
      let (tx, mut rx) = mpsc::unbounded_channel();
      let event = SubscribeEvent {
 diff -ruN -x .git a/src-tauri/src/team_activity.rs b/src-tauri/src/team_activity.rs
---- a/src-tauri/src/team_activity.rs	2026-11-29 13:02:52.360767759 +0000
-+++ b/src-tauri/src/team_activity.rs	2026-11-29 13:02:52.884780528 +0000
+--- a/src-tauri/src/team_activity.rs	2026-12-08 02:29:15.207281041 +0000
++++ b/src-tauri/src/team_activity.rs	2026-12-08 03:09:25.186312348 +0000
 @@ -2,12 +2,11 @@
  //! here (profiles, proxies, groups, VPNs, extensions, templates, statuses).
  //! The cloud records sign-ins, membership changes and profile launches itself.
@@ -6538,8 +6723,8 @@ diff -ruN -x .git a/src-tauri/src/team_activity.rs b/src-tauri/src/team_activity
      queue().clear();
    }
 diff -ruN -x .git a/src-tauri/src/team_lock.rs b/src-tauri/src/team_lock.rs
---- a/src-tauri/src/team_lock.rs	2026-11-29 13:02:52.360767759 +0000
-+++ b/src-tauri/src/team_lock.rs	2026-11-29 13:02:52.884780528 +0000
+--- a/src-tauri/src/team_lock.rs	2026-12-08 02:29:15.207281041 +0000
++++ b/src-tauri/src/team_lock.rs	2026-12-08 03:09:25.186312348 +0000
 @@ -513,17 +513,20 @@
    }
  }
@@ -6602,8 +6787,8 @@ diff -ruN -x .git a/src-tauri/src/team_lock.rs b/src-tauri/src/team_lock.rs
      // The holder for a remote session is `<user id>:vm:<session id>` and it
      // carries the OWNER's email, so the previous message read "Profile is in use
 diff -ruN -x .git a/src-tauri/src/wayfern_identity_storage.rs b/src-tauri/src/wayfern_identity_storage.rs
---- a/src-tauri/src/wayfern_identity_storage.rs	2026-11-29 13:02:52.368767954 +0000
-+++ b/src-tauri/src/wayfern_identity_storage.rs	2026-11-29 13:02:52.884780528 +0000
+--- a/src-tauri/src/wayfern_identity_storage.rs	2026-12-08 02:29:15.215281234 +0000
++++ b/src-tauri/src/wayfern_identity_storage.rs	2026-12-08 03:09:25.186312348 +0000
 @@ -256,7 +256,6 @@
    profile: &BrowserProfile,
    config: &WayfernConfig,
@@ -6709,8 +6894,8 @@ diff -ruN -x .git a/src-tauri/src/wayfern_identity_storage.rs b/src-tauri/src/wa
  
    fn result_body(profile: &BrowserProfile, status: &str, config: Value) -> Value {
 diff -ruN -x .git a/src-tauri/src/wayfern_manager.rs b/src-tauri/src/wayfern_manager.rs
---- a/src-tauri/src/wayfern_manager.rs	2026-11-29 13:02:52.372768051 +0000
-+++ b/src-tauri/src/wayfern_manager.rs	2026-11-29 13:02:52.884780528 +0000
+--- a/src-tauri/src/wayfern_manager.rs	2026-12-08 02:29:15.219281331 +0000
++++ b/src-tauri/src/wayfern_manager.rs	2026-12-08 03:09:25.186312348 +0000
 @@ -96,15 +96,9 @@
  
  impl WayfernConfig {
