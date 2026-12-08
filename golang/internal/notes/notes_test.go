@@ -683,3 +683,67 @@ func TestGenerator_makeContext(t *testing.T) {
 		t.Fatal(string(app))
 	}
 }
+func TestGenerator_previousTagMask(t *testing.T) {
+	for _, tt := range []struct {
+		name, release, previous string
+		tags                    []string
+	}{
+		{"foreign prefixes only", "pi-v0.85.1p000", "",
+			[]string{"pi-web-v1.202609.0p015", "pi-subagents-v0.69.0p1"}},
+		{"own tag before foreign tags", "pi-v0.85.1p001", "pi-v0.85.1p000",
+			[]string{"pi-v0.85.1p000", "pi-web-v1.202609.0p015",
+				"pi-subagents-v0.69.0p1"}},
+		{"longer name ignores shorter one", "pi-web-v1.202609.0p016",
+			"pi-web-v1.202609.0p015",
+			[]string{"pi-web-v1.202609.0p015", "pi-v0.85.1p000"}},
+		{"longer name without own tags", "pi-web-v1.202609.0p015", "",
+			[]string{"pi-v0.85.1p000"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			g := fixtureGenerator(t)
+			name := strings.SplitN(tt.release, "-v", 2)[0]
+			if err := os.Rename(filepath.Join(g.Root, "sources", g.Name),
+				filepath.Join(g.Root, "sources", name)); err != nil {
+				t.Fatal(err)
+			}
+			g.Name, g.Tag = name, tt.release
+			ctx := context.Background()
+			gitRun(t, g.Root, "init", "-q", "-b", "master")
+			gitRun(t, g.Root, "add", ".")
+			gitRun(t, g.Root, "commit", "-qm", "initial")
+			for _, tag := range append(tt.tags, tt.release) {
+				gitRun(t, g.Root, "commit", "-qm", tag, "--allow-empty")
+				gitRun(t, g.Root, "tag", "-am", tag, tag)
+			}
+			files, err := g.PatchFiles()
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			if err := g.makeContext(ctx, dir, files, 4096); err != nil {
+				t.Fatal(err)
+			}
+			app, _ := os.ReadFile(filepath.Join(dir, "app.md"))
+			if first := strings.Contains(string(app), "first release"); first !=
+				(tt.previous == "") {
+				t.Fatalf("first release %v: %s", first, app)
+			}
+			var want []string
+			for _, tag := range []string{tt.previous, tt.release} {
+				if tag == "" {
+					continue
+				}
+				hash, err := ci.CommandOutput(ctx, ci.WithCommand("git", "rev-parse",
+					tag+"^{commit}"), ci.WithCommandDir(g.Root))
+				if err != nil {
+					t.Fatal(err)
+				}
+				want = append(want, strings.TrimSpace(hash))
+			}
+			got, err := g.commits(ctx)
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("%v, want %v, error %v", got, want, err)
+			}
+		})
+	}
+}

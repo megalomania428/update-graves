@@ -272,8 +272,7 @@ func (g *Generator) makeContext(ctx context.Context, dir string, files []string,
 	}
 	app := fmt.Sprintf("Application: %s\nTag: %s\nUpstream: %s\n\n%s\n\n%s",
 		g.Name, g.Tag, g.Manifest.Upstream.Source(), build, readme)
-	previous, err := ci.GitPreviousTag(ctx, ci.WithGitDir(g.Root), ci.WithGitRef(g.Tag),
-		ci.WithGitMatch(g.Name+"-*"))
+	previous, err := g.previousTag(ctx)
 	if err != nil {
 		return err
 	}
@@ -516,10 +515,17 @@ func (g *Generator) containerArgs(dir, cfg string, files, commits []string,
 	return args
 }
 
+// previousTag returns the previous release tag of the application, if any.
+// Release tags look like <name>-v<version>p<patch>; the "-v" keeps tags of
+// applications whose names start with "<name>-" out of the match.
+func (g *Generator) previousTag(ctx context.Context) (string, error) {
+	return ci.GitPreviousTag(ctx, ci.WithGitDir(g.Root), ci.WithGitRef(g.Tag),
+		ci.WithGitMatch(g.Name+"-v*"))
+}
+
 // commits returns full commit hashes of the previous release tag, if any, and the tag.
 func (g *Generator) commits(ctx context.Context) ([]string, error) {
-	previous, err := ci.GitPreviousTag(ctx, ci.WithGitDir(g.Root), ci.WithGitRef(g.Tag),
-		ci.WithGitMatch(g.Name+"-*"))
+	previous, err := g.previousTag(ctx)
 	if err != nil {
 		return nil, err
 	}
