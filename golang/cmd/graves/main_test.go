@@ -39,6 +39,10 @@ func cliFixture(t *testing.T) string {
 				data += "    cache: {paths: ['~/.cache/app'], key_files: ['scripts/**']}\n"
 			}
 		}
+		if name == "pi-web" {
+			data += "tests:\n  cache: {paths: ['~/.npm'], key_files: ['scripts/**']}\n" +
+				"  steps: [echo ok]\n"
+		}
 		for file, value := range map[string]string{
 			"build.yaml":       data,
 			"README.md":        "Description",
@@ -132,10 +136,13 @@ func Test_prepare(t *testing.T) {
 		t.Fatal(values)
 	}
 	app := matrix.Include[0].Builds.Include[0]
+	// A manual run starts the tests job of pi-web, whose cache key its target takes.
+	pi := matrix.Include[2]
 	if app.CacheKey != "" || app.ReleaseRepo != "owner/bunker" ||
 		fmt.Sprint(app.Secrets) != "[SIGN_KEY]" ||
 		matrix.Include[1].Builds.Include[0].CacheKey == "" ||
-		matrix.Include[2].Builds.Include[0].CacheKey != "" {
+		!pi.HasTests || pi.Tests == nil || pi.Tests.CacheKey == "" ||
+		pi.Builds.Include[0].CacheKey != pi.Tests.CacheKey {
 		t.Fatal(values)
 	}
 	for _, p := range matrix.Include {
@@ -161,6 +168,17 @@ func Test_prepare(t *testing.T) {
 	}
 	values = readOutputs(t, out)
 	if values["mode"] != "release" || values["tag"] != "pi-web-v1.202609.0p1" {
+		t.Fatal(values)
+	}
+	// A tag runs no tests job, as a recipe without one, and keeps the cache key of it.
+	var tagged selector.Matrix
+	if err := json.Unmarshal([]byte(values["matrix"]), &tagged); err != nil {
+		t.Fatal(err)
+	}
+	if len(tagged.Include) != 1 || tagged.Include[0].HasTests ||
+		tagged.Include[0].Tests != nil ||
+		!strings.Contains(values["matrix"], `"has_tests":false,"tests":null`) ||
+		tagged.Include[0].Builds.Include[0].CacheKey != pi.Tests.CacheKey {
 		t.Fatal(values)
 	}
 	data, err := os.ReadFile(filepath.Join(root, ".graves", "notes", "notes.md"))

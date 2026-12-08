@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import errno
 import json
 import operator
 import os
@@ -51,7 +52,7 @@ from normalizations import (  # pyright: ignore[reportMissingImports]
 )
 
 if TYPE_CHECKING:
-  from collections.abc import Sequence
+  from collections.abc import Iterator, Sequence
 
 HERE = Path(__file__).resolve().parent
 CASE_NAME = 'case.json'
@@ -87,6 +88,12 @@ ENTRY_KEYS = frozenset(('case', 'summary', 'user_answer', 'expected'))
 PASSED = 0
 FAILED = 1
 BROKEN = 2
+# A literal in quotes with the escapes of its language: '' of SQL in single quotes, the
+# escapes of JSON in double quotes. The path is the decoded value, not the raw text.
+QUOTED = re.compile(r'\'((?:[^\']|\'\')*)\'|"((?:[^"\\\n]|\\.)*)"')
+QUOTES = re.compile(r'[\'"]')
+ABSOLUTE_PATH = re.compile(r'(?<![^\s"\'=,:;(\[{])/[^\s"\'\\<>,;)\]}]*')
+SETTINGS_PATH = Path('.pi', 'settings.json')
 
 
 def say(text: str) -> None:
@@ -564,6 +571,118 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
   return parser.parse_args(argv)
 
 
+def strings_of(value: object) -> Iterator[str]:
+  # Every key and string value at any depth: a path may sit anywhere in the inputs.
+  if isinstance(value, str):
+    yield value
+  elif isinstance(value, dict):
+    for key, item in value.items():
+      yield str(key)
+      yield from strings_of(item)
+  elif isinstance(value, list):
+    for item in value:
+      yield from strings_of(item)
+
+
+# A path too long for the kernel, or with a NUL, names no file: a text of a case that
+# starts with a slash need not be a path.
+ABSENT_CODES = frozenset({
+  errno.ENAMETOOLONG,
+  errno.ENOENT,
+  errno.ENOTDIR,
+  errno.ELOOP,
+  errno.EACCES,
+  errno.EPERM,
+})
+
+
+def has_file(path: Path) -> bool:
+  # No file, or none this user can reach, is no file the command could read either; any
+  # other error of the file system leaves the answer unknown and goes to the caller.
+  try:
+    path.stat()
+  except ValueError:
+    return False
+  except OSError as error:
+    if error.errno in ABSENT_CODES:
+      return False
+    raise
+  return True
+
+
+def texts_of(text: str) -> Iterator[str]:
+  # The text and every string a JSON value in it or in a line of it holds, decoded, so
+  # that escapes such as \/ and \u0020 of JSONL in the inputs give the path itself.
+  yield text
+  for chunk in dict.fromkeys((text, *text.splitlines())):
+    try:
+      value = json.loads(chunk)
+    except ValueError:
+      continue
+    for inner in strings_of(value):
+      if inner != chunk:
+        yield from texts_of(inner)
+
+
+def quoted_values(text: str) -> Iterator[str]:
+  # A literal may start at any quote, also inside another literal: JSON in SQL text.
+  for quote in QUOTES.finditer(text):
+    found = QUOTED.match(text, quote.start())
+    if found is None:
+      continue
+    sql, raw = found.groups()
+    if sql is not None:
+      yield sql.replace("''", "'")
+      continue
+    try:
+      yield json.loads(f'"{raw}"')
+    except ValueError:
+      yield raw
+
+
+def continues(path: str, longer: str) -> bool:
+  # The longer path goes on after the path with a white space: "/work/p fork".
+  return longer.startswith(path) and longer[len(path):len(path) + 1].isspace()
+
+
+def paths_in(text: str) -> Iterator[str]:
+  # A whole value that is a path, then the paths the decoded literals of the text hold
+  # at any depth, then the bare ones, but not the beginning of a longer path found.
+  found = [text] if text.startswith('/') else []
+  for value in quoted_values(text):
+    for part in texts_of(value):
+      if '\0' not in part:
+        found.extend(paths_in(part))
+  yield from found
+  for bare in ABSOLUTE_PATH.findall(text):
+    if not any(continues(bare, longer) for longer in found):
+      yield bare
+
+
+def check_settings(name: str, case: Result) -> None:
+  # pi reads .pi/settings.json in the cwd of a project, and its sessionDir moves the
+  # session directory of the case, so such a file of this machine would fail a right
+  # case. Every absolute path of the inputs counts, also inside JSON, JSONL and SQL.
+  texts = (part for text in strings_of(case) for part in texts_of(text))
+  for text in texts:
+    for found in paths_in(text):
+      settings = Path(found) / SETTINGS_PATH
+      try:
+        present = has_file(settings)
+      except OSError as error:
+        message = (
+          f'cannot check {settings} for case {name}: {error}; '
+          f'pi-web-archive would read it for the project {found}'
+        )
+        raise CaseError(message) from error
+      if present:
+        message = (
+          f'{settings} on this machine changes the session directory of case {name}: '
+          f'pi-web-archive reads it for the project {found}; move it away to run the case'
+        )
+        raise CaseError(message)
+
+
 def case_dirs(options: argparse.Namespace) -> dict[str, Path]:
   found = options.cases.glob(f'*/{CASE_NAME}')
   cases = {
@@ -582,9 +701,16 @@ def run_cases(options: argparse.Namespace) -> list[bool | None]:
   selected = sorted(options.case) if options.case else sorted(cases)
   deviations = load_deviations(options.registry, cases) if options.deviations else {}
   passed: list[bool | None] = []
+  read = {
+    name: read_case(cases[name])
+    for name in selected
+  }
+  # Before any case: a file of this machine fails the run, not the cases it touches.
+  for name, case in read.items():
+    check_settings(name, case)
   for name in selected:
     case_dir = cases[name]
-    case = read_case(case_dir)
+    case = read[name]
     if needs_permissions(case) and os.geteuid() == 0:
       say(f'SKIP {name}: needs a non-root user')
       passed.append(None)

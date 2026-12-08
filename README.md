@@ -55,6 +55,7 @@ release:
   # Unicode characters, header included; default 4096, must exceed 200.
   notes_limit: 4096
 # Optional tests job run before the targets: target fields without name, secrets and vars.
+# A tag build does not run it.
 tests:
   patches: [patches/common]
   cache:
@@ -94,11 +95,11 @@ Target names must match `[a-z0-9][a-z0-9_-]*` and be unique. At least one target
 
 Cache keys include the application, target, upstream ref or release tag, the first 16 hex characters of SHA256 over sorted unique paths of `build.yaml` and matching `key_files`, NUL separators and contents, and the pin that fetch writes to its `sha` output: the upstream commit SHA, so a moved branch never restores stale sources, or the SHA256 of the release asset. `key_files` supports recursive `**` and flattens nested sequences in order, so an item `*alias` extends an anchored list of another target, while a list containing itself is an error; cache paths are passed as a multiline string to Actions. Fetch happens before restoring the exact cache key.
 
-The optional `tests` section describes the tests job of the recipe with the target fields `runner`, `image`, `patches`, `downloads`, `cache`, `steps` and `timeout`; `name`, `secrets` and `vars` are errors there. The job runs with `GRAVES_TARGET=tests`, so no target can be named `tests`, gets no `GRAVES_OUT_DIR` and publishes nothing.
+The optional `tests` section describes the tests job of the recipe with the target fields `runner`, `image`, `patches`, `downloads`, `cache`, `steps` and `timeout`; `name`, `secrets` and `vars` are errors there. The job runs with `GRAVES_TARGET=tests`, so no target can be named `tests`, gets no `GRAVES_OUT_DIR` and publishes nothing. A pull request and a manual run start it before the targets, a tag does not: the tag is set after the pull request whose tests job has passed, so `prepare` gives the recipe of a tag `has_tests` false and `tests` null, as a recipe without the section has. The cache of a pull request lives in its `refs/pull/N/merge` scope, which a tag cannot read, so a target of a tag restores the cache key of the tests job only if a cache with that key is available to the tag, for example one saved on the default branch.
 
 `timeout` limits the tests job and every build job in minutes, from 1 to 360, and defaults to 22.
 
-The tests job restores and saves its cache under the `tests` key. A target without its own `cache` in a recipe whose tests job has one only restores that cache and never saves it, so every batch of the application starts from what the tests job compiled; a target with its own `cache` restores and saves it as before.
+The tests job restores and saves its cache under the `tests` key. A target without its own `cache` in a recipe whose tests job has one only restores the key of the tests job and never saves it, so a batch of the application starts from what the tests job compiled when a cache with that key is available to the run, which on a tag means one saved outside the pull request, for example on the default branch; a target with its own `cache` restores and saves it as before.
 
 A recipe can split its build into batches: targets `bin-1`, `bin-2` and so on, each building a part of the platforms and uploading only its own assets, so the assets of the application are the union of its batches.
 
@@ -189,7 +190,7 @@ Draft builds share the `v999` draft of the current repository, except a recipe w
 
 Identical asset names are replaced, while unrelated and older assets remain until manually removed. Drafts never publish to Telegram. Each successful matrix job uploads its own artifacts; a failed job uploads nothing, other successful jobs remain published and the workflow stays red. Release notes do not add a partial-build notice.
 
-The build workflow runs `prepare`, then one call of `.github/workflows/pipeline.yaml` per selected application from a matrix, then `telegram`. A call runs the tests job of its application, when the recipe has one, and only after its success the matrix of the application's build jobs; without tests the builds start at once. A failed tests job skips only the builds of its own application, and secrets reach the call through `secrets: inherit`.
+The build workflow runs `prepare`, then one call of `.github/workflows/pipeline.yaml` per selected application from a matrix, then `telegram`. A call runs the tests job of its application, when the recipe has one and the build is not one of a tag, and only after its success the matrix of the application's build jobs; without tests the builds start at once. A failed tests job skips only the builds of its own application, and secrets reach the call through `secrets: inherit`.
 
 ## Destinations and secrets
 

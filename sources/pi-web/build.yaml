@@ -4,9 +4,16 @@ upstream:
   ref: v1.202609.0
   patch: 15
   patch_width: 3
+# The tests job runs every check; the npm target only builds and packs.
+tests:
+  image: ghcr.io/megalomania428/node-builder:latest
+  timeout: 23
+  patches: &patches [patches]
+  steps:
+    - bash scripts/build.sh test
 targets:
   - name: npm
     image: ghcr.io/megalomania428/node-builder:latest
-    patches: [patches]
+    patches: *patches
     steps:
-      - bash scripts/build.sh
+      - bash scripts/build.sh npm

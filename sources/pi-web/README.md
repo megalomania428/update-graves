@@ -1,7 +1,7 @@
 # `@raven428/pi-web`
 
 <!-- markdownlint-disable MD013 -->
-<!-- cspell:ignore enum jmfederico patchset subkey subsession toolArgs toolContent subsessions cwds virtualkeyboardpolicy Σtotal unrepaired rebind selftest ENOENT filecmp fsync pathlib -->
+<!-- cspell:ignore setpriv reuid regid enum jmfederico patchset subkey subsession toolArgs toolContent subsessions cwds virtualkeyboardpolicy Σtotal unrepaired rebind selftest ENOENT filecmp fsync pathlib -->
 
 Patched build of [pi-web](https://github.com/jmfederico/pi-web), distributed as the `@raven428/pi-web` npm tarball in [GitHub Releases](https://github.com/megalomania428/update-graves/releases). The upstream ref and the patch number live in `build.yaml`: `ref: v1.202609.0` with `patch: 15` and `patch_width: 3` sets the package version to `1.202609.0-p015`. Pull requests and manual builds use `1.202609.0-p015.dev.<run>.<attempt>` and the shared `v999` draft.
 
@@ -99,7 +99,7 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
   - other failures still fail the fork and close the runtime: a fork with a file reopens from it with extensions bound, a fork without a file is dropped, the original id reopens its own file and is left idle
   - opening the original id during a switch (a request, a subsession tool or a completion notice) waits for it up to 15 seconds; parallel opens of one session file share one environment, so the fork keeps its notifications
   - a failed `/tree` fork reports the error to the original id
-- `018-session-archive-cli` – the `pi-web-archive` command, which replaces the script `pi-web-convert-session-archive-<version>.py` of earlier releases, see [Session archive conversion](#session-archive-conversion): the `bin` entry, the code of the command in `src/server/sessionArchiveCli/` with its vitest tests and fixtures, the exports of existing modules it uses, `knip.json`, `@opencode-ai/sdk` as a dev dependency for its types and the hint of the session archive store to run `pi-web-archive --repair`; it differs from the script as follows
+- `018-session-archive-cli` – the `pi-web-archive` command, which replaces the script `pi-web-convert-session-archive-<version>.py` of earlier releases, see [Session archive conversion](#session-archive-conversion): the `bin` entry, the code of the command in `src/server/sessionArchiveCli/` with its vitest tests and fixtures, the exports of existing modules it uses, `knip.json`, `@opencode-ai/sdk` as a dev dependency for its types and the hint of the session archive store to run `pi-web-archive --repair`; the command never removes a file as a copy of another path that is one directory entry with it, and it differs from the script as follows
   - it takes the flags of the script by their full names and numbers only as plain ASCII decimals, so abbreviations, `1_000`, `inf` or `٥` give exit code 2, and its error messages are its own
   - it reads times only in the form `2026-01-02T03:04:05.678Z` that pi, pi-web, opencode and the script write and takes other stamps as missing
   - it reads JSON by the rules of Node, so `NaN` or `Infinity` make a file unreadable, `1.0` counts as the integer `1` and `true` as no number, where the script takes `true` for `1` and `1.0` for no integer, and it writes numbers as Node does, such as `0` and `0.00005` where the script writes `0.0` and `5e-05`
@@ -149,6 +149,22 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
   - in a hunk of opencode cut at its end, the empty rest after the last line feed is no context line, where the script counts it as one
   - it writes values in its messages as JSON, with `None` for a missing one, where the script writes them as Python shows them, such as `'a'`
   - it sets times to the microsecond, as Node does, and reads them back for its registry of times, which compares them exactly, where the script sets nanoseconds
+  - it never removes a file as a copy of another path when the two are one directory entry, where the script removes the file and leaves a dangling link; hard links stay two entries, one of which goes as before
+    - two paths are one directory entry in any of these cases:
+      - one path after `realpath`, as a symbolic link to the file or to a directory on its path makes it
+      - one `dev` and `ino` without proof of two entries, as a bind mount of a file or another spelling of the name in a directory without case shows it
+      - one name in two directories with the same `dev` and `ino`, as a bind mount of a directory shows it
+    - hard links are proved two entries, one of which goes as before, only by all of these together:
+      - a link count of at least 2
+      - each name listed in its parent directory after `realpath`
+      - different pairs of the `dev` and `ino` of the parent and the name
+    - for a pair that is one entry it warns `<link> links to <target>, both are kept` with the path through a link first, or `<path> is <kept path> under another path, the file is kept`
+      - a pair warns once a run, but a file without a record whose original links to it warns each time it is met
+      - a pair kept once, also after a failed check, stays kept for the rest of the run, whichever of its paths comes first
+    - when the check fails with an error of the file system other than a missing file, it removes nothing and reports the problem `cannot check whether <path> is <kept path> under another path: <error>, both are kept`, so the exit code is 1
+    - a move to the day, a session with several copies and a `.moving` leftover stay as they are with their records, and `--repair` leaves a file without a record that is one entry with its original
+    - `--repair` does not remove a file with a record whose original is one entry with it and keeps its records, but places it as usual: it moves to its day, and the path through a bind mount no longer shows it
+    - as the script does, `--repair` keeps an archived file with a record that its original links to without a warning, and one without a record with the warning `<original> links to <path>, both are kept`
   - where Node differs from Python:
     - `\d` of its patterns takes only ASCII digits, and `$` does not match before a final line feed, where the patterns of the script take any Unicode digit and match there
     - a path `//a` becomes `/a`, where the script keeps both slashes, and base and directory names keep the `.` parts and double slashes that `pathlib` of the script drops
@@ -180,7 +196,7 @@ A case may give `databases`, a path mapped to the SQL the runner builds an openc
 
 A case may give `interrupt`, a path the compared call makes, such as `fake-pi.stdin` of the fake pi: once it is not empty and has not grown for a poll, the runner sends SIGINT to the process group of the call, as Ctrl+C of a terminal does, also when the runner itself ignores SIGINT; a call that has ended by then is an error of the case. The counters of such a call are not compared, since the script stops with a trace instead of its report.
 
-`scripts/build.sh` runs `selftest.py`, which checks that the runner fails the command broken in every compared part, and then the golden test on the command it has built: `python3 -B sources/pi-web/tests/archive-golden/run.py --deviations -- node "<pi-web>/dist/server/sessionArchiveCli/index.js"`, with `selftest.py` taking the command after `--` the same way. `run.py --capture` writes only a missing `expected.json`.
+The tests job of the recipe, `scripts/build.sh test`, runs the tests and the typecheck of `pi2lc`, the upstream lint, tests and typecheck and the build of pi-web, then `selftest.py`, which checks that the runner fails the command broken in every compared part, and then the golden test on the command it has built; the npm target, `scripts/build.sh npm`, only builds and packs both packages. Under root the job runs `selftest.py` and `run.py` as nobody through `setpriv --reuid=65534 --regid=65534 --clear-groups`, since root reads a file of mode `000` and the cases with `needs_permissions` would be skipped. `run.py` stops with exit code 2 before any case when an absolute path in a selected case, such as the cwd of a project, has `.pi/settings.json` on the machine: the command reads it and its `sessionDir` would change the session directory of the case. The golden test command: `python3 -B sources/pi-web/tests/archive-golden/run.py --deviations -- node "<pi-web>/dist/server/sessionArchiveCli/index.js"`, with `selftest.py` taking the command after `--` the same way. `run.py --capture` writes only a missing `expected.json`.
 
 The JSONL fixtures and `schema.sql` of the vitest tests of the command in `src/server/sessionArchiveCli/fixtures/` are frozen results of the functions of the script it ports.
 
@@ -266,4 +282,4 @@ Any other answer to that request, a network error and an HTTP 200 without JSON g
 - A `pi_entries` block ends every message with entries and lists them with their ids, times and the fields shown nowhere else; a shown text keeps there the whitespace at its ends, which LibreChat trims.
   - A value that the rendering could not show, such as a number instead of a text, stays in its entry.
 
-The tests in `pi2lc/test/` run in `scripts/build.sh` before the pi-web build, and a failing test fails the build; by hand, run `npm ci && npm test` in `sources/pi-web/pi2lc`.
+The tests in `pi2lc/test/` run in the tests job of the recipe, and a failing test fails the job; by hand, run `npm ci && npm test` in `sources/pi-web/pi2lc`.

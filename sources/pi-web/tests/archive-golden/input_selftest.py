@@ -43,6 +43,7 @@ Runner = Callable[..., Completed]
 Check = Callable[[str, Completed, int, str], bool]
 MARK = '{root}'
 MODE_OWN = 0o444
+TIMEOUT_SECONDS = 600
 MODE_TOOL = 0o755
 TIME_NS = 1_600_000_000_123_456_789
 RECORD = 'data/index/archived-sessions.json'
@@ -736,6 +737,195 @@ def check_keys(cases: Path, runner: Runner, check: Check) -> bool:
   return passed
 
 
+def write_settings_case(case_dir: Path, fields: dict[str, object]) -> None:
+  case = {
+    'args': [],
+    'dirs': ['data'],
+    'env': {},
+    'files': {},
+    **fields,
+  }
+  (case_dir / 'case.json').write_text(json.dumps(case), encoding='utf-8')
+
+
+def settings_case(
+  cases: Path,
+  runner: Runner,
+  check: Check,
+  scenario: tuple[str, str, Callable[[Path], dict[str, object]], bool],
+) -> bool:
+  # The project of the case has settings on this machine, so the run stops with code 2,
+  # unless the case names another project that only starts like it: then it goes on.
+  label, project_name, inputs, stops = scenario
+  case_dir = cases / 'settings'
+  case_dir.mkdir()
+  project = cases.parent / project_name
+  settings = project / '.pi' / 'settings.json'
+  settings.parent.mkdir(parents=True)
+  settings.write_text('{}\n', encoding='utf-8')
+  write_settings_case(case_dir, inputs(project))
+  python = (sys.executable, '-B', '-c', 'raise SystemExit(0)')
+  if stops:
+    passed = check(
+      label,
+      runner(cases, '--case', 'settings', '--', *python),
+      2,
+      f'{settings} on this machine changes the session directory',
+    )
+  else:
+    passed = check(
+      label,
+      runner(cases, '--capture', '--case', 'settings', '--', *python),
+      0,
+      'captured settings',
+    )
+  shutil.rmtree(case_dir)
+  shutil.rmtree(project)
+  return passed
+
+
+FAILING_STAT = (
+  'import errno, sys\n'
+  'from pathlib import Path\n'
+  'sys.path.insert(0, sys.argv[1])\n'
+  'import run\n'
+  'real = Path.stat\n'
+  'def stat(self, *args, **kwargs):\n'
+  "  if self.name == 'settings.json' and self.parent.name == '.pi':\n"
+  "    raise OSError(errno.EIO, 'Input/output error', str(self))\n"
+  '  return real(self, *args, **kwargs)\n'
+  'Path.stat = stat\n'
+  'sys.exit(run.main(sys.argv[2:]))\n'
+)
+
+
+def settings_error_case(
+  cases: Path,
+  check: Check,
+  inputs: Callable[[Path], dict[str, object]],
+) -> bool:
+  # A stat of the settings file that fails with EIO, which is neither a missing file nor
+  # one of access, stops the run with code 2 and the path, before any case: the stat is
+  # replaced in a run of its own, as no user without root can make a file system fail.
+  case_dir = cases / 'settings'
+  case_dir.mkdir()
+  project = cases.parent / 'project'
+  settings = project / '.pi' / 'settings.json'
+  write_settings_case(case_dir, inputs(project))
+  python = (sys.executable, '-B', '-c', 'raise SystemExit(0)')
+  runner_dir = Path(__file__).resolve().parent
+  result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+    [
+      sys.executable,
+      '-B',
+      '-c',
+      FAILING_STAT,
+      str(runner_dir),
+      '--cases',
+      str(cases),
+      '--registry',
+      str(cases.parent / 'deviations'),
+      '--case',
+      'settings',
+      '--',
+      *python,
+    ],
+    capture_output=True,
+    text=True,
+    timeout=TIMEOUT_SECONDS,
+    check=False,
+  )  # nosec B603
+  passed = check(
+    'a file system error other than a missing file in the check of pi settings',
+    result,
+    2,
+    f'cannot check {settings} for case settings: [Errno 5] Input/output error',
+  )
+  shutil.rmtree(case_dir)
+  return passed
+
+
+def check_settings(cases: Path, runner: Runner, check: Check) -> bool:
+  # pi settings in the cwd of a project of a case, here on this machine, stop the run
+  # with code 2 before any case. A path comes out of its literal decoded: \u0020 and \/
+  # of JSON, a doubled apostrophe of SQL, so only the value names the project.
+  def jsonl(project: Path) -> dict[str, object]:
+    header = {
+      'type': 'session',
+      'id': 'cccccccc',
+      'cwd': str(project),
+    }
+    text = json.dumps(header, separators=(',', ':')).replace(' ', '\\u0020')
+    return {
+      'files': {
+        SESSION: f'{text}\n',
+      },
+    }
+
+  def json_in_text(project: Path, escaped: str) -> dict[str, object]:
+    literal = json.dumps(str(project)).replace(' ', '\\u0020').replace('/', escaped)
+    return {
+      'files': {
+        SESSION: f'note: cwd is {literal}, no JSON as a whole\n',
+      },
+    }
+
+  def sql(project: Path) -> dict[str, object]:
+    quoted = str(project).replace("'", "''")
+    text = f"INSERT INTO t VALUES ('{quoted}', 1);\n"  # noqa: S608  # nosec B608
+    return {
+      'databases': {
+        'opencode.db': text,
+      },
+    }
+
+  def json_in_sql(project: Path) -> dict[str, object]:
+    header = {
+      'cwd': str(project),
+    }
+    value = json.dumps(header).replace("'", "''")
+    text = f"INSERT INTO t VALUES ('{value}', 1);\n"  # noqa: S608  # nosec B608
+    return {
+      'databases': {
+        'opencode.db': text,
+      },
+    }
+
+  def longer_path(project: Path) -> dict[str, object]:
+    return {
+      'files': {
+        SESSION: f'{{"type":"session","id":"cccccccc","cwd":"{project} fork"}}\n',
+      },
+    }
+
+  scenarios = (
+    ('pi settings in the cwd of a case', 'my project', jsonl, True),
+    ('pi settings of a path in a SQL literal', "Bob's repo", sql, True),
+    (
+      'pi settings of a path in a JSON literal inside a text',
+      'my project',
+      lambda project: json_in_text(project, '/'),
+      True,
+    ),
+    (
+      'pi settings of a path with escaped slashes in a JSON literal',
+      'project',
+      lambda project: json_in_text(project, '\\/'),
+      True,
+    ),
+    (
+      'pi settings of a path in JSON inside a SQL literal',
+      "Bob's repo",
+      json_in_sql,
+      True,
+    ),
+    ('pi settings of the start of a longer path', 'p', longer_path, False),
+  )
+  passed = [settings_case(cases, runner, check, scenario) for scenario in scenarios]
+  passed.append(settings_error_case(cases, check, jsonl))
+  return all(passed)
+
+
 def backup_program(stamp: str | None) -> tuple[str, ...]:
   # A program that makes a backup of the index: now, or with a stamp of its own.
   code = (
@@ -809,6 +999,7 @@ def probe(cases: Path, runner: Runner, check: Check) -> bool:
     check_backup(cases, runner, check),
     check_session(cases, runner, check),
     check_keys(cases, runner, check),
+    check_settings(cases, runner, check),
   )
   passed = not failures and all(runs)
   say(f'{"ok" if passed else "FAIL"} inputs')

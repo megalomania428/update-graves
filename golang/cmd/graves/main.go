@@ -159,6 +159,14 @@ func prepare(ctx context.Context, root string, dry bool) error {
 	if err != nil {
 		return err
 	}
+	if mode == "release" {
+		// A tag is set after the pull request whose tests job has passed, so a release
+		// only builds. The cache of that job belongs to the scope of the pull request,
+		// so a target restores its key only if a cache with it is available to the tag.
+		for i := range matrix.Include {
+			matrix.Include[i].HasTests, matrix.Include[i].Tests = false, nil
+		}
+	}
 	tele := false
 	if len(matrix.Include) != 0 {
 		if mode == "release" {
