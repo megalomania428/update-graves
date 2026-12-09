@@ -5,11 +5,12 @@ upstream:
   url: https://github.com/rclone/rclone.git
   ref: e982ff36668f5130d94b4f70409babb3d964df42
   version: 1.76.0
-  patch: 0
+  patch: 1
+  # jscpd:ignore-start
   patch_width: 3
 shared: [_shared/helpers/batches.sh, _shared/modzip/**]
 tests:
-  patches: &patches []
+  patches: &patches [patches]
   cache:
     paths: ["~/go/pkg/mod", "~/.cache/go-build"]
     key_files: ["scripts/**", "patches/**"]
@@ -17,7 +18,8 @@ tests:
     - bash scripts/build.sh prepare
     - bash scripts/build.sh batches
     - bash scripts/build.sh test
-  timeout: 10
+  # jscpd:ignore-end
+  timeout: 15
 # Every target prepares its own clone and restores the cache of the tests job; gomod is
 # separate, so a failed consumer check keeps the binaries published.
 targets:

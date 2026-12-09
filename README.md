@@ -185,7 +185,7 @@ When a pull request changes an application's upstream ref or release asset, vers
 - `rclone`:
 
   ```bash
-  git checkout master && git pull; TAG4REL='rclone-v1.76.0p000'
+  git checkout master && git pull; TAG4REL='rclone-v1.76.0p001'
   git tag -fm $(git branch --sho) ${TAG4REL} && git push --force origin ${TAG4REL}
   ```
 

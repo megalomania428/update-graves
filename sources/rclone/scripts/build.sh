@@ -3,7 +3,7 @@ set -euo pipefail
 # cspell:ignore ldflags trimpath goproxy modzip gomod endgroup lzma buildmode cmount syso
 # cspell:ignore GOARCH GOARM GOMIPS softfloat mips mipsle loong riscv ppc aix illumos
 # cspell:ignore dragonfly openbsd netbsd freebsd GOFLAGS GOMODCACHE GONOSUMDB GOSUMDB
-# cspell:ignore modcacherw modcache WinFsp chunker
+# cspell:ignore modcacherw modcache WinFsp chunker azureblob protondrive
 MODULE='rclone.invalid'
 UPSTREAM_MODULE='github.com/rclone/rclone'
 MODZIP_DIR="${GRAVES_SOURCE_DIR:?}/../../_shared/modzip"
@@ -12,6 +12,14 @@ TEST_PACKAGES=(
   ./fs/... ./lib/... ./backend/local ./backend/s3 ./backend/memory ./backend/crypt
   ./backend/union ./backend/chunker ./backend/hasher ./backend/compress
   ./backend/combine ./backend/alias ./backend/archive/... ./backend/http ./backend/cache
+  ./backend/azureblob/auth ./backend/protondrive
+)
+# Packages whose TestIntegration* start FTP and Swift docker servers: tested without them
+SERVER_TEST_PACKAGES=(./backend/ftp ./backend/swift)
+# Packages checked by go vet: fs and lib and the backends changed by the patches
+VET_PACKAGES=(
+  ./fs/... ./lib/... ./backend/azureblob/auth ./backend/ftp ./backend/protondrive
+  ./backend/swift
 )
 # <GOOS>/<GOARCH>[-v6|-v7] <GOOS> <GOARCH> [<VAR=value>...]: every pair that rclone builds
 # with CGO_ENABLED=0 and the ARM variants of the upstream release, with its GOARM, GO386
@@ -108,10 +116,11 @@ test)
   go build ./...
   step_end
   step_begin 'go vet'
-  go vet ./fs/... ./lib/...
+  go vet "${VET_PACKAGES[@]}"
   step_end
   step_begin 'go test'
   go test -count=1 "${TEST_PACKAGES[@]}"
+  go test -count=1 -skip '^TestIntegration' "${SERVER_TEST_PACKAGES[@]}"
   step_end
   ;;
 bin)

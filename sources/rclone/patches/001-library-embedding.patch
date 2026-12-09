@@ -1,0 +1,1398 @@
+diff -ruN -x .git a/backend/azureblob/auth/auth.go b/backend/azureblob/auth/auth.go
+--- a/backend/azureblob/auth/auth.go	2026-12-09 06:02:49.918550084 +0000
++++ b/backend/azureblob/auth/auth.go	2026-12-09 06:04:18.492794508 +0000
+@@ -288,7 +288,7 @@
+ 	ctx, ci := fs.AddConfig(ctx)
+ 	ci.UserAgent = "APN/1.0 rclone/1.0 rclone/" + strings.TrimPrefix(fs.Version, "v")
+ 	return transporter{
+-		RoundTripper: fshttp.NewTransport(ctx),
++		RoundTripper: fshttp.NewTransportCustom(ctx, nil),
+ 	}
+ }
+ 
+diff -ruN -x .git a/backend/azureblob/auth/graves_test.go b/backend/azureblob/auth/graves_test.go
+--- a/backend/azureblob/auth/graves_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/azureblob/auth/graves_test.go	2026-12-09 07:51:37.167977895 +0000
+@@ -0,0 +1,56 @@
++package auth
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// Test_newTransporter checks that each transporter is built from the
++// config of its own context and keeps the APN user agent, even when
++// all the transporters are made before any of them is used.
++func Test_newTransporter(t *testing.T) {
++	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("X-Got-Header", r.Header.Get("X-Graves"))
++		w.Header().Set("X-Got-Agent", r.UserAgent())
++	}))
++	t.Cleanup(ts.Close)
++	type args struct {
++		header string
++	}
++	tests := []struct {
++		name string
++		args args
++		want string
++	}{
++		{name: "first storage", args: args{header: "one"}, want: "one"},
++		{name: "second storage", args: args{header: "two"}, want: "two"},
++	}
++	ctxs := make([]context.Context, len(tests))
++	trs := make([]transporter, len(tests))
++	for i, tt := range tests {
++		ctx, ci := fs.AddConfig(context.Background())
++		ci.Headers = []*fs.HTTPOption{{Key: "X-Graves", Value: tt.args.header}}
++		ci.UserAgent = "graves-" + tt.args.header
++		ctxs[i] = ctx
++		trs[i] = newTransporter(ctx)
++	}
++	for i, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			req, err := http.NewRequestWithContext(ctxs[i], http.MethodGet, ts.URL, nil)
++			require.NoError(t, err)
++			resp, err := trs[i].Do(req)
++			require.NoError(t, err)
++			_ = resp.Body.Close()
++			assert.Equal(t, tt.want, resp.Header.Get("X-Got-Header"))
++			gotAgent := resp.Header.Get("X-Got-Agent")
++			assert.True(t, strings.HasPrefix(gotAgent, "APN/1.0 rclone/1.0 rclone/"), gotAgent)
++		})
++	}
++}
+diff -ruN -x .git a/backend/ftp/ftp.go b/backend/ftp/ftp.go
+--- a/backend/ftp/ftp.go	2026-12-09 06:02:49.954550997 +0000
++++ b/backend/ftp/ftp.go	2026-12-09 06:04:28.613050520 +0000
+@@ -290,6 +290,7 @@
+ 	pass     string
+ 	dialAddr string
+ 	tlsConf  *tls.Config // default TLS client config
++	certErr  error       // error loading the certificates of tlsConf
+ 	poolMu   sync.Mutex
+ 	pool     []*ftp.ServerConn
+ 	drain    *time.Timer // used to drain the pool when we stop using the connections
+@@ -442,9 +443,20 @@
+ 	return tlsConfig
+ }
+ 
++// newTLSConf returns the default TLS client config of an Fs made with
++// ctx and the error loading the certificates set in ctx, if any.
++func newTLSConf(ctx context.Context) (*tls.Config, error) {
++	t := fshttp.NewTransportCustom(ctx, nil)
++	return t.TLSClientConfig, t.CertificateError()
++}
++
+ // Open a new connection to the FTP server.
+ func (f *Fs) ftpConnection(ctx context.Context) (c *ftp.ServerConn, err error) {
+ 	fs.Debugf(f, "Connecting to FTP server")
++	// No connection is made without the certificates
++	if f.certErr != nil {
++		return nil, fmt.Errorf("failed to make FTP connection to %q: %w", f.dialAddr, f.certErr)
++	}
+ 
+ 	// tls.Config for this connection only. Will be used for data
+ 	// and control connections.
+@@ -691,6 +703,7 @@
+ 	}
+ 	u := protocol + path.Join(dialAddr+"/", root)
+ 	ci := fs.GetConfig(ctx)
++	tlsConf, certErr := newTLSConf(ctx)
+ 	f := &Fs{
+ 		name:     name,
+ 		root:     root,
+@@ -702,7 +715,8 @@
+ 		dialAddr: dialAddr,
+ 		tokens:   pacer.NewTokenDispenser(opt.Concurrency),
+ 		pacer:    fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(decayConstant))),
+-		tlsConf:  fshttp.NewTransport(ctx).TLSClientConfig,
++		tlsConf:  tlsConf,
++		certErr:  certErr,
+ 	}
+ 	f.features = (&fs.Features{
+ 		CanHaveEmptyDirectories: true,
+diff -ruN -x .git a/backend/ftp/graves_test.go b/backend/ftp/graves_test.go
+--- a/backend/ftp/graves_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/ftp/graves_test.go	2026-12-09 07:51:37.175978065 +0000
+@@ -0,0 +1,181 @@
++package ftp
++
++import (
++	"context"
++	"crypto/tls"
++	"encoding/pem"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"sync/atomic"
++	"testing"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/config/configmap"
++	"github.com/rclone/rclone/fs/config/obscure"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// gravesCAFile writes the certificate of ts as a --ca-cert file
++func gravesCAFile(t *testing.T, ts *httptest.Server) string {
++	caFile := filepath.Join(t.TempDir(), "ca.pem")
++	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ts.Certificate().Raw})
++	require.NoError(t, os.WriteFile(caFile, caPEM, 0600))
++	return caFile
++}
++
++// Test_newTLSConf checks that each Fs gets the TLS config of the
++// context it is made with, even when all the configs are made before
++// any of them is checked.
++func Test_newTLSConf(t *testing.T) {
++	// Any PEM certificate will do as --ca-cert
++	ts := httptest.NewTLSServer(http.NotFoundHandler())
++	ts.Close()
++	caFile := gravesCAFile(t, ts)
++	type args struct {
++		insecure bool
++		caCert   []string
++	}
++	tests := []struct {
++		name        string
++		args        args
++		want        bool
++		wantRootCAs bool
++	}{
++		{name: "first storage", args: args{insecure: true, caCert: []string{caFile}}, want: true, wantRootCAs: true},
++		{name: "second storage", args: args{insecure: false}, want: false, wantRootCAs: false},
++	}
++	confs := make([]*tls.Config, len(tests))
++	for i, tt := range tests {
++		ctx, ci := fs.AddConfig(context.Background())
++		ci.InsecureSkipVerify = tt.args.insecure
++		ci.CaCert = tt.args.caCert
++		got, err := newTLSConf(ctx)
++		require.NoError(t, err)
++		confs[i] = got
++	}
++	for i, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			got := confs[i]
++			assert.Equal(t, tt.want, got.InsecureSkipVerify)
++			assert.Equal(t, tt.wantRootCAs, got.RootCAs != nil)
++		})
++	}
++}
++
++// gravesFTPS starts an implicit TLS FTP server on the loopback which
++// greets every connection with 530. It returns the server whose
++// certificate it uses and the count of accepted connections.
++func gravesFTPS(t *testing.T) (ts *httptest.Server, host, port string, accepted *atomic.Int32) {
++	// httptest makes the certificate for 127.0.0.1
++	ts = httptest.NewTLSServer(http.NotFoundHandler())
++	ts.Close()
++	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: ts.TLS.Certificates})
++	require.NoError(t, err)
++	t.Cleanup(func() { _ = ln.Close() })
++	accepted = new(atomic.Int32)
++	go func() {
++		for {
++			conn, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			accepted.Add(1)
++			go func() {
++				_, _ = conn.Write([]byte("530 Not logged in\r\n"))
++				_ = conn.Close()
++			}()
++		}
++	}()
++	host, port, err = net.SplitHostPort(ln.Addr().String())
++	require.NoError(t, err)
++	return ts, host, port, accepted
++}
++
++// TestNewFs checks that each Fs connects with the TLS config of the
++// context it is made with, and that an Fs whose certificates can't be
++// loaded fails to connect instead of connecting without them.
++func TestNewFs(t *testing.T) {
++	ts, host, port, accepted := gravesFTPS(t)
++	caFile := gravesCAFile(t, ts)
++	m := configmap.Simple{"host": host, "port": port, "user": "graves", "pass": obscure.MustObscure("graves"), "tls": "true"}
++	type args struct {
++		name string
++		root string
++		m    configmap.Mapper
++	}
++	tests := []struct {
++		name         string
++		setup        func(t *testing.T, ci *fs.ConfigInfo)
++		args         args
++		wantErr      string
++		wantAccepted bool
++	}{
++		{
++			name: "untrusted server",
++			setup: func(t *testing.T, ci *fs.ConfigInfo) {
++				ci.InsecureSkipVerify = false
++				ci.CaCert = nil
++			},
++			args:         args{name: "graves", m: m},
++			wantErr:      "certificate",
++			wantAccepted: true,
++		},
++		{
++			name: "trusted by ca_cert",
++			setup: func(t *testing.T, ci *fs.ConfigInfo) {
++				ci.CaCert = []string{caFile}
++			},
++			args:         args{name: "graves", m: m},
++			wantErr:      "530",
++			wantAccepted: true,
++		},
++		{
++			name: "no_check_certificate",
++			setup: func(t *testing.T, ci *fs.ConfigInfo) {
++				ci.InsecureSkipVerify = true
++			},
++			args:         args{name: "graves", m: m},
++			wantErr:      "530",
++			wantAccepted: true,
++		},
++		{
++			name: "unreadable ca_cert",
++			setup: func(t *testing.T, ci *fs.ConfigInfo) {
++				ci.CaCert = []string{filepath.Join(t.TempDir(), "missing.pem")}
++			},
++			args:    args{name: "graves", m: m},
++			wantErr: "failed to read --ca-cert file",
++		},
++		{
++			name: "cert without key",
++			setup: func(t *testing.T, ci *fs.ConfigInfo) {
++				certFile := filepath.Join(t.TempDir(), "client.cert")
++				require.NoError(t, os.WriteFile(certFile, []byte("not a certificate"), 0600))
++				ci.ClientCert = certFile
++			},
++			args:    args{name: "graves", m: m},
++			wantErr: "both --client-cert and --client-key must be set",
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			ctx, ci := fs.AddConfig(context.Background())
++			ci.InsecureSkipVerify = false
++			ci.CaCert = nil
++			ci.ClientCert = ""
++			ci.ClientKey = ""
++			ci.ClientPass = ""
++			tt.setup(t, ci)
++			before := accepted.Load()
++			_, err := NewFs(ctx, tt.args.name, tt.args.root, tt.args.m)
++			require.Error(t, err)
++			assert.Contains(t, err.Error(), "failed to make FTP connection")
++			assert.Contains(t, err.Error(), tt.wantErr)
++			assert.Equal(t, tt.wantAccepted, accepted.Load() > before)
++		})
++	}
++}
+diff -ruN -x .git a/backend/protondrive/graves_test.go b/backend/protondrive/graves_test.go
+--- a/backend/protondrive/graves_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/protondrive/graves_test.go	2026-12-09 07:51:37.167977895 +0000
+@@ -0,0 +1,54 @@
++package protondrive
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/rclone/Proton-API-Bridge/common"
++	"github.com/rclone/rclone/fs"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// Test_newProtonConfig checks that the Proton Drive API of each Fs
++// goes through a transport built from the context the Fs is made with,
++// even when all the configs are made before any of them is used.
++func Test_newProtonConfig(t *testing.T) {
++	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("X-Got-Agent", r.UserAgent())
++	}))
++	t.Cleanup(ts.Close)
++	type args struct {
++		userAgent string
++	}
++	tests := []struct {
++		name string
++		args args
++		want string
++	}{
++		{name: "first storage", args: args{userAgent: "graves-one"}, want: "graves-one"},
++		{name: "second storage", args: args{userAgent: "graves-two"}, want: "graves-two"},
++	}
++	ctxs := make([]context.Context, len(tests))
++	configs := make([]*common.Config, len(tests))
++	for i, tt := range tests {
++		ctx, ci := fs.AddConfig(context.Background())
++		ci.UserAgent = tt.args.userAgent
++		ctxs[i] = ctx
++		configs[i] = newProtonConfig(ctx, &Fs{ci: ci}, &Options{})
++	}
++	for i, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			got := configs[i]
++			assert.Equal(t, tt.want, got.UserAgent)
++			req, err := http.NewRequestWithContext(ctxs[i], http.MethodGet, ts.URL, nil)
++			require.NoError(t, err)
++			resp, err := got.Transport.RoundTrip(req)
++			require.NoError(t, err)
++			_ = resp.Body.Close()
++			assert.Equal(t, tt.want, resp.Header.Get("X-Got-Agent"))
++		})
++	}
++}
+diff -ruN -x .git a/backend/protondrive/protondrive.go b/backend/protondrive/protondrive.go
+--- a/backend/protondrive/protondrive.go	2026-12-09 06:02:50.010552419 +0000
++++ b/backend/protondrive/protondrive.go	2026-12-09 06:04:18.548795924 +0000
+@@ -13,6 +13,7 @@
+ 
+ 	"github.com/coreos/go-semver/semver"
+ 	protonDriveAPI "github.com/rclone/Proton-API-Bridge"
++	"github.com/rclone/Proton-API-Bridge/common"
+ 	"github.com/rclone/go-proton-api"
+ 
+ 	"github.com/pquerna/otp/totp"
+@@ -459,7 +460,9 @@
+ func (l protonLogger) Warnf(format string, v ...any)  { fs.Logf(l.f, format, v...) }
+ func (l protonLogger) Debugf(format string, v ...any) { fs.Debugf(l.f, format, v...) }
+ 
+-func newProtonDrive(ctx context.Context, f *Fs, opt *Options, m configmap.Mapper) (*protonDriveAPI.ProtonDrive, error) {
++// newProtonConfig returns the Proton Drive API config of f, whose HTTP
++// transport is built from ctx, the context f is made with.
++func newProtonConfig(ctx context.Context, f *Fs, opt *Options) *common.Config {
+ 	config := protonDriveAPI.NewDefaultConfig()
+ 	config.AppVersion = opt.AppVersion
+ 	if config.AppVersion == "" {
+@@ -470,7 +473,7 @@
+ 	// Route HTTP through rclone's transport so global flags such as
+ 	// --dump headers, --no-check-certificate, --user-agent, --bind,
+ 	// --ca-cert and --header all take effect against Proton Drive.
+-	config.Transport = fshttp.NewTransport(ctx)
++	config.Transport = fshttp.NewTransportCustom(ctx, nil)
+ 
+ 	// Route bridge and go-proton-api log output through rclone's
+ 	// logging system so it honours -v / -vv and --log-file.
+@@ -478,6 +481,11 @@
+ 
+ 	config.ReplaceExistingDraft = opt.ReplaceExistingDraft
+ 	config.EnableCaching = opt.EnableCaching
++	return config
++}
++
++func newProtonDrive(ctx context.Context, f *Fs, opt *Options, m configmap.Mapper) (*protonDriveAPI.ProtonDrive, error) {
++	config := newProtonConfig(ctx, f, opt)
+ 
+ 	// let's see if we have the cached access credential
+ 	uid, accessToken, refreshToken, saltedKeyPass, hasUseReusableLoginCredentials := getConfigMap(m)
+diff -ruN -x .git a/backend/swift/graves_test.go b/backend/swift/graves_test.go
+--- a/backend/swift/graves_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/swift/graves_test.go	2026-12-09 07:51:37.171977980 +0000
+@@ -0,0 +1,62 @@
++package swift
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"sync"
++	"testing"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// TestNewFs checks that each Fs sends the user agent of the context it
++// is made with, even when all the Fs are made before any of them is
++// used.
++func TestNewFs(t *testing.T) {
++	var mu sync.Mutex
++	var agents []string
++	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		mu.Lock()
++		agents = append(agents, r.UserAgent())
++		mu.Unlock()
++		listHandler(w, r)
++	}))
++	t.Cleanup(ts.Close)
++	type args struct {
++		userAgent string
++	}
++	tests := []struct {
++		name string
++		args args
++		want string
++	}{
++		{name: "first storage", args: args{userAgent: "graves-one"}, want: "graves-one"},
++		{name: "second storage", args: args{userAgent: "graves-two"}, want: "graves-two"},
++	}
++	ctxs := make([]context.Context, len(tests))
++	fses := make([]*Fs, len(tests))
++	for i, tt := range tests {
++		ctx, ci := fs.AddConfig(context.Background())
++		ci.UserAgent = tt.args.userAgent
++		ctxs[i] = ctx
++		fses[i] = newTestFs(ctx, t, ts.URL)
++	}
++	for i, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			mu.Lock()
++			agents = nil
++			mu.Unlock()
++			_, err := fses[i].List(ctxs[i], "")
++			require.NoError(t, err)
++			mu.Lock()
++			defer mu.Unlock()
++			require.NotEmpty(t, agents)
++			for _, agent := range agents {
++				assert.Equal(t, tt.want, agent)
++			}
++		})
++	}
++}
+diff -ruN -x .git a/backend/swift/swift.go b/backend/swift/swift.go
+--- a/backend/swift/swift.go	2026-12-09 06:02:50.042553231 +0000
++++ b/backend/swift/swift.go	2026-12-09 06:04:18.496794609 +0000
+@@ -510,9 +510,10 @@
+ 	*fshttp.Transport
+ }
+ 
+-// newTransport returns the transport for the swift connection
++// newTransport returns the transport for the swift connection, built
++// from the config in ctx
+ func newTransport(ctx context.Context) *transport {
+-	return &transport{Transport: fshttp.NewTransport(ctx)}
++	return &transport{Transport: fshttp.NewTransportCustom(ctx, nil)}
+ }
+ 
+ // RoundTrip implements http.RoundTripper
+diff -ruN -x .git a/fs/config/config.go b/fs/config/config.go
+--- a/fs/config/config.go	2026-12-09 06:02:50.386561962 +0000
++++ b/fs/config/config.go	2026-12-09 06:04:28.617050622 +0000
+@@ -265,10 +265,9 @@
+ 			}
+ 		}
+ 	}
+-	// If we found a configuration directory to be used for new config during search
+-	// above, then create it to be ready for rclone.conf file to be written into it
+-	// later, and also as a test of permissions to use fallback if not even able to
+-	// create the directory.
++	// If we found a configuration directory for new config during the search
++	// above, use it for rclone.conf. Saving the config creates the directory,
++	// so importing the package doesn't touch the file system.
+ 	if primaryConfigDir != "" {
+ 		configDir = primaryConfigDir
+ 	} else if fallbackConfigDir != "" {
+@@ -277,27 +276,7 @@
+ 		configDir = ""
+ 	}
+ 	if configDir != "" {
+-		configFile = filepath.Join(configDir, configFileName)
+-		if configSupplied {
+-			// User supplied custom config option, just return the default path
+-			// as is without creating any directories, since it will not be used
+-			// anyway and we don't want to unnecessarily create empty directory.
+-			return configFile
+-		}
+-		var mkdirErr error
+-		if mkdirErr = file.MkdirAll(configDir, os.ModePerm); mkdirErr == nil {
+-			return configFile
+-		}
+-		// Problem: Try a fallback location. If we did find a home directory then
+-		// just assume file .rclone.conf (legacy hidden filename) can be written in
+-		// its root (~/.rclone.conf).
+-		if homeDir != "" {
+-			fs.Debugf(nil, "Configuration directory could not be created and will not be used: %v", mkdirErr)
+-			return filepath.Join(homeDir, hiddenConfigFileName)
+-		}
+-		if !configSupplied {
+-			fs.Errorf(nil, "Couldn't find home directory nor create configuration directory: %v", mkdirErr)
+-		}
++		return filepath.Join(configDir, configFileName)
+ 	} else if !configSupplied {
+ 		if homeDirErr != nil {
+ 			fs.Errorf(nil, "Couldn't find configuration directory nor home directory: %v", homeDirErr)
+@@ -305,9 +284,8 @@
+ 			fs.Errorf(nil, "Couldn't find configuration directory nor home directory")
+ 		}
+ 	}
+-	// No known location that can be used: Did possibly find a configDir
+-	// (XDG_CONFIG_HOME or APPDATA) which couldn't be created, but in any case
+-	// did not find a home directory!
++	// No known location that can be used: did not find a configuration
++	// directory nor a home directory!
+ 	// Report it as an error, and return as last resort the path relative to current
+ 	// working directory, of .rclone.conf (legacy hidden filename).
+ 	if !configSupplied {
+diff -ruN -x .git a/fs/config/graves_test.go b/fs/config/graves_test.go
+--- a/fs/config/graves_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/fs/config/graves_test.go	2026-12-09 06:05:44.410965492 +0000
+@@ -0,0 +1,63 @@
++package config
++
++import (
++	"bytes"
++	"fmt"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"runtime"
++	"strings"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// gravesChildEnv marks the child process of the start tests
++const gravesChildEnv = "GRAVES_TEST_CHILD"
++
++// TestConfigDirInit_Graves checks that initialising the package only
++// works out the path of a new config file and doesn't create its
++// directory.
++func TestConfigDirInit_Graves(t *testing.T) {
++	if os.Getenv(gravesChildEnv) != "" {
++		fmt.Printf("config=%s\n", GetConfigPath())
++		return
++	}
++	if runtime.GOOS == "windows" {
++		t.Skip("the config directory comes from APPDATA on Windows")
++	}
++	tests := []struct {
++		name string
++		xdg  bool
++	}{
++		{name: "XDG_CONFIG_HOME", xdg: true},
++		{name: "HOME", xdg: false},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			home := t.TempDir()
++			var env []string
++			for _, kv := range os.Environ() {
++				if !strings.HasPrefix(kv, "RCLONE_") && !strings.HasPrefix(kv, "XDG_") && !strings.HasPrefix(kv, "HOME=") {
++					env = append(env, kv)
++				}
++			}
++			env = append(env, "HOME="+home, gravesChildEnv+"=1")
++			wantDir := filepath.Join(home, ".config", "rclone")
++			if tt.xdg {
++				env = append(env, "XDG_CONFIG_HOME="+filepath.Join(home, "xdg"))
++				wantDir = filepath.Join(home, "xdg", "rclone")
++			}
++			cmd := exec.Command(os.Args[0], "-test.run=^TestConfigDirInit_Graves$")
++			cmd.Env = env
++			var stdout, stderr bytes.Buffer
++			cmd.Stdout = &stdout
++			cmd.Stderr = &stderr
++			require.NoError(t, cmd.Run(), "stdout: %s\nstderr: %s", stdout.String(), stderr.String())
++			assert.Contains(t, stdout.String(), "config="+filepath.Join(wantDir, "rclone.conf")+"\n")
++			assert.NoDirExists(t, wantDir)
++		})
++	}
++}
+diff -ruN -x .git a/fs/fshttp/graves_test.go b/fs/fshttp/graves_test.go
+--- a/fs/fshttp/graves_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/fs/fshttp/graves_test.go	2026-12-09 06:05:44.410965492 +0000
+@@ -0,0 +1,264 @@
++package fshttp
++
++import (
++	"context"
++	"crypto/sha256"
++	"crypto/tls"
++	"encoding/hex"
++	"encoding/pem"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/config/obscure"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// gravesTLSServer starts a TLS server which asks for a client
++// certificate, counts the requests it gets and answers with the
++// SHA256 of the client certificate of the request, if any, in the
++// X-Got-Cert header.
++func gravesTLSServer(t *testing.T) (*httptest.Server, *atomic.Int32) {
++	var hits atomic.Int32
++	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		hits.Add(1)
++		if len(r.TLS.PeerCertificates) > 0 {
++			sum := sha256.Sum256(r.TLS.PeerCertificates[0].Raw)
++			w.Header().Set("X-Got-Cert", hex.EncodeToString(sum[:]))
++		}
++		w.WriteHeader(http.StatusOK)
++	}))
++	ts.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
++	ts.StartTLS()
++	t.Cleanup(ts.Close)
++	return ts, &hits
++}
++
++// gravesWritePair writes a client certificate and key valid for
++// validity plus expireWindow into dir. It leaves certSerial as it was,
++// as TestCertificates counts the serial numbers from 1.
++func gravesWritePair(t *testing.T, dir string, validity time.Duration) (certFile, keyFile string) {
++	serial := certSerial
++	keyPEM, certPEM, err := createTestCert(validity)
++	certSerial = serial
++	require.NoError(t, err)
++	certFile = filepath.Join(dir, "client.cert")
++	keyFile = filepath.Join(dir, "client.key")
++	require.NoError(t, os.WriteFile(certFile, certPEM, 0600))
++	require.NoError(t, os.WriteFile(keyFile, keyPEM, 0600))
++	return certFile, keyFile
++}
++
++// gravesCertSum returns the SHA256 of the certificate in certFile as
++// the server of gravesTLSServer reports it.
++func gravesCertSum(t *testing.T, certFile string) string {
++	certPEM, err := os.ReadFile(certFile)
++	require.NoError(t, err)
++	block, _ := pem.Decode(certPEM)
++	require.NotNil(t, block)
++	sum := sha256.Sum256(block.Bytes)
++	return hex.EncodeToString(sum[:])
++}
++
++// gravesGet makes a GET request to url through rt and returns the
++// SHA256 of the client certificate the server got with it, or "".
++func gravesGet(ctx context.Context, t *testing.T, rt http.RoundTripper, url string) (gotCert string, err error) {
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
++	require.NoError(t, err)
++	resp, err := rt.RoundTrip(req)
++	if err != nil {
++		return "", err
++	}
++	_ = resp.Body.Close()
++	assert.Equal(t, http.StatusOK, resp.StatusCode)
++	return resp.Header.Get("X-Got-Cert"), nil
++}
++
++// gravesRoundTripper answers every request with 200 without the network
++type gravesRoundTripper struct{}
++
++func (gravesRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
++	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
++}
++
++func TestNewTransportCustom(t *testing.T) {
++	ts, hits := gravesTLSServer(t)
++	const secret = "graves-secret"
++	// customize gives the embedded transport other ways to answer
++	// https requests than through the proxy
++	bypass := func(t *http.Transport) {
++		t.Proxy = nil
++		t.RegisterProtocol("https", gravesRoundTripper{})
++	}
++	type args struct {
++		setup     func(t *testing.T, ci *fs.ConfigInfo)
++		customize func(*http.Transport)
++	}
++	tests := []struct {
++		name     string
++		args     args
++		wantCert bool
++		wantErr  string
++	}{
++		{
++			name: "valid pair",
++			args: args{setup: func(t *testing.T, ci *fs.ConfigInfo) {
++				ci.InsecureSkipVerify = true
++				ci.ClientCert, ci.ClientKey = gravesWritePair(t, t.TempDir(), time.Hour)
++			}},
++			wantCert: true,
++		},
++		{
++			name: "cert without key",
++			args: args{setup: func(t *testing.T, ci *fs.ConfigInfo) {
++				ci.InsecureSkipVerify = true
++				ci.ClientCert, _ = gravesWritePair(t, t.TempDir(), time.Hour)
++			}},
++			wantErr: "both --client-cert and --client-key must be set",
++		},
++		{
++			name: "broken pair",
++			args: args{setup: func(t *testing.T, ci *fs.ConfigInfo) {
++				ci.InsecureSkipVerify = true
++				ci.ClientCert, ci.ClientKey = gravesWritePair(t, t.TempDir(), time.Hour)
++				require.NoError(t, os.WriteFile(ci.ClientKey, []byte("not a key"), 0600))
++				ci.ClientPass = obscure.MustObscure(secret)
++			}},
++			wantErr: "failed to load --client-cert/--client-key pair",
++		},
++		{
++			name: "broken pair with customize",
++			args: args{setup: func(t *testing.T, ci *fs.ConfigInfo) {
++				ci.InsecureSkipVerify = true
++				ci.ClientCert, ci.ClientKey = gravesWritePair(t, t.TempDir(), time.Hour)
++				require.NoError(t, os.WriteFile(ci.ClientKey, []byte("not a key"), 0600))
++			}, customize: bypass},
++			wantErr: "failed to load --client-cert/--client-key pair",
++		},
++		{
++			name: "unreadable ca_cert",
++			args: args{setup: func(t *testing.T, ci *fs.ConfigInfo) {
++				ci.CaCert = []string{filepath.Join(t.TempDir(), "missing.pem")}
++			}},
++			wantErr: "failed to read --ca-cert file",
++		},
++		{
++			name: "ca_cert without certificates",
++			args: args{setup: func(t *testing.T, ci *fs.ConfigInfo) {
++				caFile := filepath.Join(t.TempDir(), "ca.pem")
++				require.NoError(t, os.WriteFile(caFile, []byte("not a certificate"), 0600))
++				ci.CaCert = []string{caFile}
++			}},
++			wantErr: "failed to add certificates from --ca-cert file",
++		},
++		{
++			name: "valid ca_cert",
++			args: args{setup: func(t *testing.T, ci *fs.ConfigInfo) {
++				caFile := filepath.Join(t.TempDir(), "ca.pem")
++				caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ts.Certificate().Raw})
++				require.NoError(t, os.WriteFile(caFile, caPEM, 0600))
++				ci.CaCert = []string{caFile}
++			}},
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			ctx, ci := fs.AddConfig(context.Background())
++			tt.args.setup(t, ci)
++			got := NewTransportCustom(ctx, tt.args.customize)
++			t.Cleanup(got.CloseIdleConnections)
++			before := hits.Load()
++			gotCert, err := gravesGet(ctx, t, got, ts.URL)
++			if tt.wantErr == "" {
++				require.NoError(t, err)
++				if tt.wantCert {
++					assert.Equal(t, gravesCertSum(t, ci.ClientCert), gotCert)
++				} else {
++					assert.Empty(t, gotCert)
++				}
++				assert.NoError(t, got.CertificateError())
++				assert.Equal(t, before+1, hits.Load())
++				return
++			}
++			require.Error(t, err)
++			assert.Contains(t, err.Error(), tt.wantErr)
++			assert.NotContains(t, err.Error(), secret)
++			if ci.ClientPass != "" {
++				assert.NotContains(t, err.Error(), ci.ClientPass)
++			}
++			assert.Equal(t, got.CertificateError(), err)
++			// Every request fails, also through the embedded http.Transport
++			_, err = gravesGet(ctx, t, got, ts.URL)
++			assert.Equal(t, got.CertificateError(), err)
++			_, err = gravesGet(ctx, t, got.Transport, ts.URL)
++			assert.ErrorIs(t, err, got.CertificateError())
++			assert.Equal(t, before, hits.Load())
++		})
++	}
++}
++
++func TestTransport_reloadCertificates(t *testing.T) {
++	ts, hits := gravesTLSServer(t)
++	tests := []struct {
++		name    string
++		renew   func(t *testing.T, dir string)
++		wantErr string
++	}{
++		{
++			name: "renewed pair",
++			renew: func(t *testing.T, dir string) {
++				gravesWritePair(t, dir, time.Hour)
++			},
++		},
++		{
++			name: "broken key",
++			renew: func(t *testing.T, dir string) {
++				require.NoError(t, os.WriteFile(filepath.Join(dir, "client.key"), []byte("not a key"), 0600))
++			},
++			wantErr: "failed to load --client-cert/--client-key pair",
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			dir := t.TempDir()
++			ctx, ci := fs.AddConfig(context.Background())
++			ci.InsecureSkipVerify = true
++			// Valid for expireWindow and one second more, so it is due
++			// for reloading a second after it is made
++			ci.ClientCert, ci.ClientKey = gravesWritePair(t, dir, time.Second)
++			oldCert := gravesCertSum(t, ci.ClientCert)
++			got := NewTransportCustom(ctx, nil)
++			t.Cleanup(got.CloseIdleConnections)
++			gotCert, err := gravesGet(ctx, t, got, ts.URL)
++			require.NoError(t, err)
++			require.Equal(t, oldCert, gotCert)
++			time.Sleep(2 * time.Second)
++			tt.renew(t, dir)
++			// A new certificate is only sent on a new connection
++			got.CloseIdleConnections()
++			before := hits.Load()
++			gotCert, err = gravesGet(ctx, t, got, ts.URL)
++			if tt.wantErr == "" {
++				require.NoError(t, err)
++				newCert := gravesCertSum(t, ci.ClientCert)
++				require.NotEqual(t, oldCert, newCert)
++				assert.Equal(t, newCert, gotCert)
++				assert.Equal(t, before+1, hits.Load())
++				return
++			}
++			require.Error(t, err)
++			assert.Contains(t, err.Error(), tt.wantErr)
++			_, err = gravesGet(ctx, t, got, ts.URL)
++			assert.Error(t, err)
++			assert.Equal(t, before, hits.Load())
++		})
++	}
++}
+diff -ruN -x .git a/fs/fshttp/http.go b/fs/fshttp/http.go
+--- a/fs/fshttp/http.go	2026-12-09 06:02:50.402562368 +0000
++++ b/fs/fshttp/http.go	2026-12-09 06:04:44.261446219 +0000
+@@ -243,35 +243,9 @@
+ 		InsecureSkipVerify: ci.InsecureSkipVerify,
+ 	}
+ 
+-	// Load client certs
+-	if ci.ClientCert != "" || ci.ClientKey != "" {
+-		if ci.ClientCert == "" || ci.ClientKey == "" {
+-			fs.Fatalf(nil, "Both --client-cert and --client-key must be set")
+-		}
+-		cert, err := LoadKeyPair(ci.ClientCert, ci.ClientKey, ci.ClientPass)
+-		if err != nil {
+-			fs.Fatalf(nil, "Failed to load --client-cert/--client-key pair: %v", err)
+-		}
+-		t.TLSClientConfig.Certificates = []tls.Certificate{cert}
+-	}
+-
+-	// Load CA certs
+-	if len(ci.CaCert) != 0 {
+-
+-		caCertPool := x509.NewCertPool()
+-
+-		for _, cert := range ci.CaCert {
+-			caCert, err := os.ReadFile(cert)
+-			if err != nil {
+-				fs.Fatalf(nil, "Failed to read --ca-cert file %q : %v", cert, err)
+-			}
+-			ok := caCertPool.AppendCertsFromPEM(caCert)
+-			if !ok {
+-				fs.Fatalf(nil, "Failed to add certificates from --ca-cert file %q", cert)
+-			}
+-		}
+-		t.TLSClientConfig.RootCAs = caCertPool
+-	}
++	// Load client and CA certs. An error doesn't exit: the transport
++	// is made and fails every request with it instead.
++	certErr := loadCertificates(ci, t.TLSClientConfig)
+ 
+ 	t.DisableCompression = ci.NoGzip
+ 	t.DialContext = func(reqCtx context.Context, network, addr string) (net.Conn, error) {
+@@ -291,13 +265,58 @@
+ 		t.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+ 	}
+ 
+-	// customize the transport if required
+-	if customize != nil {
++	// customize the transport if required. A transport without its
++	// certificates only fails, so customize mustn't give its embedded
++	// http.Transport another way to the network.
++	if certErr != nil {
++		t.Proxy = func(*http.Request) (*url.URL, error) {
++			return nil, certErr
++		}
++	} else if customize != nil {
+ 		customize(t)
+ 	}
+ 
+ 	// Wrap that http.Transport in our own transport
+-	return newTransport(ci, t)
++	tr := newTransport(ci, t)
++	tr.certErr = certErr
++	return tr
++}
++
++// loadCertificates loads the client certificate and key and the CA
++// certificates set in ci into cc. Its errors don't contain the
++// password of the key.
++func loadCertificates(ci *fs.ConfigInfo, cc *tls.Config) error {
++	if ci.ClientCert != "" || ci.ClientKey != "" {
++		if ci.ClientCert == "" || ci.ClientKey == "" {
++			return errors.New("both --client-cert and --client-key must be set")
++		}
++		cert, err := LoadKeyPair(ci.ClientCert, ci.ClientKey, ci.ClientPass)
++		if err != nil {
++			return fmt.Errorf("failed to load --client-cert/--client-key pair: %w", err)
++		}
++		cc.Certificates = []tls.Certificate{cert}
++	}
++	if len(ci.CaCert) != 0 {
++		caCertPool := x509.NewCertPool()
++		for _, cert := range ci.CaCert {
++			caCert, err := os.ReadFile(cert)
++			if err != nil {
++				return fmt.Errorf("failed to read --ca-cert file %q: %w", cert, err)
++			}
++			if !caCertPool.AppendCertsFromPEM(caCert) {
++				return fmt.Errorf("failed to add certificates from --ca-cert file %q", cert)
++			}
++		}
++		cc.RootCAs = caCertPool
++	}
++	return nil
++}
++
++// CertificateError returns the error loading the certificates when the
++// transport was made, or nil. Every request fails with it, so a client
++// using only TLSClientConfig must check it.
++func (t *Transport) CertificateError() error {
++	return t.certErr
+ }
+ 
+ // NewTransport returns an http.RoundTripper with the correct timeouts
+@@ -351,6 +370,8 @@
+ 	metrics       *Metrics
+ 	// Mutex for serializing attempts at reloading the certificates
+ 	reloadMutex sync.Mutex
++	// Error loading the certificates, returned by every request
++	certErr error
+ }
+ 
+ // newTransport wraps the http.Transport passed in and logs all
+@@ -466,19 +487,20 @@
+ 	return len(cc.Certificates) > 0 && cc.Certificates[0].Leaf != nil && time.Until(cc.Certificates[0].Leaf.NotAfter) < expireWindow
+ }
+ 
+-func (t *Transport) reloadCertificates() {
++func (t *Transport) reloadCertificates() error {
+ 	t.reloadMutex.Lock()
+ 	defer t.reloadMutex.Unlock()
+ 	// Check that the certificate is expired before trying to reload it
+ 	// it might have been reloaded while we were waiting to lock the mutex
+ 	if !isCertificateExpired(t.TLSClientConfig) {
+-		return
++		return nil
+ 	}
+ 	cert, err := LoadKeyPair(t.ci.ClientCert, t.ci.ClientKey, t.ci.ClientPass)
+ 	if err != nil {
+-		fs.Fatalf(nil, "Failed to load --client-cert/--client-key pair: %v", err)
++		return fmt.Errorf("failed to load --client-cert/--client-key pair: %w", err)
+ 	}
+ 	t.TLSClientConfig.Certificates = []tls.Certificate{cert}
++	return nil
+ }
+ 
+ // isRetryableResponse reports whether a round trip failed in a way which
+@@ -642,9 +664,22 @@
+ 		return nil, fmt.Errorf("%w: redirect to %s (use --allow-https-downgrade to follow it)", rest.ErrHTTPSDowngrade, req.URL.Redacted())
+ 	}
+ 
++	// Fail every request if the certificates couldn't be loaded
++	if t.certErr != nil {
++		if req.Body != nil {
++			_ = req.Body.Close()
++		}
++		return nil, t.certErr
++	}
++
+ 	// Check if certificates are being used and the certificates are expired
+ 	if isCertificateExpired(t.TLSClientConfig) {
+-		t.reloadCertificates()
++		if err := t.reloadCertificates(); err != nil {
++			if req.Body != nil {
++				_ = req.Body.Close()
++			}
++			return nil, err
++		}
+ 	}
+ 
+ 	// Limit transactions per second if required
+diff -ruN -x .git a/fs/graves_test.go b/fs/graves_test.go
+--- a/fs/graves_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/fs/graves_test.go	2026-12-09 06:05:44.410965492 +0000
+@@ -0,0 +1,262 @@
++package fs
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"log/slog"
++	"os"
++	"os/exec"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/rclone/rclone/fs/hash"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// gravesChildEnv marks the child process of the start tests
++const gravesChildEnv = "GRAVES_TEST_CHILD"
++
++// gravesInfo is a minimal Fs for the log tests
++type gravesInfo struct{ name string }
++
++func (i *gravesInfo) Name() string {
++	return i.name
++}
++
++func (i *gravesInfo) Root() string {
++	return ""
++}
++
++func (i *gravesInfo) String() string {
++	return "graves:" + i.name
++}
++
++func (i *gravesInfo) Precision() time.Duration {
++	return time.Second
++}
++
++func (i *gravesInfo) Hashes() (set hash.Set) {
++	return set
++}
++
++func (i *gravesInfo) Features() *Features {
++	return &Features{}
++}
++
++// gravesObject is a minimal object for the log tests
++type gravesObject struct{ f Info }
++
++func (o *gravesObject) Fs() Info {
++	return o.f
++}
++
++func (o *gravesObject) String() string {
++	return "file.txt"
++}
++
++func (o *gravesObject) Remote() string {
++	return "file.txt"
++}
++
++func (o *gravesObject) ModTime(context.Context) time.Time {
++	return time.Time{}
++}
++
++func (o *gravesObject) Size() int64 {
++	return 0
++}
++
++func (o *gravesObject) Hash(context.Context, hash.Type) (string, error) {
++	return "", nil
++}
++
++func (o *gravesObject) Storable() bool {
++	return true
++}
++
++var (
++	_ Info       = (*gravesInfo)(nil)
++	_ ObjectInfo = (*gravesObject)(nil)
++)
++
++func Test_logSlogWithObject(t *testing.T) {
++	type args struct {
++		ctx   context.Context
++		level LogLevel
++		o     any
++		text  string
++		attrs []any
++	}
++	tests := []struct {
++		name       string
++		args       args
++		wantFs     any
++		wantObject any
++	}{
++		{
++			name:       "fs",
++			args:       args{ctx: context.Background(), level: LogLevelError, o: &gravesInfo{name: "store"}, text: "message", attrs: []any{"size", 1}},
++			wantFs:     "store",
++			wantObject: "graves:store",
++		},
++		{
++			name:       "object",
++			args:       args{ctx: context.Background(), level: LogLevelError, o: &gravesObject{f: &gravesInfo{name: "files"}}, text: "message", attrs: []any{"size", 1}},
++			wantFs:     "files",
++			wantObject: "file.txt",
++		},
++		{
++			name:       "string",
++			args:       args{ctx: context.Background(), level: LogLevelError, o: "potato", text: "message", attrs: []any{"size", 1}},
++			wantObject: "potato",
++		},
++		{
++			name: "nil",
++			args: args{ctx: context.Background(), level: LogLevelError, o: nil, text: "message", attrs: []any{"size", 1}},
++		},
++		{
++			name: "nil fs",
++			args: args{ctx: context.Background(), level: LogLevelError, o: (*gravesInfo)(nil), text: "message", attrs: []any{"size", 1}},
++		},
++		{
++			name:       "object without fs",
++			args:       args{ctx: context.Background(), level: LogLevelError, o: &gravesObject{}, text: "message", attrs: []any{"size", 1}},
++			wantObject: "file.txt",
++		},
++		{
++			name:       "nil object",
++			args:       args{ctx: context.Background(), level: LogLevelError, o: (*gravesObject)(nil), text: "message", attrs: []any{"size", 1}},
++			wantObject: "file.txt",
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			var buf bytes.Buffer
++			oldLogger := logger
++			t.Cleanup(func() { logger = oldLogger })
++			SetLogger(slog.NewJSONHandler(&buf, nil))
++			logSlogWithObject(tt.args.ctx, tt.args.level, tt.args.o, tt.args.text, tt.args.attrs)
++			var record map[string]any
++			require.NoError(t, json.Unmarshal(buf.Bytes(), &record), buf.String())
++			assert.Equal(t, tt.args.text, record["msg"])
++			assert.Equal(t, float64(1), record["size"])
++			gotFs, ok := record[LogFsKey]
++			assert.Equal(t, tt.wantFs != nil, ok, buf.String())
++			assert.Equal(t, tt.wantFs, gotFs)
++			if tt.wantObject != nil {
++				assert.Equal(t, tt.wantObject, record["object"])
++			}
++			if tt.args.o == nil {
++				assert.NotContains(t, record, "object")
++			}
++		})
++	}
++}
++
++// gravesEnviron returns the environment without the RCLONE_ variables
++func gravesEnviron() (env []string) {
++	for _, kv := range os.Environ() {
++		if !strings.HasPrefix(kv, "RCLONE_") {
++			env = append(env, kv)
++		}
++	}
++	return env
++}
++
++// TestGlobalOptionsEnv_Graves checks that a bad RCLONE_<OPTION> of the
++// main options block, read when the package is initialised, doesn't
++// exit the process but is logged and leaves the whole block on its
++// defaults.
++func TestGlobalOptionsEnv_Graves(t *testing.T) {
++	if os.Getenv(gravesChildEnv) != "" {
++		ci := GetConfig(context.Background())
++		fmt.Printf("transfers=%d checkers=%d\n", ci.Transfers, ci.Checkers)
++		return
++	}
++	tests := []struct {
++		name       string
++		env        []string
++		wantOutput string
++		wantLog    bool
++	}{
++		{
++			name:       "bad transfers",
++			env:        []string{"RCLONE_TRANSFERS=abc", "RCLONE_CHECKERS=16"},
++			wantOutput: "transfers=4 checkers=8",
++			wantLog:    true,
++		},
++		{
++			name:       "good transfers",
++			env:        []string{"RCLONE_TRANSFERS=7", "RCLONE_CHECKERS=16"},
++			wantOutput: "transfers=7 checkers=16",
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			cmd := exec.Command(os.Args[0], "-test.run=^TestGlobalOptionsEnv_Graves$")
++			cmd.Env = append(gravesEnviron(), gravesChildEnv+"=1")
++			cmd.Env = append(cmd.Env, tt.env...)
++			var stdout, stderr bytes.Buffer
++			cmd.Stdout = &stdout
++			cmd.Stderr = &stderr
++			require.NoError(t, cmd.Run(), "stdout: %s\nstderr: %s", stdout.String(), stderr.String())
++			assert.Contains(t, stdout.String(), tt.wantOutput)
++			gotLog := strings.Contains(stderr.String(), `Failed to load "main" default values`)
++			assert.Equal(t, tt.wantLog, gotLog, "stderr: %s", stderr.String())
++		})
++	}
++}
++
++func TestRegisterGlobalOptions(t *testing.T) {
++	type gravesOptions struct {
++		Count int `config:"graves_count"`
++		Size  int `config:"graves_size"`
++	}
++	type args struct {
++		countValue any
++		sizeEnv    string
++	}
++	tests := []struct {
++		name      string
++		args      args
++		wantCount int
++		wantSize  int
++		wantLog   bool
++	}{
++		{name: "bad env", args: args{sizeEnv: "abc"}, wantCount: 4, wantSize: 2, wantLog: true},
++		{name: "bad env with a set value", args: args{countValue: 9, sizeEnv: "abc"}, wantCount: 4, wantSize: 2, wantLog: true},
++		{name: "good env", args: args{sizeEnv: "5"}, wantCount: 4, wantSize: 5},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			var buf bytes.Buffer
++			oldLogger := logger
++			t.Cleanup(func() { logger = oldLogger })
++			SetLogger(slog.NewJSONHandler(&buf, nil))
++			t.Setenv("RCLONE_GRAVES_SIZE", tt.args.sizeEnv)
++			t.Cleanup(func() { delete(OptionsRegistry, "graves_test") })
++			opt := gravesOptions{Count: 1, Size: 1}
++			RegisterGlobalOptions(OptionsInfo{
++				Name: "graves_test",
++				Opt:  &opt,
++				Options: Options{{
++					Name:    "graves_count",
++					Default: 4,
++					Value:   tt.args.countValue,
++					Help:    "Count for the graves tests",
++				}, {
++					Name:    "graves_size",
++					Default: 2,
++					Help:    "Size for the graves tests",
++				}},
++			})
++			assert.Equal(t, tt.wantCount, opt.Count)
++			assert.Equal(t, tt.wantSize, opt.Size)
++			assert.Equal(t, tt.wantLog, strings.Contains(buf.String(), "default values"), buf.String())
++		})
++	}
++}
+diff -ruN -x .git a/fs/log.go b/fs/log.go
+--- a/fs/log.go	2026-12-09 06:02:50.406562469 +0000
++++ b/fs/log.go	2026-12-09 06:04:18.492794508 +0000
+@@ -164,10 +164,38 @@
+ 			"object", object,
+ 			"objectType", fmt.Sprintf("%T", o),
+ 		})
++		if name, ok := logFsName(o); ok {
++			attrs = append(attrs, LogFsKey, name)
++		}
+ 	}
+ 	logSlog(ctx, level, text, attrs)
+ }
+ 
++// LogFsKey is the key of the log attribute with the name, as passed
++// into NewFs, of the Fs a log record is about or of the Fs of the
++// object it is about.
++const LogFsKey = "fs"
++
++// logFsName returns the name of o if it is an Fs or the name of the
++// Fs of o if it is an object. Anything else, and an Fs or object
++// whose methods panic, such as a nil pointer, gives ok false.
++func logFsName(o any) (name string, ok bool) {
++	defer func() {
++		if recover() != nil {
++			name, ok = "", false
++		}
++	}()
++	switch x := o.(type) {
++	case Info:
++		return x.Name(), true
++	case ObjectInfo:
++		if f := x.Fs(); f != nil {
++			return f.Name(), true
++		}
++	}
++	return "", false
++}
++
+ func logPrintf(ctx context.Context, level LogLevel, o any, text string, args ...any) {
+ 	// Note that text isn't assigned to here so go vet can see this
+ 	// is a printf wrapper and check the format strings of the
+diff -ruN -x .git a/fs/registry.go b/fs/registry.go
+--- a/fs/registry.go	2026-12-09 06:02:50.430563078 +0000
++++ b/fs/registry.go	2026-12-09 06:04:18.492794508 +0000
+@@ -506,7 +506,41 @@
+ 	// again when the flags are ready.
+ 	err := oi.load()
+ 	if err != nil {
+-		Fatalf(nil, "Failed to load %q default values: %v", oi.Name, err)
++		// A bad environment variable mustn't stop a program which
++		// only imports rclone: log it bypassing the log level, which
++		// may not be loaded yet, and use the defaults. The command
++		// line still fails on it in GlobalOptionsInit.
++		LogPrintf(LogLevelError, nil, "Failed to load %q default values: %v", oi.Name, err)
++		oi.loadDefaults()
++	}
++}
++
++// optionDefaults is a configmap.Getter of the Default of each option,
++// whatever value the option has been given
++type optionDefaults Options
++
++// Get the Default of the option key as a string
++func (od optionDefaults) Get(key string) (value string, ok bool) {
++	opt := Options(od).Get(key)
++	if opt == nil {
++		return "", false
++	}
++	def := *opt
++	def.Value = nil
++	return def.String(), true
++}
++
++// loadDefaults sets all the options of oi to their defaults, ignoring
++// the environment and any values set, and reloads them if required.
++func (oi *OptionsInfo) loadDefaults() {
++	m := configmap.New()
++	m.AddGetter(optionDefaults(oi.Options), configmap.PriorityDefault)
++	err := configstruct.Set(m, oi.Opt)
++	if err == nil && oi.Reload != nil {
++		err = oi.Reload(context.Background())
++	}
++	if err != nil {
++		LogPrintf(LogLevelError, nil, "Failed to load %q default values: %v", oi.Name, err)
+ 	}
+ }
+ 

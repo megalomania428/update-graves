@@ -1,13 +1,19 @@
 # rclone with patches
 
 <!-- markdownlint-disable MD013 -->
-<!-- cspell:ignore goproxy GONOSUMDB GOPRIVATE GONOPROXY GOARM GOMIPS softfloat mips mipsle loong riscv ppc aix illumos dragonfly openbsd netbsd freebsd cmount WinFsp gomod rcx chunker trimpath buildmode -->
+<!-- cspell:ignore goproxy GONOSUMDB GOPRIVATE GONOPROXY GOARM GOMIPS softfloat mips mipsle loong riscv ppc aix illumos dragonfly openbsd netbsd freebsd cmount WinFsp gomod rcx chunker trimpath buildmode azureblob azurefiles protondrive fshttp -->
 
 Patched build of [rclone](https://github.com/rclone/rclone), distributed in [GitHub Releases](https://github.com/megalomania428/update-graves/releases) as CLI binaries and as a file-based GOPROXY with the Go module `github.com/rclone/rclone` under the path `rclone.invalid`.
 
 `build.yaml` pins commit `e982ff36668f5130d94b4f70409babb3d964df42` of the upstream tag `v1.76.0` with `version: 1.76.0`, `patch: 1` and `patch_width: 3`: the release version is `1.76.0-p001` and the Go module version is `v1.76.0-p001`. Pull requests and manual builds use `1.76.0-p001.dev.<run>.<attempt>` and the shared `v999` draft.
 
-The tests job builds all packages, runs `go vet` on `fs` and `lib` and runs the tests of `fs`, `lib` and the backends `local`, `s3`, `memory`, `crypt`, `union`, `chunker`, `hasher`, `compress`, `combine`, `alias`, `archive`, `http` and `cache`, which need neither the network nor external servers; no target is built if any of them fails. The targets `bin-1` to `bin-9` build five platforms each, listed in `PLATFORMS_LIST` of their step, and `gomod` builds the GOPROXY archive, each in a separate job that prepares its own clone and restores the Go caches of the tests job, so a failed consumer check of `gomod` keeps the binaries published:
+The tests job applies the patches, builds all packages and runs `go vet` on `fs`, `lib` and the backends that the patches change: `azureblob/auth`, `ftp`, `protondrive` and `swift`.
+
+It runs the tests of `fs`, `lib` and the backends `local`, `s3`, `memory`, `crypt`, `union`, `chunker`, `hasher`, `compress`, `combine`, `alias`, `archive`, `http`, `cache`, `azureblob/auth`, `protondrive`, `ftp` and `swift` without the network or external servers. The `TestIntegration*` tests of `ftp` and `swift` start servers in docker and are skipped.
+
+No target is built if any of the tests fails. Each target runs in a separate job that prepares its own clone and restores the Go caches of the tests job, so a failed consumer check of the GOPROXY archive of `gomod` keeps the binaries published.
+
+The targets `bin-1` to `bin-9` build five platforms each, listed in `PLATFORMS_LIST` of their step:
 
 - `bin-1` – `linux/386`, `linux/amd64`, `linux/arm`, `linux/arm-v6`, `linux/arm-v7`;
 - `bin-2` – `linux/arm64`, `linux/loong64`, `linux/mips`, `linux/mips64`, `linux/mips64le`;
@@ -34,7 +40,7 @@ Installation on Linux x64:
   set -e
   name='rclone-1_76_0-p001-linux-amd64'
   url='https://github.com/megalomania428/update-graves/releases/download'
-  url="${url}/rclone-v1.76.0p000/${name}.txz"
+  url="${url}/rclone-v1.76.0p001/${name}.txz"
   dir="$(mktemp -d)"
   trap 'rm -rf "${dir}"' EXIT
   curl -fsSL -o "${dir}/${name}.txz" "${url}" &&
@@ -50,7 +56,7 @@ Installation on Linux x64:
 The archive serves the module `github.com/rclone/rclone` under the path `rclone.invalid`, so a consumer keeps the upstream import paths and replaces the module. The `.invalid` domain is reserved by RFC 6761 and never resolves, so without the file proxy `go` fails at once instead of fetching an unrelated repository. The module requires Go 1.26.0 or newer, and its `go.mod` and `go.sum` are those of upstream: the build fails if the patches change them.
 
 ```bash
-gh release download rclone-v1.76.0p000 -R megalomania428/update-graves \
+gh release download rclone-v1.76.0p001 -R megalomania428/update-graves \
   -p 'rclone-*-goproxy.txz' -D /tmp/rcx
 tar -C /tmp/rcx -xf /tmp/rcx/rclone-*-goproxy.txz
 export GOPROXY="file://$(echo /tmp/rcx/rclone-*-goproxy),https://proxy.golang.org,direct"
@@ -63,3 +69,23 @@ go mod tidy
 Never set `GOPRIVATE` or `GONOPROXY` for `rclone.invalid`: they disable every proxy for the module, `file://` included. `GONOSUMDB` only skips the public checksum database, which cannot know this module.
 
 ## List of patches
+
+- `001-library-embedding` – rclone can run inside another program next to other rclone backends:
+  - Log records:
+    - A record about a backend or one of its files has the attribute `fs` (`fs.LogFsKey`) with the backend name passed into `NewFs`, so records of backends running in parallel can be told apart.
+    - Records about anything else, such as a string or `nil`, get no such attribute, and the other attributes and the text of a record stay the same.
+  - Transports:
+    - `azureblob`, `azurefiles` (via `azureblob/auth`), `ftp`, `protondrive` and `swift` build their HTTP transport, or the TLS config for `ftp`, from the context they are made with, not from the first one made in the process.
+    - The HTTP options of that context apply to all four: `--header` and `--ca-cert` to `azureblob`, `azurefiles`, `protondrive` and `swift`, `--user-agent` only to `protondrive` and `swift`.
+    - `azureblob` and `azurefiles` always replace `--user-agent` with the fixed `APN/1.0` user agent; only an explicit `User-Agent` header from `--header` replaces that one.
+    - `ftp` makes no HTTP requests, so only the TLS options `--ca-cert`, `--client-cert`, `--client-key`, `--client-pass` and `--no-check-certificate` apply to it.
+  - Certificates:
+    - Certificates that `--client-cert`, `--client-key` or `--ca-cert` can't load when the transport is created no longer exit the process: every request through that transport fails with the load error instead.
+    - `(*fshttp.Transport).CertificateError` returns that error, and `ftp` fails every connection with it, so its `NewFs` fails. The error never contains the `--client-pass` password.
+    - An expired client certificate is reloaded for new connections, as upstream; one that can't be reloaded fails the request with the error instead of exiting the process.
+  - Start of the process:
+    - Importing `fs/config` only works out the path of a new config file and no longer creates the `rclone` directory: saving the config creates it.
+    - When that directory can't be created, rclone no longer falls back to `~/.rclone.conf`: saving the config fails with an error.
+    - If the parent directory is inaccessible or is not a directory, loading the config ends the process with a fatal error, also in a program that embeds rclone and uses the config file.
+    - A bad `RCLONE_<OPTION>` of a global options block read on start no longer exits the process: the error is logged and the block gets its defaults.
+    - The log level of that block is still taken from `-v`, `-q`, `--log-level` and `RCLONE_LOG_LEVEL`, as upstream. The command line still exits on a bad value.
