@@ -3,10 +3,14 @@ set -euo pipefail
 # cspell:ignore ldflags trimpath goproxy modzip gomod endgroup lzma buildmode cmount syso
 # cspell:ignore GOARCH GOARM GOMIPS softfloat mips mipsle loong riscv ppc aix illumos
 # cspell:ignore dragonfly openbsd netbsd freebsd GOFLAGS GOMODCACHE GONOSUMDB GOSUMDB
-# cspell:ignore modcacherw modcache WinFsp chunker azureblob protondrive
+# cspell:ignore modcacherw modcache WinFsp chunker azureblob protondrive ctxlog linkbox
+# cspell:ignore iclouddrive
 MODULE='rclone.invalid'
 UPSTREAM_MODULE='github.com/rclone/rclone'
 MODZIP_DIR="${GRAVES_SOURCE_DIR:?}/../../_shared/modzip"
+CTXLOG_DIR="${GRAVES_SOURCE_DIR:?}/scripts/ctxlog"
+# Backends whose upstream code has go vet findings before any change
+VET_SKIP='/backend/(linkbox|iclouddrive)$'
 # Packages whose tests need neither the network nor external servers
 TEST_PACKAGES=(
   ./fs/... ./lib/... ./backend/local ./backend/s3 ./backend/memory ./backend/crypt
@@ -16,11 +20,6 @@ TEST_PACKAGES=(
 )
 # Packages whose TestIntegration* start FTP and Swift docker servers: tested without them
 SERVER_TEST_PACKAGES=(./backend/ftp ./backend/swift)
-# Packages checked by go vet: fs and lib and the backends changed by the patches
-VET_PACKAGES=(
-  ./fs/... ./lib/... ./backend/azureblob/auth ./backend/ftp ./backend/protondrive
-  ./backend/swift
-)
 # <GOOS>/<GOARCH>[-v6|-v7] <GOOS> <GOARCH> [<VAR=value>...]: every pair that rclone builds
 # with CGO_ENABLED=0 and the ARM variants of the upstream release, with its GOARM, GO386
 # and GOMIPS values, in the order of the bin-N targets
@@ -101,8 +100,10 @@ trap step_fail EXIT
 # jscpd:ignore-end
 case "${STAGE}" in
 prepare)
-  # The upstream tree needs no changes yet: the step only marks where they go.
-  step_begin 'prepare upstream tree'
+  # Log calls without a context get the one in scope,
+  # see "Context of log calls" in README.md
+  step_begin 'context of log calls'
+  go -C "${CTXLOG_DIR}" run . -w "${GRAVES_UPSTREAM_DIR:?}"
   step_end
   ;;
 batches)
@@ -111,12 +112,18 @@ batches)
   step_end
   ;;
 test)
+  step_begin 'ctxlog vet and tests'
+  go -C "${CTXLOG_DIR}" vet ./...
+  go -C "${CTXLOG_DIR}" test -count=1 ./...
+  step_end
   cd "${GRAVES_UPSTREAM_DIR:?}"
   step_begin 'go build ./...'
   go build ./...
   step_end
   step_begin 'go vet'
-  go vet "${VET_PACKAGES[@]}"
+  backends="$(go list ./backend/...)"
+  mapfile -t vet_backends < <(grep -Ev "${VET_SKIP}" <<<"${backends}")
+  go vet ./fs/... ./lib/... "${vet_backends[@]}"
   step_end
   step_begin 'go test'
   go test -count=1 "${TEST_PACKAGES[@]}"

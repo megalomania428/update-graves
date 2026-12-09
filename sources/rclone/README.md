@@ -1,13 +1,13 @@
 # rclone with patches
 
 <!-- markdownlint-disable MD013 -->
-<!-- cspell:ignore goproxy GONOSUMDB GOPRIVATE GONOPROXY GOARM GOMIPS softfloat mips mipsle loong riscv ppc aix illumos dragonfly openbsd netbsd freebsd cmount WinFsp gomod rcx chunker trimpath buildmode azureblob azurefiles protondrive fshttp -->
+<!-- cspell:ignore goproxy GONOSUMDB GOPRIVATE GONOPROXY GOARM GOMIPS softfloat mips mipsle loong riscv ppc aix illumos dragonfly openbsd netbsd freebsd cmount WinFsp gomod rcx chunker trimpath buildmode azureblob azurefiles protondrive fshttp ctxlog linkbox iclouddrive Debugf Infof Errorf testdata -->
 
 Patched build of [rclone](https://github.com/rclone/rclone), distributed in [GitHub Releases](https://github.com/megalomania428/update-graves/releases) as CLI binaries and as a file-based GOPROXY with the Go module `github.com/rclone/rclone` under the path `rclone.invalid`.
 
 `build.yaml` pins commit `e982ff36668f5130d94b4f70409babb3d964df42` of the upstream tag `v1.76.0` with `version: 1.76.0`, `patch: 1` and `patch_width: 3`: the release version is `1.76.0-p001` and the Go module version is `v1.76.0-p001`. Pull requests and manual builds use `1.76.0-p001.dev.<run>.<attempt>` and the shared `v999` draft.
 
-The tests job applies the patches, builds all packages and runs `go vet` on `fs`, `lib` and the backends that the patches change: `azureblob/auth`, `ftp`, `protondrive` and `swift`.
+The tests job applies the patches and runs `go vet` and the tests of `scripts/ctxlog`. It builds all packages and runs `go vet` on `fs`, `lib` and the backends except `linkbox` and `iclouddrive`, whose upstream code has `go vet` findings; the backends that the patches change, `azureblob/auth`, `ftp`, `protondrive` and `swift`, are among them.
 
 It runs the tests of `fs`, `lib` and the backends `local`, `s3`, `memory`, `crypt`, `union`, `chunker`, `hasher`, `compress`, `combine`, `alias`, `archive`, `http`, `cache`, `azureblob/auth`, `protondrive`, `ftp` and `swift` without the network or external servers. The `TestIntegration*` tests of `ftp` and `swift` start servers in docker and are skipped.
 
@@ -40,7 +40,7 @@ Installation on Linux x64:
   set -e
   name='rclone-1_76_0-p001-linux-amd64'
   url='https://github.com/megalomania428/update-graves/releases/download'
-  url="${url}/rclone-v1.76.0p001/${name}.txz"
+  url="${url}/rclone-v1.76.0p002/${name}.txz"
   dir="$(mktemp -d)"
   trap 'rm -rf "${dir}"' EXIT
   curl -fsSL -o "${dir}/${name}.txz" "${url}" &&
@@ -51,12 +51,30 @@ Installation on Linux x64:
 
 `rclone version` starts with `rclone v1.76.0-p001`, and the build fails unless the `linux/amd64` binary prints it. All binaries are built with `CGO_ENABLED=0`, `-trimpath` and without symbol tables. The Windows binaries are built like the upstream ones with the tag `cmount` and `-buildmode exe`, so `rclone mount` works there with WinFsp, and carry the version and the icon of rclone in their resources. The other binaries have no build tags; unlike the upstream macOS binaries, the macOS ones are built without cgo.
 
+## Context of log calls
+
+The `prepare` step of every job runs `scripts/ctxlog` on the upstream tree after the patches, so the tests, the binaries and the module archive share the same sources.
+
+Upstream passes no context to most log calls, so a program that embeds rclone and runs several operations at once gets their records without the context of the operation. After the rewrite such a record reaches the `slog` handler with that context. Only `Debugf`, `Infof`, `Logf` and `Errorf` also check their level against the log level of the configuration in that context; `LogPrintf` has no level check, as upstream.
+
+The program rewrites `fs.Debugf`, `fs.Infof`, `fs.Logf`, `fs.Errorf` and `fs.LogPrintf` in `backend`, `lib` and `fs`, and their unqualified forms in the package `fs`, into `fs.DebugfCtx(ctx, …)` and the other context variants where a context variable is in scope. `fs/log.go`, test files, `testdata` and the rest of the tree, such as `cmd` and `vfs`, stay as they are.
+
+The program reads only the syntax, so it depends on rclone through the names of the log functions and the import path of the package `fs`, including its form with a major version, such as `…/rclone/v2/fs`. A context is held by a parameter or a `var` of type `context.Context`, by a variable named `ctx` in a short declaration whatever its value, and by the first variable of a short declaration whose only value is a context.
+
+A context value is a call of `context.Background`, `context.TODO`, a `context.With…` function, `fs.AddConfig`, `filter.AddConfig` or `accounting.WithStatsGroup`, or another context variable. Struct fields, methods such as `Context()` of a request and package variables are never used.
+
+`ctx` is used when it is in scope, otherwise the innermost context variable. Any other declaration of the same name, including a `range` variable, the variable of a type switch and a `var` without a type, holds no context and hides it.
+
+The build catches a variable that is no context: the tests job builds all packages for linux, and the binaries build the packages that rclone imports for every platform of the targets without cgo. It does not check the choice among several contexts, such as `ctx` instead of a derived one, or files that no target compiles. A call of an unknown form, including one with a single multi-valued argument, stays as it is.
+
+The step prints the counts of the calls found, rewritten, left and left with a `nil` object, and the files with the most calls left; a run on a tree rewritten before counts only the calls left. A missing `backend`, `lib` or `fs` is reported and skipped, and a tree without all three fails the step.
+
 ## Go module
 
 The archive serves the module `github.com/rclone/rclone` under the path `rclone.invalid`, so a consumer keeps the upstream import paths and replaces the module. The `.invalid` domain is reserved by RFC 6761 and never resolves, so without the file proxy `go` fails at once instead of fetching an unrelated repository. The module requires Go 1.26.0 or newer, and its `go.mod` and `go.sum` are those of upstream: the build fails if the patches change them.
 
 ```bash
-gh release download rclone-v1.76.0p001 -R megalomania428/update-graves \
+gh release download rclone-v1.76.0p002 -R megalomania428/update-graves \
   -p 'rclone-*-goproxy.txz' -D /tmp/rcx
 tar -C /tmp/rcx -xf /tmp/rcx/rclone-*-goproxy.txz
 export GOPROXY="file://$(echo /tmp/rcx/rclone-*-goproxy),https://proxy.golang.org,direct"
