@@ -1,0 +1,65 @@
+# rclone with patches
+
+<!-- markdownlint-disable MD013 -->
+<!-- cspell:ignore goproxy GONOSUMDB GOPRIVATE GONOPROXY GOARM GOMIPS softfloat mips mipsle loong riscv ppc aix illumos dragonfly openbsd netbsd freebsd cmount WinFsp gomod rcx chunker trimpath buildmode -->
+
+Patched build of [rclone](https://github.com/rclone/rclone), distributed in [GitHub Releases](https://github.com/megalomania428/update-graves/releases) as CLI binaries and as a file-based GOPROXY with the Go module `github.com/rclone/rclone` under the path `rclone.invalid`.
+
+`build.yaml` pins commit `e982ff36668f5130d94b4f70409babb3d964df42` of the upstream tag `v1.76.0` with `version: 1.76.0`, `patch: 1` and `patch_width: 3`: the release version is `1.76.0-p001` and the Go module version is `v1.76.0-p001`. Pull requests and manual builds use `1.76.0-p001.dev.<run>.<attempt>` and the shared `v999` draft.
+
+The tests job builds all packages, runs `go vet` on `fs` and `lib` and runs the tests of `fs`, `lib` and the backends `local`, `s3`, `memory`, `crypt`, `union`, `chunker`, `hasher`, `compress`, `combine`, `alias`, `archive`, `http` and `cache`, which need neither the network nor external servers; no target is built if any of them fails. The targets `bin-1` to `bin-9` build five platforms each, listed in `PLATFORMS_LIST` of their step, and `gomod` builds the GOPROXY archive, each in a separate job that prepares its own clone and restores the Go caches of the tests job, so a failed consumer check of `gomod` keeps the binaries published:
+
+- `bin-1` – `linux/386`, `linux/amd64`, `linux/arm`, `linux/arm-v6`, `linux/arm-v7`;
+- `bin-2` – `linux/arm64`, `linux/loong64`, `linux/mips`, `linux/mips64`, `linux/mips64le`;
+- `bin-3` – `linux/mipsle`, `linux/ppc64`, `linux/ppc64le`, `linux/riscv64`, `linux/s390x`;
+- `bin-4` – `freebsd/386`, `freebsd/amd64`, `freebsd/arm`, `freebsd/arm-v6`, `windows/386`;
+- `bin-5` – `freebsd/arm-v7`, `freebsd/arm64`, `netbsd/386`, `netbsd/amd64`, `windows/amd64`;
+- `bin-6` – `netbsd/arm`, `netbsd/arm-v6`, `netbsd/arm-v7`, `netbsd/arm64`, `windows/arm64`;
+- `bin-7` – `openbsd/386`, `openbsd/amd64`, `openbsd/arm`, `openbsd/arm64`, `plan9/386`;
+- `bin-8` – `openbsd/riscv64`, `darwin/amd64`, `darwin/arm64`, `aix/ppc64`, `plan9/amd64`;
+- `bin-9` – `plan9/arm`, `android/arm64`, `dragonfly/amd64`, `illumos/amd64`, `solaris/amd64`.
+
+These are all platforms of `go tool dist list` that rclone builds with `CGO_ENABLED=0`, plus the ARMv6 and ARMv7 variants that the upstream release has for Linux, FreeBSD and NetBSD. The flags follow the table of the upstream release script by architecture name, also for the pairs that the upstream release does not build: every `arm` is built with `GOARM=5`, `arm-v6` with `GOARM=6`, `arm-v7` with `GOARM=7`, every `386` with `GO386=softfloat` and `mips` and `mipsle` with `GOMIPS=softfloat`.
+
+A release has these assets, where `<version>` is the file-name form `1_76_0-p001`:
+
+- `rclone-<version>-<os>-<arch>.txz` for every platform above except Windows, with `/` replaced by `-`, such as `rclone-<version>-linux-amd64.txz` and `rclone-<version>-linux-arm-v7.txz` – one binary named like the archive without the extension; the Linux and FreeBSD binaries are fully static, and the build fails if `file` does not report them as statically linked;
+- `rclone-<version>-windows-386.7z`, `rclone-<version>-windows-amd64.7z` and `rclone-<version>-windows-arm64.7z` – the same binary for Windows with `.exe`;
+- `rclone-<version>-goproxy.txz` – the `rclone-<version>-goproxy` directory of the file-based GOPROXY.
+
+Installation on Linux x64:
+
+```bash
+(
+  set -e
+  name='rclone-1_76_0-p001-linux-amd64'
+  url='https://github.com/megalomania428/update-graves/releases/download'
+  url="${url}/rclone-v1.76.0p000/${name}.txz"
+  dir="$(mktemp -d)"
+  trap 'rm -rf "${dir}"' EXIT
+  curl -fsSL -o "${dir}/${name}.txz" "${url}" &&
+    tar -xJf "${dir}/${name}.txz" -C "${dir}" &&
+    install -m 0755 "${dir}/${name}" ~/.local/bin/rclone
+)
+```
+
+`rclone version` starts with `rclone v1.76.0-p001`, and the build fails unless the `linux/amd64` binary prints it. All binaries are built with `CGO_ENABLED=0`, `-trimpath` and without symbol tables. The Windows binaries are built like the upstream ones with the tag `cmount` and `-buildmode exe`, so `rclone mount` works there with WinFsp, and carry the version and the icon of rclone in their resources. The other binaries have no build tags; unlike the upstream macOS binaries, the macOS ones are built without cgo.
+
+## Go module
+
+The archive serves the module `github.com/rclone/rclone` under the path `rclone.invalid`, so a consumer keeps the upstream import paths and replaces the module. The `.invalid` domain is reserved by RFC 6761 and never resolves, so without the file proxy `go` fails at once instead of fetching an unrelated repository. The module requires Go 1.26.0 or newer, and its `go.mod` and `go.sum` are those of upstream: the build fails if the patches change them.
+
+```bash
+gh release download rclone-v1.76.0p000 -R megalomania428/update-graves \
+  -p 'rclone-*-goproxy.txz' -D /tmp/rcx
+tar -C /tmp/rcx -xf /tmp/rcx/rclone-*-goproxy.txz
+export GOPROXY="file://$(echo /tmp/rcx/rclone-*-goproxy),https://proxy.golang.org,direct"
+export GONOSUMDB='rclone.invalid'
+go mod edit -require=github.com/rclone/rclone@v1.76.0 \
+  -replace=github.com/rclone/rclone=rclone.invalid@v1.76.0-p001
+go mod tidy
+```
+
+Never set `GOPRIVATE` or `GONOPROXY` for `rclone.invalid`: they disable every proxy for the module, `file://` included. `GONOSUMDB` only skips the public checksum database, which cannot know this module.
+
+## List of patches

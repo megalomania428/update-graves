@@ -4,7 +4,7 @@ set -euo pipefail
 # cspell:ignore duplicacy gilbertchen xargs GOARCH lzma gomod endgroup GOARM riscv ppc
 # cspell:ignore GOFLAGS GOMODCACHE GONOSUMDB GOSUMDB modcacherw modcache
 MODULE='duplicacy.invalid/v3'
-MODZIP_DIR="${GRAVES_SOURCE_DIR:?}/scripts/modzip"
+MODZIP_DIR="${GRAVES_SOURCE_DIR:?}/../../_shared/modzip"
 EXTRA_DIR="${GRAVES_SOURCE_DIR:?}/extra-modules"
 # <GOOS>/<GOARCH> of the release binaries
 # shellcheck disable=SC2034 # read by _shared/helpers/batches.sh

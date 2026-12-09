@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Batch functions of xray-core and duplicacy: their scripts/build.sh sources this file
-# after its PLATFORMS table, whose entries start with the platform name.
+# Batch functions of xray-core, duplicacy and rclone: their scripts/build.sh sources
+# this file after its PLATFORMS table, whose entries start with the platform name.
 # pick_platforms sets SELECTED to the PLATFORMS entries named in the space-separated
 # list $1, in its order; an empty list, an unknown name or a repeat is an error.
 pick_platforms() {

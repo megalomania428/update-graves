@@ -1,0 +1,102 @@
+# cspell:ignore gomod modzip freebsd netbsd openbsd loong mips mipsle riscv ppc
+# cspell:ignore aix illumos
+---
+upstream:
+  url: https://github.com/rclone/rclone.git
+  ref: e982ff36668f5130d94b4f70409babb3d964df42
+  version: 1.76.0
+  patch: 0
+  patch_width: 3
+shared: [_shared/helpers/batches.sh, _shared/modzip/**]
+tests:
+  patches: &patches []
+  cache:
+    paths: ["~/go/pkg/mod", "~/.cache/go-build"]
+    key_files: ["scripts/**", "patches/**"]
+  steps:
+    - bash scripts/build.sh prepare
+    - bash scripts/build.sh batches
+    - bash scripts/build.sh test
+  timeout: 10
+# Every target prepares its own clone and restores the cache of the tests job; gomod is
+# separate, so a failed consumer check keeps the binaries published.
+targets:
+  - name: bin-1
+    patches: *patches
+    steps:
+      - &prepare bash scripts/build.sh prepare
+      - >-
+        PLATFORMS_LIST='linux/386 linux/amd64 linux/arm linux/arm-v6 linux/arm-v7'
+        bash scripts/build.sh bin
+    timeout: 15
+  - name: bin-2
+    patches: *patches
+    steps:
+      - *prepare
+      - >-
+        PLATFORMS_LIST='linux/arm64 linux/loong64 linux/mips linux/mips64 linux/mips64le'
+        bash scripts/build.sh bin
+    timeout: 16
+  - name: bin-3
+    patches: *patches
+    steps:
+      - *prepare
+      - >-
+        PLATFORMS_LIST='linux/mipsle linux/ppc64 linux/ppc64le linux/riscv64 linux/s390x'
+        bash scripts/build.sh bin
+    timeout: 16
+  - name: bin-4
+    patches: *patches
+    steps:
+      - *prepare
+      - >-
+        PLATFORMS_LIST='freebsd/386 freebsd/amd64 freebsd/arm freebsd/arm-v6 windows/386'
+        bash scripts/build.sh bin
+    timeout: 14
+  - name: bin-5
+    patches: *patches
+    steps:
+      - *prepare
+      - >-
+        PLATFORMS_LIST='freebsd/arm-v7 freebsd/arm64 netbsd/386 netbsd/amd64
+        windows/amd64'
+        bash scripts/build.sh bin
+    timeout: 14
+  - name: bin-6
+    patches: *patches
+    steps:
+      - *prepare
+      - >-
+        PLATFORMS_LIST='netbsd/arm netbsd/arm-v6 netbsd/arm-v7 netbsd/arm64 windows/arm64'
+        bash scripts/build.sh bin
+    timeout: 14
+  - name: bin-7
+    patches: *patches
+    steps:
+      - *prepare
+      - >-
+        PLATFORMS_LIST='openbsd/386 openbsd/amd64 openbsd/arm openbsd/arm64 plan9/386'
+        bash scripts/build.sh bin
+    timeout: 14
+  - name: bin-8
+    patches: *patches
+    steps:
+      - *prepare
+      - >-
+        PLATFORMS_LIST='openbsd/riscv64 darwin/amd64 darwin/arm64 aix/ppc64 plan9/amd64'
+        bash scripts/build.sh bin
+    timeout: 14
+  - name: bin-9
+    patches: *patches
+    steps:
+      - *prepare
+      - >-
+        PLATFORMS_LIST='plan9/arm android/arm64 dragonfly/amd64 illumos/amd64
+        solaris/amd64'
+        bash scripts/build.sh bin
+    timeout: 14
+  - name: gomod
+    patches: *patches
+    steps:
+      - *prepare
+      - bash scripts/build.sh gomod
