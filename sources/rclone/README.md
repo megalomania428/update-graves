@@ -5,7 +5,7 @@
 
 Patched build of [rclone](https://github.com/rclone/rclone), distributed in [GitHub Releases](https://github.com/megalomania428/update-graves/releases) as CLI binaries and as a file-based GOPROXY with the Go module `github.com/rclone/rclone` under the path `rclone.invalid`.
 
-`build.yaml` pins commit `e982ff36668f5130d94b4f70409babb3d964df42` of the upstream tag `v1.76.0` with `version: 1.76.0`, `patch: 1` and `patch_width: 3`: the release version is `1.76.0-p001` and the Go module version is `v1.76.0-p001`. Pull requests and manual builds use `1.76.0-p001.dev.<run>.<attempt>` and the shared `v999` draft.
+`build.yaml` pins commit `e982ff36668f5130d94b4f70409babb3d964df42` of the upstream tag `v1.76.0` with `version: 1.76.0`, `patch: 1` and `patch_width: 3`: the release version is `1.76.0-p002` and the Go module version is `v1.76.0-p002`. Pull requests and manual builds use `1.76.0-p002.dev.<run>.<attempt>` and the shared `v999` draft.
 
 The tests job applies the patches and runs `go vet` and the tests of `scripts/ctxlog`. It builds all packages and runs `go vet` on `fs`, `lib` and the backends except `linkbox` and `iclouddrive`, whose upstream code has `go vet` findings; the backends that the patches change, `azureblob/auth`, `ftp`, `protondrive` and `swift`, are among them.
 
@@ -49,7 +49,7 @@ Installation on Linux x64:
 )
 ```
 
-`rclone version` starts with `rclone v1.76.0-p001`, and the build fails unless the `linux/amd64` binary prints it. All binaries are built with `CGO_ENABLED=0`, `-trimpath` and without symbol tables. The Windows binaries are built like the upstream ones with the tag `cmount` and `-buildmode exe`, so `rclone mount` works there with WinFsp, and carry the version and the icon of rclone in their resources. The other binaries have no build tags; unlike the upstream macOS binaries, the macOS ones are built without cgo.
+`rclone version` starts with `rclone v1.76.0-p002`, and the build fails unless the `linux/amd64` binary prints it. All binaries are built with `CGO_ENABLED=0`, `-trimpath` and without symbol tables. The Windows binaries are built like the upstream ones with the tag `cmount` and `-buildmode exe`, so `rclone mount` works there with WinFsp, and carry the version and the icon of rclone in their resources. The other binaries have no build tags; unlike the upstream macOS binaries, the macOS ones are built without cgo.
 
 ## Context of log calls
 
@@ -80,7 +80,7 @@ tar -C /tmp/rcx -xf /tmp/rcx/rclone-*-goproxy.txz
 export GOPROXY="file://$(echo /tmp/rcx/rclone-*-goproxy),https://proxy.golang.org,direct"
 export GONOSUMDB='rclone.invalid'
 go mod edit -require=github.com/rclone/rclone@v1.76.0 \
-  -replace=github.com/rclone/rclone=rclone.invalid@v1.76.0-p001
+  -replace=github.com/rclone/rclone=rclone.invalid@v1.76.0-p002
 go mod tidy
 ```
 
