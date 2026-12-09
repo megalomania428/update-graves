@@ -3,14 +3,14 @@
 <!-- markdownlint-disable MD013 -->
 <!-- cspell:ignore setpriv reuid regid enum jmfederico patchset subkey subsession toolArgs toolContent subsessions cwds virtualkeyboardpolicy Σtotal unrepaired rebind selftest ENOENT filecmp fsync pathlib -->
 
-Patched build of [pi-web](https://github.com/jmfederico/pi-web), distributed as the `@raven428/pi-web` npm tarball in [GitHub Releases](https://github.com/megalomania428/update-graves/releases). The upstream ref and the patch number live in `build.yaml`: `ref: v1.202609.0` with `patch: 15` and `patch_width: 3` sets the package version to `1.202609.0-p015`. Pull requests and manual builds use `1.202609.0-p015.dev.<run>.<attempt>` and the shared `v999` draft.
+Patched build of [pi-web](https://github.com/jmfederico/pi-web), distributed as the `@raven428/pi-web` npm tarball in [GitHub Releases](https://github.com/megalomania428/update-graves/releases). The upstream ref and the patch number live in `build.yaml`: `ref: v1.202609.0` with `patch: 16` and `patch_width: 3` sets the package version to `1.202609.0-p016`. Pull requests and manual builds use `1.202609.0-p016.dev.<run>.<attempt>` and the shared `v999` draft.
 
 `pi2lc` has its own semver in `pi2lc/package.json`, starting at `0.1.0` and independent of the pi-web version: every change under `pi2lc/` raises it, and its release asset is `pi2lc-<version>.tgz`. Pull requests and manual builds use `<version>-dev.<run>.<attempt>`.
 
 Installation: `npm i -g <asset .tgz URL>`. For example:
 
 ```bash
-npm i -g 'https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p015/pi-web-1_202609_0-p015.tgz'
+npm i -g 'https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p016/pi-web-1_202609_0-p016.tgz'
 ```
 
 The package requires Node.js >=22.19.0 and is not a standalone executable. Native dependencies such as `node-pty` can require build tools on the installation machine.
