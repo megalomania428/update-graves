@@ -45,6 +45,13 @@ jobs:
           check-latest: false
           go-version-file: golang/go.mod
       # jscpd:ignore-end
+      - name: checkout release notes extensions
+        uses: actions/checkout@v7
+        with:
+          repository: megalomania428/github-actions
+          ref: master
+          path: .graves/github-actions
+          persist-credentials: false
       - name: prepare matrix, releases and notes
         id: prepare
         env:
@@ -58,6 +65,7 @@ jobs:
           SEARCH_MCP_KEY: ${{ secrets.SEARCH_MCP_KEY }}
           FETCH_MCP_URL: ${{ secrets.FETCH_MCP_URL }}
           FETCH_MCP_KEY: ${{ secrets.FETCH_MCP_KEY }}
+          NOTES_EXTENSIONS: ${{ github.workspace }}/.graves/github-actions/review-pi_dev
         run: go -C golang run ./cmd/graves prepare
       - name: keep release notes for telegram
         if: steps.prepare.outputs.telegram == 'true'

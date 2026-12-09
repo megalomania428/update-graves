@@ -5,7 +5,9 @@ package notes
 
 import (
 	"context"
+	"crypto/rand"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,8 +29,19 @@ import (
 //go:embed prompt.md
 var prompt string
 var commandOutput = ci.CommandOutput
+var runCommand = ci.RunCommand
 var pause = sleep
 var ensurePackages = ci.EnsurePackages
+
+// extensionNames are the review-pi_dev extensions in load order: log.ts prints the
+// notices of retry.ts.
+var extensionNames = []string{"log.ts", "retry.ts"}
+
+// maxNotesSize bounds the notes file the model writes, far above any notes budget.
+const maxNotesSize = 1 << 20
+
+// maxSafeInteger is Number.MAX_SAFE_INTEGER, the largest llmRetries retry.ts accepts.
+const maxSafeInteger int64 = 1<<53 - 1
 
 // secretNames are the variables that .github/workflows/build.yaml fills from secrets.
 var secretNames = []string{"GH_TOKEN", "RELEASES_TOKEN", "LLM_URL", "LLM_NAME",
@@ -162,16 +175,28 @@ func (g *Generator) generateLLM(ctx context.Context, files []string, fallback st
 		warn(err)
 		return fallback
 	}
+	ext, err := g.extensions()
+	if err != nil {
+		warn(err)
+		return fallback
+	}
 	cfg, err := os.MkdirTemp("", "graves-notes-config-")
 	if err != nil {
 		warn(err)
 		return fallback
 	}
 	defer func() { _ = os.RemoveAll(cfg) }()
-	if err := writeConfig(cfg); err != nil {
+	if err := writeConfig(cfg, ext != ""); err != nil {
 		warn(err)
 		return fallback
 	}
+	// The model writes the notes here, apart from the context it must not overwrite.
+	out, err := os.MkdirTemp("", "graves-notes-out-")
+	if err != nil {
+		warn(err)
+		return fallback
+	}
+	defer func() { _ = os.RemoveAll(out) }()
 	err = ensurePackages(ctx, []string{"podman"}, ci.EnsurePackagesOptions{})
 	if err != nil {
 		warn(err)
@@ -187,16 +212,25 @@ func (g *Generator) generateLLM(ctx context.Context, files []string, fallback st
 		warn(err)
 		return fallback
 	}
-	args := g.containerArgs(dir, cfg, attached, commits, budget)
+	args := g.containerArgs(dir, cfg, out, ext, attached, commits, budget)
 	name := containerName(dir)
+	notes := filepath.Join(out, "notes.md")
 	text, err := attemptNotes(ctx, budget, func(ctx context.Context) (string, error) {
+		// A file left by the previous call must not pass for the notes of this one.
+		if err := os.RemoveAll(notes); err != nil {
+			return "", err
+		}
 		// Killing the podman client at the deadline leaves the container running.
 		removed := make(chan struct{})
 		stop := context.AfterFunc(ctx, func() {
 			defer close(removed)
 			removeContainer(name)
 		})
-		text, err := commandOutput(ctx, ci.WithCommand("podman", args...))
+		// Like 2>&1 of review-pi_dev, the whole container output is the live CI log.
+		err := withoutCommands(func() error {
+			return runCommand(ctx, ci.WithCommand("podman", args...),
+				ci.WithCommandStdout(os.Stdout), ci.WithCommandStderr(os.Stdout))
+		})
 		if !stop() {
 			<-removed
 		}
@@ -204,7 +238,15 @@ func (g *Generator) generateLLM(ctx context.Context, files []string, fallback st
 		if ctx.Err() != nil {
 			removeContainer(name)
 		}
-		return redact(text), err
+		// pi may fail after writing the notes, for example on a later request.
+		text, readErr := readNotes(notes)
+		if readErr != nil {
+			return "", errors.Join(err, readErr)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "WARNING: release notes container failed: %v\n", err)
+		}
+		return redact(text), nil
 	})
 	if err != nil {
 		warn(err)
@@ -255,6 +297,62 @@ func sleep(ctx context.Context, delay time.Duration) error {
 	case <-timer.C:
 		return nil
 	}
+}
+
+// extensions returns the directory with log.ts and retry.ts of review-pi_dev from
+// NOTES_EXTENSIONS, or "" when it is unset. A relative path starts at the repository
+// root.
+func (g *Generator) extensions() (string, error) {
+	dir := os.Getenv("NOTES_EXTENSIONS")
+	if dir == "" {
+		return "", nil
+	}
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(g.Root, dir)
+	}
+	for _, name := range extensionNames {
+		file := filepath.Join(dir, name)
+		info, err := os.Stat(file)
+		if err != nil {
+			return "", fmt.Errorf("NOTES_EXTENSIONS: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("NOTES_EXTENSIONS: %s is not a regular file", file)
+		}
+	}
+	return dir, nil
+}
+
+// readNotes reads the notes file of one call. The model controls the output directory,
+// so a link, another file type or an oversized file fails the call.
+func readNotes(file string) (string, error) {
+	info, err := os.Lstat(file)
+	if err != nil {
+		return "", fmt.Errorf("notes file: %w", err)
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxNotesSize {
+		return "", fmt.Errorf("notes file %s is not a regular file up to %d bytes", file,
+			maxNotesSize)
+	}
+	data, err := os.ReadFile(file)
+	return string(data), err
+}
+
+// withoutCommands stops GitHub workflow commands while run prints the live log: the
+// untrusted release context can make the model print one, such as a step output.
+func withoutCommands(run func() error) error {
+	if os.Getenv("GITHUB_ACTIONS") != "true" {
+		return run()
+	}
+	token := make([]byte, 16)
+	if _, err := rand.Read(token); err != nil {
+		return err
+	}
+	resume := hex.EncodeToString(token)
+	fmt.Printf("::stop-commands::%s\n", resume)
+	// The log may end without a newline, and the command must start a line.
+	defer fmt.Printf("\n::%s::\n", resume)
+	return run()
 }
 func (g *Generator) makeContext(ctx context.Context, dir string, files []string,
 	budget int) error {
@@ -393,7 +491,10 @@ func (g *Generator) upstreamLog(ctx context.Context, previous, dir string) error
 	}
 	return os.WriteFile(filepath.Join(dir, "upstream.log"), []byte(log), 0o644)
 }
-func writeConfig(dir string) error {
+
+// writeConfig writes the pi configuration. With extensions, retry.ts replaces the pi
+// retries and refuses to load while they are enabled.
+func writeConfig(dir string, extensions bool) error {
 	boolEnv := func(key string) (bool, error) {
 		return strconv.ParseBool(ci.EnvDefault(key, "true"))
 	}
@@ -422,6 +523,20 @@ func writeConfig(dir string) error {
 		"enableAnalytics": false, "collapseChangelog": true, "enableInstallTelemetry": false,
 		"lastChangelogVersion": "0.85.1", "defaultProvider": "omni", "defaultModel": name,
 		"defaultThinkingLevel": ci.EnvDefault("LLM_LVL", "max"), "theme": "dark"}
+	if extensions {
+		// llmRetries is the budget of retry delays in seconds, as LLM_RETRIES of the action.
+		retries, err := ci.ParseIntEnv("LLM_RETRIES", 111)
+		if err != nil {
+			return err
+		}
+		if retries < 0 || int64(retries) > maxSafeInteger {
+			return fmt.Errorf("LLM_RETRIES must be from 0 to %d, got %d", maxSafeInteger,
+				retries)
+		}
+		settings["retry"] = map[string]any{"enabled": false,
+			"provider": map[string]int{"maxRetries": 0}}
+		settings["llmRetries"] = retries
+	}
 	model := map[string]any{"id": name, "reasoning": reasoning, "contextWindow": window,
 		"maxTokens": maxTokens,
 		"thinkingLevelMap": map[string]string{"low": "low", "medium": "medium",
@@ -472,10 +587,10 @@ func contextFiles(dir string) ([]string, error) {
 	})
 	return files, err
 }
-func (g *Generator) containerArgs(dir, cfg string, files, commits []string,
+func (g *Generator) containerArgs(dir, cfg, out, ext string, files, commits []string,
 	budget int) []string {
 	const repo = "/workspace/repo"
-	// keep-id maps the runner user to the image user, so both mounts are writable.
+	// keep-id maps the runner user to the image user, so the data mounts are writable.
 	args := []string{"run", "--rm", "--network=host", "--userns=keep-id:uid=1000,gid=1000",
 		"-e", "PI_MCP_CONFIG_MODE=exclusive", "-e", "GIT_CONFIG_COUNT=1",
 		"-e", "GIT_CONFIG_KEY_0=safe.directory", "-e", "GIT_CONFIG_VALUE_0=" + repo}
@@ -501,14 +616,24 @@ func (g *Generator) containerArgs(dir, cfg string, files, commits []string,
 			"the current commit %s of %s and no previous release to compare. ",
 			repo, commits[0], scope)
 	}
-	message += fmt.Sprintf("The release context is in /workspace/notes. "+
-		"The whole answer must not exceed %d characters.", budget)
+	message += fmt.Sprintf("The release context is in /workspace/notes. Write the release "+
+		"notes with the write tool to /workspace/out/notes.md; the file must not exceed %d "+
+		"characters. Before finishing, check its length with wc -m and shorten it when it "+
+		"is longer.", budget)
 	args = append(args, "-v", g.Root+":"+repo, "-v", dir+":/workspace/notes",
-		"-w", "/workspace/notes", "--name", containerName(dir),
+		"-v", out+":/workspace/out", "-w", "/workspace/notes")
+	var extensions []string
+	if ext != "" {
+		for _, name := range extensionNames {
+			args = append(args, "-v", filepath.Join(ext, name)+":/opt/notes/"+name+":ro")
+			extensions = append(extensions, "-e", "/opt/notes/"+name)
+		}
+	}
+	args = append(args, "--name", containerName(dir),
 		ci.EnvDefault("NOTES_IMAGE", "ghcr.io/megalomania428/review-pi_dev:latest"), "pi",
 		"--mcp-config", "/home/coder/.pi/agent/mcp.json", "--no-session",
-		"--no-context-files", "--append-system-prompt", "/workspace/notes/prompt.md",
-		"-p", message)
+		"--no-context-files", "--append-system-prompt", "/workspace/notes/prompt.md")
+	args = append(append(args, extensions...), "-p", message)
 	for _, file := range files {
 		args = append(args, "@"+file)
 	}

@@ -1,8 +1,9 @@
-// cspell:ignore pipefail userns
+// cspell:ignore esac pipefail userns
 package notes
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -163,11 +164,12 @@ func Test_writeConfig(t *testing.T) {
 		"LLM_RSN":        "",
 		"LLM_CTX":        "",
 		"LLM_MAX":        "",
+		"LLM_RETRIES":    "",
 	} {
 		t.Setenv(key, value)
 	}
 	dir := t.TempDir()
-	if err := writeConfig(dir); err != nil {
+	if err := writeConfig(dir, false); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"settings", "models", "mcp"} {
@@ -193,7 +195,7 @@ func Test_writeConfig(t *testing.T) {
 	for _, key := range []string{"LLM_EFF", "LLM_RSN", "LLM_CTX", "LLM_MAX"} {
 		t.Run(key, func(t *testing.T) {
 			t.Setenv(key, "invalid")
-			if err := writeConfig(dir); err == nil {
+			if err := writeConfig(dir, false); err == nil {
 				t.Fatal("invalid config")
 			}
 		})
@@ -202,13 +204,15 @@ func Test_writeConfig(t *testing.T) {
 		Manifest: &manifest.Manifest{}}
 	files := []string{"app.md", "patches.md"}
 	commits := []string{"1111111", "2222222"}
-	args := strings.Join(g.containerArgs("/context", "/config", files, commits, 123), " ")
+	args := strings.Join(g.containerArgs("/context", "/config", "/out", "", files, commits,
+		123), " ")
 	for _, want := range []string{
 		"PI_MCP_CONFIG_MODE=exclusive",
 		"--userns=keep-id:uid=1000,gid=1000",
 		"-e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory " +
 			"-e GIT_CONFIG_VALUE_0=/workspace/repo",
-		"-v /repo:/workspace/repo -v /context:/workspace/notes -w /workspace/notes",
+		"-v /repo:/workspace/repo -v /context:/workspace/notes -v /out:/workspace/out " +
+			"-w /workspace/notes",
 		"commit 1111111 and the current commit 2222222",
 		" @app.md @patches.md",
 		"123 characters",
@@ -273,6 +277,9 @@ func TestGenerator_Generate(t *testing.T) {
 			t.Fatalf("%s %v", data, err)
 		}
 	}
+	for _, key := range []string{"NOTES_EXTENSIONS", "GITHUB_ACTIONS", "LLM_RETRIES"} {
+		t.Setenv(key, "")
+	}
 	t.Setenv("LLM_URL", "")
 	if _, err := g.Generate(context.Background(), false); err != nil {
 		t.Fatal(err)
@@ -292,16 +299,22 @@ func TestGeneratorLLMCommand(t *testing.T) {
 		t.Setenv(key, "")
 	}
 	for key, value := range map[string]string{"LLM_URL": "https://llm.test",
-		"LLM_NAME": "model", "LLM_KEY": "not-a-real-key"} {
+		"LLM_NAME": "model", "LLM_KEY": "not-a-real-key", "NOTES_EXTENSIONS": "",
+		"GITHUB_ACTIONS": "", "LLM_RETRIES": ""} {
 		t.Setenv(key, value)
 	}
 	bin := t.TempDir()
 	argsFile := filepath.Join(bin, "args")
 	t.Setenv("PODMAN_ARGS", argsFile)
 	t.Setenv("PODMAN_OUT", "First release notes.")
+	// The fake container logs to both streams and writes the notes to the output mount.
 	script := "#!/usr/bin/env bash\nset -euo pipefail\n" +
 		"printf '%s\\n' \"$@\" >\"${PODMAN_ARGS}\"\n" +
-		"printf 'diagnostic only' >&2\nprintf '%s' \"${PODMAN_OUT}\"\n"
+		"printf 'diagnostic only' >&2\nprintf 'log only'\n" +
+		"for arg in \"$@\"; do\n" +
+		"\tif [[ ${arg} == *:/workspace/out ]]; then\n" +
+		"\t\tprintf '%s' \"${PODMAN_OUT}\" >\"${arg%:/workspace/out}/notes.md\"\n" +
+		"\tfi\ndone\n"
 	if err := os.WriteFile(
 		filepath.Join(bin, "podman"),
 		[]byte(script),
@@ -317,7 +330,7 @@ func TestGeneratorLLMCommand(t *testing.T) {
 	t.Cleanup(func() { ensurePackages = original })
 	text, err := g.Generate(context.Background(), false)
 	if err != nil || text != "First release notes." {
-		t.Fatalf("stdout mixed with diagnostics: %q %v", text, err)
+		t.Fatalf("notes are not read from the file: %q %v", text, err)
 	}
 	commit := func(tag string) string {
 		t.Helper()
@@ -335,7 +348,8 @@ func TestGeneratorLLMCommand(t *testing.T) {
 			t.Fatal(err)
 		}
 		args := string(data)
-		want = append(want, "\n"+g.Root+":/workspace/repo\n", ":/workspace/notes\n-w\n",
+		want = append(want, "\n"+g.Root+":/workspace/repo\n", ":/workspace/notes\n-v\n",
+			":/workspace/out\n-w\n",
 			"\n--userns=keep-id:uid=1000,gid=1000\n", "\nGIT_CONFIG_COUNT=1\n",
 			"\nGIT_CONFIG_KEY_0=safe.directory\n", "\nGIT_CONFIG_VALUE_0=/workspace/repo\n")
 		for _, item := range want {
@@ -374,9 +388,9 @@ func TestGeneratorLLMCommand(t *testing.T) {
 	between := "between the previous release commit " + commit("app-v1") +
 		" and the current commit " + commit("app-v2")
 	check(between, "\n@app.md\n@changes.log\n@patches.md\n")
-	// The client waits for the "container" output and exits only after the immediate
-	// removal, which stops the "container" half a second later. A second removal that
-	// does not wait for that exit still sees the client running.
+	// The first removal stops the "container" half a second later. A second removal that
+	// does not wait for the client exit still sees the client running; runCommand below
+	// delays that exit until the first removal has started.
 	calls := filepath.Join(bin, "calls")
 	named := filepath.Join(bin, "name")
 	exited := filepath.Join(bin, "exited")
@@ -415,18 +429,25 @@ fi
 		t.Fatal(err)
 	}
 	t.Setenv("GITHUB_RUN_ID", "42")
-	output := commandOutput
-	commandOutput = func(ctx context.Context, opts ...ci.CommandOption) (string, error) {
-		text, err := output(ctx, opts...)
-		// Only the podman client runs with the cancelled context.
+	run := runCommand
+	runCommand = func(ctx context.Context, opts ...ci.CommandOption) error {
+		err := run(ctx, opts...)
+		// Only the podman client runs with the cancelled context and exits at once, so
+		// the wrapper marks the exit only after the first removal has started.
 		if ctx.Err() != nil {
+			for start := time.Now(); time.Since(start) < 5*time.Second; {
+				if data, _ := os.ReadFile(calls); strings.Contains(string(data), "rm ") {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
 			if err := os.WriteFile(exited, nil, 0o644); err != nil {
 				t.Error(err)
 			}
 		}
-		return text, err
+		return err
 	}
-	t.Cleanup(func() { commandOutput = output })
+	t.Cleanup(func() { runCommand = run })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
@@ -743,6 +764,468 @@ func TestGenerator_previousTagMask(t *testing.T) {
 			got, err := g.commits(ctx)
 			if err != nil || !reflect.DeepEqual(got, want) {
 				t.Fatalf("%v, want %v, error %v", got, want, err)
+			}
+		})
+	}
+}
+
+func replaceStdout(t *testing.T) *os.File {
+	t.Helper()
+	file, err := os.Create(filepath.Join(t.TempDir(), "stdout"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := os.Stdout
+	os.Stdout = file
+	t.Cleanup(func() {
+		os.Stdout = original
+		_ = file.Close()
+	})
+	return file
+}
+func TestGenerator_extensions(t *testing.T) {
+	type fields struct {
+		Root     string
+		Name     string
+		Tag      string
+		Manifest *manifest.Manifest
+	}
+	tests := []struct {
+		name    string
+		fields  fields
+		env     string
+		files   []string
+		want    string
+		wantErr bool
+	}{
+		{name: "unset"},
+		{name: "absolute", env: "{root}/ext", files: []string{"ext/log.ts", "ext/retry.ts"},
+			want: "{root}/ext"},
+		{name: "relative", env: ".graves/github-actions/review-pi_dev",
+			files: []string{".graves/github-actions/review-pi_dev/log.ts",
+				".graves/github-actions/review-pi_dev/retry.ts"},
+			want: "{root}/.graves/github-actions/review-pi_dev"},
+		{name: "no retry.ts", env: "{root}/ext", files: []string{"ext/log.ts"},
+			wantErr: true},
+		{name: "log.ts is a directory", env: "{root}/ext",
+			files: []string{"ext/log.ts/", "ext/retry.ts"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			for _, file := range tt.files {
+				path := filepath.Join(root, file)
+				if strings.HasSuffix(file, "/") {
+					err := os.MkdirAll(path, 0o755)
+					if err != nil {
+						t.Fatal(err)
+					}
+					continue
+				}
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("export {}"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("NOTES_EXTENSIONS", strings.ReplaceAll(tt.env, "{root}", root))
+			g := &Generator{
+				Root:     root,
+				Name:     tt.fields.Name,
+				Tag:      tt.fields.Tag,
+				Manifest: tt.fields.Manifest,
+			}
+			got, err := g.extensions()
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("Generator.extensions() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if tt.wantErr {
+				if !strings.Contains(err.Error(), "NOTES_EXTENSIONS") {
+					t.Fatalf("Generator.extensions() error = %v", err)
+				}
+				return
+			}
+			want := strings.ReplaceAll(tt.want, "{root}", root)
+			if got != want {
+				t.Errorf("Generator.extensions() = %v, want %v", got, want)
+			}
+		})
+	}
+}
+func Test_writeConfig_Retries(t *testing.T) {
+	type args struct {
+		extensions bool
+	}
+	tests := []struct {
+		name    string
+		args    args
+		retries string
+		want    string
+		wantErr bool
+	}{
+		{name: "no extensions ignore LLM_RETRIES", retries: "abc", want: `{}`},
+		{name: "default", args: args{extensions: true},
+			want: `{"llmRetries":111,"retry":{"enabled":false,` +
+				`"provider":{"maxRetries":0}}}`},
+		{name: "zero", args: args{extensions: true}, retries: "0",
+			want: `{"llmRetries":0,"retry":{"enabled":false,` +
+				`"provider":{"maxRetries":0}}}`},
+		{name: "positive", args: args{extensions: true}, retries: "25",
+			want: `{"llmRetries":25,"retry":{"enabled":false,` +
+				`"provider":{"maxRetries":0}}}`},
+		{name: "negative", args: args{extensions: true}, retries: "-1", wantErr: true},
+		{name: "not a number", args: args{extensions: true}, retries: "abc",
+			wantErr: true},
+		{name: "above the safe integer", args: args{extensions: true},
+			retries: "9007199254740992", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for key, value := range map[string]string{
+				"LLM_URL": "https://llm.test", "LLM_NAME": "test-model",
+				"LLM_KEY": "secret", "LLM_EFF": "", "LLM_RSN": "", "LLM_CTX": "",
+				"LLM_MAX": "", "LLM_RETRIES": tt.retries,
+			} {
+				t.Setenv(key, value)
+			}
+			dir := t.TempDir()
+			err := writeConfig(dir, tt.args.extensions)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("writeConfig() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if tt.wantErr {
+				return
+			}
+			data, err := os.ReadFile(filepath.Join(dir, "settings.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var settings, got, want map[string]any
+			if err := json.Unmarshal(data, &settings); err != nil {
+				t.Fatal(err)
+			}
+			got = map[string]any{}
+			for _, key := range []string{"retry", "llmRetries"} {
+				if value, ok := settings[key]; ok {
+					got[key] = value
+				}
+			}
+			if err := json.Unmarshal([]byte(tt.want), &want); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("writeConfig() retry settings = %v, want %v", got, want)
+			}
+		})
+	}
+}
+func TestGenerator_containerArgs(t *testing.T) {
+	type fields struct {
+		Root     string
+		Name     string
+		Tag      string
+		Manifest *manifest.Manifest
+	}
+	type args struct {
+		dir     string
+		cfg     string
+		out     string
+		ext     string
+		files   []string
+		commits []string
+		budget  int
+	}
+	tests := []struct {
+		name    string
+		fields  fields
+		args    args
+		want    [][]string
+		text    []string
+		notWant []string
+	}{
+		{name: "extensions",
+			args: args{dir: "/context", cfg: "/config", out: "/out", ext: "/ext",
+				files: []string{"app.md"}, commits: []string{"1111111", "2222222"},
+				budget: 123},
+			want: [][]string{{"-v", "/out:/workspace/out"},
+				{"-v", "/ext/log.ts:/opt/notes/log.ts:ro"},
+				{"-v", "/ext/retry.ts:/opt/notes/retry.ts:ro"},
+				{"--append-system-prompt", "/workspace/notes/prompt.md", "-e",
+					"/opt/notes/log.ts", "-e", "/opt/notes/retry.ts", "-p"}},
+			text: []string{"/workspace/out/notes.md", "wc -m", "123 characters"}},
+		{name: "no extensions",
+			args: args{dir: "/context", cfg: "/config", out: "/out",
+				files: []string{"app.md"}, commits: []string{"1111111", "2222222"},
+				budget: 123},
+			want: [][]string{{"-v", "/out:/workspace/out"},
+				{"--append-system-prompt", "/workspace/notes/prompt.md", "-p"}},
+			text:    []string{"/workspace/out/notes.md", "wc -m", "123 characters"},
+			notWant: []string{"/opt/notes/"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := &Generator{
+				Root:     "/repo",
+				Name:     "app",
+				Tag:      "app-v2",
+				Manifest: &manifest.Manifest{},
+			}
+			got := g.containerArgs(tt.args.dir, tt.args.cfg, tt.args.out,
+				tt.args.ext, tt.args.files, tt.args.commits, tt.args.budget)
+			for _, want := range tt.want {
+				found := false
+				for i := 0; i+len(want) <= len(got) && !found; i++ {
+					found = reflect.DeepEqual(got[i:i+len(want)], want)
+				}
+				if !found {
+					t.Errorf("Generator.containerArgs() = %q, want %q in a row", got, want)
+				}
+			}
+			message := ""
+			for i, arg := range got {
+				if arg == "-p" && i+1 < len(got) {
+					message = got[i+1]
+				}
+			}
+			for _, text := range tt.text {
+				if !strings.Contains(message, text) {
+					t.Errorf("Generator.containerArgs() message = %q, want %q", message, text)
+				}
+			}
+			for _, notWant := range tt.notWant {
+				for _, arg := range got {
+					if strings.Contains(arg, notWant) {
+						t.Errorf("Generator.containerArgs() = %q, not want %q", got, notWant)
+					}
+				}
+			}
+		})
+	}
+}
+func TestGenerator_generateLLM(t *testing.T) {
+	type fields struct {
+		Root     string
+		Name     string
+		Tag      string
+		Manifest *manifest.Manifest
+	}
+	type args struct {
+		ctx      context.Context
+		files    []string
+		fallback string
+		budget   int
+	}
+	tests := []struct {
+		name      string
+		fields    fields
+		args      args
+		mode      string
+		wantCalls int
+		want      string
+	}{
+		{name: "fits", fields: fields{Tag: "app-v1"}, mode: "fits", wantCalls: 1,
+			args: args{ctx: context.Background(), fallback: "FALLBACK", budget: 50},
+			want: "Short notes."},
+		{name: "missing", fields: fields{Tag: "app-v1"}, mode: "missing", wantCalls: 4,
+			args: args{ctx: context.Background(), fallback: "FALLBACK", budget: 50},
+			want: "FALLBACK"},
+		{name: "empty", fields: fields{Tag: "app-v1"}, mode: "empty", wantCalls: 4,
+			args: args{ctx: context.Background(), fallback: "FALLBACK", budget: 50},
+			want: "FALLBACK"},
+		{name: "over", fields: fields{Tag: "app-v1"}, mode: "over", wantCalls: 4,
+			args: args{ctx: context.Background(), fallback: "FALLBACK", budget: 50},
+			want: "FALLBACK"},
+		{name: "stale", fields: fields{Tag: "app-v1"}, mode: "stale", wantCalls: 4,
+			args: args{ctx: context.Background(), fallback: "FALLBACK", budget: 50},
+			want: "FALLBACK"},
+		{name: "link", fields: fields{Tag: "app-v1"}, mode: "link", wantCalls: 4,
+			args: args{ctx: context.Background(), fallback: "FALLBACK", budget: 50},
+			want: "FALLBACK"},
+		{name: "exit-error", fields: fields{Tag: "app-v1"}, mode: "exit-error",
+			wantCalls: 1,
+			args:      args{ctx: context.Background(), fallback: "FALLBACK", budget: 50},
+			want:      "Short notes."},
+		{name: "actions", fields: fields{Tag: "app-v1"}, mode: "actions", wantCalls: 1,
+			args: args{ctx: context.Background(), fallback: "FALLBACK", budget: 50},
+			want: "Short notes."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := fixtureGenerator(t)
+			g.Tag = tt.fields.Tag
+			gitRun(t, g.Root, "init", "-q", "-b", "master")
+			gitRun(t, g.Root, "add", ".")
+			gitRun(t, g.Root, "commit", "-qm", "initial")
+			gitRun(t, g.Root, "tag", "app-v1")
+			files, err := g.PatchFiles()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range secretNames {
+				t.Setenv(key, "")
+			}
+			for key, value := range map[string]string{"LLM_URL": "https://llm.test",
+				"LLM_NAME": "model", "LLM_KEY": "not-a-real-key",
+				"NOTES_EXTENSIONS": "", "GITHUB_ACTIONS": "", "LLM_RETRIES": ""} {
+				t.Setenv(key, value)
+			}
+			host := filepath.Join(t.TempDir(), "host.txt")
+			if err := os.WriteFile(host, []byte("Host file."), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			bin := t.TempDir()
+			seen := filepath.Join(bin, "seen")
+			t.Setenv("PODMAN_MODE", tt.mode)
+			t.Setenv("PODMAN_SEEN", seen)
+			t.Setenv("PODMAN_HOST_FILE", host)
+			t.Setenv("PODMAN_STDOUT", "")
+			var stdout *os.File
+			if tt.mode == "actions" {
+				t.Setenv("GITHUB_ACTIONS", "true")
+				t.Setenv("PODMAN_STDOUT", "::set-output name=matrix::{}")
+				stdout = replaceStdout(t)
+			}
+			// The fake container reports whether a previous notes.md is still in the
+			// output mount, logs to both streams and writes the notes by mode.
+			script := `#!/usr/bin/env bash
+set -euo pipefail
+[[ $1 == run ]] || exit 0
+out=
+for arg in "$@"; do
+	if [[ ${arg} == *:/workspace/out ]]; then
+		out=${arg%:/workspace/out}
+	fi
+done
+if [[ -e ${out}/notes.md || -L ${out}/notes.md ]]; then
+	echo present >>"${PODMAN_SEEN}"
+else
+	echo absent >>"${PODMAN_SEEN}"
+fi
+echo 'container log'
+echo 'container error' >&2
+if [[ -n ${PODMAN_STDOUT} ]]; then
+	echo "${PODMAN_STDOUT}"
+fi
+case ${PODMAN_MODE} in
+fits | exit-error | actions) printf 'Short notes.' >"${out}/notes.md" ;;
+empty) : >"${out}/notes.md" ;;
+over | stale) printf 'x%.0s' {1..51} >"${out}/notes.md" ;;
+link) ln -s "${PODMAN_HOST_FILE}" "${out}/notes.md" ;;
+esac
+if [[ ${PODMAN_MODE} == exit-error ]]; then
+	exit 1
+fi
+`
+			err = os.WriteFile(filepath.Join(bin, "podman"), []byte(script), 0o755)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			originalPackages, originalPause := ensurePackages, pause
+			ensurePackages = func(context.Context, []string,
+				ci.EnsurePackagesOptions) error {
+				return nil
+			}
+			pause = func(context.Context, time.Duration) error { return nil }
+			t.Cleanup(func() {
+				ensurePackages, pause = originalPackages, originalPause
+			})
+			if tt.args.files != nil {
+				files = tt.args.files
+			}
+			got := g.generateLLM(tt.args.ctx, files, tt.args.fallback, tt.args.budget)
+			if got != tt.want {
+				t.Errorf("Generator.generateLLM() = %v, want %v", got, tt.want)
+			}
+			data, err := os.ReadFile(seen)
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := strings.Fields(string(data))
+			if len(calls) != tt.wantCalls {
+				t.Errorf("podman run calls = %v, want %d", calls, tt.wantCalls)
+			}
+			for _, call := range calls {
+				if call != "absent" {
+					t.Errorf("notes.md of an earlier call was not removed: %v", calls)
+				}
+			}
+			if stdout == nil {
+				return
+			}
+			log, err := os.ReadFile(stdout.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := strings.Split(string(log), "\n")
+			stop, command, resume := -1, -1, -1
+			token := ""
+			for i, line := range lines {
+				switch {
+				case strings.HasPrefix(line, "::stop-commands::"):
+					stop, token = i, strings.TrimPrefix(line, "::stop-commands::")
+				case line == "::set-output name=matrix::{}":
+					command = i
+				case token != "" && line == "::"+token+"::":
+					resume = i
+				}
+			}
+			for _, want := range []string{"container log", "container error"} {
+				if !strings.Contains("\n"+string(log), "\n"+want+"\n") {
+					t.Errorf("%q is not in the stdout of prepare:\n%s", want, log)
+				}
+			}
+			if token == "" || stop >= command || command >= resume {
+				t.Errorf("workflow commands are not stopped around the log:\n%s", log)
+			}
+		})
+	}
+}
+func Test_withoutCommands(t *testing.T) {
+	errRun := errors.New("run failed")
+	type args struct {
+		run func() error
+	}
+	tests := []struct {
+		name    string
+		args    args
+		actions string
+		runErr  error
+		wantErr bool
+	}{
+		{name: "actions", actions: "true", runErr: errRun, wantErr: true},
+		{name: "outside actions"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("GITHUB_ACTIONS", tt.actions)
+			stdout := replaceStdout(t)
+			tt.args.run = func() error {
+				_, _ = os.Stdout.WriteString("log")
+				return tt.runErr
+			}
+			err := withoutCommands(tt.args.run)
+			if (err != nil) != tt.wantErr || err != tt.runErr {
+				t.Errorf("withoutCommands() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			data, readErr := os.ReadFile(stdout.Name())
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if tt.actions == "" {
+				if string(data) != "log" {
+					t.Errorf("withoutCommands() output = %q, want %q", data, "log")
+				}
+				return
+			}
+			parts := strings.Split(string(data), "\n")
+			token := strings.TrimPrefix(parts[0], "::stop-commands::")
+			raw, hexErr := hex.DecodeString(token)
+			if len(parts) != 4 || token == parts[0] || len(raw) != 16 || hexErr != nil ||
+				hex.EncodeToString(raw) != token || parts[1] != "log" ||
+				parts[2] != "::"+token+"::" || parts[3] != "" {
+				t.Errorf("withoutCommands() output = %q", data)
 			}
 		})
 	}

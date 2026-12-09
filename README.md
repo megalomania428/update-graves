@@ -12,7 +12,7 @@ A declarative application builder for upstream projects with local patches. Go h
 - `sources/<name>/patches/` and `scripts/` – application-specific implementation.
 - `_shared/` – optional shared assets each consuming recipe declares; `_shared/_all/prepare.sh` installs packages common to all builds, `_shared/helpers/batches.sh` holds the batch functions of `xray-core` and `duplicacy`.
 - `golang/cmd/graves/` – the `prepare`, `fetch`, `build`, `upload` and `telegram` commands.
-- `.graves/` – ignored upstream clone or release asset, target downloads, published assets and release notes.
+- `.graves/` – ignored upstream clone or release asset, target downloads, published assets, release notes and the `github-actions` checkout with the release notes extensions.
 
 The first recipes build opencode CLI and Electron desktop for Linux/Windows x64, the patched `@raven428/pi-web` npm tarball with the `@raven428/pi2lc` LibreChat export tarball in its release, the patched `@raven428/pi-subagents` npm tarball, the `@earendil-works/pi-coding-agent` npm tarball built from source with bundled dependencies, and `duplicacy` CLI binaries with a file-based GOPROXY of its Go module.
 
@@ -213,19 +213,29 @@ Tagged release destinations are any combination of `self`, `repo` (a repository 
 
 Target `secrets` and `vars` reach only the `build and package` step and only for matrix entries that declare them: the workflow passes each supported name as `NAME: ${{ contains(matrix.secrets, 'NAME') && secrets.NAME || '' }}`, or with `matrix.vars` and `vars.NAME` for a variable. A new name is added to that step in the same way, without `toJSON(secrets)` or `secrets[...]`.
 
-LLM notes run `pi -p` in `ghcr.io/megalomania428/review-pi_dev:latest` with the default pi tools and the MCP gateway without warm-up. The repository root is mounted at `/workspace/repo` and the context directory at `/workspace/notes`, both writable: `--userns=keep-id` maps the runner user to the image user, and `GIT_CONFIG_*` variables mark the repository as a safe directory for Git.
+LLM notes run `pi -p` in `ghcr.io/megalomania428/review-pi_dev:latest` with the default pi tools and the MCP gateway without warm-up. The repository root is mounted at `/workspace/repo`, the context directory at `/workspace/notes` and an empty output directory at `/workspace/out`, all writable: `--userns=keep-id` maps the runner user to the image user, and `GIT_CONFIG_*` variables mark the repository as a safe directory for Git.
 
 The context directory holds the application README/recipe, applied patch copies with their repository paths, `changes.diff` and `changes.log` since the previous application tag and, when available, upstream history between refs. Only `app.md`, `patches.md` and the logs are attached; the message names both tag commits, and the model studies the diff and patches with its tools. A first release names one commit and invents no comparison.
 
-Stdout is the answer; diagnostics stay on stderr. Values of the variables from the fixed `secretNames` list in `golang/internal/notes/notes.go` are replaced with `REDACTED` in the answer: `GH_TOKEN`, `RELEASES_TOKEN`, the `LLM_*` keys, URL and name, `SEARCH_MCP_*`, `FETCH_MCP_*` and `TELEGRAM_BOT_TOKEN`. A new secret must be added to that list.
+The model writes the notes with its `write` tool to `/workspace/out/notes.md`, and its final text answer is not used. The file is deleted before every call and read after it whatever the exit code; a missing, empty, non-regular or oversized file fails the call.
 
-The answer is in English, and only after that replacement its length is checked against `notes_limit` minus the Telegram header, counted in Unicode characters. Empty, oversized or failed answers get up to four calls separated by 3/9/15-second delays.
+Values of the variables from the fixed `secretNames` list in `golang/internal/notes/notes.go` are replaced with `REDACTED` in the notes: `GH_TOKEN`, `RELEASES_TOKEN`, the `LLM_*` keys, URL and name, `SEARCH_MCP_*`, `FETCH_MCP_*` and `TELEGRAM_BOT_TOKEN`. A new secret must be added to that list.
+
+The container stdout and stderr go to the stdout of `graves prepare` while the model works; outside Actions this live log precedes the selection outputs. The live log is not redacted: in CI, GitHub masks the values the workflow takes from `secrets.*`, and `::stop-commands::` with a random token keeps the model output from running workflow commands such as step outputs.
+
+`NOTES_EXTENSIONS` names the `review-pi_dev` directory of `megalomania428/github-actions`; a relative path starts at the repository root. Its `log.ts` and `retry.ts` are mounted read-only at `/opt/notes/` and loaded by `-e /opt/notes/log.ts -e /opt/notes/retry.ts` in this order, because `log.ts` prints the notices of `retry.ts`. Only `log.ts` puts the prompt, reasoning, answers and tool calls into the live log.
+
+`retry.ts` repeats failed LLM requests inside the session, so `settings.json` gets `retry.enabled: false`, `retry.provider.maxRetries: 0` and `llmRetries` from `LLM_RETRIES`, the budget of retry delays in seconds: 111 by default, 0 disables these retries. A missing extension file or an invalid `LLM_RETRIES` uses the fallback notes.
+
+The `prepare` job checks out `github-actions` at `master` into `.graves/github-actions` and passes that path. Without `NOTES_EXTENSIONS`, for example locally, pi runs without the extensions and with its own retry settings.
+
+The notes are in English, and only after that replacement their length is checked against `notes_limit` minus the Telegram header, counted in Unicode characters. Missing, empty or oversized notes are retried, up to four calls in total, separated by 3/9/15-second delays.
 
 The whole generation, including context preparation, calls and delays, is limited to `NOTES_TIMEOUT` minutes, 25 by default or for an invalid value. Missing credentials, exhausted retries or the deadline use deterministic fallback notes. Credentials are separate temporary configuration files that the model can read, not context files or container arguments.
 
 At the deadline or on cancellation during a call, the container is removed with `podman rm -ft0`, and the removal is repeated after the podman client exits, for a container created later.
 
-Optional notes environment overrides: `LLM_API=openai-responses`, `LLM_EFF=true`, `LLM_RSN=true`, `LLM_CTX=1000000`, `LLM_MAX=131072`, `LLM_LVL=max`, `NOTES_IMAGE=ghcr.io/megalomania428/review-pi_dev:latest` and `NOTES_TIMEOUT=25`.
+Optional notes environment overrides: `LLM_API=openai-responses`, `LLM_EFF=true`, `LLM_RSN=true`, `LLM_CTX=1000000`, `LLM_MAX=131072`, `LLM_LVL=max`, `NOTES_IMAGE=ghcr.io/megalomania428/review-pi_dev:latest`, `NOTES_TIMEOUT=25`, `NOTES_EXTENSIONS` (unset) and `LLM_RETRIES=111`, used only with the extensions.
 
 Telegram uses one Rich Message with Markdown and embedded documents, not links to release assets. Each file up to 50 MiB is attached; larger files and files beyond the 50-document limit are logged for manual upload. If no target produced assets, no post is sent and the job fails. Permanent API rejection gets one retry with fallback text and the same documents; network/5xx/429 errors use the client's normal retries. Any final failure keeps the job red. Telegram and real GitHub publication require live credentials; local checks use dry-run or mock servers.
 
