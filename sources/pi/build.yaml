@@ -2,17 +2,19 @@
 upstream:
   url: https://github.com/earendil-works/pi.git
   ref: v0.85.1
-  patch: 0
+  patch: 1
   patch_width: 3
 # The tests job runs the upstream checks; the npm target only builds and packs.
 tests:
   image: ghcr.io/megalomania428/node-builder:latest
-  timeout: 10
+  timeout: 33
+  patches: &patches [patches]
   steps:
     - bash scripts/build.sh test
 targets:
   - name: npm
     image: ghcr.io/megalomania428/node-builder:latest
-    timeout: 10
+    timeout: 28
+    patches: *patches
     steps:
       - bash scripts/build.sh npm

@@ -1,0 +1,3010 @@
+diff -ruN -x .git a/packages/agent/src/proxy.ts b/packages/agent/src/proxy.ts
+--- a/packages/agent/src/proxy.ts	2026-12-08 18:35:21.786713691 +0000
++++ b/packages/agent/src/proxy.ts	2026-12-08 18:36:31.056778804 +0000
+@@ -10,10 +10,10 @@
+ 	type Context,
+ 	EventStream,
+ 	type Model,
+-	parseStreamingJson,
+ 	type SimpleStreamOptions,
+ 	type StopReason,
+ 	type ToolCall,
++	ToolCallArgumentsStream,
+ } from "@earendil-works/pi-ai";
+ 
+ // Create stream class matching ProxyMessageEventStream
+@@ -184,13 +184,15 @@
+ 			const decoder = new TextDecoder();
+ 			let buffer = "";
+ 			let sawTerminalEvent = false;
++			// Argument parsers of open tool calls by content index, kept off the content blocks.
++			const toolArguments = new Map<number, ToolCallArgumentsStream>();
+ 
+ 			const processLine = (line: string): void => {
+ 				if (!line.startsWith("data: ")) return;
+ 				const data = line.slice(6).trim();
+ 				if (!data) return;
+ 				const proxyEvent = JSON.parse(data) as ProxyAssistantMessageEvent;
+-				const event = processProxyEvent(proxyEvent, partial);
++				const event = processProxyEvent(proxyEvent, partial, toolArguments);
+ 				if (event) {
+ 					if (event.type === "done" || event.type === "error") sawTerminalEvent = true;
+ 					stream.push(event);
+@@ -266,6 +268,7 @@
+ function processProxyEvent(
+ 	proxyEvent: ProxyAssistantMessageEvent,
+ 	partial: AssistantMessage,
++	toolArguments: Map<number, ToolCallArgumentsStream>,
+ ): AssistantMessageEvent | undefined {
+ 	switch (proxyEvent.type) {
+ 		case "start":
+@@ -343,13 +346,16 @@
+ 				arguments: {},
+ 				partialJson: "",
+ 			} satisfies ToolCall & { partialJson: string } as ToolCall;
++			toolArguments.set(proxyEvent.contentIndex, new ToolCallArgumentsStream());
+ 			return { type: "toolcall_start", contentIndex: proxyEvent.contentIndex, partial };
+ 
+ 		case "toolcall_delta": {
+ 			const content = partial.content[proxyEvent.contentIndex];
+ 			if (content?.type === "toolCall") {
++				const args = toolArguments.get(proxyEvent.contentIndex) ?? new ToolCallArgumentsStream();
++				toolArguments.set(proxyEvent.contentIndex, args);
+ 				(content as any).partialJson += proxyEvent.delta;
+-				content.arguments = parseStreamingJson((content as any).partialJson) || {};
++				content.arguments = args.append(proxyEvent.delta);
+ 				partial.content[proxyEvent.contentIndex] = { ...content }; // Trigger reactivity
+ 				return {
+ 					type: "toolcall_delta",
+@@ -366,6 +372,7 @@
+ 			if (content?.type === "toolCall") {
+ 				Object.assign(content, proxyEvent.toolCall);
+ 				delete (content as any).partialJson;
++				toolArguments.delete(proxyEvent.contentIndex);
+ 				return {
+ 					type: "toolcall_end",
+ 					contentIndex: proxyEvent.contentIndex,
+diff -ruN -x .git a/packages/agent/test/proxy.test.ts b/packages/agent/test/proxy.test.ts
+--- a/packages/agent/test/proxy.test.ts	2026-12-08 18:35:21.802714171 +0000
++++ b/packages/agent/test/proxy.test.ts	2026-12-08 21:36:19.853218075 +0000
+@@ -126,4 +126,75 @@
+ 		expect(result.stopReason).toBe("error");
+ 		expect(result.errorMessage).toContain("Connection closed by proxy server");
+ 	});
++
++	// #9265
++	it("shows growing partial arguments while keeping the parser off the block, in linear time", async () => {
++		const content = 'line "quoted" \\ end\n'.repeat(20_000);
++		const text = JSON.stringify({ path: "a.ts", content });
++		const proxyEvents: ProxyAssistantMessageEvent[] = [
++			{ type: "start" },
++			{ type: "toolcall_start", contentIndex: 0, id: "call_1", toolName: "write" },
++		];
++		for (let index = 0; index < text.length; index += 32) {
++			proxyEvents.push({ type: "toolcall_delta", contentIndex: 0, delta: text.slice(index, index + 32) });
++		}
++		proxyEvents.push(
++			{
++				type: "toolcall_end",
++				contentIndex: 0,
++				toolCall: { type: "toolCall", id: "call_1", name: "write", arguments: { path: "a.ts", content } },
++			},
++			{ type: "done", reason: "toolUse", usage },
++		);
++		// One event per read, with the scheduler yielded in between: the consumer sees every delta as it happens
++		// instead of the finished message, which `partial` shares with all the earlier events.
++		const encoder = new TextEncoder();
++		let next = 0;
++		const body = new ReadableStream<Uint8Array>({
++			async pull(controller) {
++				await new Promise((resolve) => setImmediate(resolve));
++				const event = proxyEvents[next++];
++				if (event === undefined) controller.close();
++				else controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
++			},
++		});
++		vi.stubGlobal(
++			"fetch",
++			vi.fn(async () => new Response(body, { status: 200 })),
++		);
++
++		const started = performance.now();
++		const stream = streamProxy(
++			model,
++			{ systemPrompt: "", messages: [] },
++			{
++				authToken: "test-token",
++				proxyUrl: "https://proxy.example.com",
++			},
++		);
++		let shown = 0;
++		let deltas = 0;
++		for await (const event of stream) {
++			if (event.type !== "toolcall_delta") continue;
++			const block = event.partial.content[0];
++			// The block still carries its `partialJson` scratch text here; the parser must never appear next to it.
++			for (const key of Object.keys(block!)) {
++				expect(["arguments", "id", "name", "partialJson", "type"]).toContain(key);
++			}
++			const partial = block?.type === "toolCall" ? block.arguments.content : undefined;
++			if (typeof partial !== "string") continue;
++			// Comparing the whole text on every delta would make this test itself quadratic.
++			if (deltas++ % 500 === 0) expect(content.startsWith(partial)).toBe(true);
++			expect(partial.length).toBeGreaterThanOrEqual(shown);
++			shown = partial.length;
++		}
++		const result = await stream.result();
++
++		expect(shown).toBeGreaterThan(content.length - 64);
++		expect(result.content).toEqual([
++			{ type: "toolCall", id: "call_1", name: "write", arguments: { path: "a.ts", content } },
++		]);
++		// Re-parsing the accumulated 520 KB of arguments on each of its 16,000 deltas took minutes.
++		expect(performance.now() - started).toBeLessThan(10_000);
++	});
+ });
+diff -ruN -x .git a/packages/ai/src/api/anthropic-messages.ts b/packages/ai/src/api/anthropic-messages.ts
+--- a/packages/ai/src/api/anthropic-messages.ts	2026-12-08 18:35:21.810714411 +0000
++++ b/packages/ai/src/api/anthropic-messages.ts	2026-12-08 18:36:31.048778567 +0000
+@@ -41,6 +41,7 @@
+ import { getProviderEnvValue } from "../utils/provider-env.ts";
+ import { retryProviderRequest } from "../utils/provider-retry.ts";
+ import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
++import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
+ 
+ import { getJsonSchemaToolParameters, resolveJsonSchemaStrictSampling } from "./constrained-sampling.ts";
+ import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
+@@ -589,6 +590,8 @@
+ 
+ 			type Block = (ThinkingContent | TextContent | (ToolCall & { partialJson: string })) & { index: number };
+ 			const blocks = output.content as Block[];
++			// Argument parsers of streaming tool calls, kept off the content blocks.
++			const toolArguments = new Map<ToolCall, ToolCallArgumentsStream>();
+ 
+ 			for await (const event of iterateAnthropicEvents(response, options?.signal)) {
+ 				if (event.type === "message_start") {
+@@ -691,8 +694,10 @@
+ 						const index = blocks.findIndex((b) => b.index === event.index);
+ 						const block = blocks[index];
+ 						if (block && block.type === "toolCall") {
++							const args = toolArguments.get(block) ?? new ToolCallArgumentsStream();
++							toolArguments.set(block, args);
+ 							block.partialJson += event.delta.partial_json;
+-							block.arguments = parseStreamingJson(block.partialJson);
++							block.arguments = args.append(event.delta.partial_json);
+ 							stream.push({
+ 								type: "toolcall_delta",
+ 								contentIndex: index,
+@@ -732,6 +737,7 @@
+ 							// Finalize in-place and strip the scratch buffer so replay only
+ 							// carries parsed arguments.
+ 							delete (block as { partialJson?: string }).partialJson;
++							toolArguments.delete(block);
+ 							stream.push({
+ 								type: "toolcall_end",
+ 								contentIndex: index,
+diff -ruN -x .git a/packages/ai/src/api/bedrock-converse-stream.ts b/packages/ai/src/api/bedrock-converse-stream.ts
+--- a/packages/ai/src/api/bedrock-converse-stream.ts	2026-12-08 18:35:21.810714411 +0000
++++ b/packages/ai/src/api/bedrock-converse-stream.ts	2026-12-08 21:34:47.842953830 +0000
+@@ -56,6 +56,7 @@
+ import { resolveHttpProxyUrlForTarget } from "../utils/node-http-proxy.ts";
+ import { getProviderEnvValue } from "../utils/provider-env.ts";
+ import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
++import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
+ import { getJsonSchemaToolParameters, resolveJsonSchemaStrictSampling } from "./constrained-sampling.ts";
+ import {
+ 	adjustMaxTokensForThinking,
+@@ -108,6 +109,9 @@
+ 	redactedChunks?: Uint8Array[];
+ };
+ 
++/** Argument parsers of streaming tool calls, kept off the content blocks until `finalizeStreamingBlock()`. */
++const toolArgumentsByBlock = new WeakMap<Block, ToolCallArgumentsStream>();
++
+ const EMPTY_TEXT_PLACEHOLDER = "<empty>";
+ 
+ /** Matches the placeholder the Anthropic API path uses for redacted thinking. */
+@@ -607,8 +611,10 @@
+ 			stream.push({ type: "text_delta", contentIndex: index, delta: delta.text, partial: output });
+ 		}
+ 	} else if (delta?.toolUse && block?.type === "toolCall") {
++		const args = toolArgumentsByBlock.get(block) ?? new ToolCallArgumentsStream();
++		toolArgumentsByBlock.set(block, args);
+ 		block.partialJson = (block.partialJson || "") + (delta.toolUse.input || "");
+-		block.arguments = parseStreamingJson(block.partialJson);
++		block.arguments = args.append(delta.toolUse.input || "");
+ 		stream.push({ type: "toolcall_delta", contentIndex: index, delta: delta.toolUse.input || "", partial: output });
+ 	} else if (delta?.reasoningContent) {
+ 		let thinkingBlock = block;
+@@ -677,8 +683,13 @@
+  */
+ function finalizeStreamingBlock(block: Block): void {
+ 	delete block.index;
++	// A call that never saw `contentBlockStop` still executes, so its arguments are the full parse of the text.
++	if (block.type === "toolCall" && block.partialJson !== undefined) {
++		block.arguments = parseStreamingJson(block.partialJson);
++	}
+ 	// partialJson is only a streaming scratch buffer; never persist it.
+ 	delete block.partialJson;
++	toolArgumentsByBlock.delete(block);
+ 	flushRedactedContent(block);
+ }
+ 
+@@ -721,6 +732,7 @@
+ 			// Finalize in-place and strip the scratch buffer so replay only
+ 			// carries parsed arguments.
+ 			delete (block as Block).partialJson;
++			toolArgumentsByBlock.delete(block as Block);
+ 			stream.push({ type: "toolcall_end", contentIndex: index, toolCall: block, partial: output });
+ 			break;
+ 	}
+diff -ruN -x .git a/packages/ai/src/api/mistral-conversations.ts b/packages/ai/src/api/mistral-conversations.ts
+--- a/packages/ai/src/api/mistral-conversations.ts	2026-12-08 18:35:21.814714532 +0000
++++ b/packages/ai/src/api/mistral-conversations.ts	2026-12-08 18:36:31.052778686 +0000
+@@ -19,6 +19,7 @@
+ import { parseStreamingJson } from "../utils/json-parse.ts";
+ import { getPiUserAgent } from "../utils/pi-user-agent.ts";
+ import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
++import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
+ import { getJsonSchemaToolParameters, resolveJsonSchemaStrictSampling } from "./constrained-sampling.ts";
+ import { buildBaseOptions } from "./simple-options.ts";
+ import { transformMessages } from "./transform-messages.ts";
+@@ -565,6 +566,8 @@
+ 	const blocks = output.content;
+ 	const blockIndex = () => blocks.length - 1;
+ 	const toolBlocksByKey = new Map<string | number, number>();
++	// Argument parsers of streaming tool calls, kept off the content blocks.
++	const toolArguments = new Map<ToolCall, ToolCallArgumentsStream>();
+ 
+ 	const finishCurrentBlock = (block?: typeof currentBlock) => {
+ 		if (!block) return;
+@@ -721,8 +724,10 @@
+ 				typeof toolCall.function.arguments === "string"
+ 					? toolCall.function.arguments
+ 					: JSON.stringify(toolCall.function.arguments || {});
++			const args = toolArguments.get(block) ?? new ToolCallArgumentsStream();
++			toolArguments.set(block, args);
+ 			block.partialArgs = (block.partialArgs || "") + argsDelta;
+-			block.arguments = parseStreamingJson<Record<string, unknown>>(block.partialArgs);
++			block.arguments = args.append(argsDelta);
+ 			stream.push({
+ 				type: "toolcall_delta",
+ 				contentIndex: toolBlocksByKey.get(key)!,
+@@ -741,6 +746,7 @@
+ 		// Finalize in-place and strip the scratch buffer so replay only
+ 		// carries parsed arguments.
+ 		delete toolBlock.partialArgs;
++		toolArguments.delete(toolBlock);
+ 		stream.push({
+ 			type: "toolcall_end",
+ 			contentIndex: index,
+diff -ruN -x .git a/packages/ai/src/api/openai-completions.ts b/packages/ai/src/api/openai-completions.ts
+--- a/packages/ai/src/api/openai-completions.ts	2026-12-08 18:35:21.818714652 +0000
++++ b/packages/ai/src/api/openai-completions.ts	2026-12-08 18:36:31.052778686 +0000
+@@ -45,6 +45,7 @@
+ import { getProviderEnvValue } from "../utils/provider-env.ts";
+ import { retryProviderRequest } from "../utils/provider-retry.ts";
+ import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
++import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
+ import {
+ 	appendGrammarToolInputJsonDelta,
+ 	createGrammarToolInputProperties,
+@@ -398,6 +399,8 @@
+ 			const toolCallBlocksById = new Map<string, StreamingToolCallBlock>();
+ 			const blocks = output.content as StreamingBlock[];
+ 			const getContentIndex = (block: StreamingBlock) => blocks.indexOf(block);
++			// Argument parsers of streaming tool calls, kept off the content blocks.
++			const toolArguments = new Map<StreamingToolCallBlock, ToolCallArgumentsStream>();
+ 			const getCustomToolCallInput = (block: StreamingToolCallBlock): string => {
+ 				const property = block.customInput?.property;
+ 				if (property === undefined) return "";
+@@ -459,6 +462,7 @@
+ 					delete block.partialArgs;
+ 					delete block.customInput;
+ 					delete block.streamIndex;
++					toolArguments.delete(block);
+ 					stream.push({
+ 						type: "toolcall_end",
+ 						contentIndex,
+@@ -642,8 +646,10 @@
+ 							let delta = "";
+ 							if (toolCall.function?.arguments) {
+ 								delta = toolCall.function.arguments;
++								const args = toolArguments.get(block) ?? new ToolCallArgumentsStream();
++								toolArguments.set(block, args);
+ 								block.partialArgs = (block.partialArgs ?? "") + toolCall.function.arguments;
+-								block.arguments = parseStreamingJson(block.partialArgs);
++								block.arguments = args.append(toolCall.function.arguments);
+ 							} else if (toolCall.custom?.input) {
+ 								const nextInput = getCustomToolCallInput(block) + toolCall.custom.input;
+ 								delta = appendCustomToolCallInput(block, nextInput, false) ?? "";
+diff -ruN -x .git a/packages/ai/src/api/openai-responses-shared.ts b/packages/ai/src/api/openai-responses-shared.ts
+--- a/packages/ai/src/api/openai-responses-shared.ts	2026-12-08 18:35:21.818714652 +0000
++++ b/packages/ai/src/api/openai-responses-shared.ts	2026-12-08 21:35:07.915447896 +0000
+@@ -32,6 +32,7 @@
+ import { shortHash } from "../utils/hash.ts";
+ import { parseStreamingJson } from "../utils/json-parse.ts";
+ import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
++import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
+ import {
+ 	appendGrammarToolInputJsonDelta,
+ 	type GrammarToolInputJsonBuffer,
+@@ -439,6 +440,8 @@
+ 	let sawTerminalResponseEvent = false;
+ 	const outputSlots = new Map<number, ResponsesOutputSlot>();
+ 	const reasoningBlocksById = new Map<string, ThinkingContent>();
++	// Argument parsers of streaming function calls, kept off the content blocks.
++	const toolArguments = new Map<StreamingToolCall, ToolCallArgumentsStream>();
+ 	const applyMessagePhaseStopReason = (item: ResponseOutputItem): void => {
+ 		if (item.type === "message" && item.phase === "final_answer") {
+ 			output.stopReason = "stop";
+@@ -653,15 +656,28 @@
+ 		} else if (event.type === "response.function_call_arguments.delta") {
+ 			const slot = getSlot(event.output_index, "toolCall");
+ 			if (!slot || slot.block.partialJson === undefined) continue;
++			let args = toolArguments.get(slot.block);
++			if (args === undefined) {
++				// Starts from the text already known: the arguments of `output_item.added`.
++				args = new ToolCallArgumentsStream();
++				args.append(slot.block.partialJson);
++				toolArguments.set(slot.block, args);
++			}
+ 			slot.block.partialJson += event.delta;
+-			slot.block.arguments = parseStreamingJson(slot.block.partialJson);
++			slot.block.arguments = args.append(event.delta);
+ 			pushToolCallDelta(slot, event.delta);
+ 		} else if (event.type === "response.function_call_arguments.done") {
+ 			const slot = getSlot(event.output_index, "toolCall");
+ 			if (!slot || slot.block.partialJson === undefined) continue;
+ 			const previousPartialJson = slot.block.partialJson;
++			let args = toolArguments.get(slot.block);
++			if (args === undefined) {
++				args = new ToolCallArgumentsStream();
++				args.append(previousPartialJson);
++			}
+ 			slot.block.partialJson = event.arguments;
+-			slot.block.arguments = parseStreamingJson(slot.block.partialJson);
++			slot.block.arguments = args.replace(event.arguments).arguments;
++			toolArguments.delete(slot.block);
+ 
+ 			if (event.arguments.startsWith(previousPartialJson)) {
+ 				const delta = event.arguments.slice(previousPartialJson.length);
+@@ -716,6 +732,7 @@
+ 				// Finalize in-place and strip the scratch buffer so replay only
+ 				// carries parsed arguments.
+ 				delete slot.block.partialJson;
++				toolArguments.delete(slot.block);
+ 				stream.push({
+ 					type: "toolcall_end",
+ 					contentIndex: slot.contentIndex,
+diff -ruN -x .git a/packages/ai/src/api/pi-messages.ts b/packages/ai/src/api/pi-messages.ts
+--- a/packages/ai/src/api/pi-messages.ts	2026-12-08 18:35:21.818714652 +0000
++++ b/packages/ai/src/api/pi-messages.ts	2026-12-08 18:36:31.056778804 +0000
+@@ -25,8 +25,8 @@
+ import { appendAssistantMessageDiagnostic, createAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
+ import { AssistantMessageEventStream } from "../utils/event-stream.ts";
+ import { headersToRecord, providerHeadersToRecord } from "../utils/headers.ts";
+-import { parseStreamingJson } from "../utils/json-parse.ts";
+ import { getProviderEnvValue } from "../utils/provider-env.ts";
++import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
+ 
+ export interface PiMessagesOptions extends StreamOptions {
+ 	reasoning?: ThinkingLevel;
+@@ -186,7 +186,7 @@
+ 		stopReason: "pending",
+ 		timestamp: Date.now(),
+ 	};
+-	const toolJson = new Map<number, string>();
++	const toolArguments = new Map<number, ToolCallArgumentsStream>();
+ 
+ 	return (event: PiMessagesEvent): AssistantMessageEvent => {
+ 		switch (event.type) {
+@@ -247,18 +247,17 @@
+ 					name: event.toolName,
+ 					arguments: {},
+ 				};
+-				toolJson.set(event.contentIndex, "");
++				toolArguments.set(event.contentIndex, new ToolCallArgumentsStream());
+ 				break;
+ 			case "toolcall_delta": {
+-				const json = `${toolJson.get(event.contentIndex) ?? ""}${event.delta}`;
+-				toolJson.set(event.contentIndex, json);
+-				(partial.content[event.contentIndex] as ToolCall).arguments =
+-					parseStreamingJson<ToolCall["arguments"]>(json);
++				const args = toolArguments.get(event.contentIndex) ?? new ToolCallArgumentsStream();
++				toolArguments.set(event.contentIndex, args);
++				(partial.content[event.contentIndex] as ToolCall).arguments = args.append(event.delta);
+ 				break;
+ 			}
+ 			case "toolcall_end":
+ 				Object.assign(partial.content[event.contentIndex]!, event.toolCall);
+-				toolJson.delete(event.contentIndex);
++				toolArguments.delete(event.contentIndex);
+ 				return {
+ 					type: "toolcall_end",
+ 					contentIndex: event.contentIndex,
+diff -ruN -x .git a/packages/ai/src/index.ts b/packages/ai/src/index.ts
+--- a/packages/ai/src/index.ts	2026-12-08 18:35:21.826714892 +0000
++++ b/packages/ai/src/index.ts	2026-12-08 18:36:31.048778567 +0000
+@@ -42,6 +42,7 @@
+ export * from "./utils/json-parse.ts";
+ export * from "./utils/overflow.ts";
+ export * from "./utils/retry.ts";
++export * from "./utils/streaming-json.ts";
+ export { contentText } from "./utils/text.ts";
+ export * from "./utils/typebox-helpers.ts";
+ export { uuidv7 } from "./utils/uuid.ts";
+diff -ruN -x .git a/packages/ai/src/utils/json-parse.ts b/packages/ai/src/utils/json-parse.ts
+--- a/packages/ai/src/utils/json-parse.ts	2026-12-08 18:35:21.846715492 +0000
++++ b/packages/ai/src/utils/json-parse.ts	2026-12-08 18:36:31.048778567 +0000
+@@ -1,6 +1,6 @@
+ import { parse as partialParse } from "partial-json";
+ 
+-const VALID_JSON_ESCAPES = new Set(['"', "\\", "/", "b", "f", "n", "r", "t", "u"]);
++const VALID_JSON_ESCAPES = new Set(['"', "\\", "/", "b", "f", "n", "r", "t"]);
+ 
+ function isControlCharacter(char: string): boolean {
+ 	const codePoint = char.codePointAt(0);
+diff -ruN -x .git a/packages/ai/src/utils/streaming-json.ts b/packages/ai/src/utils/streaming-json.ts
+--- a/packages/ai/src/utils/streaming-json.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/packages/ai/src/utils/streaming-json.ts	2026-12-08 18:36:31.048778567 +0000
+@@ -0,0 +1,553 @@
++/**
++ * Incremental, tolerant parsing of JSON text that arrives in pieces, such as streamed tool-call arguments.
++ *
++ * `StreamingJsonParser.append()` reads each piece once, so a stream costs time and memory linear in its length, and
++ * `snapshot()` returns the value of the text read so far. Snapshots are plain JSON values and never change once
++ * returned: the parser copies the containers that are still open (the "open path") into every new snapshot and shares
++ * completed containers and strings. The rules for incomplete text follow `parseStreamingJson()`:
++ *
++ * - An unterminated string shows the characters read so far; an unterminated escape is held back until complete.
++ * - An unterminated container shows the members and elements read so far.
++ * - A member whose key or value has not started is omitted.
++ * - An unterminated literal shows its value once it is a prefix of `true`, `false` or `null`; an unterminated number
++ *   shows its value when the digits read so far form a number (an exponent without digits is ignored).
++ *
++ * Malformed text is read leniently, the way `repairJson()` and `parseStreamingJson()` treat it: raw control characters
++ * in strings are kept, an invalid escape such as `\d` stays literal text, missing commas and colons are tolerated,
++ * values in invalid positions and unknown words are dropped, and text after the root value is ignored. The parser never
++ * throws. Callers that need the exact value of the finished text parse it once, e.g. with `parseStreamingJson()`.
++ *
++ * Differences from `parseStreamingJson()` on incomplete text: trailing whitespace inside an unterminated string is
++ * kept (it was trimmed), a string that contains a raw control character or an invalid escape stays visible while it
++ * streams (it was dropped until the document was complete), and `NaN` and `Infinity` words are dropped.
++ *
++ * `append()` also returns the changes the piece made, for a writer that keeps its own copy of the value and applies
++ * them instead of re-assigning snapshots: `set` when a key, an array item or a finished value appears (a new string is
++ * set once with its first text, a container empty), `append` when the piece extended an open string. Unterminated
++ * numbers and literals are not reported until they end. A container nested more than 32 levels deep is reported as one
++ * `set` of its whole value when it closes, so paths stay short.
++ *
++ * Cost: copying the open path costs its member and element count. Each `append()` earns copy credit proportional to its
++ * length plus a constant; `snapshot()` spends it and returns the previous snapshot while the open path costs more than
++ * the credit. So a document that keeps a very large container open (thousands of elements) shows a preview that lags
++ * a little behind the text, and no input makes the total work grow faster than the text.
++ */
++
++import type { JsonValue, ToolCall } from "../types.ts";
++
++type JsonContainer = { [key: string]: JsonValue } | JsonValue[];
++
++/** Where a value sits in its parent; absent for a value in an invalid position, which is read but dropped. */
++type Slot =
++	| { readonly kind: "root" }
++	| { readonly kind: "member"; readonly key: string }
++	| { readonly kind: "element"; readonly index: number };
++
++/** A path from the root value: member keys and array indices. */
++export type JsonPath = readonly (string | number)[];
++
++/** One change a piece of text made to the value; see the module comment. */
++export type JsonChange =
++	| { readonly kind: "set"; readonly path: JsonPath; readonly value: JsonValue }
++	| { readonly kind: "append"; readonly path: JsonPath; readonly text: string };
++
++/** A change still being extended by the piece being read. */
++type OpenChange =
++	| { kind: "set"; readonly path: JsonPath; value: JsonValue }
++	| { kind: "append"; readonly path: JsonPath; text: string };
++
++/** An open object or array. Its `container` is never handed out while open; snapshots get copies. */
++type Frame = {
++	readonly container: JsonContainer;
++	readonly slot: Slot | undefined;
++	/** Where the container sits, when its changes are reported. */
++	readonly path: JsonPath | undefined;
++	/** Whether changes inside it are reported; when not, its whole value is reported as it closes. */
++	readonly reportsInside: boolean;
++	/** Members or elements; what a copy of the container costs. */
++	size: number;
++	/** Objects: the key read last, where the member value goes. */
++	key: string | undefined;
++	phase: "key" | "colon" | "value" | "comma";
++};
++
++/** An unterminated string. */
++type OpenString = {
++	readonly target: "key" | "value";
++	readonly slot: Slot | undefined;
++	text: string;
++	/** Escape read so far: "" for none, otherwise a backslash and up to five more characters. */
++	escape: string;
++	/** Where a value string sits, when its changes are reported. */
++	readonly path: JsonPath | undefined;
++	/** The change this string extends, while it is the newest change of the piece. */
++	change: OpenChange | undefined;
++};
++
++// Changes are reported at most this deep, so a path costs O(1) to build.
++const MAX_REPORTED_DEPTH = 32;
++
++const ROOT_SLOT: Slot = { kind: "root" };
++// Copy credit per append and per appended character. The floor keeps small documents fresh at every snapshot.
++const CREDIT_PER_APPEND = 256;
++const CREDIT_PER_CHARACTER = 8;
++// An unterminated number longer than this is not shown until it ends, so `snapshot()` stays cheap.
++const MAX_PENDING_SCALAR_LENGTH = 64;
++const NUMBER = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
++const NUMBER_WITHOUT_EXPONENT_DIGITS = /^(-?(?:0|[1-9]\d*)(?:\.\d+)?)[eE][+-]?$/;
++const LITERALS: readonly [string, JsonValue][] = [
++	["true", true],
++	["false", false],
++	["null", null],
++];
++
++const QUOTE = 0x22;
++const BACKSLASH = 0x5c;
++
++/** Incremental, tolerant JSON parser; see the module comment for its rules and costs. */
++export class StreamingJsonParser {
++	#root: JsonValue | undefined = undefined;
++	#done = false;
++	readonly #stack: Frame[] = [];
++	#string: OpenString | undefined = undefined;
++	#scalar = "";
++	#scalarSlot: Slot | undefined = undefined;
++	/** Sum of `size + 1` over the open path: what a fresh snapshot copies. */
++	#pathCost = 0;
++	#credit = 0;
++	#dirty = false;
++	#snapshot: JsonValue | undefined = undefined;
++	/** Changes of the piece being read. */
++	#changes: OpenChange[] = [];
++
++	/**
++	 * Read the next piece of text; returns the changes it made, in order. Costs time linear in `text.length`.
++	 */
++	append(text: string): readonly JsonChange[] {
++		this.#credit += CREDIT_PER_APPEND + CREDIT_PER_CHARACTER * text.length;
++		this.#changes = [];
++		if (this.#string !== undefined) this.#string.change = undefined;
++		let index = 0;
++		while (index < text.length && !this.#done) {
++			const open = this.#string;
++			if (open !== undefined) index = this.#readString(open, text, index);
++			else if (this.#scalar !== "") index = this.#readScalar(text, index);
++			else this.#structural(text[index++]!);
++		}
++		return this.#changes;
++	}
++
++	/**
++	 * The value of the text read so far: `undefined` before a value starts, otherwise a plain JSON value that never
++	 * changes afterwards. Returns the previous snapshot while the text read since did not change the value, or while a
++	 * fresh copy of the open path is not yet paid for (see the module comment).
++	 */
++	snapshot(): JsonValue | undefined {
++		if (!this.#dirty) return this.#snapshot;
++		const pending = this.#pendingScalar();
++		const cost = this.#pathCost + (pending === undefined ? 0 : 1);
++		if (cost > this.#credit) return this.#snapshot;
++		this.#credit -= cost;
++		this.#dirty = false;
++		this.#snapshot = this.#copyOpenPath(pending);
++		return this.#snapshot;
++	}
++
++	/** Read string characters from `start` until the string ends or the text does; returns the next index. */
++	#readString(open: OpenString, text: string, start: number): number {
++		let runStart = start;
++		for (let index = start; index < text.length; index++) {
++			const code = text.charCodeAt(index);
++			if (open.escape !== "") {
++				if (this.#continueEscape(open, text[index]!)) {
++					runStart = index + 1;
++					continue;
++				}
++				// Not part of the escape: read it as a normal string character below.
++				runStart = index;
++			}
++			if (code === QUOTE) {
++				if (index > runStart) this.#appendString(open, text.slice(runStart, index));
++				this.#endString(open);
++				return index + 1;
++			}
++			if (code === BACKSLASH) {
++				if (index > runStart) this.#appendString(open, text.slice(runStart, index));
++				open.escape = "\\";
++				runStart = index + 1;
++			}
++		}
++		if (text.length > runStart) this.#appendString(open, text.slice(runStart));
++		return text.length;
++	}
++
++	/** Read number or literal characters from `start` up to the next delimiter; returns the delimiter's index. */
++	#readScalar(text: string, start: number): number {
++		let end = start;
++		while (end < text.length && !isDelimiter(text[end]!)) end++;
++		if (end > start) {
++			this.#scalar += text.slice(start, end);
++			if (this.#scalarSlot !== undefined) this.#dirty = true;
++		}
++		if (end < text.length) this.#endScalar();
++		return end;
++	}
++
++	/** Handle one character outside strings. */
++	#structural(char: string): void {
++		switch (char) {
++			case " ":
++			case "\t":
++			case "\n":
++			case "\r":
++				return;
++			case '"':
++				this.#startString();
++				return;
++			case "{":
++			case "[":
++				this.#openContainer(char === "{" ? {} : []);
++				return;
++			case "}":
++			case "]":
++				this.#closeContainer();
++				return;
++			case ":": {
++				const frame = this.#stack.at(-1);
++				if (frame !== undefined && !Array.isArray(frame.container) && frame.phase === "colon")
++					frame.phase = "value";
++				return;
++			}
++			case ",": {
++				const frame = this.#stack.at(-1);
++				if (frame !== undefined) frame.phase = Array.isArray(frame.container) ? "value" : "key";
++				return;
++			}
++			default:
++				this.#scalar = char;
++				this.#scalarSlot = this.#valueSlot();
++				if (this.#scalarSlot !== undefined) this.#dirty = true;
++		}
++	}
++
++	/** Where a value starting now goes, or `undefined` when this position takes no value. */
++	#valueSlot(): Slot | undefined {
++		const frame = this.#stack.at(-1);
++		if (frame === undefined) return this.#root === undefined ? ROOT_SLOT : undefined;
++		if (Array.isArray(frame.container)) return { kind: "element", index: frame.container.length };
++		// A missing colon is tolerated: `{"a" 1}` reads as `{"a": 1}`.
++		if ((frame.phase === "value" || frame.phase === "colon") && frame.key !== undefined) {
++			return { kind: "member", key: frame.key };
++		}
++		return undefined;
++	}
++
++	#startString(): void {
++		const frame = this.#stack.at(-1);
++		// A missing comma is tolerated: `{"a": 1 "b": 2}` reads the second member.
++		if (
++			frame !== undefined &&
++			!Array.isArray(frame.container) &&
++			(frame.phase === "key" || frame.phase === "comma")
++		) {
++			this.#string = { target: "key", slot: undefined, text: "", escape: "", path: undefined, change: undefined };
++			return;
++		}
++		const slot = this.#valueSlot();
++		const path = this.#reportedPath(slot);
++		this.#string = { target: "value", slot, text: "", escape: "", path, change: undefined };
++		this.#place(slot, "");
++		if (path !== undefined) this.#string.change = this.#report({ kind: "set", path, value: "" });
++	}
++
++	/** The path of a value at `slot` in the innermost open container, when its changes are reported. */
++	#reportedPath(slot: Slot | undefined): JsonPath | undefined {
++		if (slot === undefined) return undefined;
++		if (slot.kind === "root") return [];
++		const frame = this.#stack.at(-1)!;
++		if (!frame.reportsInside) return undefined;
++		return [...frame.path!, slot.kind === "member" ? slot.key : slot.index];
++	}
++
++	#report(change: OpenChange): OpenChange {
++		this.#changes.push(change);
++		return change;
++	}
++
++	/** Continue an escape with `char`; returns false when `char` is not part of it and must be read normally. */
++	#continueEscape(open: OpenString, char: string): boolean {
++		if (open.escape === "\\") {
++			const decoded = SIMPLE_ESCAPES[char];
++			if (decoded !== undefined) {
++				open.escape = "";
++				this.#appendString(open, decoded);
++				return true;
++			}
++			if (char === "u") {
++				open.escape = "\\u";
++				return true;
++			}
++			// Invalid escape: keep the backslash as text and read the character normally, as repairJson() does.
++			open.escape = "";
++			this.#appendString(open, "\\");
++			return false;
++		}
++		if (isHexDigit(char)) {
++			open.escape += char;
++			if (open.escape.length < 6) return true;
++			const decoded = String.fromCharCode(Number.parseInt(open.escape.slice(2), 16));
++			open.escape = "";
++			this.#appendString(open, decoded);
++			return true;
++		}
++		// `\u` without four hex digits: keep it as text and read the character normally, as repairJson() does.
++		const literal = open.escape;
++		open.escape = "";
++		this.#appendString(open, literal);
++		return false;
++	}
++
++	#appendString(open: OpenString, text: string): void {
++		open.text += text;
++		if (open.target !== "value") return;
++		this.#place(open.slot, open.text);
++		if (open.path === undefined) return;
++		// Extend this string's newest change while nothing came after it; otherwise report an append.
++		const change = open.change;
++		if (change !== undefined && this.#changes.at(-1) === change) {
++			if (change.kind === "set") change.value = (change.value as string) + text;
++			else change.text += text;
++			return;
++		}
++		open.change = this.#report({ kind: "append", path: open.path, text });
++	}
++
++	#endString(open: OpenString): void {
++		this.#string = undefined;
++		const frame = this.#stack.at(-1);
++		if (open.target === "key") {
++			if (frame === undefined) return;
++			frame.key = open.text;
++			frame.phase = "colon";
++			return;
++		}
++		this.#valueEnded(frame);
++	}
++
++	#endScalar(): void {
++		const token = this.#scalar;
++		const slot = this.#scalarSlot;
++		this.#scalar = "";
++		this.#scalarSlot = undefined;
++		const value = scalarValue(token);
++		if (value !== undefined) {
++			this.#place(slot, value);
++			const path = this.#reportedPath(slot);
++			if (path !== undefined) this.#report({ kind: "set", path, value });
++		}
++		this.#valueEnded(this.#stack.at(-1));
++	}
++
++	/** The value of the unterminated scalar at the end of the text, if it shows. */
++	#pendingScalar(): { readonly slot: Slot; readonly value: JsonValue } | undefined {
++		const slot = this.#scalarSlot;
++		const token = this.#scalar;
++		if (slot === undefined || token === "" || token.length > MAX_PENDING_SCALAR_LENGTH) return undefined;
++		const value = pendingScalarValue(token);
++		return value === undefined ? undefined : { slot, value };
++	}
++
++	#openContainer(container: JsonContainer): void {
++		const slot = this.#valueSlot();
++		const path = this.#reportedPath(slot);
++		this.#place(slot, container);
++		this.#stack.push({
++			container,
++			slot,
++			path,
++			reportsInside: path !== undefined && path.length < MAX_REPORTED_DEPTH,
++			size: 0,
++			key: undefined,
++			phase: Array.isArray(container) ? "value" : "key",
++		});
++		this.#pathCost += 1;
++		this.#dirty = true;
++		// A fresh container: the working one keeps changing, and a change never does.
++		if (path !== undefined) this.#report({ kind: "set", path, value: Array.isArray(container) ? [] : {} });
++	}
++
++	#closeContainer(): void {
++		const frame = this.#stack.pop();
++		// A stray closer outside any container is ignored.
++		if (frame === undefined) return;
++		this.#pathCost -= frame.size + 1;
++		this.#dirty = true;
++		// Too deep to report inside: the whole value, final now that it is closed.
++		if (frame.path !== undefined && !frame.reportsInside) {
++			this.#report({ kind: "set", path: frame.path, value: frame.container });
++		}
++		this.#valueEnded(this.#stack.at(-1));
++	}
++
++	/** A value in `frame`, or the root value when there is no frame, has ended. */
++	#valueEnded(frame: Frame | undefined): void {
++		if (frame === undefined) {
++			// Text after the root value is ignored, but only once a root value exists.
++			if (this.#root !== undefined) this.#done = true;
++			return;
++		}
++		frame.phase = "comma";
++	}
++
++	/** Set the value at `slot` in the open path; nothing for a value in an invalid position. */
++	#place(slot: Slot | undefined, value: JsonValue): void {
++		if (slot === undefined) return;
++		this.#dirty = true;
++		if (slot.kind === "root") {
++			this.#root = value;
++			return;
++		}
++		const frame = this.#stack.at(-1)!;
++		if (slot.kind === "element") {
++			const elements = frame.container as JsonValue[];
++			if (slot.index === elements.length) {
++				frame.size++;
++				this.#pathCost++;
++			}
++			elements[slot.index] = value;
++			return;
++		}
++		const members = frame.container as { [key: string]: JsonValue };
++		if (!Object.hasOwn(members, slot.key)) {
++			frame.size++;
++			this.#pathCost++;
++		}
++		setMember(members, slot.key, value);
++	}
++
++	/** A fresh snapshot: copies of the open containers, innermost first, each holding the copy of its open child. */
++	#copyOpenPath(pending: { readonly slot: Slot; readonly value: JsonValue } | undefined): JsonValue | undefined {
++		if (this.#stack.length === 0) return pending?.slot.kind === "root" ? pending.value : this.#root;
++		let child: JsonValue | undefined;
++		let childSlot: Slot | undefined;
++		for (let depth = this.#stack.length - 1; depth >= 0; depth--) {
++			const frame = this.#stack[depth]!;
++			const copy: JsonContainer = Array.isArray(frame.container) ? frame.container.slice() : { ...frame.container };
++			if (depth === this.#stack.length - 1 && pending !== undefined) setSlot(copy, pending.slot, pending.value);
++			if (child !== undefined && childSlot !== undefined) setSlot(copy, childSlot, child);
++			child = copy;
++			childSlot = frame.slot;
++		}
++		// The outermost open container is the root unless it sits in an invalid position.
++		return childSlot?.kind === "root" ? child : this.#root;
++	}
++}
++
++/**
++ * The arguments of one streaming tool call: the raw text, and a `StreamingJsonParser` for the partial arguments.
++ * Providers keep one per call in their own stream state, never on the content block, and parse the complete text once
++ * with `parseStreamingJson()` when the call ends.
++ */
++export class ToolCallArgumentsStream {
++	#text = "";
++	#parser = new StreamingJsonParser();
++	#snapshot: JsonValue | undefined = undefined;
++	#arguments: ToolCall["arguments"] = {};
++
++	/** The raw argument text received so far. */
++	get text(): string {
++		return this.#text;
++	}
++
++	/** Append a piece of argument text; returns the partial arguments, a new object whenever they changed. */
++	append(delta: string): ToolCall["arguments"] {
++		this.#text += delta;
++		this.#parser.append(delta);
++		return this.#partial();
++	}
++
++	/**
++	 * Take the provider's complete argument text. When it continues the text so far, returns the missing piece as
++	 * `delta`; otherwise starts over with `text`. Either way returns the partial arguments of `text`.
++	 */
++	replace(text: string): { readonly delta: string | undefined; readonly arguments: ToolCall["arguments"] } {
++		if (text.startsWith(this.#text)) {
++			const delta = text.slice(this.#text.length);
++			return { delta, arguments: delta === "" ? this.#partial() : this.append(delta) };
++		}
++		this.#text = "";
++		this.#parser = new StreamingJsonParser();
++		return { delta: undefined, arguments: this.append(text) };
++	}
++
++	#partial(): ToolCall["arguments"] {
++		const snapshot = this.#parser.snapshot();
++		if (snapshot === this.#snapshot) return this.#arguments;
++		this.#snapshot = snapshot;
++		// Tool arguments are an object; any other partial value shows as no arguments yet.
++		this.#arguments =
++			typeof snapshot === "object" && snapshot !== null && !Array.isArray(snapshot)
++				? (snapshot as ToolCall["arguments"])
++				: {};
++		return this.#arguments;
++	}
++}
++
++const SIMPLE_ESCAPES: Readonly<Record<string, string>> = {
++	'"': '"',
++	"\\": "\\",
++	"/": "/",
++	b: "\b",
++	f: "\f",
++	n: "\n",
++	r: "\r",
++	t: "\t",
++};
++
++function isDelimiter(char: string): boolean {
++	return (
++		char === " " ||
++		char === "\t" ||
++		char === "\n" ||
++		char === "\r" ||
++		char === "," ||
++		char === ":" ||
++		char === "{" ||
++		char === "}" ||
++		char === "[" ||
++		char === "]" ||
++		char === '"'
++	);
++}
++
++function isHexDigit(char: string): boolean {
++	return (char >= "0" && char <= "9") || (char >= "a" && char <= "f") || (char >= "A" && char <= "F");
++}
++
++/** The value of a complete number or literal token; `undefined` for anything else, which is dropped. */
++function scalarValue(token: string): JsonValue | undefined {
++	for (const [literal, value] of LITERALS) if (token === literal) return value;
++	return NUMBER.test(token) ? Number(token) : undefined;
++}
++
++/** The value an unterminated number or literal token shows. */
++function pendingScalarValue(token: string): JsonValue | undefined {
++	for (const [literal, value] of LITERALS) if (literal.startsWith(token)) return value;
++	if (NUMBER.test(token)) return Number(token);
++	const mantissa = NUMBER_WITHOUT_EXPONENT_DIGITS.exec(token);
++	return mantissa === null ? undefined : Number(mantissa[1]);
++}
++
++function setSlot(container: JsonContainer, slot: Slot, value: JsonValue): void {
++	if (slot.kind === "element") (container as JsonValue[])[slot.index] = value;
++	else if (slot.kind === "member") setMember(container as { [key: string]: JsonValue }, slot.key, value);
++}
++
++function setMember(members: { [key: string]: JsonValue }, key: string, value: JsonValue): void {
++	// `__proto__` must become an own member, as in JSON.parse(), not the prototype.
++	if (key === "__proto__") {
++		Object.defineProperty(members, key, { value, writable: true, enumerable: true, configurable: true });
++	} else {
++		members[key] = value;
++	}
++}
+diff -ruN -x .git a/packages/ai/test/bedrock-stream-state.test.ts b/packages/ai/test/bedrock-stream-state.test.ts
+--- a/packages/ai/test/bedrock-stream-state.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/packages/ai/test/bedrock-stream-state.test.ts	2026-12-08 21:38:33.000492647 +0000
+@@ -0,0 +1,202 @@
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import { allocatedBytes } from "./memory-helpers.ts";
++
++// #9265: Bedrock re-parsed the accumulated tool-call arguments on every delta. Its scratch fields of 0.85.1 (`index`,
++// `partialJson`, the encrypted reasoning bytes) stay on the blocks while streaming and are stripped at the end.
++
++const bedrockMock = vi.hoisted(() => ({ streamEvents: undefined as (() => Iterable<unknown>) | undefined }));
++
++vi.mock("@aws-sdk/client-bedrock-runtime", () => {
++	class BedrockRuntimeServiceException extends Error {}
++
++	class BedrockRuntimeClient {
++		send(): Promise<unknown> {
++			const events = bedrockMock.streamEvents;
++			if (!events) return Promise.reject(new Error("mock send"));
++			return Promise.resolve({
++				$metadata: { httpStatusCode: 200 },
++				stream: (async function* () {
++					yield* events();
++				})(),
++			});
++		}
++	}
++
++	class ConverseStreamCommand {
++		readonly input: unknown;
++
++		constructor(input: unknown) {
++			this.input = input;
++		}
++	}
++
++	return {
++		BedrockRuntimeClient,
++		BedrockRuntimeServiceException,
++		ConverseStreamCommand,
++		StopReason: {
++			END_TURN: "end_turn",
++			STOP_SEQUENCE: "stop_sequence",
++			MAX_TOKENS: "max_tokens",
++			MODEL_CONTEXT_WINDOW_EXCEEDED: "model_context_window_exceeded",
++			TOOL_USE: "tool_use",
++		},
++		CachePointType: { DEFAULT: "default" },
++		CacheTTL: { ONE_HOUR: "ONE_HOUR" },
++		ConversationRole: { ASSISTANT: "assistant", USER: "user" },
++		ImageFormat: { JPEG: "jpeg", PNG: "png", GIF: "gif", WEBP: "webp" },
++		ToolResultStatus: { ERROR: "error", SUCCESS: "success" },
++	};
++});
++
++import { stream as streamBedrock } from "../src/api/bedrock-converse-stream.ts";
++import type { AssistantMessage, Context, Model } from "../src/types.ts";
++import { parseStreamingJson } from "../src/utils/json-parse.ts";
++
++const model: Model<"bedrock-converse-stream"> = {
++	id: "global.anthropic.claude-test",
++	name: "Claude Test",
++	api: "bedrock-converse-stream",
++	provider: "amazon-bedrock",
++	baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com",
++	reasoning: false,
++	input: ["text"],
++	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
++	contextWindow: 200_000,
++	maxTokens: 64_000,
++};
++
++const context: Context = { messages: [{ role: "user", content: "write", timestamp: 0 }] };
++
++const content = Array.from({ length: 20_000 }, (_, line) => `const line${line} = "value ${line}"; // \\ done\n`).join(
++	"",
++);
++
++function writeCall(size: number) {
++	const args = { path: "/src/file.ts", content: content.slice(0, size) };
++	return { args, text: JSON.stringify(args) };
++}
++
++/** Encrypted reasoning, then a `write` tool call whose arguments arrive in 32-character deltas. */
++function* events(text: string): Generator<unknown> {
++	yield { messageStart: { role: "assistant" } };
++	yield {
++		contentBlockDelta: {
++			contentBlockIndex: 0,
++			delta: { reasoningContent: { redactedContent: new Uint8Array([1, 2]) } },
++		},
++	};
++	yield {
++		contentBlockDelta: {
++			contentBlockIndex: 0,
++			delta: { reasoningContent: { redactedContent: new Uint8Array([3]) } },
++		},
++	};
++	yield { contentBlockStop: { contentBlockIndex: 0 } };
++	yield { contentBlockStart: { contentBlockIndex: 1, start: { toolUse: { toolUseId: "tool_1", name: "write" } } } };
++	for (let index = 0; index < text.length; index += 32) {
++		yield {
++			contentBlockDelta: { contentBlockIndex: 1, delta: { toolUse: { input: text.slice(index, index + 32) } } },
++		};
++	}
++	yield { contentBlockStop: { contentBlockIndex: 1 } };
++	yield { messageStop: { stopReason: "tool_use" } };
++}
++
++const BLOCK_KEYS: Record<string, readonly string[]> = {
++	text: ["type", "text", "textSignature"],
++	thinking: ["type", "thinking", "thinkingSignature", "redacted"],
++	toolCall: ["type", "id", "name", "arguments"],
++};
++
++/** Scratch keys Bedrock blocks already carried while streaming in 0.85.1; anything else is leaking stream state. */
++const STREAMING_KEYS: Record<string, readonly string[]> = {
++	text: ["index"],
++	thinking: ["index", "redactedChunks"],
++	toolCall: ["index", "partialJson"],
++};
++
++function expectNoStreamState(message: AssistantMessage, streaming = false): void {
++	for (const block of message.content) {
++		const allowed = streaming ? [...BLOCK_KEYS[block.type], ...STREAMING_KEYS[block.type]] : BLOCK_KEYS[block.type];
++		for (const key of Object.keys(block)) expect(allowed, `${block.type}.${key}`).toContain(key);
++	}
++}
++
++describe("Bedrock stream state", () => {
++	beforeEach(() => {
++		bedrockMock.streamEvents = undefined;
++	});
++
++	it("keeps stream state off partial blocks and finishes the tool call with its exact arguments", async () => {
++		const { args, text } = writeCall(5_000);
++		bedrockMock.streamEvents = () => events(text);
++		let shown = -1;
++		const stream = streamBedrock(model, context);
++		for await (const event of stream) {
++			if (event.type === "done" || event.type === "error") continue;
++			expectNoStreamState(event.partial, true);
++			if (event.type !== "toolcall_delta") continue;
++			const call = event.partial.content[event.contentIndex];
++			const partial = call?.type === "toolCall" ? call.arguments.content : undefined;
++			if (typeof partial !== "string") continue;
++			expect(args.content.startsWith(partial)).toBe(true);
++			expect(partial.length).toBeGreaterThanOrEqual(shown);
++			shown = partial.length;
++		}
++		const message = await stream.result();
++		expect(message.stopReason, message.errorMessage).toBe("toolUse");
++		expectNoStreamState(message);
++		expect(message.content).toEqual([
++			{ type: "thinking", thinking: "[Reasoning redacted]", thinkingSignature: "AQID", redacted: true },
++			{ type: "toolCall", id: "tool_1", name: "write", arguments: args },
++		]);
++	});
++
++	// A string cut off mid-way: the incremental snapshot keeps its trailing whitespace and shows the raw control
++	// character, while the final `parseStreamingJson` of the text trims the one and drops the other.
++	const UNCLOSED_CALLS = ['{"path":"a.ts","content":"line one  ', '{"path":"a.ts","content":"line\none'];
++
++	function* unclosedCall(text: string, terminal: unknown): Generator<unknown> {
++		yield { messageStart: { role: "assistant" } };
++		yield { contentBlockStart: { contentBlockIndex: 0, start: { toolUse: { toolUseId: "tool_1", name: "write" } } } };
++		for (let index = 0; index < text.length; index += 7) {
++			yield {
++				contentBlockDelta: { contentBlockIndex: 0, delta: { toolUse: { input: text.slice(index, index + 7) } } },
++			};
++		}
++		yield terminal;
++	}
++
++	it.each(UNCLOSED_CALLS)("finishes a call without contentBlockStop on messageStop: %j", async (text) => {
++		bedrockMock.streamEvents = () => unclosedCall(text, { messageStop: { stopReason: "tool_use" } });
++		const message = await streamBedrock(model, context).result();
++		expect(message.stopReason, message.errorMessage).toBe("toolUse");
++		expectNoStreamState(message);
++		expect(message.content).toEqual([
++			{ type: "toolCall", id: "tool_1", name: "write", arguments: parseStreamingJson(text) },
++		]);
++	});
++
++	it.each(UNCLOSED_CALLS)("finishes a call without contentBlockStop on a stream error: %j", async (text) => {
++		bedrockMock.streamEvents = () => unclosedCall(text, { internalServerException: new Error("boom") });
++		const message = await streamBedrock(model, context).result();
++		expect(message.stopReason).toBe("error");
++		expectNoStreamState(message);
++		expect(message.content).toEqual([
++			{ type: "toolCall", id: "tool_1", name: "write", arguments: parseStreamingJson(text) },
++		]);
++	});
++
++	it("allocates linearly in the argument text", async () => {
++		const run = async (size: number) => {
++			const { text } = writeCall(size);
++			bedrockMock.streamEvents = () => events(text);
++			return allocatedBytes(() => streamBedrock(model, context).result());
++		};
++		const small = await run(25_000);
++		const large = await run(250_000);
++		expect(large / small).toBeLessThan(25);
++		expect(large / writeCall(250_000).text.length).toBeLessThan(5_000);
++	});
++});
+diff -ruN -x .git a/packages/ai/test/data/json-test-suite.json b/packages/ai/test/data/json-test-suite.json
+--- a/packages/ai/test/data/json-test-suite.json	1970-01-01 00:00:00.000000000 +0000
++++ b/packages/ai/test/data/json-test-suite.json	2026-12-08 18:36:19.640440338 +0000
+@@ -0,0 +1,322 @@
++{
++	"source": "https://github.com/nst/JSONTestSuite (test_parsing, files up to 2 KB)",
++	"license": "MIT License, Copyright (c) 2016 Nicolas Seriot",
++	"files": {
++		"i_number_double_huge_neg_exp.json": "WzEyMy40NTZlLTc4OV0=",
++		"i_number_huge_exp.json": "WzAuNGUwMDY2OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk2OTk5OTk5OTAwNl0=",
++		"i_number_neg_int_huge_exp.json": "Wy0xZSs5OTk5XQ==",
++		"i_number_pos_double_huge_exp.json": "WzEuNWUrOTk5OV0=",
++		"i_number_real_neg_overflow.json": "Wy0xMjMxMjNlMTAwMDAwXQ==",
++		"i_number_real_pos_overflow.json": "WzEyMzEyM2UxMDAwMDBd",
++		"i_number_real_underflow.json": "WzEyM2UtMTAwMDAwMDBd",
++		"i_number_too_big_neg_int.json": "Wy0xMjMxMjMxMjMxMjMxMjMxMjMxMjMxMjMxMjMxMjNd",
++		"i_number_too_big_pos_int.json": "WzEwMDAwMDAwMDAwMDAwMDAwMDAwMF0=",
++		"i_number_very_big_negative_int.json": "Wy0yMzc0NjIzNzQ2NzMyNzY4OTQyNzk4MzI3NDk4MzI0MjM0Nzk4MjMyNDYzMjc4NDZd",
++		"i_object_key_lone_2nd_surrogate.json": "eyJcdURGQUEiOjB9",
++		"i_string_1st_surrogate_but_2nd_missing.json": "WyJcdURBREEiXQ==",
++		"i_string_1st_valid_surrogate_2nd_invalid.json": "WyJcdUQ4ODhcdTEyMzQiXQ==",
++		"i_string_UTF-16LE_with_BOM.json": "//5bACIA6QAiAF0A",
++		"i_string_UTF-8_invalid_sequence.json": "WyLml6XRiPoiXQ==",
++		"i_string_UTF8_surrogate_U+D800.json": "WyLtoIAiXQ==",
++		"i_string_incomplete_surrogate_and_escape_valid.json": "WyJcdUQ4MDBcbiJd",
++		"i_string_incomplete_surrogate_pair.json": "WyJcdURkMWVhIl0=",
++		"i_string_incomplete_surrogates_escape_valid.json": "WyJcdUQ4MDBcdUQ4MDBcbiJd",
++		"i_string_invalid_lonely_surrogate.json": "WyJcdWQ4MDAiXQ==",
++		"i_string_invalid_surrogate.json": "WyJcdWQ4MDBhYmMiXQ==",
++		"i_string_invalid_utf-8.json": "WyL/Il0=",
++		"i_string_inverted_surrogates_U+1D11E.json": "WyJcdURkMWVcdUQ4MzQiXQ==",
++		"i_string_iso_latin_1.json": "WyLpIl0=",
++		"i_string_lone_second_surrogate.json": "WyJcdURGQUEiXQ==",
++		"i_string_lone_utf8_continuation_byte.json": "WyKBIl0=",
++		"i_string_not_in_unicode_range.json": "WyL0v7+/Il0=",
++		"i_string_overlong_sequence_2_bytes.json": "WyLAryJd",
++		"i_string_overlong_sequence_6_bytes.json": "WyL8g7+/v78iXQ==",
++		"i_string_overlong_sequence_6_bytes_null.json": "WyL8gICAgIAiXQ==",
++		"i_string_truncated-utf-8.json": "WyLg/yJd",
++		"i_string_utf16BE_no_BOM.json": "AFsAIgDpACIAXQ==",
++		"i_string_utf16LE_no_BOM.json": "WwAiAOkAIgBdAA==",
++		"i_structure_500_nested_arrays.json": "W1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tdXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXQ==",
++		"i_structure_UTF-8_BOM_empty_object.json": "77u/e30=",
++		"n_array_1_true_without_comma.json": "WzEgdHJ1ZV0=",
++		"n_array_a_invalid_utf8.json": "W2HlXQ==",
++		"n_array_colon_instead_of_comma.json": "WyIiOiAxXQ==",
++		"n_array_comma_after_close.json": "WyIiXSw=",
++		"n_array_comma_and_number.json": "WywxXQ==",
++		"n_array_double_comma.json": "WzEsLDJd",
++		"n_array_double_extra_comma.json": "WyJ4IiwsXQ==",
++		"n_array_extra_close.json": "WyJ4Il1d",
++		"n_array_extra_comma.json": "WyIiLF0=",
++		"n_array_incomplete.json": "WyJ4Ig==",
++		"n_array_incomplete_invalid_value.json": "W3g=",
++		"n_array_inner_array_no_comma.json": "WzNbNF1d",
++		"n_array_invalid_utf8.json": "W/9d",
++		"n_array_items_separated_by_semicolon.json": "WzE6Ml0=",
++		"n_array_just_comma.json": "Wyxd",
++		"n_array_just_minus.json": "Wy1d",
++		"n_array_missing_value.json": "WyAgICwgIiJd",
++		"n_array_newlines_unclosed.json": "WyJhIiwKNAosMSw=",
++		"n_array_number_and_comma.json": "WzEsXQ==",
++		"n_array_number_and_several_commas.json": "WzEsLF0=",
++		"n_array_spaces_vertical_tab_formfeed.json": "WyILYSJcZl0=",
++		"n_array_star_inside.json": "Wypd",
++		"n_array_unclosed.json": "WyIi",
++		"n_array_unclosed_trailing_comma.json": "WzEs",
++		"n_array_unclosed_with_new_lines.json": "WzEsCjEKLDE=",
++		"n_array_unclosed_with_object_inside.json": "W3t9",
++		"n_incomplete_false.json": "W2ZhbHNd",
++		"n_incomplete_null.json": "W251bF0=",
++		"n_incomplete_true.json": "W3RydV0=",
++		"n_multidigit_number_then_00.json": "MTIzAA==",
++		"n_number_++.json": "WysrMTIzNF0=",
++		"n_number_+1.json": "WysxXQ==",
++		"n_number_+Inf.json": "WytJbmZd",
++		"n_number_-01.json": "Wy0wMV0=",
++		"n_number_-1.0..json": "Wy0xLjAuXQ==",
++		"n_number_-2..json": "Wy0yLl0=",
++		"n_number_-NaN.json": "Wy1OYU5d",
++		"n_number_.-1.json": "Wy4tMV0=",
++		"n_number_.2e-3.json": "Wy4yZS0zXQ==",
++		"n_number_0.1.2.json": "WzAuMS4yXQ==",
++		"n_number_0.3e+.json": "WzAuM2UrXQ==",
++		"n_number_0.3e.json": "WzAuM2Vd",
++		"n_number_0.e1.json": "WzAuZTFd",
++		"n_number_0_capital_E+.json": "WzBFK10=",
++		"n_number_0_capital_E.json": "WzBFXQ==",
++		"n_number_0e+.json": "WzBlK10=",
++		"n_number_0e.json": "WzBlXQ==",
++		"n_number_1.0e+.json": "WzEuMGUrXQ==",
++		"n_number_1.0e-.json": "WzEuMGUtXQ==",
++		"n_number_1.0e.json": "WzEuMGVd",
++		"n_number_1_000.json": "WzEgMDAwLjBd",
++		"n_number_1eE2.json": "WzFlRTJd",
++		"n_number_2.e+3.json": "WzIuZSszXQ==",
++		"n_number_2.e-3.json": "WzIuZS0zXQ==",
++		"n_number_2.e3.json": "WzIuZTNd",
++		"n_number_9.e+.json": "WzkuZStd",
++		"n_number_Inf.json": "W0luZl0=",
++		"n_number_NaN.json": "W05hTl0=",
++		"n_number_U+FF11_fullwidth_digit_one.json": "W++8kV0=",
++		"n_number_expression.json": "WzErMl0=",
++		"n_number_hex_1_digit.json": "WzB4MV0=",
++		"n_number_hex_2_digits.json": "WzB4NDJd",
++		"n_number_infinity.json": "W0luZmluaXR5XQ==",
++		"n_number_invalid+-.json": "WzBlKy0xXQ==",
++		"n_number_invalid-negative-real.json": "Wy0xMjMuMTIzZm9vXQ==",
++		"n_number_invalid-utf-8-in-bigger-int.json": "WzEyM+Vd",
++		"n_number_invalid-utf-8-in-exponent.json": "WzFlMeVd",
++		"n_number_invalid-utf-8-in-int.json": "WzDlXQo=",
++		"n_number_minus_infinity.json": "Wy1JbmZpbml0eV0=",
++		"n_number_minus_sign_with_trailing_garbage.json": "Wy1mb29d",
++		"n_number_minus_space_1.json": "Wy0gMV0=",
++		"n_number_neg_int_starting_with_zero.json": "Wy0wMTJd",
++		"n_number_neg_real_without_int_part.json": "Wy0uMTIzXQ==",
++		"n_number_neg_with_garbage_at_end.json": "Wy0xeF0=",
++		"n_number_real_garbage_after_e.json": "WzFlYV0=",
++		"n_number_real_with_invalid_utf8_after_e.json": "WzFl5V0=",
++		"n_number_real_without_fractional_part.json": "WzEuXQ==",
++		"n_number_starting_with_dot.json": "Wy4xMjNd",
++		"n_number_with_alpha.json": "WzEuMmEtM10=",
++		"n_number_with_alpha_char.json": "WzEuODAxMTY3MDAzMzM3NjUxNEgtMzA4XQ==",
++		"n_number_with_leading_zero.json": "WzAxMl0=",
++		"n_object_bad_value.json": "WyJ4IiwgdHJ1dGhd",
++		"n_object_bracket_key.json": "e1s6ICJ4In0K",
++		"n_object_comma_instead_of_colon.json": "eyJ4IiwgbnVsbH0=",
++		"n_object_double_colon.json": "eyJ4Ijo6ImIifQ==",
++		"n_object_emoji.json": "e/Cfh6jwn4etfQ==",
++		"n_object_garbage_at_end.json": "eyJhIjoiYSIgMTIzfQ==",
++		"n_object_key_with_single_quotes.json": "e2tleTogJ3ZhbHVlJ30=",
++		"n_object_lone_continuation_byte_in_key_and_trailing_comma.json": "eyK5IjoiMCIsfQ==",
++		"n_object_missing_colon.json": "eyJhIiBifQ==",
++		"n_object_missing_key.json": "ezoiYiJ9",
++		"n_object_missing_semicolon.json": "eyJhIiAiYiJ9",
++		"n_object_missing_value.json": "eyJhIjo=",
++		"n_object_no-colon.json": "eyJhIg==",
++		"n_object_non_string_key.json": "ezE6MX0=",
++		"n_object_non_string_key_but_huge_number_instead.json": "ezk5OTlFOTk5OToxfQ==",
++		"n_object_repeated_null_null.json": "e251bGw6bnVsbCxudWxsOm51bGx9",
++		"n_object_several_trailing_commas.json": "eyJpZCI6MCwsLCwsfQ==",
++		"n_object_single_quote.json": "eydhJzowfQ==",
++		"n_object_trailing_comma.json": "eyJpZCI6MCx9",
++		"n_object_trailing_comment.json": "eyJhIjoiYiJ9LyoqLw==",
++		"n_object_trailing_comment_open.json": "eyJhIjoiYiJ9LyoqLy8=",
++		"n_object_trailing_comment_slash_open.json": "eyJhIjoiYiJ9Ly8=",
++		"n_object_trailing_comment_slash_open_incomplete.json": "eyJhIjoiYiJ9Lw==",
++		"n_object_two_commas_in_a_row.json": "eyJhIjoiYiIsLCJjIjoiZCJ9",
++		"n_object_unquoted_key.json": "e2E6ICJiIn0=",
++		"n_object_unterminated-value.json": "eyJhIjoiYQ==",
++		"n_object_with_single_string.json": "eyAiZm9vIiA6ICJiYXIiLCAiYSIgfQ==",
++		"n_object_with_trailing_garbage.json": "eyJhIjoiYiJ9Iw==",
++		"n_single_space.json": "IA==",
++		"n_string_1_surrogate_then_escape.json": "WyJcdUQ4MDBcIl0=",
++		"n_string_1_surrogate_then_escape_u.json": "WyJcdUQ4MDBcdSJd",
++		"n_string_1_surrogate_then_escape_u1.json": "WyJcdUQ4MDBcdTEiXQ==",
++		"n_string_1_surrogate_then_escape_u1x.json": "WyJcdUQ4MDBcdTF4Il0=",
++		"n_string_accentuated_char_no_quotes.json": "W8OpXQ==",
++		"n_string_backslash_00.json": "WyJcACJd",
++		"n_string_escape_x.json": "WyJceDAwIl0=",
++		"n_string_escaped_backslash_bad.json": "WyJcXFwiXQ==",
++		"n_string_escaped_ctrl_char_tab.json": "WyJcCSJd",
++		"n_string_escaped_emoji.json": "WyJc8J+MgCJd",
++		"n_string_incomplete_escape.json": "WyJcIl0=",
++		"n_string_incomplete_escaped_character.json": "WyJcdTAwQSJd",
++		"n_string_incomplete_surrogate.json": "WyJcdUQ4MzRcdURkIl0=",
++		"n_string_incomplete_surrogate_escape_invalid.json": "WyJcdUQ4MDBcdUQ4MDBceCJd",
++		"n_string_invalid-utf-8-in-escape.json": "WyJcdeUiXQ==",
++		"n_string_invalid_backslash_esc.json": "WyJcYSJd",
++		"n_string_invalid_unicode_escape.json": "WyJcdXFxcXEiXQ==",
++		"n_string_invalid_utf8_after_escape.json": "WyJc5SJd",
++		"n_string_leading_uescaped_thinspace.json": "W1x1MDAyMCJhc2QiXQ==",
++		"n_string_no_quotes_with_bad_escape.json": "W1xuXQ==",
++		"n_string_single_doublequote.json": "Ig==",
++		"n_string_single_quote.json": "WydzaW5nbGUgcXVvdGUnXQ==",
++		"n_string_single_string_no_double_quotes.json": "YWJj",
++		"n_string_start_escape_unclosed.json": "WyJc",
++		"n_string_unescaped_ctrl_char.json": "WyJhAGEiXQ==",
++		"n_string_unescaped_newline.json": "WyJuZXcKbGluZSJd",
++		"n_string_unescaped_tab.json": "WyIJIl0=",
++		"n_string_unicode_CapitalU.json": "IlxVQTY2RCI=",
++		"n_string_with_trailing_garbage.json": "IiJ4",
++		"n_structure_U+2060_word_joined.json": "W+KBoF0=",
++		"n_structure_UTF8_BOM_no_data.json": "77u/",
++		"n_structure_angle_bracket_..json": "PC4+",
++		"n_structure_angle_bracket_null.json": "WzxudWxsPl0=",
++		"n_structure_array_trailing_garbage.json": "WzFdeA==",
++		"n_structure_array_with_extra_array_close.json": "WzFdXQ==",
++		"n_structure_array_with_unclosed_string.json": "WyJhc2Rd",
++		"n_structure_ascii-unicode-identifier.json": "YcOl",
++		"n_structure_capitalized_True.json": "W1RydWVd",
++		"n_structure_close_unopened_array.json": "MV0=",
++		"n_structure_comma_instead_of_closing_brace.json": "eyJ4IjogdHJ1ZSw=",
++		"n_structure_double_array.json": "W11bXQ==",
++		"n_structure_end_array.json": "XQ==",
++		"n_structure_incomplete_UTF8_BOM.json": "77t7fQ==",
++		"n_structure_lone-invalid-utf-8.json": "5Q==",
++		"n_structure_lone-open-bracket.json": "Ww==",
++		"n_structure_no_data.json": "",
++		"n_structure_null-byte-outside-string.json": "WwBd",
++		"n_structure_number_with_trailing_garbage.json": "MkA=",
++		"n_structure_object_followed_by_closing_object.json": "e319",
++		"n_structure_object_unclosed_no_value.json": "eyIiOg==",
++		"n_structure_object_with_comment.json": "eyJhIjovKmNvbW1lbnQqLyJiIn0=",
++		"n_structure_object_with_trailing_garbage.json": "eyJhIjogdHJ1ZX0gIngi",
++		"n_structure_open_array_apostrophe.json": "Wyc=",
++		"n_structure_open_array_comma.json": "Wyw=",
++		"n_structure_open_array_open_object.json": "W3s=",
++		"n_structure_open_array_open_string.json": "WyJh",
++		"n_structure_open_array_string.json": "WyJhIg==",
++		"n_structure_open_object.json": "ew==",
++		"n_structure_open_object_close_array.json": "e10=",
++		"n_structure_open_object_comma.json": "eyw=",
++		"n_structure_open_object_open_array.json": "e1s=",
++		"n_structure_open_object_open_string.json": "eyJh",
++		"n_structure_open_object_string_with_apostrophes.json": "eydhJw==",
++		"n_structure_open_open.json": "WyJce1siXHtbIlx7WyJcew==",
++		"n_structure_single_eacute.json": "6Q==",
++		"n_structure_single_star.json": "Kg==",
++		"n_structure_trailing_#.json": "eyJhIjoiYiJ9I3t9",
++		"n_structure_uescaped_LF_before_string.json": "W1x1MDAwQSIiXQ==",
++		"n_structure_unclosed_array.json": "WzE=",
++		"n_structure_unclosed_array_partial_null.json": "WyBmYWxzZSwgbnVs",
++		"n_structure_unclosed_array_unfinished_false.json": "WyB0cnVlLCBmYWxz",
++		"n_structure_unclosed_array_unfinished_true.json": "WyBmYWxzZSwgdHJ1",
++		"n_structure_unclosed_object.json": "eyJhc2QiOiJhc2Qi",
++		"n_structure_unicode-identifier.json": "w6U=",
++		"n_structure_whitespace_U+2060_word_joiner.json": "W+KBoF0=",
++		"n_structure_whitespace_formfeed.json": "Wwxd",
++		"y_array_arraysWithSpaces.json": "W1tdICAgXQ==",
++		"y_array_empty-string.json": "WyIiXQ==",
++		"y_array_empty.json": "W10=",
++		"y_array_ending_with_newline.json": "WyJhIl0=",
++		"y_array_false.json": "W2ZhbHNlXQ==",
++		"y_array_heterogeneous.json": "W251bGwsIDEsICIxIiwge31d",
++		"y_array_null.json": "W251bGxd",
++		"y_array_with_1_and_newline.json": "WzEKXQ==",
++		"y_array_with_leading_space.json": "IFsxXQ==",
++		"y_array_with_several_null.json": "WzEsbnVsbCxudWxsLG51bGwsMl0=",
++		"y_array_with_trailing_space.json": "WzJdIA==",
++		"y_number.json": "WzEyM2U2NV0=",
++		"y_number_0e+1.json": "WzBlKzFd",
++		"y_number_0e1.json": "WzBlMV0=",
++		"y_number_after_space.json": "WyA0XQ==",
++		"y_number_double_close_to_zero.json": "Wy0wLjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMV0K",
++		"y_number_int_with_exp.json": "WzIwZTFd",
++		"y_number_minus_zero.json": "Wy0wXQ==",
++		"y_number_negative_int.json": "Wy0xMjNd",
++		"y_number_negative_one.json": "Wy0xXQ==",
++		"y_number_negative_zero.json": "Wy0wXQ==",
++		"y_number_real_capital_e.json": "WzFFMjJd",
++		"y_number_real_capital_e_neg_exp.json": "WzFFLTJd",
++		"y_number_real_capital_e_pos_exp.json": "WzFFKzJd",
++		"y_number_real_exponent.json": "WzEyM2U0NV0=",
++		"y_number_real_fraction_exponent.json": "WzEyMy40NTZlNzhd",
++		"y_number_real_neg_exp.json": "WzFlLTJd",
++		"y_number_real_pos_exponent.json": "WzFlKzJd",
++		"y_number_simple_int.json": "WzEyM10=",
++		"y_number_simple_real.json": "WzEyMy40NTY3ODld",
++		"y_object.json": "eyJhc2QiOiJzZGYiLCAiZGZnIjoiZmdoIn0=",
++		"y_object_basic.json": "eyJhc2QiOiJzZGYifQ==",
++		"y_object_duplicated_key.json": "eyJhIjoiYiIsImEiOiJjIn0=",
++		"y_object_duplicated_key_and_value.json": "eyJhIjoiYiIsImEiOiJiIn0=",
++		"y_object_empty.json": "e30=",
++		"y_object_empty_key.json": "eyIiOjB9",
++		"y_object_escaped_null_in_key.json": "eyJmb29cdTAwMDBiYXIiOiA0Mn0=",
++		"y_object_extreme_numbers.json": "eyAibWluIjogLTEuMGUrMjgsICJtYXgiOiAxLjBlKzI4IH0=",
++		"y_object_long_strings.json": "eyJ4IjpbeyJpZCI6ICJ4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4In1dLCAiaWQiOiAieHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eCJ9",
++		"y_object_simple.json": "eyJhIjpbXX0=",
++		"y_object_string_unicode.json": "eyJ0aXRsZSI6Ilx1MDQxZlx1MDQzZVx1MDQzYlx1MDQ0Mlx1MDQzZVx1MDQ0MFx1MDQzMCBcdTA0MTdcdTA0MzVcdTA0M2NcdTA0M2JcdTA0MzVcdTA0M2FcdTA0M2VcdTA0M2ZcdTA0MzAiIH0=",
++		"y_object_with_newlines.json": "ewoiYSI6ICJiIgp9",
++		"y_string_1_2_3_bytes_UTF-8_sequences.json": "WyJcdTAwNjBcdTAxMmFcdTEyQUIiXQ==",
++		"y_string_accepted_surrogate_pair.json": "WyJcdUQ4MDFcdWRjMzciXQ==",
++		"y_string_accepted_surrogate_pairs.json": "WyJcdWQ4M2RcdWRlMzlcdWQ4M2RcdWRjOGQiXQ==",
++		"y_string_allowed_escapes.json": "WyJcIlxcXC9cYlxmXG5cclx0Il0=",
++		"y_string_backslash_and_u_escaped_zero.json": "WyJcXHUwMDAwIl0=",
++		"y_string_backslash_doublequotes.json": "WyJcIiJd",
++		"y_string_comments.json": "WyJhLypiKi9jLypkLy9lIl0=",
++		"y_string_double_escape_a.json": "WyJcXGEiXQ==",
++		"y_string_double_escape_n.json": "WyJcXG4iXQ==",
++		"y_string_escaped_control_character.json": "WyJcdTAwMTIiXQ==",
++		"y_string_escaped_noncharacter.json": "WyJcdUZGRkYiXQ==",
++		"y_string_in_array.json": "WyJhc2QiXQ==",
++		"y_string_in_array_with_leading_space.json": "WyAiYXNkIl0=",
++		"y_string_last_surrogates_1_and_2.json": "WyJcdURCRkZcdURGRkYiXQ==",
++		"y_string_nbsp_uescaped.json": "WyJuZXdcdTAwQTBsaW5lIl0=",
++		"y_string_nonCharacterInUTF-8_U+10FFFF.json": "WyL0j7+/Il0=",
++		"y_string_nonCharacterInUTF-8_U+FFFF.json": "WyLvv78iXQ==",
++		"y_string_null_escape.json": "WyJcdTAwMDAiXQ==",
++		"y_string_one-byte-utf-8.json": "WyJcdTAwMmMiXQ==",
++		"y_string_pi.json": "WyLPgCJd",
++		"y_string_reservedCharacterInUTF-8_U+1BFFF.json": "WyLwm7+/Il0=",
++		"y_string_simple_ascii.json": "WyJhc2QgIl0=",
++		"y_string_space.json": "IiAi",
++		"y_string_surrogates_U+1D11E_MUSICAL_SYMBOL_G_CLEF.json": "WyJcdUQ4MzRcdURkMWUiXQ==",
++		"y_string_three-byte-utf-8.json": "WyJcdTA4MjEiXQ==",
++		"y_string_two-byte-utf-8.json": "WyJcdTAxMjMiXQ==",
++		"y_string_u+2028_line_sep.json": "WyLigKgiXQ==",
++		"y_string_u+2029_par_sep.json": "WyLigKkiXQ==",
++		"y_string_uEscape.json": "WyJcdTAwNjFcdTMwYWZcdTMwRUFcdTMwYjkiXQ==",
++		"y_string_uescaped_newline.json": "WyJuZXdcdTAwMEFsaW5lIl0=",
++		"y_string_unescaped_char_delete.json": "WyJ/Il0=",
++		"y_string_unicode.json": "WyJcdUE2NkQiXQ==",
++		"y_string_unicodeEscapedBackslash.json": "WyJcdTAwNUMiXQ==",
++		"y_string_unicode_2.json": "WyLijYLjiLTijYIiXQ==",
++		"y_string_unicode_U+10FFFE_nonchar.json": "WyJcdURCRkZcdURGRkUiXQ==",
++		"y_string_unicode_U+1FFFE_nonchar.json": "WyJcdUQ4M0ZcdURGRkUiXQ==",
++		"y_string_unicode_U+200B_ZERO_WIDTH_SPACE.json": "WyJcdTIwMEIiXQ==",
++		"y_string_unicode_U+2064_invisible_plus.json": "WyJcdTIwNjQiXQ==",
++		"y_string_unicode_U+FDD0_nonchar.json": "WyJcdUZERDAiXQ==",
++		"y_string_unicode_U+FFFE_nonchar.json": "WyJcdUZGRkUiXQ==",
++		"y_string_unicode_escaped_double_quote.json": "WyJcdTAwMjIiXQ==",
++		"y_string_utf8.json": "WyLigqzwnYSeIl0=",
++		"y_string_with_del_character.json": "WyJhf2EiXQ==",
++		"y_structure_lonely_false.json": "ZmFsc2U=",
++		"y_structure_lonely_int.json": "NDI=",
++		"y_structure_lonely_negative_real.json": "LTAuMQ==",
++		"y_structure_lonely_null.json": "bnVsbA==",
++		"y_structure_lonely_string.json": "ImFzZCI=",
++		"y_structure_lonely_true.json": "dHJ1ZQ==",
++		"y_structure_string_empty.json": "IiI=",
++		"y_structure_trailing_newline.json": "WyJhIl0K",
++		"y_structure_true_in_array.json": "W3RydWVd",
++		"y_structure_whitespace_array.json": "IFtdIA=="
++	}
++}
+\ No newline at end of file
+diff -ruN -x .git a/packages/ai/test/json-parse.test.ts b/packages/ai/test/json-parse.test.ts
+--- a/packages/ai/test/json-parse.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/packages/ai/test/json-parse.test.ts	2026-12-08 18:36:19.684441644 +0000
+@@ -0,0 +1,22 @@
++import { describe, expect, it } from "vitest";
++import { parseStreamingJson } from "../src/utils/json-parse.ts";
++
++describe("parseStreamingJson", () => {
++	// #10868
++	it("keeps invalid \\u escapes as literal text without dropping fields", () => {
++		expect(parseStreamingJson(String.raw`{"text":"\url{x}"}`)).toEqual({ text: "\\url{x}" });
++		expect(parseStreamingJson(String.raw`{"path":"a.tex","content":"\usepackage{x}","mode":"w"}`)).toEqual({
++			path: "a.tex",
++			content: "\\usepackage{x}",
++			mode: "w",
++		});
++	});
++
++	it("decodes valid \\u escapes", () => {
++		expect(parseStreamingJson(String.raw`{"text":"caf\u00e9 \url"}`)).toEqual({ text: "café \\url" });
++	});
++
++	it("omits a \\u escape that is cut off mid-stream", () => {
++		expect(parseStreamingJson(String.raw`{"text":"ab\u00`)).toEqual({ text: "ab" });
++	});
++});
+diff -ruN -x .git a/packages/ai/test/memory-helpers.ts b/packages/ai/test/memory-helpers.ts
+--- a/packages/ai/test/memory-helpers.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/packages/ai/test/memory-helpers.ts	2026-12-08 18:36:19.652440694 +0000
+@@ -0,0 +1,39 @@
++// GC-based measurements for cost guards and leak tests: bytes a function allocates, and collecting garbage on demand.
++import { GCProfiler, getHeapStatistics, setFlagsFromString } from "node:v8";
++import { runInNewContext } from "node:vm";
++
++setFlagsFromString("--expose-gc");
++const gc = runInNewContext("gc") as () => void;
++
++/** Run a full garbage collection a few times, yielding in between so finalizers and weak references settle. */
++export async function collectGarbage(): Promise<void> {
++	for (let round = 0; round < 4; round++) {
++		await new Promise((resolve) => setImmediate(resolve));
++		gc();
++	}
++}
++
++/**
++ * Bytes `run` allocates on the JavaScript heap, including garbage collected while it ran: the heap growth plus what
++ * every collection during the run freed.
++ */
++export async function allocatedBytes(run: () => unknown): Promise<number> {
++	gc();
++	const profiler = new GCProfiler();
++	profiler.start();
++	const before = getHeapStatistics().used_heap_size;
++	await run();
++	const after = getHeapStatistics().used_heap_size;
++	const { statistics } = profiler.stop();
++	let freed = 0;
++	for (const collection of statistics) {
++		freed += collection.beforeGC.heapStatistics.usedHeapSize - collection.afterGC.heapStatistics.usedHeapSize;
++	}
++	return after - before + freed;
++}
++
++/** Whether `reference` is collected once nothing else holds its target. */
++export async function isCollected(reference: WeakRef<object>): Promise<boolean> {
++	await collectGarbage();
++	return reference.deref() === undefined;
++}
+diff -ruN -x .git a/packages/ai/test/streaming-json.test.ts b/packages/ai/test/streaming-json.test.ts
+--- a/packages/ai/test/streaming-json.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/packages/ai/test/streaming-json.test.ts	2026-12-08 18:36:31.056778804 +0000
+@@ -0,0 +1,845 @@
++import { readFileSync } from "node:fs";
++import { describe, expect, it } from "vitest";
++import type { JsonValue } from "../src/types.ts";
++import { parseStreamingJson } from "../src/utils/json-parse.ts";
++import { type JsonChange, StreamingJsonParser, ToolCallArgumentsStream } from "../src/utils/streaming-json.ts";
++import { allocatedBytes, collectGarbage } from "./memory-helpers.ts";
++
++// #9265: streamed tool-call arguments were re-parsed in full on every delta.
++
++/** Seeded random numbers, so every run checks the same documents. */
++function random(seed: number): () => number {
++	let state = seed;
++	return () => {
++		state = (state * 1103515245 + 12345) & 0x7fffffff;
++		return state / 0x7fffffff;
++	};
++}
++
++type Random = () => number;
++
++const pick = <T>(rand: Random, items: readonly T[]): T => items[Math.floor(rand() * items.length)]!;
++
++const STRING_PIECES = [
++	"a",
++	"b",
++	"x y",
++	" ",
++	"\n",
++	"\t",
++	"\\",
++	'"',
++	"/",
++	"é",
++	"😀",
++	"\u0001",
++	"\u001f",
++	"\u2028",
++	"{",
++	"]",
++	",",
++];
++
++function randomString(rand: Random): string {
++	let text = "";
++	const length = Math.floor(rand() * 6);
++	for (let index = 0; index < length; index++) text += pick(rand, STRING_PIECES);
++	return text;
++}
++
++function randomScalar(rand: Random): JsonValue {
++	return pick(rand, [
++		() => randomString(rand),
++		() => Math.floor(rand() * 2000) - 1000,
++		() => rand() * 100,
++		() => 1e21,
++		() => -5e-8,
++		() => -0,
++		() => 0,
++		() => true,
++		() => false,
++		() => null,
++	])();
++}
++
++function randomValue(rand: Random, depth: number): JsonValue {
++	const roll = rand();
++	if (depth > 3 || roll < 0.3) return randomScalar(rand);
++	if (roll < 0.65) {
++		const members: { [key: string]: JsonValue } = {};
++		const count = Math.floor(rand() * 4);
++		for (let index = 0; index < count; index++) members[randomString(rand)] = randomValue(rand, depth + 1);
++		return members;
++	}
++	return Array.from({ length: Math.floor(rand() * 4) }, () => randomValue(rand, depth + 1));
++}
++
++/** JSON text of `value`, with random insignificant whitespace when `spaced`. */
++function render(value: JsonValue, rand: Random, spaced: boolean): string {
++	const space = () => (spaced ? pick(rand, ["", "", " ", "\n  ", "\t", "\r\n"]) : "");
++	if (Array.isArray(value)) {
++		return `[${space()}${value.map((item) => render(item, rand, spaced)).join(`${space()},${space()}`)}${space()}]`;
++	}
++	if (value !== null && typeof value === "object") {
++		const members = Object.entries(value).map(
++			([key, item]) => `${JSON.stringify(key)}${space()}:${space()}${render(item, rand, spaced)}`,
++		);
++		return `{${space()}${members.join(`${space()},${space()}`)}${space()}}`;
++	}
++	// JSON.stringify(-0) is "0"; keep the sign so the text parses back to the same value.
++	return Object.is(value, -0) ? "-0" : JSON.stringify(value);
++}
++
++function randomDocuments(seed: number, count: number, spaced: boolean): string[] {
++	const rand = random(seed);
++	return Array.from({ length: count }, () =>
++		render(
++			rand() < 0.8 ? { path: randomString(rand), args: randomValue(rand, 0) } : randomValue(rand, 0),
++			rand,
++			spaced,
++		),
++	);
++}
++
++/** Whether the reference shows unterminated numbers and literals, as snapshots do; changes leave them out. */
++let pendingScalars = true;
++
++/**
++ * Reference for `StreamingJsonParser` on a prefix of valid JSON (strings may also hold raw control characters and
++ * invalid escapes): a plain recursive-descent reading of the whole prefix that follows the documented rules. It is
++ * written independently of the incremental parser so the two check each other.
++ */
++function referenceSnapshot(text: string, options: { pendingScalars?: boolean } = {}): JsonValue | undefined {
++	pendingScalars = options.pendingScalars ?? true;
++	const read = readValue(text, skipSpace(text, 0));
++	return read === undefined ? undefined : read.value;
++}
++
++type Read = { readonly value: JsonValue; readonly complete: boolean; readonly end: number };
++
++const SPACE = " \t\n\r";
++
++function skipSpace(text: string, start: number): number {
++	let index = start;
++	while (index < text.length && SPACE.includes(text[index]!)) index++;
++	return index;
++}
++
++function readValue(text: string, start: number): Read | undefined {
++	if (start >= text.length) return undefined;
++	const char = text[start];
++	if (char === '"') return readString(text, start);
++	if (char === "{") return readObject(text, start);
++	if (char === "[") return readArray(text, start);
++	return readScalar(text, start);
++}
++
++const SIMPLE: Record<string, string> = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
++
++function readString(text: string, start: number): Read & { readonly value: string } {
++	let value = "";
++	let index = start + 1;
++	while (index < text.length) {
++		const char = text[index]!;
++		if (char === '"') return { value, complete: true, end: index + 1 };
++		if (char !== "\\") {
++			value += char;
++			index++;
++			continue;
++		}
++		const next = text[index + 1];
++		if (next === undefined) return { value, complete: false, end: text.length };
++		if (SIMPLE[next] !== undefined) {
++			value += SIMPLE[next];
++			index += 2;
++			continue;
++		}
++		if (next === "u") {
++			let end = index + 2;
++			while (end < index + 6 && end < text.length && /[0-9a-fA-F]/.test(text[end]!)) end++;
++			if (end === index + 6) {
++				value += String.fromCharCode(Number.parseInt(text.slice(index + 2, end), 16));
++				index = end;
++				continue;
++			}
++			if (end === text.length) return { value, complete: false, end };
++			// Not four hex digits: the escape stays literal and the next character is read normally.
++			value += text.slice(index, end);
++			index = end;
++			continue;
++		}
++		// Invalid escape: the backslash stays literal and the next character is read normally.
++		value += "\\";
++		index++;
++	}
++	return { value, complete: false, end: text.length };
++}
++
++function setOwn(members: { [key: string]: JsonValue }, key: string, value: JsonValue): void {
++	Object.defineProperty(members, key, { value, writable: true, enumerable: true, configurable: true });
++}
++
++function readObject(text: string, start: number): Read {
++	const members: { [key: string]: JsonValue } = {};
++	const partial = { value: members, complete: false, end: text.length };
++	let index = skipSpace(text, start + 1);
++	if (index >= text.length) return partial;
++	if (text[index] === "}") return { value: members, complete: true, end: index + 1 };
++	for (;;) {
++		if (text[index] !== '"') throw new Error(`reference reads valid JSON only: ${JSON.stringify(text)}`);
++		const key = readString(text, index);
++		if (!key.complete) return partial;
++		index = skipSpace(text, key.end);
++		if (index >= text.length) return partial;
++		index = skipSpace(text, index + 1);
++		const member = readValue(text, index);
++		if (member === undefined) return partial;
++		setOwn(members, key.value, member.value);
++		if (!member.complete) return partial;
++		index = skipSpace(text, member.end);
++		if (index >= text.length) return partial;
++		if (text[index] === "}") return { value: members, complete: true, end: index + 1 };
++		index = skipSpace(text, index + 1);
++		if (index >= text.length) return partial;
++	}
++}
++
++function readArray(text: string, start: number): Read {
++	const elements: JsonValue[] = [];
++	const partial = { value: elements, complete: false, end: text.length };
++	let index = skipSpace(text, start + 1);
++	if (index >= text.length) return partial;
++	if (text[index] === "]") return { value: elements, complete: true, end: index + 1 };
++	for (;;) {
++		const element = readValue(text, index);
++		if (element === undefined) return partial;
++		elements.push(element.value);
++		if (!element.complete) return partial;
++		index = skipSpace(text, element.end);
++		if (index >= text.length) return partial;
++		if (text[index] === "]") return { value: elements, complete: true, end: index + 1 };
++		index = skipSpace(text, index + 1);
++		if (index >= text.length) return partial;
++	}
++}
++
++function readScalar(text: string, start: number): Read | undefined {
++	let end = start;
++	while (end < text.length && !`${SPACE},:{}[]"`.includes(text[end]!)) end++;
++	const token = text.slice(start, end);
++	if (end < text.length) return { value: JSON.parse(token) as JsonValue, complete: true, end };
++	if (!pendingScalars) return undefined;
++	// At the end of the text: a literal prefix, a number, or a number whose exponent has no digits yet.
++	for (const [literal, value] of [
++		["true", true],
++		["false", false],
++		["null", null],
++	] as const) {
++		if (literal.startsWith(token)) return { value, complete: false, end };
++	}
++	if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(token))
++		return { value: Number(token), complete: false, end };
++	const mantissa = /^(-?(?:0|[1-9]\d*)(?:\.\d+)?)[eE][+-]?$/.exec(token);
++	return mantissa === null ? undefined : { value: Number(mantissa[1]), complete: false, end };
++}
++
++type Step = { readonly read: string; readonly snapshot: JsonValue | undefined; readonly copy: JsonValue | undefined };
++
++/** Feed `text` in pieces; returns the snapshot after each piece, a copy taken right then, and the text read by then. */
++function stream(text: string, chunkSize: number | Random): Step[] {
++	const parser = new StreamingJsonParser();
++	const steps: Step[] = [];
++	for (let index = 0; index < text.length; ) {
++		const size = typeof chunkSize === "number" ? chunkSize : 1 + Math.floor(chunkSize() * 12);
++		parser.append(text.slice(index, index + size));
++		index += size;
++		const snapshot = parser.snapshot();
++		steps.push({ read: text.slice(0, index), snapshot, copy: structuredClone(snapshot) });
++	}
++	return steps;
++}
++
++function finalSnapshot(text: string, chunkSize = text.length || 1): JsonValue | undefined {
++	return stream(text, chunkSize).at(-1)?.snapshot;
++}
++
++const CHUNK_SIZES: readonly (number | "random")[] = [1, 2, 3, 7, "random"];
++
++/** A stable seed from the text, so random chunk sizes differ per document. */
++function read32(text: string): number {
++	let hash = 7;
++	for (let index = 0; index < text.length; index++) hash = (hash * 31 + text.charCodeAt(index)) | 0;
++	return Math.abs(hash) + 1;
++}
++
++describe("StreamingJsonParser differential fuzzing", () => {
++	it("matches the reference after every piece, at every chunk size, with insignificant whitespace", () => {
++		for (const text of randomDocuments(1, 250, true)) {
++			for (const size of CHUNK_SIZES) {
++				for (const { read, snapshot } of stream(text, size === "random" ? random(read32(text)) : size)) {
++					expect(snapshot, `${JSON.stringify(read)} (chunk size ${size})`).toEqual(referenceSnapshot(read));
++				}
++			}
++		}
++	});
++
++	it("matches today's parseStreamingJson at every prefix of compact documents", () => {
++		for (const text of randomDocuments(2, 400, false)) {
++			for (const { read, snapshot } of stream(text, 1)) {
++				// Documented differences: parseStreamingJson trims trailing whitespace, and shows an unfinished root
++				// `null` as {}.
++				if (/\s$/.test(read)) continue;
++				const expected = parseStreamingJson(read);
++				if (snapshot === null && "null".startsWith(read)) continue;
++				expect(snapshot ?? {}, JSON.stringify(read)).toEqual(expected);
++			}
++		}
++	});
++
++	it("reads complete documents exactly like JSON.parse", () => {
++		for (const text of [...randomDocuments(3, 300, true), ...randomDocuments(4, 300, false)]) {
++			const expected = JSON.parse(text) as JsonValue;
++			for (const size of CHUNK_SIZES) {
++				expect(finalSnapshot(text, size === "random" ? 5 : size), text).toEqual(expected);
++			}
++		}
++	});
++
++	it("never changes a snapshot once it is returned", () => {
++		for (const text of randomDocuments(5, 150, true)) {
++			for (const { snapshot, copy } of stream(text, random(read32(text)))) expect(snapshot).toEqual(copy);
++		}
++	});
++
++	it("repairs raw control characters and invalid escapes like parseStreamingJson, and shows them while streaming", () => {
++		const rand = random(6);
++		const malformed = ["\n", "\t", "\u0000", "\\d", "\\x41", "\\u12", "\\uZZZZ", "\\u00e9", "\\\\", "\\q"];
++		for (let round = 0; round < 300; round++) {
++			let content = "";
++			for (let index = 0; index < 6; index++) content += pick(rand, [...malformed, "a", " ", "é"]);
++			const text = `{"path":"p","content":"${content}","n":${round}}`;
++			// Complete text: the same repaired value as today's parser.
++			expect(finalSnapshot(text, 1), JSON.stringify(text)).toEqual(parseStreamingJson(text));
++			for (const { read, snapshot } of stream(text, 1)) {
++				expect(snapshot, JSON.stringify(read)).toEqual(referenceSnapshot(read));
++			}
++		}
++	});
++});
++
++describe("StreamingJsonParser strings", () => {
++	it("holds an escape back until it is complete, at every split position", () => {
++		for (const [text, value] of [
++			[String.raw`{"a":"x\u00e9y"}`, "xéy"],
++			[String.raw`{"a":"x\ny"}`, "x\ny"],
++			[String.raw`{"a":"x\\y"}`, "x\\y"],
++			[String.raw`{"a":"x\"y"}`, 'x"y'],
++			[String.raw`{"a":"x\/y"}`, "x/y"],
++		] as const) {
++			for (let split = 0; split <= text.length; split++) {
++				const parser = new StreamingJsonParser();
++				parser.append(text.slice(0, split));
++				expect(parser.snapshot(), text.slice(0, split)).toEqual(referenceSnapshot(text.slice(0, split)));
++				parser.append(text.slice(split));
++				expect(parser.snapshot()).toEqual({ a: value });
++			}
++		}
++	});
++
++	it("joins surrogate pairs split across pieces, escaped or raw", () => {
++		const escaped = String.raw`{"a":"\ud83d\ude00!"}`;
++		const raw = '{"a":"😀!"}';
++		for (const text of [escaped, raw]) {
++			for (let split = 0; split <= text.length; split++) {
++				const parser = new StreamingJsonParser();
++				parser.append(text.slice(0, split));
++				parser.snapshot();
++				parser.append(text.slice(split));
++				expect(parser.snapshot()).toEqual({ a: "😀!" });
++			}
++		}
++		// A high surrogate whose low half has not arrived shows alone, like JSON.parse() of the escape.
++		const parser = new StreamingJsonParser();
++		parser.append(String.raw`{"a":"\ud83d`);
++		expect(parser.snapshot()).toEqual({ a: "\ud83d" });
++	});
++
++	it("keeps trailing whitespace of an unterminated string", () => {
++		const parser = new StreamingJsonParser();
++		parser.append('{"code":"x\t\t  ');
++		expect(parser.snapshot()).toEqual({ code: "x\t\t  " });
++	});
++
++	it("keeps raw control characters and invalid escapes visible while streaming", () => {
++		const parser = new StreamingJsonParser();
++		parser.append('{"a":"x\ny \\d \\u12"');
++		expect(parser.snapshot()).toEqual({ a: "x\ny \\d \\u12" });
++	});
++
++	it("keeps invalid \\u escapes literal without dropping fields (#10868)", () => {
++		expect(finalSnapshot(String.raw`{"path":"a.tex","content":"\usepackage{x}","mode":"w"}`, 1)).toEqual({
++			path: "a.tex",
++			content: "\\usepackage{x}",
++			mode: "w",
++		});
++		expect(finalSnapshot(String.raw`{"text":"caf\u00e9 \url"}`, 3)).toEqual({ text: "café \\url" });
++		const parser = new StreamingJsonParser();
++		parser.append(String.raw`{"text":"ab\u00`);
++		expect(parser.snapshot()).toEqual({ text: "ab" });
++	});
++
++	it("makes `__proto__` an own member, as JSON.parse does", () => {
++		const text = '{"__proto__":{"polluted":true},"b":{"__proto__":"x"}}';
++		for (let split = 0; split <= text.length; split++) {
++			const parser = new StreamingJsonParser();
++			parser.append(text.slice(0, split));
++			const partial = parser.snapshot() as { [key: string]: JsonValue } | undefined;
++			if (partial !== undefined) expect(Object.getPrototypeOf(partial)).toBe(Object.prototype);
++			parser.append(text.slice(split));
++			const value = parser.snapshot() as { [key: string]: JsonValue };
++			expect(value).toEqual(JSON.parse(text));
++			expect(Object.getPrototypeOf(value)).toBe(Object.prototype);
++			expect(Object.hasOwn(value, "__proto__")).toBe(true);
++		}
++		expect(({} as { polluted?: boolean }).polluted).toBeUndefined();
++	});
++
++	it("keeps the last value of a duplicate key in the first key's position, as JSON.parse does", () => {
++		const text = '{"a":1,"b":2,"a":"three"}';
++		expect(Object.keys(finalSnapshot(text, 1) as object)).toEqual(Object.keys(JSON.parse(text)));
++		expect(finalSnapshot(text, 1)).toEqual(JSON.parse(text));
++	});
++});
++
++/** Expected values of the inputs, from other partial-JSON parsers' public test suites (see each table's source). */
++type Vector = readonly [input: string, expected: JsonValue | undefined];
++
++// partial-json (MIT, https://github.com/promplate/partial-json-parser-js/blob/main/tests/examples.test.js), with every
++// partial type allowed, as parseStreamingJson uses it.
++const PARTIAL_JSON_VECTORS: readonly Vector[] = [
++	['"', ""],
++	['["', [""]],
++	['{"": "', { "": "" }],
++	["n", null],
++	["t", true],
++	["f", false],
++	["0", 0],
++	["-1.25e+4", -1.25e4],
++	["-1.25e+", -1.25],
++	["-1.25e", -1.25],
++	// Differences, documented in streaming-json.ts: an invalid escape stays visible (partial-json cuts the string at
++	// the backslash), and `Infinity`/`NaN` words are not JSON and are dropped.
++	['" \\x12', " \\x12"],
++	["I", undefined],
++	["-I", undefined],
++	["N", undefined],
++];
++
++// Vercel AI SDK fixJson (Apache-2.0, https://github.com/vercel/ai/blob/main/packages/ai/src/util/fix-json.test.ts):
++// the expected values are JSON.parse() of its repaired texts.
++const FIX_JSON_VECTORS: readonly Vector[] = [
++	["", undefined],
++	["nul", null],
++	["t", true],
++	["fals", false],
++	["12.2", 12.2],
++	["-12", -12],
++	["-", undefined],
++	["2.5e", 2.5],
++	["2.5e-", 2.5],
++	["2.5e3", 2.5e3],
++	["-2.5e3", -2.5e3],
++	["2.5E", 2.5],
++	["2.5E-", 2.5],
++	["2.5E3", 2.5e3],
++	["-2.5E3", -2.5e3],
++	["12.34e", 12.34],
++	["5e", 5],
++	['"abc', "abc"],
++	['"value with \\"quoted\\" text and \\\\ escape', 'value with "quoted" text and \\ escape'],
++	['"value with \\', "value with "],
++	['"\\u', ""],
++	['"\\u12', ""],
++	['"text \\u00', "text "],
++	['{"a":"\\u12', { a: "" }],
++	['"value with unicode \u003C"', "value with unicode <"],
++	["[", []],
++	["[[1], [2", [[1], [2]]],
++	['[["1"], ["2', [["1"], ["2"]]],
++	["[[false], [nu", [[false], [null]]],
++	["[[[]], [[]", [[[]], [[]]]],
++	["[[{}], [{", [[{}], [{}]]],
++	["[1, ", [1]],
++	["[[], 123", [[], 123]],
++	['{"key":', {}],
++	['{"a": {"b": 1}, "c": {"d": 2', { a: { b: 1 }, c: { d: 2 } }],
++	['{"a": {"b": "1"}, "c": {"d": 2', { a: { b: "1" }, c: { d: 2 } }],
++	['{"a": {"b": false}, "c": {"d": 2', { a: { b: false }, c: { d: 2 } }],
++	['{"a": {"b": []}, "c": {"d": 2', { a: { b: [] }, c: { d: 2 } }],
++	['{"a": {"b": {}}, "c": {"d": 2', { a: { b: {} }, c: { d: 2 } }],
++	['{"ke', {}],
++	['{"k1": 1, "k2', { k1: 1 }],
++	['{"k1": 1, "k2":', { k1: 1 }],
++	['{"key": "value"  ', { key: "value" }],
++	['{"a": {"b": {}', { a: { b: {} } }],
++	["[1, [2, 3, [", [1, [2, 3, []]]],
++	["[false, [true, [", [false, [true, []]]],
++	['{"key": {"subKey":', { key: {} }],
++	['{"key": 123, "key2": {"subKey":', { key: 123, key2: {} }],
++	['{"key": null, "key2": {"subKey":', { key: null, key2: {} }],
++	['{"key": [1, 2, {', { key: [1, 2, {}] }],
++	['[1, 2, {"key": "value",', [1, 2, { key: "value" }]],
++	['{"a": {"b": ["c", {"d": "e",', { a: { b: ["c", { d: "e" }] } }],
++	['{"a": {"b": {"c": {"d":', { a: { b: { c: {} } } }],
++	['{"a": 1, "b": [', { a: 1, b: [] }],
++	['{"a": 1, "b": {', { a: 1, b: {} }],
++	['{"a": 1, "b": "', { a: 1, b: "" }],
++	[
++		'{\n  "a": [\n    {\n      "a1": "v1",\n      "a2": "v2",\n      "a3": "v3"\n    }\n  ],\n  "b": [\n    {\n      "b1": "n',
++		{ a: [{ a1: "v1", a2: "v2", a3: "v3" }], b: [{ b1: "n" }] },
++	],
++	['{"type":"div","children":[{"type":"Card","props":{}', { type: "div", children: [{ type: "Card", props: {} }] }],
++	// Difference: fixJson completes `12.` to 12; like parseStreamingJson, a number cut after its dot is omitted.
++	["12.", undefined],
++	["12.e", undefined],
++];
++
++describe("StreamingJsonParser ported test vectors", () => {
++	it.each([...PARTIAL_JSON_VECTORS, ...FIX_JSON_VECTORS])("reads %j", (input, expected) => {
++		for (const size of [input.length || 1, 1, 2]) {
++			expect(finalSnapshot(input, size)).toEqual(expected);
++		}
++	});
++
++	it("reads every JSONTestSuite document JSON.parse accepts exactly like it, and never throws on the rest", () => {
++		const suite = JSON.parse(readFileSync(new URL("./data/json-test-suite.json", import.meta.url), "utf8")) as {
++			files: Record<string, string>;
++		};
++		for (const [name, base64] of Object.entries(suite.files)) {
++			const text = Buffer.from(base64, "base64").toString("utf8");
++			let expected: JsonValue | undefined;
++			try {
++				expected = JSON.parse(text) as JsonValue;
++			} catch {
++				expected = undefined;
++			}
++			for (const size of [text.length || 1, 1, 3]) {
++				const snapshot = finalSnapshot(text, size);
++				if (expected !== undefined) expect(snapshot, name).toEqual(expected);
++				else expectJson(snapshot, name);
++			}
++		}
++	});
++});
++
++/** Asserts `value` is plain, finite JSON data: what consumers such as Durable's strict JSON copy accept. */
++function expectJson(value: JsonValue | undefined, label: string): void {
++	if (value === undefined || value === null || typeof value === "string" || typeof value === "boolean") return;
++	if (typeof value === "number") {
++		expect(Number.isFinite(value), label).toBe(true);
++		return;
++	}
++	expect([Object.prototype, Array.prototype], label).toContain(Object.getPrototypeOf(value));
++	for (const item of Object.values(value)) expectJson(item, label);
++}
++
++describe("StreamingJsonParser malformed text", () => {
++	const MALFORMED = [
++		'{"a":1 "b":2}',
++		'{"a" 1, "b": 2}',
++		"{a:1, 'b': 2}",
++		'{"a":1,,"b":2,}',
++		"[1 2, , 3,]",
++		'{"a":[1,2}, "b":3]',
++		"]]]}}}{",
++		'{"a":NaN,"b":Infinity,"c":-Infinity,"d":undefined,"e":1}',
++		'{"a":01,"b":1.,"c":.5,"d":+1,"e":0x10,"f":1e}',
++		'{"a":"x"} trailing garbage {"b":2}',
++		'{"a": tru, "b": nulll, "c": falsey}',
++		'{"a":{"b":{"c":',
++		'{"a\\": 1}',
++		'"unterminated \\',
++		'// comment\n{"a":1}',
++		'\u0000{\u0001"a"\u0002:\u00031}',
++		'{"a":"x"}}}]]]',
++	];
++
++	it("never throws, keeps snapshots plain JSON and unchanged, at every chunk size", () => {
++		for (const text of MALFORMED) {
++			for (const size of CHUNK_SIZES) {
++				const steps = stream(text, size === "random" ? random(read32(text)) : size);
++				for (const { snapshot, copy } of steps) {
++					expectJson(snapshot, text);
++					expect(snapshot).toEqual(copy);
++				}
++				// Every chunk size reads malformed text the same way.
++				expect(steps.at(-1)?.snapshot, text).toEqual(finalSnapshot(text));
++			}
++		}
++	});
++
++	it("tolerates missing commas and colons and drops values in invalid positions", () => {
++		expect(finalSnapshot('{"a":1 "b":2}')).toEqual({ a: 1, b: 2 });
++		expect(finalSnapshot('{"a" 1, "b": 2}')).toEqual({ a: 1, b: 2 });
++		expect(finalSnapshot("[1 2, , 3,]")).toEqual([1, 2, 3]);
++		expect(finalSnapshot('{"a":NaN,"b":Infinity,"e":1}')).toEqual({ e: 1 });
++		expect(finalSnapshot('{"a":"x"} trailing garbage {"b":2}')).toEqual({ a: "x" });
++	});
++
++	it("survives random corruption of valid documents", () => {
++		const rand = random(7);
++		const noise = ['"', "\\", "{", "}", "[", "]", ",", ":", "x", "1", "-", "\n", "t"];
++		for (const text of randomDocuments(8, 300, true)) {
++			const characters = [...text];
++			for (let edit = 0; edit < 3; edit++) {
++				const at = Math.floor(rand() * (characters.length + 1));
++				if (rand() < 0.5) characters.splice(at, 1);
++				else characters.splice(at, 0, pick(rand, noise));
++			}
++			const corrupted = characters.join("");
++			for (const { snapshot } of stream(corrupted, random(read32(corrupted)))) expectJson(snapshot, corrupted);
++			// The changes keep a copy equal to the parser's own value, malformed or not.
++			const parser = new StreamingJsonParser();
++			const mirror = new Mirror();
++			for (let index = 0; index < corrupted.length; index += 4)
++				mirror.apply(parser.append(corrupted.slice(index, index + 4)));
++			// A space ends a number or literal at the end, which snapshots show and changes do not report yet.
++			mirror.apply(parser.append(" "));
++			expect(mirror.value, corrupted).toEqual(parser.snapshot());
++		}
++	});
++});
++
++/** A copy of a value kept current by applying the parser's changes, as a writer such as Durable keeps one. */
++class Mirror {
++	value: JsonValue | undefined = undefined;
++
++	apply(changes: readonly JsonChange[]): void {
++		for (const change of changes) {
++			const key = change.path.at(-1);
++			let parent = this.value as Record<string | number, JsonValue>;
++			for (const segment of change.path.slice(0, -1)) parent = parent[segment] as Record<string | number, JsonValue>;
++			if (change.kind === "set") {
++				const value = structuredClone(change.value);
++				if (key === undefined) this.value = value;
++				else parent[key] = value;
++			} else if (key === undefined) {
++				this.value = `${this.value as string}${change.text}`;
++			} else {
++				parent[key] = `${parent[key] as string}${change.text}`;
++			}
++		}
++	}
++}
++
++/** Feed `text` in pieces into a parser and a mirror of its changes; checks the mirror after each piece. */
++function mirrorStream(text: string, size: number | Random): Mirror {
++	const parser = new StreamingJsonParser();
++	const mirror = new Mirror();
++	for (let index = 0; index < text.length; ) {
++		const length = typeof size === "number" ? size : 1 + Math.floor(size() * 12);
++		mirror.apply(parser.append(text.slice(index, index + length)));
++		index += length;
++		// Changes leave out unterminated numbers and literals, which snapshots show.
++		expect(mirror.value, JSON.stringify(text.slice(0, index))).toEqual(
++			referenceSnapshot(text.slice(0, index), { pendingScalars: false }),
++		);
++	}
++	return mirror;
++}
++
++describe("StreamingJsonParser changes", () => {
++	it("keep a copy equal to the value read so far, at every chunk size, and to JSON.parse at the end", () => {
++		for (const text of randomDocuments(9, 200, true)) {
++			for (const size of CHUNK_SIZES) {
++				const mirror = mirrorStream(text, size === "random" ? random(read32(text)) : size);
++				expect(mirror.value, text).toEqual(JSON.parse(text));
++			}
++		}
++	});
++
++	it("report a number that ends and a string that starts in one piece, in order", () => {
++		const parser = new StreamingJsonParser();
++		expect(parser.append('{"n":1')).toEqual([{ kind: "set", path: [], value: {} }]);
++		expect(parser.append('2,"s":"ab')).toEqual([
++			{ kind: "set", path: ["n"], value: 12 },
++			{ kind: "set", path: ["s"], value: "ab" },
++		]);
++		expect(parser.append('c","t":tru')).toEqual([{ kind: "append", path: ["s"], text: "c" }]);
++		expect(parser.append("e}")).toEqual([{ kind: "set", path: ["t"], value: true }]);
++		expect(parser.append(' {"ignored":1}')).toEqual([]);
++	});
++
++	it("report nested objects and arrays as empty containers, then their members and items", () => {
++		const parser = new StreamingJsonParser();
++		expect(parser.append('{"a":[1,{"b":["x"')).toEqual([
++			{ kind: "set", path: [], value: {} },
++			{ kind: "set", path: ["a"], value: [] },
++			{ kind: "set", path: ["a", 0], value: 1 },
++			{ kind: "set", path: ["a", 1], value: {} },
++			{ kind: "set", path: ["a", 1, "b"], value: [] },
++			{ kind: "set", path: ["a", 1, "b", 0], value: "x" },
++		]);
++		expect(parser.append(',"y')).toEqual([{ kind: "set", path: ["a", 1, "b", 1], value: "y" }]);
++		expect(parser.append('z"]}],"a":"again"}')).toEqual([
++			{ kind: "append", path: ["a", 1, "b", 1], text: "z" },
++			{ kind: "set", path: ["a"], value: "again" },
++		]);
++	});
++
++	it("hold split escapes back and report their decoded text once complete", () => {
++		const text = String.raw`{"a":"x\u00e9\n\\\"\ud83d\ude00\q"}`;
++		const expected = (JSON.parse(String.raw`{"a":"x\u00e9\n\\\"\ud83d\ude00\\q"}`) as { a: string }).a;
++		for (let first = 1; first < text.length; first++) {
++			for (let second = first; second < text.length; second++) {
++				const parser = new StreamingJsonParser();
++				const mirror = new Mirror();
++				for (const piece of [text.slice(0, first), text.slice(first, second), text.slice(second)]) {
++					mirror.apply(parser.append(piece));
++				}
++				expect(mirror.value).toEqual({ a: expected });
++			}
++		}
++		const parser = new StreamingJsonParser();
++		parser.append('{"a":"x');
++		expect(parser.append("\\u00")).toEqual([]);
++		expect(parser.append("e9")).toEqual([{ kind: "append", path: ["a"], text: "é" }]);
++	});
++
++	it("report a container nested deeper than 32 levels once, whole, when it closes", () => {
++		const depth = 40;
++		const text = `${'{"a":'.repeat(depth)}"deep"${"}".repeat(depth)}`;
++		const parser = new StreamingJsonParser();
++		const mirror = new Mirror();
++		for (let index = 0; index < text.length; index += 3) mirror.apply(parser.append(text.slice(index, index + 3)));
++		expect(mirror.value).toEqual(JSON.parse(text));
++		const changes = new StreamingJsonParser().append(text);
++		// The containers down to path length 32, then the one at length 32 again, whole, as it closes.
++		expect(changes).toHaveLength(34);
++		const last = changes.at(-1)!;
++		expect(last.kind === "set" && last.path.length).toBe(32);
++		expect(last.kind === "set" && last.value).toEqual(JSON.parse(text.slice(32 * 5, -32)));
++	});
++
++	it("report nothing for values in invalid positions and text after the root", () => {
++		const parser = new StreamingJsonParser();
++		expect(parser.append('{"a":1 2, "b" "x"}')).toEqual([
++			{ kind: "set", path: [], value: {} },
++			{ kind: "set", path: ["a"], value: 1 },
++			{ kind: "set", path: ["b"], value: "x" },
++		]);
++		expect(parser.append('{"c":3}')).toEqual([]);
++	});
++});
++
++describe("StreamingJsonParser cost", () => {
++	const content = Array.from(
++		{ length: 20_000 },
++		(_, line) => `const line${line} = "value ${line}"; // \\ done\n`,
++	).join("");
++
++	/** `write`-style arguments with `size` characters of file content, streamed in 32-character deltas. */
++	const writeArguments = (size: number) => JSON.stringify({ path: "/src/file.ts", content: content.slice(0, size) });
++
++	async function streamAllocation(text: string, delta: number): Promise<number> {
++		return allocatedBytes(() => {
++			const args = new ToolCallArgumentsStream();
++			for (let index = 0; index < text.length; index += delta) args.append(text.slice(index, index + delta));
++			return parseStreamingJson(args.text);
++		});
++	}
++
++	it("allocates linearly in the streamed text, never per accumulated text", async () => {
++		const small = writeArguments(50_000);
++		const large = writeArguments(500_000);
++		const smallBytes = await streamAllocation(small, 32);
++		const largeBytes = await streamAllocation(large, 32);
++		// Measured about 15 bytes per character; re-parsing the accumulated text cost about 1 MB per character.
++		expect(largeBytes / large.length).toBeLessThan(200);
++		// Ten times the text: linear growth is about 10x, quadratic about 100x.
++		expect(largeBytes / smallBytes).toBeLessThan(20);
++	});
++
++	it("keeps very large open arrays linear by letting their preview lag", async () => {
++		const elements = (count: number) => JSON.stringify({ items: Array.from({ length: count }, (_, index) => index) });
++		const small = elements(10_000);
++		const large = elements(100_000);
++		const smallBytes = await streamAllocation(small, 16);
++		const largeBytes = await streamAllocation(large, 16);
++		expect(largeBytes / large.length).toBeLessThan(2000);
++		expect(largeBytes / smallBytes).toBeLessThan(20);
++
++		const parser = new StreamingJsonParser();
++		let shown = 0;
++		for (let index = 0; index < large.length; index += 16) {
++			parser.append(large.slice(index, index + 16));
++			const items = (parser.snapshot() as { items?: number[] } | undefined)?.items ?? [];
++			// The preview only moves forward.
++			expect(items.length).toBeGreaterThanOrEqual(shown);
++			shown = items.length;
++		}
++		expect(parser.snapshot()).toEqual(JSON.parse(large));
++	});
++
++	it("reads deep nesting without recursion and in linear time", () => {
++		const depth = 200_000;
++		const text = `${"[".repeat(depth)}1${"]".repeat(depth)}`;
++		const started = performance.now();
++		const parser = new StreamingJsonParser();
++		for (let index = 0; index < text.length; index += 7) {
++			parser.append(text.slice(index, index + 7));
++			parser.snapshot();
++		}
++		let value = parser.snapshot();
++		for (let level = 0; level < depth; level++) value = (value as JsonValue[])[0]!;
++		expect(value).toBe(1);
++		expect(performance.now() - started).toBeLessThan(5_000);
++	});
++
++	it("reads one huge piece, such as a provider's complete arguments, in linear time", async () => {
++		const text = writeArguments(500_000);
++		const bytes = await allocatedBytes(() => {
++			const parser = new StreamingJsonParser();
++			parser.append(text);
++			return parser.snapshot();
++		});
++		expect(bytes / text.length).toBeLessThan(100);
++	});
++});
++
++describe("ToolCallArgumentsStream", () => {
++	it("shows partial arguments as an object", () => {
++		const args = new ToolCallArgumentsStream();
++		expect(args.append("  ")).toEqual({});
++		expect(args.append('{"path":"a.ts","content":"x')).toEqual({ path: "a.ts", content: "x" });
++		const before = args.append("y");
++		expect(args.append("")).toBe(before);
++		expect(args.text).toBe('  {"path":"a.ts","content":"xy');
++		expect(args.append('"}')).toEqual({ path: "a.ts", content: "xy" });
++	});
++
++	it("shows non-object roots as no arguments yet", () => {
++		const args = new ToolCallArgumentsStream();
++		expect(args.append("[1,2")).toEqual({});
++		expect(args.append("]")).toEqual({});
++	});
++
++	it("replaces the text with the provider's complete text, returning the missing piece", () => {
++		const args = new ToolCallArgumentsStream();
++		args.append('{"a":"x');
++		expect(args.replace('{"a":"xyz"}')).toEqual({ delta: 'yz"}', arguments: { a: "xyz" } });
++		expect(args.replace('{"b":2}')).toEqual({ delta: undefined, arguments: { b: 2 } });
++		expect(args.text).toBe('{"b":2}');
++	});
++
++	it("is collected with its snapshots once the stream is dropped", async () => {
++		const references: WeakRef<object>[] = [];
++		(() => {
++			const args = new ToolCallArgumentsStream();
++			for (let index = 0; index < 100; index++) references.push(new WeakRef(args.append(`{"a${index}":"${index}`)));
++			references.push(new WeakRef(args));
++		})();
++		await collectGarbage();
++		expect(references.filter((reference) => reference.deref() !== undefined)).toEqual([]);
++	});
++});
+diff -ruN -x .git a/packages/ai/test/streaming-tool-arguments.test.ts b/packages/ai/test/streaming-tool-arguments.test.ts
+--- a/packages/ai/test/streaming-tool-arguments.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/packages/ai/test/streaming-tool-arguments.test.ts	2026-12-08 21:38:33.784511921 +0000
+@@ -0,0 +1,551 @@
++import type { ResponseStreamEvent } from "openai/resources/responses/responses.js";
++import { describe, expect, it } from "vitest";
++import { stream as streamAnthropic } from "../src/api/anthropic-messages.ts";
++import { stream as streamMistral } from "../src/api/mistral-conversations.ts";
++import { stream as streamOpenAICompletions } from "../src/api/openai-completions.ts";
++import { processResponsesStream } from "../src/api/openai-responses-shared.ts";
++import { stream as streamPiMessages } from "../src/api/pi-messages.ts";
++import type { AssistantMessage, AssistantMessageEvent, Context, Model } from "../src/types.ts";
++import { AssistantMessageEventStream } from "../src/utils/event-stream.ts";
++import { parseStreamingJson } from "../src/utils/json-parse.ts";
++import { ToolCallArgumentsStream } from "../src/utils/streaming-json.ts";
++import { allocatedBytes, collectGarbage } from "./memory-helpers.ts";
++
++// #9265: every provider re-parsed the accumulated tool-call arguments on each delta. The parser state stays off the
++// content blocks; the scratch text fields of 0.85.1 stay on them until the call ends.
++
++const content = Array.from({ length: 20_000 }, (_, line) => `const line${line} = "value ${line}"; // \\ done\n`).join(
++	"",
++);
++
++/** `write` arguments with `size` characters of file content, and their JSON text. */
++function writeCall(size: number) {
++	const args = { path: "/src/file.ts", content: content.slice(0, size) };
++	return { args, text: JSON.stringify(args) };
++}
++
++function deltasOf(text: string, size: number): string[] {
++	const deltas: string[] = [];
++	for (let index = 0; index < text.length; index += size) deltas.push(text.slice(index, index + size));
++	return deltas;
++}
++
++/** A fetch whose response streams `events` as server-sent events, produced lazily. */
++function sseFetch(events: () => Iterable<string>): typeof fetch {
++	return async () => {
++		const iterator = events()[Symbol.iterator]();
++		const encoder = new TextEncoder();
++		const body = new ReadableStream<Uint8Array>({
++			pull(controller) {
++				let chunk = "";
++				for (let count = 0; count < 16; count++) {
++					const next = iterator.next();
++					if (next.done) {
++						if (chunk) controller.enqueue(encoder.encode(chunk));
++						controller.close();
++						return;
++					}
++					chunk += next.value;
++				}
++				controller.enqueue(encoder.encode(chunk));
++			},
++		});
++		return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
++	};
++}
++
++const sse = (data: unknown, event?: string) => `${event ? `event: ${event}\n` : ""}data: ${JSON.stringify(data)}\n\n`;
++
++const baseModel = {
++	reasoning: false,
++	input: ["text" as const],
++	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
++	contextWindow: 200_000,
++	maxTokens: 64_000,
++};
++
++const context: Context = { messages: [{ role: "user", content: "write", timestamp: 0 }] };
++
++function* anthropicEvents(deltas: readonly string[]): Generator<string> {
++	yield sse(
++		{
++			type: "message_start",
++			message: { id: "msg_1", model: "claude-test", usage: { input_tokens: 1, output_tokens: 1 } },
++		},
++		"message_start",
++	);
++	yield sse(
++		{
++			type: "content_block_start",
++			index: 0,
++			content_block: { type: "tool_use", id: "toolu_1", name: "write", input: {} },
++		},
++		"content_block_start",
++	);
++	for (const delta of deltas) {
++		yield sse(
++			{ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: delta } },
++			"content_block_delta",
++		);
++	}
++	yield sse({ type: "content_block_stop", index: 0 }, "content_block_stop");
++	yield sse(
++		{ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 10 } },
++		"message_delta",
++	);
++	yield sse({ type: "message_stop" }, "message_stop");
++}
++
++function* chatEvents(deltas: readonly string[], withIdEveryChunk: boolean): Generator<string> {
++	const base = { id: "chat_1", object: "chat.completion.chunk", created: 1, model: "test" };
++	const call = (fields: object) => ({
++		...base,
++		choices: [{ index: 0, delta: { tool_calls: [{ index: 0, ...fields }] } }],
++	});
++	yield sse(call({ id: "call_1", type: "function", function: { name: "write", arguments: "" } }));
++	for (const delta of deltas) {
++		yield sse(
++			call(
++				withIdEveryChunk
++					? { id: "call_1", function: { name: "write", arguments: delta } }
++					: { function: { arguments: delta } },
++			),
++		);
++	}
++	yield sse({
++		...base,
++		choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
++		usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
++	});
++	yield "data: [DONE]\n\n";
++}
++
++function* piMessagesEvents(deltas: readonly string[], args: object): Generator<string> {
++	yield sse({ type: "start" });
++	yield sse({ type: "toolcall_start", contentIndex: 0, id: "call_1", toolName: "write" });
++	for (const delta of deltas) yield sse({ type: "toolcall_delta", contentIndex: 0, delta });
++	yield sse({
++		type: "toolcall_end",
++		contentIndex: 0,
++		toolCall: { type: "toolCall", id: "call_1", name: "write", arguments: args },
++	});
++	yield sse({
++		type: "done",
++		reason: "toolUse",
++		usage: {
++			input: 1,
++			output: 1,
++			cacheRead: 0,
++			cacheWrite: 0,
++			totalTokens: 2,
++			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
++		},
++	});
++}
++
++function* responsesEvents(deltas: readonly string[], text: string): Generator<ResponseStreamEvent> {
++	const item = {
++		type: "function_call",
++		id: "fc_1",
++		call_id: "call_1",
++		name: "write",
++		arguments: "",
++		status: "in_progress",
++	};
++	yield { type: "response.output_item.added", output_index: 0, sequence_number: 0, item } as ResponseStreamEvent;
++	for (const delta of deltas) {
++		yield {
++			type: "response.function_call_arguments.delta",
++			output_index: 0,
++			item_id: "fc_1",
++			sequence_number: 0,
++			delta,
++		} as ResponseStreamEvent;
++	}
++	yield {
++		type: "response.function_call_arguments.done",
++		output_index: 0,
++		item_id: "fc_1",
++		sequence_number: 0,
++		arguments: text,
++	} as ResponseStreamEvent;
++	yield {
++		type: "response.output_item.done",
++		output_index: 0,
++		sequence_number: 0,
++		item: { ...item, arguments: text, status: "completed" },
++	} as ResponseStreamEvent;
++	yield {
++		type: "response.completed",
++		sequence_number: 0,
++		response: {
++			id: "resp_1",
++			status: "completed",
++			output: [],
++			usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
++		},
++	} as unknown as ResponseStreamEvent;
++}
++
++type Path = {
++	readonly name: string;
++	/** Stream one `write` call whose argument text arrives as `deltas`. */
++	readonly stream: (deltas: readonly string[], args: object, text: string) => AssistantMessageEventStream;
++};
++
++const PATHS: readonly Path[] = [
++	{
++		name: "anthropic-messages",
++		stream: (deltas) =>
++			streamAnthropic(
++				{
++					...baseModel,
++					id: "claude-test",
++					name: "c",
++					api: "anthropic-messages",
++					provider: "anthropic",
++					baseUrl: "https://api.anthropic.com",
++				},
++				context,
++				{ apiKey: "sk-ant-test", fetch: sseFetch(() => anthropicEvents(deltas)) },
++			),
++	},
++	{
++		name: "openai-completions",
++		stream: (deltas) =>
++			streamOpenAICompletions(
++				{
++					...baseModel,
++					id: "gpt-test",
++					name: "g",
++					api: "openai-completions",
++					provider: "openai",
++					baseUrl: "https://api.openai.com/v1",
++				},
++				context,
++				{ apiKey: "sk-test", fetch: sseFetch(() => chatEvents(deltas, false)) },
++			),
++	},
++	{
++		name: "openai-responses",
++		stream: (deltas, _args, text) => {
++			const output: AssistantMessage = {
++				role: "assistant",
++				content: [],
++				api: "openai-responses",
++				provider: "openai",
++				model: "gpt-test",
++				usage: {
++					input: 0,
++					output: 0,
++					cacheRead: 0,
++					cacheWrite: 0,
++					totalTokens: 0,
++					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
++				},
++				stopReason: "pending",
++				timestamp: 0,
++			};
++			const events = new AssistantMessageEventStream();
++			const model = {
++				...baseModel,
++				id: "gpt-test",
++				name: "g",
++				api: "openai-responses",
++				provider: "openai",
++				baseUrl: "https://api.openai.com/v1",
++			} satisfies Model<"openai-responses">;
++			void (async () => {
++				events.push({ type: "start", partial: output });
++				await processResponsesStream(
++					(async function* () {
++						yield* responsesEvents(deltas, text);
++					})(),
++					output,
++					events,
++					model,
++				);
++				events.push({ type: "done", reason: "toolUse", message: output });
++				events.end();
++			})();
++			return events;
++		},
++	},
++	{
++		name: "mistral-conversations",
++		stream: (deltas) =>
++			streamMistral(
++				{
++					...baseModel,
++					id: "devstral",
++					name: "d",
++					api: "mistral-conversations",
++					provider: "mistral",
++					baseUrl: "https://api.mistral.ai",
++				},
++				context,
++				{ apiKey: "test", fetch: sseFetch(() => chatEvents(deltas, true)) },
++			),
++	},
++	{
++		name: "pi-messages",
++		stream: (deltas, args) =>
++			streamPiMessages(
++				{
++					...baseModel,
++					id: "auto",
++					name: "a",
++					api: "pi-messages",
++					provider: "radius",
++					baseUrl: "https://example.test/v1",
++				},
++				context,
++				{ apiKey: "test", fetch: sseFetch(() => piMessagesEvents(deltas, args)) },
++			),
++	},
++];
++
++/** Own keys a finished content block may carry; anything else is stream state left on the message. */
++const BLOCK_KEYS: Record<string, readonly string[]> = {
++	text: ["type", "text", "textSignature"],
++	thinking: ["type", "thinking", "thinkingSignature", "redacted"],
++	toolCall: ["type", "id", "name", "arguments", "thoughtSignature", "namespace"],
++};
++
++/**
++ * Scratch keys a streaming tool call of each path already carried in 0.85.1, stripped when the call ends. Anything
++ * else, such as the argument parser, is stream state leaking into partial messages.
++ */
++const STREAMING_TOOL_CALL_KEYS: Record<string, readonly string[]> = {
++	"anthropic-messages": ["index", "partialJson"],
++	"openai-completions": ["partialArgs", "customInput", "streamIndex"],
++	"openai-responses": ["partialJson"],
++	"mistral-conversations": ["partialArgs"],
++	"pi-messages": [],
++};
++
++/** `streamingKeys` are the scratch keys a tool call may still carry; finished messages pass none. */
++function expectNoStreamState(message: AssistantMessage, label: string, streamingKeys: readonly string[] = []): void {
++	for (const block of message.content) {
++		const allowed = block.type === "toolCall" ? [...BLOCK_KEYS.toolCall, ...streamingKeys] : BLOCK_KEYS[block.type];
++		for (const key of Object.keys(block)) expect(allowed, `${label}: ${block.type}.${key}`).toContain(key);
++	}
++}
++
++async function consume(
++	events: AssistantMessageEventStream,
++	onEvent: (event: AssistantMessageEvent) => void = () => {},
++) {
++	for await (const event of events) onEvent(event);
++	return events.result();
++}
++
++describe.each(PATHS)("$name tool-call argument streaming", (path) => {
++	it("shows growing partial arguments, keeps stream state off every partial, and finishes with the exact arguments", async () => {
++		const { args, text } = writeCall(5_000);
++		let shown = -1;
++		let partials = 0;
++		const message = await consume(path.stream(deltasOf(text, 24), args, text), (event) => {
++			const partial = event.type === "done" ? event.message : event.type === "error" ? event.error : event.partial;
++			const finished = event.type === "done" || event.type === "error";
++			expectNoStreamState(partial, event.type, finished ? [] : STREAMING_TOOL_CALL_KEYS[path.name]);
++			if (event.type !== "toolcall_delta") return;
++			const call = partial.content[event.contentIndex];
++			const shownContent = call?.type === "toolCall" ? call.arguments.content : undefined;
++			if (typeof shownContent !== "string") return;
++			partials++;
++			expect(args.content.startsWith(shownContent)).toBe(true);
++			expect(shownContent.length).toBeGreaterThanOrEqual(shown);
++			shown = shownContent.length;
++		});
++		expect(message.stopReason).toBe("toolUse");
++		expect(partials).toBeGreaterThan(100);
++		expect(message.content).toEqual([{ type: "toolCall", id: expect.any(String), name: "write", arguments: args }]);
++	});
++
++	it("allocates linearly in the argument text", async () => {
++		const run = (size: number) => {
++			const { args, text } = writeCall(size);
++			return allocatedBytes(() => consume(path.stream(deltasOf(text, 32), args, text)));
++		};
++		const small = await run(25_000);
++		const large = await run(250_000);
++		// Ten times the text: linear growth is about 10x, re-parsing the accumulated text about 100x.
++		expect(large / small).toBeLessThan(25);
++		expect(large / writeCall(250_000).text.length).toBeLessThan(5_000);
++	});
++
++	it("releases the stream, its partial messages and argument snapshots once the caller drops them", async () => {
++		const references: WeakRef<object>[] = [];
++		await (async () => {
++			const { args, text } = writeCall(2_000);
++			const events = path.stream(deltasOf(text, 16), args, text);
++			references.push(new WeakRef(events));
++			await consume(events, (event) => {
++				if (event.type !== "toolcall_delta") return;
++				const call = event.partial.content[event.contentIndex];
++				if (call?.type === "toolCall") references.push(new WeakRef(call.arguments));
++			});
++		})();
++		await collectGarbage();
++		expect(references.filter((reference) => reference.deref() !== undefined)).toHaveLength(0);
++	});
++});
++
++describe("tool-call stream state on errors", () => {
++	it("leaves no stream state on the error message of a stream cut off mid-call", async () => {
++		const { text } = writeCall(2_000);
++		const cut = deltasOf(text, 16).slice(0, 20);
++		const message = await consume(
++			streamAnthropic(
++				{
++					...baseModel,
++					id: "claude-test",
++					name: "c",
++					api: "anthropic-messages",
++					provider: "anthropic",
++					baseUrl: "https://api.anthropic.com",
++				},
++				context,
++				{
++					apiKey: "sk-ant-test",
++					fetch: sseFetch(function* () {
++						const events = [...anthropicEvents(cut)];
++						// Drop the block stop and the message end, as a dropped connection does.
++						yield* events.slice(0, -3);
++					}),
++				},
++			),
++		);
++		expect(message.stopReason).toBe("error");
++		expectNoStreamState(message, "error");
++		expect(message.content[0]).toMatchObject({ type: "toolCall", arguments: { path: "/src/file.ts" } });
++	});
++});
++
++describe("openai-responses function_call_arguments.done", () => {
++	type Run = { afterDone: unknown; afterExtraDelta: unknown; message: AssistantMessage };
++
++	/** Streams one function call and records the call's arguments right after each source event is processed. */
++	async function run(initial: string, deltas: readonly string[], done: string, extraDelta?: string): Promise<Run> {
++		const fields = { output_index: 0, item_id: "fc_1", sequence_number: 0 };
++		const item = { type: "function_call", id: "fc_1", call_id: "call_1", name: "write", status: "in_progress" };
++		const source: ResponseStreamEvent[] = [
++			{ type: "response.output_item.added", ...fields, item: { ...item, arguments: initial } },
++			...deltas.map((delta) => ({ type: "response.function_call_arguments.delta", ...fields, delta })),
++			{ type: "response.function_call_arguments.done", ...fields, arguments: done },
++		] as ResponseStreamEvent[];
++		const doneIndex = source.length - 1;
++		if (extraDelta !== undefined) {
++			source.push({
++				type: "response.function_call_arguments.delta",
++				...fields,
++				delta: extraDelta,
++			} as ResponseStreamEvent);
++		}
++		source.push(
++			{
++				type: "response.output_item.done",
++				...fields,
++				item: { ...item, arguments: done, status: "completed" },
++			} as ResponseStreamEvent,
++			{
++				type: "response.completed",
++				sequence_number: 0,
++				response: { id: "resp_1", status: "completed", output: [], usage: {} },
++			} as unknown as ResponseStreamEvent,
++		);
++		const output: AssistantMessage = {
++			role: "assistant",
++			content: [],
++			api: "openai-responses",
++			provider: "openai",
++			model: "gpt-test",
++			usage: {
++				input: 0,
++				output: 0,
++				cacheRead: 0,
++				cacheWrite: 0,
++				totalTokens: 0,
++				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
++			},
++			stopReason: "pending",
++			timestamp: 0,
++		};
++		const states: unknown[] = [];
++		const record = () => {
++			const call = output.content[0];
++			states.push(call?.type === "toolCall" ? structuredClone(call.arguments) : undefined);
++		};
++		const events = new AssistantMessageEventStream();
++		await processResponsesStream(
++			(async function* () {
++				for (const event of source) {
++					record();
++					yield event;
++				}
++				record();
++			})(),
++			output,
++			events,
++			{
++				...baseModel,
++				id: "gpt-test",
++				name: "g",
++				api: "openai-responses",
++				provider: "openai",
++				baseUrl: "https://api.openai.com/v1",
++			} satisfies Model<"openai-responses">,
++		);
++		return { afterDone: states[doneIndex + 1], afterExtraDelta: states[doneIndex + 2], message: output };
++	}
++
++	const call = (args: unknown) => [{ type: "toolCall", id: expect.any(String), name: "write", arguments: args }];
++
++	// An unfinished string keeps its trailing whitespace while streaming and loses it in the final parse, so the
++	// incomplete texts tell the incremental snapshot from the full parse of the same text.
++	it.each([
++		{
++			name: "complete text",
++			initial: '{"path":"a.ts",',
++			deltas: ['"content":"b\n', 'c"}'],
++			text: '{"path":"a.ts","content":"b\nc"}',
++		},
++		{
++			name: "incomplete text",
++			initial: '{"path":"a.ts","content":"b  ',
++			deltas: ["c  "],
++			text: '{"path":"a.ts","content":"bc  ',
++		},
++		{
++			name: "no deltas",
++			initial: '{"path":"a.ts","content":"b  ',
++			deltas: [],
++			text: '{"path":"a.ts","content":"b  ',
++		},
++	])("takes the snapshot of the accumulated text when the done text repeats it: $name", async (c) => {
++		const { afterDone, message } = await run(c.initial, c.deltas, c.text);
++		const snapshot = new ToolCallArgumentsStream();
++		snapshot.append(c.text);
++		expect(afterDone).toEqual(snapshot.append(""));
++		expect(message.content).toEqual(call(parseStreamingJson(c.text)));
++	});
++
++	it.each([
++		{ name: "complete text", text: '{"path":"new.ts","content":"n"}' },
++		{ name: "incomplete text", text: '{"path":"new.ts","content":"n  ' },
++	])("restarts from the done text when it does not continue the accumulated one: $name", async (c) => {
++		const { afterDone, message } = await run("", ['{"path":"old.ts","content":"o', "ld"], c.text);
++		const snapshot = new ToolCallArgumentsStream();
++		expect(afterDone).toEqual(snapshot.append(c.text));
++		expect(message.content).toEqual(call(parseStreamingJson(c.text)));
++	});
++
++	it("keeps showing a prefix of the accumulated text for a delta after the done text", async () => {
++		const text = '{"path":"a.ts","content":"ab';
++		const { afterDone, afterExtraDelta, message } = await run("", ['{"path":"a.ts",'], text, "cd");
++		expect(afterDone).toEqual({ path: "a.ts", content: "ab" });
++		expect(afterExtraDelta).toEqual({ path: "a.ts", content: "abcd" });
++		expect(message.content).toEqual(call(parseStreamingJson(text)));
++	});
++});
