@@ -1,0 +1,593 @@
+diff -ruN -x .git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+--- a/src-tauri/src/lib.rs	2026-12-09 09:25:53.027130883 +0000
++++ b/src-tauri/src/lib.rs	2026-12-09 09:26:58.548701048 +0000
+@@ -189,6 +189,7 @@
+ mod system_proxy;
+ pub mod traffic_stats;
+ mod wayfern_cdp;
++mod wayfern_entitlement;
+ mod wayfern_identity_storage;
+ mod wayfern_manager;
+ mod wayfern_persona;
+diff -ruN -x .git a/src-tauri/src/wayfern_entitlement.rs b/src-tauri/src/wayfern_entitlement.rs
+--- a/src-tauri/src/wayfern_entitlement.rs	1970-01-01 00:00:00.000000000 +0000
++++ b/src-tauri/src/wayfern_entitlement.rs	2026-12-09 12:23:53.714150337 +0000
+@@ -0,0 +1,53 @@
++//! Keeps Wayfern processes away from the plan check host of the developer.
++//!
++//! A 152 browser with a Wayfern token asks `api.donutbrowser.com` for its plan
++//! when its entitlement cache has no valid record. A resolver rule makes the
++//! host unresolvable, so the check fails before reaching the developer.
++//!
++//! The browser starts without the plan, but fingerprint generation through it
++//! with the mock token fails with `WAYFERN_GENERATION_UNAVAILABLE`.
++
++use crate::wayfern_manager;
++use std::path::Path;
++
++/// Switches for a browser of `version` that close the plan check host and point
++/// the browser at donut's entitlement cache. Donut passes no switches for a
++/// browser before 152.
++pub(crate) fn engine_switches(version: &str, cache_root: &Path) -> Vec<String> {
++  if !wayfern_manager::supports_wayfern_152(version) {
++    return Vec::new();
++  }
++  let mut switches: Vec<String> = host_resolver_switch().into_iter().collect();
++  switches.extend(wayfern_manager::entitlement_cache_switch(
++    version, cache_root,
++  ));
++  switches
++}
++
++/// The host comes from `CLOUD_API_URL`, so the rule follows the address donut
++/// itself names for the developer's service.
++fn host_resolver_switch() -> Option<String> {
++  let url = url::Url::parse(crate::cloud_auth::CLOUD_API_URL).ok()?;
++  let host = url.host_str()?;
++  Some(format!("--host-resolver-rules=MAP {host} ~NOTFOUND"))
++}
++
++#[cfg(test)]
++mod tests {
++  use super::*;
++
++  #[test]
++  fn the_plan_check_host_is_closed_only_from_152() {
++    let root = tempfile::tempdir().unwrap();
++    let cache = root.path().join(wayfern_manager::ENTITLEMENT_CACHE_DIR);
++    assert!(engine_switches("151.0.7922.76", root.path()).is_empty());
++    assert!(!cache.exists());
++    assert_eq!(
++      engine_switches("152.0.7977.64", root.path()),
++      vec![
++        "--host-resolver-rules=MAP api.donutbrowser.com ~NOTFOUND".to_string(),
++        format!("--wayfern-entitlement-cache-dir={}", cache.display()),
++      ]
++    );
++  }
++}
+diff -ruN -x .git a/src-tauri/src/wayfern_identity_storage.rs b/src-tauri/src/wayfern_identity_storage.rs
+--- a/src-tauri/src/wayfern_identity_storage.rs	2026-12-09 09:25:53.003130309 +0000
++++ b/src-tauri/src/wayfern_identity_storage.rs	2026-12-09 15:24:16.928575677 +0000
+@@ -105,16 +105,17 @@
+ pub fn conversion_params(profile: &BrowserProfile, config: &WayfernConfig) -> Value {
+   let mut params = Map::new();
+   if let Some(payload) = stored_payload(config) {
++    let payload = WayfernManager::without_wayfern_token(payload);
+     params.insert("fingerprint".to_string(), Value::Object(payload));
+   }
+   if let Some(identity_id) = stored_identity_id(config) {
+     params.insert("identityId".to_string(), json!(identity_id));
+   }
+-  let baseline = WayfernManager::stored_object(config.identity_baseline.as_deref());
++  let baseline = WayfernManager::engine_object(config.identity_baseline.as_deref());
+   if !baseline.is_empty() {
+     params.insert("identityBaseline".to_string(), Value::Object(baseline));
+   }
+-  let overrides = WayfernManager::stored_object(config.identity_overrides.as_deref());
++  let overrides = WayfernManager::engine_object(config.identity_overrides.as_deref());
+   if !overrides.is_empty() {
+     params.insert("identityOverrides".to_string(), Value::Object(overrides));
+   }
+@@ -238,6 +239,18 @@
+ 
+ /// The config fields the launch document carries, exactly as stored.
+ fn stored_fields(config: &WayfernConfig) -> Map<String, Value> {
++  stored_fields_with(config, |field| field.to_string())
++}
++
++/// The launch document's `stored` fields: a field as stored, except one that
++/// carries a `wayfernToken`, which the browser must not be handed.
++fn engine_stored_fields(config: &WayfernConfig) -> Map<String, Value> {
++  stored_fields_with(config, |field| {
++    WayfernManager::without_stored_wayfern_token(field).unwrap_or_else(|| field.to_string())
++  })
++}
++
++fn stored_fields_with(config: &WayfernConfig, text: impl Fn(&str) -> String) -> Map<String, Value> {
+   [
+     ("fingerprint", &config.fingerprint),
+     ("identity_id", &config.identity_id),
+@@ -247,7 +260,7 @@
+     ("location", &config.location),
+   ]
+   .into_iter()
+-  .filter_map(|(key, value)| Some((key.to_string(), json!(value.as_ref()?))))
++  .filter_map(|(key, value)| Some((key.to_string(), json!(text(value.as_ref()?)))))
+   .collect()
+ }
+ 
+@@ -267,7 +280,10 @@
+   // Local subscription policy is known even without a cloud session.
+   keys.insert("accountKnown".to_string(), json!(true));
+   keys.insert("accountPlan".to_string(), json!("enterprise"));
+-  keys.insert("stored".to_string(), Value::Object(stored_fields(config)));
++  keys.insert(
++    "stored".to_string(),
++    Value::Object(engine_stored_fields(config)),
++  );
+   keys
+ }
+ 
+@@ -906,6 +922,151 @@
+     assert!(params.get("identityOverrides").is_none());
+   }
+ 
++  const SECRET: &str = "stored-secret";
++
++  fn keyed(device: &str) -> String {
++    let mut value: Value = serde_json::from_str(device).unwrap();
++    value["wayfernToken"] = json!(SECRET);
++    value.to_string()
++  }
++
++  fn keyed_config() -> [WayfernConfig; 4] {
++    let wrapped = format!(r#"{{"fingerprint":{}}}"#, keyed(&payload()));
++    [
++      WayfernConfig {
++        fingerprint: Some(keyed(&payload())),
++        ..Default::default()
++      },
++      WayfernConfig {
++        fingerprint: Some(wrapped),
++        ..Default::default()
++      },
++      WayfernConfig {
++        identity_id: Some(LEGACY_ID.to_string()),
++        identity_baseline: Some(keyed(r#"{"hardwareConcurrency":8}"#)),
++        ..Default::default()
++      },
++      WayfernConfig {
++        identity_id: Some(LEGACY_ID.to_string()),
++        identity_overrides: Some(keyed(r#"{"doNotTrack":"1"}"#)),
++        ..Default::default()
++      },
++    ]
++  }
++
++  #[test]
++  fn a_stored_wayfern_token_is_not_sent_in_the_conversion_request() {
++    for config in keyed_config() {
++      let profile = profile_with("152.0.7977.64", config.clone());
++      let params = conversion_params(&profile, &config);
++      assert!(
++        !params.to_string().contains(SECRET),
++        "the request carries the stored token: {params}"
++      );
++      assert!(!params.to_string().contains("wayfernToken"), "{params}");
++    }
++    let config = keyed_config()[0].clone();
++    let profile = profile_with("152.0.7977.64", config.clone());
++    let params = conversion_params(&profile, &config);
++    assert_eq!(params["fingerprint"]["platform"], json!("Win32"));
++    assert_eq!(
++      stored_shape(&config),
++      StoredShape::Payload,
++      "the shape is read from what is stored"
++    );
++  }
++
++  #[test]
++  fn a_stored_wayfern_token_is_not_sent_in_the_launch_document() {
++    let result_file = std::path::PathBuf::from("/tmp/p/wayfern-identity-result.json");
++    for config in keyed_config() {
++      let profile = profile_with("155.0.8059.79", config.clone());
++      let keys = launch_document_keys(&profile, &config, &result_file);
++      let stored = Value::Object(keys["stored"].as_object().unwrap().clone());
++      assert!(!stored.to_string().contains("wayfernToken"), "{stored}");
++      for field in ["fingerprint", "identity_baseline", "identity_overrides"] {
++        if let Some(text) = stored.get(field).and_then(Value::as_str) {
++          assert!(serde_json::from_str::<Value>(text).is_ok(), "{field}");
++        }
++      }
++    }
++    let config = keyed_config()[3].clone();
++    let profile = profile_with("155.0.8059.79", config.clone());
++    let keys = launch_document_keys(&profile, &config, &result_file);
++    let overrides = keys["stored"]["identity_overrides"].as_str().unwrap();
++    assert_eq!(
++      serde_json::from_str::<Value>(overrides).unwrap(),
++      json!({ "doNotTrack": "1" })
++    );
++  }
++
++  #[test]
++  fn a_profile_without_the_key_is_sent_as_stored() {
++    let config = WayfernConfig {
++      fingerprint: Some(format!("  {}  ", payload())),
++      identity_baseline: Some(r#"{ "hardwareConcurrency" : 8 }"#.to_string()),
++      identity_overrides: Some(r#"{"b":1,   "a":2}"#.to_string()),
++      location: Some(r#"{ "timezone":"Europe/Berlin" }"#.to_string()),
++      ..Default::default()
++    };
++    let profile = profile_with("155.0.8059.79", config.clone());
++    let result_file = std::path::PathBuf::from("/tmp/p/wayfern-identity-result.json");
++    let keys = launch_document_keys(&profile, &config, &result_file);
++    assert_eq!(
++      Value::Object(keys["stored"].as_object().unwrap().clone()),
++      Value::Object(stored_fields(&config))
++    );
++    assert_eq!(
++      keys["stored"]["identity_overrides"],
++      json!(r#"{"b":1,   "a":2}"#)
++    );
++    assert_eq!(
++      keys["stored"]["fingerprint"],
++      json!(config.fingerprint.unwrap())
++    );
++  }
++
++  #[test]
++  fn a_stored_wayfern_token_does_not_change_what_the_stored_check_compares() {
++    let dir = tempfile::tempdir().unwrap();
++    let _data = crate::app_dirs::set_test_data_dir(dir.path().to_path_buf());
++    let sent = WayfernConfig {
++      fingerprint: Some(keyed(&payload())),
++      identity_overrides: Some(keyed(r#"{"doNotTrack":"1"}"#)),
++      ..Default::default()
++    };
++    let profile = profile_with("155.0.8059.79", sent.clone());
++    ProfileManager::instance().save_profile(&profile).unwrap();
++    let returned = json!({ "identity_id": CURRENT_ID, "os": "windows" });
++    let path = write_result(dir.path(), &result_body(&profile, "converted", returned));
++    let result = read_launch_result(&path, &profile.id).unwrap();
++
++    let mut edited = profile.clone();
++    edited.wayfern_config.as_mut().unwrap().identity_overrides =
++      Some(json!({ "doNotTrack": "1", "wayfernToken": "another-secret" }).to_string());
++    ProfileManager::instance().save_profile(&edited).unwrap();
++    assert!(
++      store_launch_result(&profile, &sent, &result).is_none(),
++      "an edit made during the launch wins"
++    );
++
++    ProfileManager::instance().save_profile(&profile).unwrap();
++    let stored = store_launch_result(&profile, &sent, &result).expect("stored");
++    assert_eq!(
++      stored.wayfern_config.unwrap().identity_id.as_deref(),
++      Some(CURRENT_ID)
++    );
++    let backup = crate::app_dirs::data_subdir()
++      .join("wayfern-config-backups")
++      .join(format!("{}.json", profile.id));
++    let backup: Value = serde_json::from_slice(&std::fs::read(backup).unwrap()).unwrap();
++    assert_eq!(
++      backup["wayfernConfig"]["fingerprint"],
++      json!(sent.fingerprint.unwrap()),
++      "the profile on disk keeps what it stored"
++    );
++  }
++
+   fn response(overrides: Value) -> Value {
+     json!({
+       "identityId": CURRENT_ID,
+diff -ruN -x .git a/src-tauri/src/wayfern_manager.rs b/src-tauri/src/wayfern_manager.rs
+--- a/src-tauri/src/wayfern_manager.rs	2026-12-09 09:25:53.003130309 +0000
++++ b/src-tauri/src/wayfern_manager.rs	2026-12-09 13:24:59.609577530 +0000
+@@ -663,6 +663,9 @@
+   }
+ }
+ 
++/// Directory of a 152 browser's entitlement cache under donut's cache root.
++pub const ENTITLEMENT_CACHE_DIR: &str = "wayfern-entitlements";
++
+ /// Where a 152 browser keeps its entitlement cache: inside donut's own cache
+ /// root rather than the OS default, so it is removed with the app's data and
+ /// never shared between an e2e session and the real installation.
+@@ -670,7 +673,7 @@
+   if !supports_wayfern_152(version) {
+     return None;
+   }
+-  let dir = cache_root.join("wayfern-entitlements");
++  let dir = cache_root.join(ENTITLEMENT_CACHE_DIR);
+   if let Err(e) = std::fs::create_dir_all(&dir) {
+     log::warn!(
+       "Entitlement cache dir create failed, browser keeps its default path={} err=\"{e}\"",
+@@ -1090,10 +1093,10 @@
+       .arg("--disable-features=DialMediaRouteProvider")
+       .arg("--enable-logging=stderr")
+       .arg("--log-level=0");
+-    if let Some(switch) = entitlement_cache_switch(&profile.version, &crate::app_dirs::cache_dir())
+-    {
+-      cmd.arg(switch);
+-    }
++    cmd.args(crate::wayfern_entitlement::engine_switches(
++      &profile.version,
++      &crate::app_dirs::cache_dir(),
++    ));
+ 
+     #[cfg(target_os = "linux")]
+     cmd
+@@ -1105,6 +1108,7 @@
+       .stdin(Stdio::null())
+       .stdout(Stdio::null())
+       .stderr(Stdio::piped());
++    cmd.env_remove("WAYFERN_TOKEN");
+     if let Some(token) = token {
+       cmd.env("WAYFERN_TOKEN", token);
+     }
+@@ -1589,6 +1593,81 @@
+     json.and_then(Self::fingerprint_object).unwrap_or_default()
+   }
+ 
++  /// `device` without a stored `wayfernToken`. A profile may carry the key, but
++  /// the engine gets a token only from the launch that holds one.
++  pub(crate) fn without_wayfern_token(
++    mut device: serde_json::Map<String, serde_json::Value>,
++  ) -> serde_json::Map<String, serde_json::Value> {
++    device.remove("wayfernToken");
++    device
++  }
++
++  /// [`Self::stored_object`] as the engine may receive it.
++  pub(crate) fn engine_object(json: Option<&str>) -> serde_json::Map<String, serde_json::Value> {
++    Self::without_wayfern_token(Self::stored_object(json))
++  }
++
++  /// A stored JSON string re-serialized without its `wayfernToken`, at the top
++  /// level or inside the legacy `{"fingerprint": {...}}` wrapper. `None` when
++  /// the string carries no such key, so the caller keeps it as stored.
++  pub(crate) fn without_stored_wayfern_token(json: &str) -> Option<String> {
++    let mut parsed: serde_json::Value = serde_json::from_str(json).ok()?;
++    let object = parsed.as_object_mut()?;
++    let mut found = object.remove("wayfernToken").is_some();
++    if let Some(inner) = object
++      .get_mut("fingerprint")
++      .and_then(serde_json::Value::as_object_mut)
++    {
++      found |= inner.remove("wayfernToken").is_some();
++    }
++    found.then(|| parsed.to_string())
++  }
++
++  /// The `Wayfern.setFingerprint` parameters: the device payload with the
++  /// launch's token, or with no token at all when the launch holds none.
++  fn fingerprint_apply_params(
++    payload: &serde_json::Value,
++    token: Option<&str>,
++  ) -> serde_json::Value {
++    let mut params = payload.clone();
++    if let Some(obj) = params.as_object_mut() {
++      obj.remove("wayfernToken");
++      if let Some(token) = token {
++        obj.insert("wayfernToken".to_string(), json!(token));
++      }
++    }
++    params
++  }
++
++  /// The `Wayfern.setIdentity` overrides and the device whose location the
++  /// call carries, for an identity-backed launch applied over CDP.
++  fn identity_launch_inputs(
++    config: &WayfernConfig,
++    with_view: bool,
++  ) -> (
++    serde_json::Map<String, serde_json::Value>,
++    serde_json::Map<String, serde_json::Value>,
++  ) {
++    if with_view {
++      let view = Self::without_wayfern_token(
++        config
++          .fingerprint
++          .as_deref()
++          .and_then(Self::fingerprint_object)
++          .unwrap_or_default(),
++      );
++      let baseline = Self::engine_object(config.identity_baseline.as_deref());
++      let mut overrides = Self::identity_overrides(&view, &baseline);
++      overrides.extend(Self::engine_object(config.identity_overrides.as_deref()));
++      (overrides, view)
++    } else {
++      (
++        Self::engine_object(config.identity_overrides.as_deref()),
++        Self::stored_object(config.location.as_deref()),
++      )
++    }
++  }
++
+   /// The exit-derived location fields a device object carries, in the shape
+   /// `WayfernConfig::location` stores; `None` when it carries none.
+   pub fn location_of(device: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+@@ -1845,7 +1924,7 @@
+       document.insert("latitude".to_string(), json!(latitude));
+       document.insert("longitude".to_string(), json!(longitude));
+     }
+-    let overrides = Self::stored_object(config.identity_overrides.as_deref());
++    let overrides = Self::engine_object(config.identity_overrides.as_deref());
+     if !overrides.is_empty() {
+       document.insert(
+         "overrides".to_string(),
+@@ -1874,7 +1953,7 @@
+     let mut params = serde_json::Map::new();
+     params.insert("identityId".to_string(), json!(identity_id));
+     params.insert("operatingSystem".to_string(), json!(os));
+-    let overrides = Self::stored_object(config.identity_overrides.as_deref());
++    let overrides = Self::engine_object(config.identity_overrides.as_deref());
+     if !overrides.is_empty() {
+       params.insert(
+         "overrides".to_string(),
+@@ -3256,7 +3335,7 @@
+       );
+     }
+     args.extend(webrtc);
+-    args.extend(entitlement_cache_switch(
++    args.extend(crate::wayfern_entitlement::engine_switches(
+       &profile.version,
+       &crate::app_dirs::cache_dir(),
+     ));
+@@ -3289,6 +3368,7 @@
+       .stdin(Stdio::null())
+       .stdout(Stdio::null())
+       .stderr(Stdio::piped());
++    command.env_remove("WAYFERN_TOKEN");
+     if let Some(ref token) = wayfern_token {
+       command.env("WAYFERN_TOKEN", token);
+     }
+@@ -3456,22 +3536,7 @@
+       }
+     } else if identity_only || identity_with_view {
+       let identity_id = config.identity_id.clone().unwrap_or_default();
+-      let (overrides, location) = if identity_with_view {
+-        let view = config
+-          .fingerprint
+-          .as_deref()
+-          .and_then(Self::fingerprint_object)
+-          .unwrap_or_default();
+-        let baseline = Self::stored_object(config.identity_baseline.as_deref());
+-        let mut overrides = Self::identity_overrides(&view, &baseline);
+-        overrides.extend(Self::stored_object(config.identity_overrides.as_deref()));
+-        (overrides, view)
+-      } else {
+-        (
+-          Self::stored_object(config.identity_overrides.as_deref()),
+-          Self::stored_object(config.location.as_deref()),
+-        )
+-      };
++      let (overrides, location) = Self::identity_launch_inputs(config, identity_with_view);
+       let wayfern_token = crate::cloud_auth::CLOUD_AUTH.get_wayfern_token().await;
+ 
+       let mut params = serde_json::Map::new();
+@@ -3561,12 +3626,8 @@
+       // The device as donut holds it, for the diagnostic below.
+       let stored = fingerprint_for_cdp.as_object().cloned().unwrap_or_default();
+ 
+-      let mut apply_params = fingerprint_for_cdp.clone();
+-      if let Some(ref token) = wayfern_token {
+-        if let Some(obj) = apply_params.as_object_mut() {
+-          obj.insert("wayfernToken".to_string(), json!(token));
+-        }
+-      }
++      let apply_params =
++        Self::fingerprint_apply_params(&fingerprint_for_cdp, wayfern_token.as_deref());
+ 
+       // An apply that never lands is the worst outcome this launch has: the
+       // window opens on an unmanaged device while every surface in the app
+@@ -5897,6 +5958,97 @@
+     assert!(WayfernManager::launch_fingerprint_payload("not json").is_err());
+   }
+ 
++  const KEYED_DEVICE: &str = r#"{"platform":"Win32","wayfernToken":"stored-secret"}"#;
++  const KEYED_WRAPPER: &str =
++    r#"{"fingerprint":{"platform":"Win32","wayfernToken":"stored-secret"}}"#;
++
++  fn engine_receives_no_token(value: &serde_json::Value) {
++    assert!(
++      !value.to_string().contains("wayfernToken"),
++      "the engine was handed a stored token: {value}"
++    );
++  }
++
++  #[test]
++  fn a_stored_wayfern_token_never_reaches_set_fingerprint() {
++    for stored in [KEYED_DEVICE, KEYED_WRAPPER] {
++      let payload = WayfernManager::launch_fingerprint_payload(stored).unwrap();
++      let without = WayfernManager::fingerprint_apply_params(&payload, None);
++      engine_receives_no_token(&without);
++      assert_eq!(without["platform"], json!("Win32"), "{stored}");
++      let with = WayfernManager::fingerprint_apply_params(&payload, Some("launch"));
++      assert_eq!(with["wayfernToken"], json!("launch"), "{stored}");
++    }
++    let clean = WayfernManager::launch_fingerprint_payload(r#"{"platform":"Win32"}"#).unwrap();
++    assert_eq!(
++      WayfernManager::fingerprint_apply_params(&clean, None),
++      clean
++    );
++  }
++
++  #[test]
++  fn a_stored_wayfern_token_never_reaches_the_launch_overrides() {
++    let mut config = identity_config(Some("Europe/Berlin"));
++    for stored in [
++      r#"{"hardwareConcurrency":8,"wayfernToken":"stored-secret"}"#,
++      r#"{"fingerprint":{"hardwareConcurrency":8,"wayfernToken":"stored-secret"}}"#,
++    ] {
++      config.identity_overrides = Some(stored.to_string());
++      let document = WayfernManager::launch_identity_document(&config, "macos").unwrap();
++      engine_receives_no_token(&document);
++      assert_eq!(document["overrides"], json!({"hardwareConcurrency": 8}));
++      let params = WayfernManager::identity_params(&config, "macos").unwrap();
++      engine_receives_no_token(&serde_json::Value::Object(params));
++      let (overrides, _) = WayfernManager::identity_launch_inputs(&config, false);
++      engine_receives_no_token(&serde_json::Value::Object(overrides.clone()));
++      assert_eq!(overrides["hardwareConcurrency"], json!(8));
++    }
++  }
++
++  #[test]
++  fn a_stored_wayfern_token_never_reaches_a_view_launch() {
++    let mut config = identity_config(Some("Europe/Berlin"));
++    config.fingerprint = Some(KEYED_DEVICE.to_string());
++    config.identity_baseline = Some(r#"{"platform":"Linux","wayfernToken":"base"}"#.to_string());
++    config.identity_overrides = Some(r#"{"language":"de","wayfernToken":"edit"}"#.to_string());
++    let (overrides, view) = WayfernManager::identity_launch_inputs(&config, true);
++    engine_receives_no_token(&serde_json::Value::Object(overrides.clone()));
++    engine_receives_no_token(&serde_json::Value::Object(view));
++    assert_eq!(overrides["platform"], json!("Win32"));
++    assert_eq!(overrides["language"], json!("de"));
++
++    config.fingerprint = Some(KEYED_WRAPPER.to_string());
++    let (overrides, view) = WayfernManager::identity_launch_inputs(&config, true);
++    engine_receives_no_token(&serde_json::Value::Object(overrides));
++    engine_receives_no_token(&serde_json::Value::Object(view));
++  }
++
++  #[test]
++  fn a_stored_string_is_rewritten_only_when_it_carries_a_wayfern_token() {
++    for keyed in [KEYED_DEVICE, KEYED_WRAPPER] {
++      let cleaned = WayfernManager::without_stored_wayfern_token(keyed).unwrap();
++      let cleaned: serde_json::Value = serde_json::from_str(&cleaned).unwrap();
++      engine_receives_no_token(&cleaned);
++      assert_eq!(
++        WayfernManager::stored_object(Some(&cleaned.to_string()))["platform"],
++        json!("Win32")
++      );
++    }
++    for plain in [
++      r#"{"platform":"Win32"}"#,
++      r#"{ "fingerprint": { "platform": "Win32" } }"#,
++      r#"{"note":"wayfernToken"}"#,
++      "not json",
++      "[1]",
++      "",
++    ] {
++      assert!(
++        WayfernManager::without_stored_wayfern_token(plain).is_none(),
++        "{plain}"
++      );
++    }
++  }
++
+   #[test]
+   fn window_size_prefers_outer_window_dimensions() {
+     // Field names + values mirror a real Wayfern fingerprint (camelCase).
+diff -ruN -x .git a/src-tauri/src/wayfern_terms.rs b/src-tauri/src/wayfern_terms.rs
+--- a/src-tauri/src/wayfern_terms.rs	2026-12-09 09:25:52.179110630 +0000
++++ b/src-tauri/src/wayfern_terms.rs	2026-12-09 09:26:58.552701144 +0000
+@@ -155,6 +155,7 @@
+   async fn run_accept_command(&self, executable_path: &PathBuf) -> Result<(), String> {
+     let output = TokioCommand::new(executable_path)
+       .arg(ACCEPT_TERMS_FLAG)
++      .env_remove("WAYFERN_TOKEN")
+       .stdout(Stdio::piped())
+       .stderr(Stdio::piped())
+       .output()

@@ -32,7 +32,11 @@ Node with pnpm, the cargo registry, the pnpm store, the Tauri tools, the MSVC CR
   - MCP tests that fill the shared agent console with sessions hold a lock that keeps tests reading a session from it apart: without the subscription check, `initialize` no longer slows the flood down.
 - `003-network-privacy` – disable automatic browser checks/downloads and developer service transports; ordinary UI reads use local versions. Explicit metadata refresh and browser downloads remain available.
   - The missing binaries check and download commands the frontend no longer calls are removed with the registry methods behind them and their E2E entries.
+- `004-wayfern-entitlement` – close the plan check of Wayfern 152 and later: the engine still gets the mock token, but the name resolution of the browser itself, which the plan check uses directly, cannot resolve `api.donutbrowser.com`.
+  - The browser starts with a host resolver rule for the host of `CLOUD_API_URL`. Pages loaded through a profile proxy are not covered: the proxy resolves their names.
+  - The browser starts without the plan; with the mock token, fingerprint generation through it fails with `WAYFERN_GENERATION_UNAVAILABLE`.
+  - No spawned browser inherits `WAYFERN_TOKEN` from the environment of Donut. A `wayfernToken` stored in a profile is not passed to the engine in the legacy profile conversion, the launch document or `Wayfern.setFingerprint`, and Donut does not rewrite the profile to remove the key (the key stays on disk until other changes to the profile).
 
 ### `patches/windows`
 
-- `002-windows-cross-build` – cross-build Windows on Linux: delay-load `winfsp-x64.dll` and pass the Common Controls v6 manifest dependency directly to the linker, and unzip Xray-core instead of calling PowerShell
+- `000-windows-cross-build` – cross-build Windows on Linux: delay-load `winfsp-x64.dll` and pass the Common Controls v6 manifest dependency directly to the linker, and unzip Xray-core instead of calling PowerShell
