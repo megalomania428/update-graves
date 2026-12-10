@@ -39,8 +39,8 @@ async function settingsSessionDir (file: string): Promise<string | undefined> {
   }
 }
 // pi searches the directory of the current cwd, then every project directory, and the
-// first level with a match wins. An override replaces both levels, and the PI WEB
-// archive joins the level it replaces.
+// first level with a match wins. An override replaces both levels, and both PI WEB
+// archives, of sessions without and with a parent, join the level it replaces.
 async function sessionLevels (environment: Environment): Promise<Root[][]> {
   const env = environment.env
   const agentDir = expand(nonEmpty(env.PI_CODING_AGENT_DIR) ?? '~/.pi/agent', environment)
@@ -48,9 +48,10 @@ async function sessionLevels (environment: Environment): Promise<Root[][]> {
     await settingsSessionDir(join(environment.cwd, '.pi', 'settings.json')) ??
     await settingsSessionDir(join(agentDir, 'settings.json'))
   const dataDir = expand(nonEmpty(env.PI_WEB_DATA_DIR) ?? '~/.pi-web', environment)
-  const archive = { dir: join(dataDir, 'archived-projects'), deep: true }
+  const archives = ['archived-projects', 'archived-children']
+    .map((name) => ({ dir: join(dataDir, name), deep: true }))
   if (override !== undefined) {
-    return [[{ dir: expand(override, environment), deep: false }, archive]]
+    return [[{ dir: expand(override, environment), deep: false }, ...archives]]
   }
   // The encoding of getDefaultSessionDirPath, session-manager.js:242-247 of pi.
   const encoded = resolve(environment.cwd).replace(/^[/\\]/, '')
@@ -68,7 +69,7 @@ async function sessionLevels (environment: Environment): Promise<Root[][]> {
   } catch {
     // No sessions directory: only the archive is left.
   }
-  roots.push(archive)
+  roots.push(...archives)
   return [[{ dir: join(sessions, `--${encoded}--`), deep: false }], roots]
 }
 // pi reads a linked file through the link, so a link is checked by its target and a

@@ -288,6 +288,16 @@ void test('a tilde with a backslash expands only on Windows, like in pi', async 
     }
   }
 })
+void test('the archive of sessions with a parent is searched like the other one',
+  async () => {
+    const home = join(root, 'children-home')
+    const day = join(home, '.pi-web', 'archived-children', 'work--', '2026', '10', '22')
+    const child = await session(day, 1, HEADED)
+    const own = { ...environment, home }
+    assert.equal(await locateSession(HEADED, own, quiet), child)
+    const custom = { ...own, env: { PI_CODING_AGENT_SESSION_DIR: join(root, 'custom') } }
+    assert.equal(await locateSession(HEADED, custom, quiet), child)
+  })
 void test('a BOM before the header does not hide a session', async () => {
   const dir = join(root, 'agent4', 'sessions', '--bom--')
   const id = '7e570004-0001-7000-8000-000000000001'

@@ -1,0 +1,2260 @@
+diff -ruN -x .git a/docs/config.md b/docs/config.md
+--- a/docs/config.md	2026-12-09 16:14:38.994087907 +0000
++++ b/docs/config.md	2026-12-09 19:01:35.974343246 +0000
+@@ -214,7 +214,7 @@
+ 
+ `PI_WEB_DATA_DIR` sets the root for PI WEB-managed runtime state and defaults to `~/.pi-web`. Unless a more specific path override is configured, PI WEB stores its project and machine registries, locally discovered plugins, default session-daemon socket, and session archives beneath this root.
+ 
+-Each data directory is independent: after pointing PI WEB at a new root, it starts there with empty registries and no session archives. To carry session archives over, stop PI WEB, then copy the `archived-projects/` directory from the old data directory into the new one before starting it again. It holds a directory per project named after its working directory, with `YYYY/MM/DD` directories of session files and a `summary.json` per month.
++Each data directory is independent: after pointing PI WEB at a new root, it starts there with empty registries and no session archives. To carry session archives over, stop PI WEB, then copy the `archived-projects/` directory and, when it exists, the `archived-children/` directory from the old data directory into the new one before starting it again. `archived-children/` holds the archived sessions with a parent session, such as subsessions, forks and clones, and `archived-projects/` the others; each holds a directory per project named after its working directory, with `YYYY/MM/DD` directories of session files and a `summary.json` per month.
+ 
+ One live session daemon owns each data directory. At startup the daemon records its ownership in `sessiond-owner.json` inside the data directory; a second session daemon pointed at the same directory while the first is still running fails loudly at startup with an error naming the owning process and the distinct `PI_WEB_DATA_DIR`, `PI_WEB_SESSIOND_SOCKET` (or `PI_WEB_SESSIOND_PORT` / `PI_WEB_SESSIOND_HOST`), and `PI_WEB_PORT` values a second instance needs. The web/API process of the same instance shares the data directory without claiming it, and a short startup grace covers ordinary service restarts. A marker left behind by a daemon that is no longer running is taken over automatically; if startup still refuses because of a marker whose owner is gone, delete the stale `sessiond-owner.json` as the error message suggests.
+ 
+diff -ruN -x .git a/src/server/sessionArchiveCli/archiveChildren.test.ts b/src/server/sessionArchiveCli/archiveChildren.test.ts
+--- a/src/server/sessionArchiveCli/archiveChildren.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessionArchiveCli/archiveChildren.test.ts	2026-12-09 23:43:01.105121945 +0000
+@@ -0,0 +1,318 @@
++import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync } from "node:fs";
++import { join } from "node:path";
++import { Writable } from "node:stream";
++import { afterEach, beforeEach, describe, expect, it } from "vitest";
++import { SUMMARY_VERSION } from "../sessions/sessionArchiveStore.js";
++import { ArchiveTree } from "./archiveTree.testSupport.js";
++import type { Converter } from "./converter.js";
++import { main } from "./main.js";
++
++type Fields = Record<string, unknown>;
++
++const ROOT = process.getuid?.() === 0;
++const PROJECT = "work-p--";
++const DAY = `${PROJECT}/2025/10/20`;
++const MONTH = `${PROJECT}/2025/10`;
++const STAMP = "2025-10-20T08:00:00.000Z";
++
++let tree: ArchiveTree;
++
++beforeEach(() => {
++  tree = new ArchiveTree();
++});
++
++afterEach(() => {
++  tree.remove();
++});
++
++class Sink extends Writable {
++  text = "";
++
++  override _write(chunk: Buffer, _encoding: string, done: () => void): void {
++    this.text += chunk.toString("utf8");
++    done();
++  }
++}
++
++// A session file of /work/p dated STAMP; more adds fields to its header.
++function session(id: string, more: Fields = {}): string {
++  const entries = [
++    { type: "session", id, cwd: "/work/p", timestamp: STAMP, ...more },
++    { type: "message", timestamp: STAMP },
++  ];
++  return entries.map((entry) => `${JSON.stringify(entry)}\n`).join("");
++}
++
++// Where pi keeps a session file of /work/p under the agent dir of the tree.
++function origin(name: string): string {
++  return join(tree.agentDir, "sessions", `--${PROJECT}`, name);
++}
++
++// A record of a session file of /work/p as PI WEB writes it.
++function record(sessionId: string, name: string, more: Fields = {}): Fields {
++  return {
++    sessionId,
++    cwd: "/work/p",
++    archivedAt: "2025-10-21T00:00:00.000Z",
++    originalPath: origin(name),
++    messageCount: 1,
++    ...more,
++  };
++}
++
++function recorded(summary: string, records: readonly Fields[]): void {
++  tree.write(summary, JSON.stringify({ version: SUMMARY_VERSION, sessions: records }));
++}
++
++function isFields(value: unknown): value is Fields {
++  return typeof value === "object" && value !== null && !Array.isArray(value);
++}
++
++// The session ids of a summary or of the flat index, none when it is missing.
++function idsIn(path: string): unknown[] {
++  if (!existsSync(path)) return [];
++  const value: unknown = JSON.parse(readFileSync(path, "utf8"));
++  const sessions = isFields(value) ? value["sessions"] : undefined;
++  if (!Array.isArray(sessions)) throw new Error(`no sessions in ${path}`);
++  return sessions.map((item: unknown) => (isFields(item) ? item["sessionId"] : undefined));
++}
++
++// The whole command on the data dir of the tree with the flags given.
++async function run(...args: string[]): Promise<{ code: number; stdout: string }> {
++  const stdout = new Sink();
++  const env = {
++    HOME: tree.dir,
++    PI_CODING_AGENT_DIR: tree.agentDir,
++    PI_WEB_CONFIG: join(tree.dir, "config.json"),
++  };
++  const io = { env, cwd: tree.dir, stdout, stderr: new Sink() };
++  const code = await main([...args, "--data-dir", tree.dataDir], io);
++  return { code, stdout: stdout.text };
++}
++
++function nothingToDo(): { code: number; stdout: string } {
++  return { code: 0, stdout: `data dir: ${tree.dataDir}\nnothing to do\n` };
++}
++
++describe("pi-web-archive --repair with archived-children/", () => {
++  it("moves a child into archived-children/ and a session without a parent back", async () => {
++    tree.write(tree.tree(`${DAY}/a.jsonl`), session("ses_a"));
++    const fork = { parentSession: origin("a.jsonl") };
++    tree.write(tree.tree(`${DAY}/b.jsonl`), session("ses_b", fork));
++    tree.write(tree.child(`${DAY}/c.jsonl`), session("ses_c"));
++    const parentAt = { parentSessionPath: origin("a.jsonl") };
++    recorded(tree.tree(`${MONTH}/summary.json`), [
++      record("ses_a", "a.jsonl"),
++      record("ses_b", "b.jsonl", parentAt),
++    ]);
++    recorded(tree.child(`${MONTH}/summary.json`), [record("ses_c", "c.jsonl")]);
++    const before = tree.snapshot();
++
++    const dry = await run("--repair", "--dry-run");
++    expect(tree.snapshot()).toEqual(before);
++    expect(dry.code).toBe(0);
++    const from = tree.tree(`${DAY}/b.jsonl`);
++    expect(dry.stdout).toContain(`would move ${from} -> ${tree.child(`${DAY}/b.jsonl`)}`);
++
++    const repaired = await run("--repair");
++    expect(repaired.code).toBe(0);
++    expect(repaired.stdout.startsWith(`data dir: ${tree.dataDir}\n`)).toBe(true);
++    expect(repaired.stdout.endsWith("\nmoved: 2, repaired: 4\n")).toBe(true);
++    expect(existsSync(tree.tree(`${DAY}/b.jsonl`))).toBe(false);
++    expect(existsSync(tree.child(`${DAY}/b.jsonl`))).toBe(true);
++    expect(existsSync(tree.child(`${DAY}/c.jsonl`))).toBe(false);
++    expect(existsSync(tree.tree(`${DAY}/c.jsonl`))).toBe(true);
++    const adults = new Set(idsIn(tree.tree(`${MONTH}/summary.json`)));
++    expect(adults).toEqual(new Set(["ses_a", "ses_c"]));
++    expect(idsIn(tree.child(`${MONTH}/summary.json`))).toEqual(["ses_b"]);
++    expect(await run("--repair")).toEqual(nothingToDo());
++  });
++
++  it("leaves a session with files in both trees as a problem", async () => {
++    const text = session("ses_b", { parentSession: origin("a.jsonl") });
++    const inProjects = tree.write(tree.tree(`${DAY}/b.jsonl`), text);
++    const inChildren = tree.write(tree.child(`${DAY}/b.jsonl`), text);
++    const parentAt = { parentSessionPath: origin("a.jsonl") };
++    recorded(tree.tree(`${MONTH}/summary.json`), [record("ses_b", "b.jsonl", parentAt)]);
++    recorded(tree.child(`${MONTH}/summary.json`), [record("ses_b", "b.jsonl", parentAt)]);
++    const before = tree.snapshot();
++    const listed = `${inProjects}, ${inChildren}`;
++    const problem = `problem: session ses_b has several files: ${listed}, left as is\n`;
++    for (const attempt of ["first", "second"]) {
++      const result = await run("--repair");
++      expect(result.code, attempt).toBe(1);
++      expect(result.stdout, attempt).toContain(problem);
++      expect(tree.snapshot(), attempt).toEqual(before);
++    }
++  });
++
++  it.skipIf(ROOT)("stops on an archived-children/ it cannot list", async () => {
++    const fork = { parentSession: origin("a.jsonl") };
++    tree.write(tree.child(`${DAY}/b.jsonl`), session("ses_b", fork));
++    const closed = tree.child("");
++    chmodSync(closed, 0);
++    try {
++      const result = await run("--repair");
++      expect(result.code).toBe(2);
++      expect(result.stdout).toContain(`error: cannot list ${closed}: permission denied\n`);
++    } finally {
++      chmodSync(closed, 0o755);
++    }
++  });
++});
++
++describe("pi-web-archive with a data dir it cannot search", () => {
++  it.skipIf(ROOT).each([
++    { name: "no access", mode: 0o000, label: "0o000", flag: "--repair" },
++    { name: "no access", mode: 0o000, label: "0o000", flag: "--dry-run" },
++    { name: "no search right", mode: 0o600, label: "0o600", flag: "--repair" },
++    { name: "no search right", mode: 0o600, label: "0o600", flag: "--dry-run" },
++  ])("reports the error and exits with 2: $name, $label, $flag", async ({ mode, flag }) => {
++    tree.write(tree.child(`${DAY}/b.jsonl`), session("ses_b"));
++    chmodSync(tree.dataDir, mode);
++    try {
++      const result = await run(flag);
++      const lines = result.stdout.split("\n");
++      expect(result.code).toBe(2);
++      expect(lines[0]).toBe(`data dir: ${tree.dataDir}`);
++      expect(lines[1]).toMatch(/^error: .*(EACCES|permission denied)/u);
++      expect(lines.at(-2)).toBe("nothing to do");
++    } finally {
++      chmodSync(tree.dataDir, 0o755);
++    }
++  });
++});
++
++describe("pi-web-archive with a data dir it can search but an archived-children/ it cannot stat", () => {
++  // archived-children/ is a link to a directory inside a closed one, so the data dir and
++  // the files of the daemon stay reachable and only the stat of archived-children/ fails.
++  it.skipIf(ROOT).each([
++    { place: "inside the data dir", closed: (): string => join(tree.dataDir, "closed"), mode: 0o000, label: "0o000", flag: "--repair" },
++    { place: "inside the data dir", closed: (): string => join(tree.dataDir, "closed"), mode: 0o000, label: "0o000", flag: "--dry-run" },
++    { place: "outside the data dir", closed: (): string => tree.outside("closed"), mode: 0o600, label: "0o600", flag: "--repair" },
++    { place: "outside the data dir", closed: (): string => tree.outside("closed"), mode: 0o600, label: "0o600", flag: "--dry-run" },
++  ])("reports the error and exits with 2: $place, $label, $flag", async ({ closed, mode, flag }) => {
++    tree.write(tree.tree(`${DAY}/a.jsonl`), session("ses_a"));
++    const closedDir = closed();
++    mkdirSync(join(closedDir, "target"), { recursive: true });
++    symlinkSync(join(closedDir, "target"), tree.child(""));
++    chmodSync(closedDir, mode);
++    try {
++      const result = await run(flag);
++      const lines = result.stdout.split("\n");
++      expect(result.code).toBe(2);
++      expect(lines[0]).toBe(`data dir: ${tree.dataDir}`);
++      expect(lines[1]).toMatch(/^error: .*(EACCES|permission denied)/u);
++      expect(lines.at(-2)).toBe("nothing to do");
++    } finally {
++      chmodSync(closedDir, 0o755);
++    }
++  });
++});
++
++describe("pi-web-archive cleanup of archived-children/", () => {
++  // A flat file of /work/p without an index record, dated STAMP, and another session
++  // under its name in the day slot of the tree it goes to.
++  function refused(root: string, flat: string, more: Fields = {}): string {
++    tree.write(tree.flat(flat), session("ses_b", more));
++    return tree.write(join(root, ...DAY.split("/"), flat), session("ses_x"));
++  }
++
++  it("leaves no summary or empty directory of a child whose placement is refused", async () => {
++    const fork = { parentSession: origin("a.jsonl") };
++    const other = refused(tree.child(""), "b.jsonl", fork);
++    const result = await run();
++    expect(result.code).toBe(1);
++    expect(result.stdout).toContain(`problem: both ${tree.flat("b.jsonl")} and ${other}`);
++    expect(existsSync(tree.flat("b.jsonl"))).toBe(true);
++    expect(readFileSync(other, "utf8")).toBe(session("ses_x"));
++    expect(existsSync(tree.child(`${MONTH}/summary.json`))).toBe(false);
++    expect(existsSync(tree.tree(""))).toBe(false);
++    expect(existsSync(tree.dataDir)).toBe(true);
++  });
++
++  // A converter that makes the day directory of a first child and registers it for the
++  // cleanup at its first Ctrl+C check, which run() makes after it has looked at the root.
++  // It simulates a first child whose write has failed during the run: no path of the
++  // product leaves such a directory behind without an error of the run, so it is made by
++  // hand.
++  function converterMakingDay(): Converter {
++    let made = false;
++    const converter: Converter = tree.converter({
++      interrupted: () => {
++        if (!made) {
++          made = true;
++          mkdirSync(tree.child(DAY), { recursive: true });
++          converter.cleanup.add(tree.child(DAY));
++        }
++        return false;
++      },
++    });
++    return converter;
++  }
++
++  it("removes an archived-children/ the run has created and left empty", () => {
++    converterMakingDay().run();
++    expect(existsSync(tree.child(PROJECT))).toBe(false);
++    expect(existsSync(tree.child(""))).toBe(false);
++    expect(existsSync(tree.dataDir)).toBe(true);
++  });
++
++  it("keeps an empty archived-children/ that was there before the run, without its new directories", () => {
++    mkdirSync(tree.child(""), { recursive: true });
++    converterMakingDay().run();
++    expect(existsSync(tree.child(PROJECT))).toBe(false);
++    expect(readdirSync(tree.child(""))).toEqual([]);
++  });
++
++  it("keeps an empty archived-children/ that was there before the run", async () => {
++    mkdirSync(tree.child(""), { recursive: true });
++    const other = refused(tree.tree(""), "a.jsonl");
++    const result = await run();
++    expect(result.code).toBe(1);
++    expect(result.stdout).toContain(`problem: both ${tree.flat("a.jsonl")} and ${other}`);
++    expect(readdirSync(tree.child(""))).toEqual([]);
++  });
++});
++
++describe("pi-web-archive with archived-children/ in the other modes", () => {
++  it("puts the sessions with a parent of the old index into archived-children/", async () => {
++    tree.write(tree.flat("a.jsonl"), session("ses_a"));
++    const fork = { parentSession: origin("a.jsonl") };
++    tree.write(tree.flat("b.jsonl"), session("ses_b", fork));
++    tree.write(tree.flat("c.jsonl"), session("ses_c", fork));
++    // The index record of ses_b names no parent: the header decides.
++    tree.index([
++      { ...record("ses_a", "a.jsonl"), archivePath: tree.flat("a.jsonl") },
++      { ...record("ses_b", "b.jsonl"), archivePath: tree.flat("b.jsonl") },
++    ]);
++
++    const result = await run();
++
++    expect(result.code).toBe(0);
++    expect(existsSync(tree.tree(`${DAY}/a.jsonl`))).toBe(true);
++    expect(existsSync(tree.child(`${DAY}/b.jsonl`))).toBe(true);
++    expect(existsSync(tree.child(`${DAY}/c.jsonl`))).toBe(true);
++    expect(idsIn(tree.tree(`${MONTH}/summary.json`))).toEqual(["ses_a"]);
++    const children = new Set(idsIn(tree.child(`${MONTH}/summary.json`)));
++    expect(children).toEqual(new Set(["ses_b", "ses_c"]));
++  });
++
++  it("moves both trees back to the old index with --reverse", async () => {
++    tree.write(tree.tree(`${DAY}/a.jsonl`), session("ses_a"));
++    const fork = { parentSession: origin("a.jsonl") };
++    tree.write(tree.child(`${DAY}/b.jsonl`), session("ses_b", fork));
++    recorded(tree.tree(`${MONTH}/summary.json`), [record("ses_a", "a.jsonl")]);
++    const parentAt = { parentSessionPath: origin("a.jsonl") };
++    recorded(tree.child(`${MONTH}/summary.json`), [record("ses_b", "b.jsonl", parentAt)]);
++
++    const result = await run("--reverse");
++
++    expect(result.code).toBe(0);
++    expect(result.stdout.endsWith("\nmoved: 2\n")).toBe(true);
++    expect(existsSync(tree.flat("a.jsonl"))).toBe(true);
++    expect(existsSync(tree.flat("b.jsonl"))).toBe(true);
++    expect(idsIn(tree.indexPath)).toEqual(["ses_a", "ses_b"]);
++    expect(existsSync(tree.child(PROJECT))).toBe(false);
++  });
++});
+diff -ruN -x .git a/src/server/sessionArchiveCli/archiveDirs.ts b/src/server/sessionArchiveCli/archiveDirs.ts
+--- a/src/server/sessionArchiveCli/archiveDirs.ts	2026-12-09 16:14:39.066089707 +0000
++++ b/src/server/sessionArchiveCli/archiveDirs.ts	2026-12-09 19:01:35.962342944 +0000
+@@ -1,6 +1,7 @@
+ import { readdirSync, rmdirSync } from "node:fs";
+ import { dirname, isAbsolute, join, relative, sep } from "node:path";
+ import {
++  isArchiveChild,
+   MONTH_DIR_PATTERN,
+   SUMMARY_FILE_NAME,
+   YEAR_DIR_PATTERN,
+@@ -37,6 +38,28 @@
+   }
+ }
+ 
++// The two archive trees of a data dir, which PI WEB reads both: archived-projects/
++// for sessions without a parent, archived-children/ for the ones whose header names one.
++export interface TreeRoots {
++  readonly treeRoot: string;
++  readonly childRoot: string;
++}
++
++// Both trees, archived-projects/ first.
++export function treeRoots(roots: TreeRoots): string[] {
++  return [roots.treeRoot, roots.childRoot];
++}
++
++// The tree of a session by the parentSession of its header, as PI WEB lays it out.
++export function treeOf(roots: TreeRoots, parentSession: unknown): string {
++  return isArchiveChild(parentSession) ? roots.childRoot : roots.treeRoot;
++}
++
++// The tree a path lies in below its root, if any.
++export function rootOf(roots: TreeRoots, path: string): string | undefined {
++  return treeRoots(roots).find((root) => isUnder(path, root));
++}
++
+ // root in path.parents of Python compares whole parts: "/a/bc" is not under "/a/b".
+ export function isUnder(path: string, root: string): boolean {
+   if (isAbsolute(path) !== isAbsolute(root)) return false;
+@@ -117,16 +140,19 @@
+ 
+ // The unfinished copies .*.copying of the header rewrites, as glob() and rglob() of
+ // Python 3.13 find them: right in flatDir, none when it is missing or not a directory,
+-// and at any depth of each project. A directory that cannot be listed stops the run.
+-export function copyLeftovers(flatDir: string, treeRoot: string): string[] {
++// and at any depth of each project of every tree in roots. A directory that cannot be
++// listed stops the run.
++export function copyLeftovers(flatDir: string, roots: readonly string[]): string[] {
+   const matches = (name: string): boolean =>
+     name.length > COPYING.length && name.startsWith(".") && name.endsWith(COPYING);
+   const flat = flatDirectory(flatDir)
+     ? listed(flatDir).map(({ name }) => name)
+     : [];
+   const found = flat.filter(matches).map((name) => join(flatDir, name));
+-  for (const projectDir of childDirs(treeRoot)) {
+-    found.push(...walked(projectDir, matches));
++  for (const root of roots) {
++    for (const projectDir of childDirs(root)) {
++      found.push(...walked(projectDir, matches));
++    }
+   }
+   return found.sort(comparePaths);
+ }
+diff -ruN -x .git a/src/server/sessionArchiveCli/archiveIndex.ts b/src/server/sessionArchiveCli/archiveIndex.ts
+--- a/src/server/sessionArchiveCli/archiveIndex.ts	2026-12-09 16:14:39.066089707 +0000
++++ b/src/server/sessionArchiveCli/archiveIndex.ts	2026-12-09 19:01:35.966343044 +0000
+@@ -1,6 +1,14 @@
+ import { basename, dirname, join, relative, sep } from "node:path";
+ import { SESSION_FILE_TIME_PATTERN } from "../sessions/sessionArchiveStore.js";
+-import { archiveFiles, isUnder, projectDirs, summaryFiles } from "./archiveDirs.js";
++import {
++  archiveFiles,
++  isUnder,
++  projectDirs,
++  rootOf,
++  summaryFiles,
++  treeRoots,
++  type TreeRoots,
++} from "./archiveDirs.js";
+ import { canonicalCwd, comparePaths, textOf } from "./common.js";
+ import { ReadError } from "./converter.js";
+ import type { ArchiveEntry, TreeSlot } from "./entries.js";
+@@ -23,8 +31,9 @@
+   readonly reason: string;
+ }
+ 
+-// The session files and summary records of the archive projects by session id. A Map
+-// keeps the order of a Python dict, where an object puts an id like "123" first.
++// The session files and summary records of the archive projects of both trees by
++// session id. A Map keeps the order of a Python dict, where an object puts an id like
++// "123" first.
+ export class ArchiveIndex {
+   readonly files = new Map<string, string[]>();
+   readonly headers = new Map<string, Readonly<Record<string, unknown>>>();
+@@ -36,24 +45,27 @@
+ 
+   constructor(
+     private readonly context: FileContext,
+-    private readonly treeRoot: string,
++    private readonly roots: TreeRoots,
+     private readonly summaries: Summaries,
+   ) {}
+ 
+   // Once per run, as in Python: a second scan would add every file and record again.
+   // The scan only reads, so Ctrl+C may stop it before any project, file or summary.
++  // archived-projects/ goes first, then archived-children/.
+   scan(): void {
+-    for (const projectDir of projectDirs(this.treeRoot)) {
+-      this.context.checkInterrupt();
+-      for (const path of archiveFiles(projectDir)) {
++    for (const treeRoot of treeRoots(this.roots)) {
++      for (const projectDir of projectDirs(treeRoot)) {
+         this.context.checkInterrupt();
+-        const header = this.headerOf(path);
+-        if (header !== undefined) this.add(path, header);
+-      }
+-      for (const summary of this.summaryPaths(projectDir)) {
+-        this.context.checkInterrupt();
+-        for (const entry of this.summaries.entries(summary)) {
+-          appendTo(this.records, entry.sessionId, { summary, entry });
++        for (const path of archiveFiles(projectDir)) {
++          this.context.checkInterrupt();
++          const header = this.headerOf(path);
++          if (header !== undefined) this.add(path, header);
++        }
++        for (const summary of this.summaryPaths(projectDir)) {
++          this.context.checkInterrupt();
++          for (const entry of this.summaries.entries(summary)) {
++            appendTo(this.records, entry.sessionId, { summary, entry });
++          }
+         }
+       }
+     }
+@@ -70,14 +82,17 @@
+     appendTo(this.files, sessionId, path);
+   }
+ 
+-  // The first part of a path in the tree. relative_to() of Python fails outside the tree,
+-  // where relative() would give "..".
++  // The first part of a path in its tree: a project of archived-projects/ and one of
++  // archived-children/ with the same name are two projects. relative_to() of Python
++  // fails outside the tree, where relative() would give "..".
+   projectOf(path: string): string {
+-    if (!isUnder(path, this.treeRoot)) {
+-      throw new RangeError(`${path} is not in ${this.treeRoot}`);
++    const treeRoot = rootOf(this.roots, path);
++    if (treeRoot === undefined) {
++      const { treeRoot: projects, childRoot } = this.roots;
++      throw new RangeError(`${path} is not in ${projects} or ${childRoot}`);
+     }
+-    const [first = ""] = relative(this.treeRoot, path).split(sep);
+-    return join(this.treeRoot, first);
++    const [first = ""] = relative(treeRoot, path).split(sep);
++    return join(treeRoot, first);
+   }
+ 
+   // The record in the project of the file wins over one in another project.
+diff -ruN -x .git a/src/server/sessionArchiveCli/archiveTree.testSupport.ts b/src/server/sessionArchiveCli/archiveTree.testSupport.ts
+--- a/src/server/sessionArchiveCli/archiveTree.testSupport.ts	2026-12-09 16:14:39.066089707 +0000
++++ b/src/server/sessionArchiveCli/archiveTree.testSupport.ts	2026-12-09 19:01:35.974343246 +0000
+@@ -65,6 +65,12 @@
+     return join(this.dataDir, "archived-projects", ...path.split("/"));
+   }
+ 
++  // A path under archived-children/, the tree of sessions with a parent, with "/"
++  // between its parts.
++  child(path: string): string {
++    return join(this.dataDir, "archived-children", ...path.split("/"));
++  }
++
+   // A path in archived-sessions/, the flat archive of the old index.
+   flat(name: string): string {
+     return join(this.dataDir, "archived-sessions", name);
+diff -ruN -x .git a/src/server/sessionArchiveCli/converter.ts b/src/server/sessionArchiveCli/converter.ts
+--- a/src/server/sessionArchiveCli/converter.ts	2026-12-09 16:14:39.066089707 +0000
++++ b/src/server/sessionArchiveCli/converter.ts	2026-12-09 22:51:42.360240439 +0000
+@@ -1,9 +1,13 @@
+ import { linkSync, readdirSync } from "node:fs";
+ import { join } from "node:path";
++import {
++  ARCHIVE_TREE_DIR_NAME,
++  CHILD_ARCHIVE_TREE_DIR_NAME,
++} from "../sessions/sessionArchiveStore.js";
+ import { isNodeErrorWithCode } from "../workspaces/pathSafety.js";
+-import { removeEmptyDirs } from "./archiveDirs.js";
++import { removeEmptyDirs, rootOf, type TreeRoots } from "./archiveDirs.js";
+ import { ArchiveIndex } from "./archiveIndex.js";
+-import { comparePaths } from "./common.js";
++import { comparePaths, exists } from "./common.js";
+ import type { Linker, MoveContext } from "./fileMoves.js";
+ import { FileTimes, NODE_READER, type Reader } from "./fileTimes.js";
+ import {
+@@ -23,7 +27,6 @@
+ import { reverse } from "./reverse.js";
+ import { Summaries } from "./summaries.js";
+ 
+-const TREE_DIR_NAME = "archived-projects";
+ const PROGRESS_SECONDS = 5;
+ 
+ // Every line of the command goes to stdout, as say() of the Python converter.
+@@ -89,10 +92,16 @@
+   }
+ }
+ 
+-export class Converter implements MoveContext, EnvContext {
++export class Converter implements MoveContext, EnvContext, TreeRoots {
+   readonly counts = new Counts();
+   readonly times: FileTimes;
++  // archived-projects/ for sessions without a parent, archived-children/ for the others.
+   readonly treeRoot: string;
++  readonly childRoot: string;
++  // Whether archived-children/ was there before the run: one the run creates and
++  // leaves empty goes away with the cleanup. Read at the start of run(), so an error of
++  // the stat goes the way of the other errors of the run; true keeps it until then.
++  private childRootExisted = true;
+   readonly namer: Namer | undefined;
+   readonly progress: Progress;
+   readonly summaries: Summaries;
+@@ -102,7 +111,7 @@
+   readonly leftovers: Leftovers;
+   // The directories to remove once empty after a run without an error and without
+   // --dry-run; flush() adds those of emptied summaries. Strings as they are, so build
+-  // them with join from treeRoot: one directory, one key.
++  // them with join from treeRoot or childRoot: one directory, one key.
+   readonly cleanup = new Set<string>();
+   // The pi session dir of each cwd --repair places a file for, once per run, as
+   // session_dirs of Python: filled for a record moved to a new cwd and for a file
+@@ -126,16 +135,18 @@
+     readonly interrupted: () => boolean = () => false,
+   ) {
+     this.times = new FileTimes(cwd);
+-    this.treeRoot = join(options.dataDir, TREE_DIR_NAME);
++    this.treeRoot = join(options.dataDir, ARCHIVE_TREE_DIR_NAME);
++    this.childRoot = join(options.dataDir, CHILD_ARCHIVE_TREE_DIR_NAME);
+     const { naming, dryRun } = options;
+     this.namer = naming === undefined || dryRun ? undefined : new Namer(naming, say);
+     this.progress = new Progress(this.counts, say);
+     this.summaries = new Summaries(say, dryRun);
+-    this.archive = new ArchiveIndex(this, this.treeRoot, this.summaries);
++    this.archive = new ArchiveIndex(this, this, this.summaries);
+     this.leftovers = new Leftovers(this);
+   }
+ 
+   run(): void {
++    this.childRootExisted = exists(this.childRoot);
+     try {
+       // Ctrl+C during the daemon check stops the run before the mode.
+       this.checkInterrupt();
+@@ -158,7 +169,14 @@
+     const check = (): void => {
+       this.checkInterrupt();
+     };
+-    for (const directory of directories) removeEmptyDirs(directory, this.treeRoot, check);
++    for (const directory of directories) {
++      // Each up to the root of its tree; a directory outside both trees stays.
++      const root = rootOf(this, directory);
++      if (root !== undefined) removeEmptyDirs(directory, root, check);
++    }
++    // An archived-children/ this run has created and left empty, as after a failed
++    // write of its first child, goes too: the data dir holds no empty one.
++    if (!this.childRootExisted) removeEmptyDirs(this.childRoot, this.options.dataDir, check);
+   }
+ 
+   flush(): void {
+diff -ruN -x .git a/src/server/sessionArchiveCli/forward.test.ts b/src/server/sessionArchiveCli/forward.test.ts
+--- a/src/server/sessionArchiveCli/forward.test.ts	2026-12-09 16:14:39.090090307 +0000
++++ b/src/server/sessionArchiveCli/forward.test.ts	2026-12-09 22:52:15.170629213 +0000
+@@ -212,6 +212,65 @@
+     expect(lines).toEqual([]);
+   });
+ 
++  describe.each([
++    ["archived-projects/", "treeRoot", "childRoot"],
++    ["archived-children/", "childRoot", "treeRoot"],
++  ] as const)("a child an interrupted run placed in %s", (_, placedIn, other) => {
++    const MOMENT = Date.parse("2024-01-02T03:04:05.000Z");
++    const CHILD = { ...HEADER, parentSession: "/sessions/parent.jsonl" };
++
++    function prepare(withFlat: boolean): Setup & { kept: TreeSlot; away: TreeSlot } {
++      const made = setup();
++      const { run, flatDir } = made;
++      const kept = TreeSlot.at(run[placedIn], CWD, MOMENT);
++      const away = TreeSlot.at(run[other], CWD, MOMENT);
++      session(join(kept.dayDir, NAME), CHILD, MESSAGE);
++      if (withFlat) session(join(flatDir, NAME), CHILD, MESSAGE);
++      return { ...made, kept, away };
++    }
++
++    it("keeps it there with its record in that tree: no flat file", () => {
++      const { run, lines, flatDir, kept, away } = prepare(false);
++      expect(forwardRecord(run, RECORD, flatDir)).toBe(true);
++      expect(run.summaries.entries(kept.summary)).toEqual([new ArchiveEntry(RECORD)]);
++      expect(run.summaries.entries(away.summary)).toEqual([]);
++      expect(existsSync(join(kept.dayDir, NAME))).toBe(true);
++      expect(existsSync(join(away.dayDir, NAME))).toBe(false);
++      expect(existsSync(join(flatDir, NAME))).toBe(false);
++      expect(run.counts.items()).toEqual([]);
++      expect(lines).toEqual([]);
++    });
++
++    it("drops the identical flat file without a copy in the other tree", () => {
++      const { run, lines, flatDir, kept, away } = prepare(true);
++      expect(forwardRecord(run, RECORD, flatDir)).toBe(true);
++      expect(run.summaries.entries(kept.summary)).toEqual([new ArchiveEntry(RECORD)]);
++      expect(run.summaries.entries(away.summary)).toEqual([]);
++      expect(existsSync(join(kept.dayDir, NAME))).toBe(true);
++      expect(existsSync(join(away.dayDir, NAME))).toBe(false);
++      expect(existsSync(join(flatDir, NAME))).toBe(false);
++      expect(run.counts.items()).toEqual(["moved: 1"]);
++      expect(lines).toEqual([]);
++    });
++  });
++
++  it("keeps a child in archived-projects/ when another session holds its slot in archived-children/", () => {
++    const { run, lines, flatDir } = setup();
++    const MOMENT = Date.parse("2024-01-02T03:04:05.000Z");
++    const kept = TreeSlot.at(run.treeRoot, CWD, MOMENT);
++    const away = TreeSlot.at(run.childRoot, CWD, MOMENT);
++    const child = { ...HEADER, parentSession: "/sessions/parent.jsonl" };
++    session(join(kept.dayDir, NAME), child, MESSAGE);
++    session(join(away.dayDir, NAME), { ...HEADER, id: "ses_b" }, MESSAGE);
++    const other = readFileSync(join(away.dayDir, NAME), "utf8");
++    expect(forwardRecord(run, RECORD, flatDir)).toBe(true);
++    expect(run.summaries.entries(kept.summary)).toEqual([new ArchiveEntry(RECORD)]);
++    expect(run.summaries.entries(away.summary)).toEqual([]);
++    expect(readFileSync(join(away.dayDir, NAME), "utf8")).toBe(other);
++    expect(run.counts.items()).toEqual([]);
++    expect(lines).toEqual([]);
++  });
++
+   it.each([
+     ["a header without a time", true, false],
+     ["no file anywhere", false, false],
+@@ -361,6 +420,77 @@
+   });
+ });
+ 
++describe("forward of a child file without an index record", () => {
++  const MOMENT = Date.parse("2024-01-02T03:04:05.000Z");
++  const CHILD = { ...HEADER, parentSession: "/sessions/parent.jsonl" };
++  const KNOWN = { ...RECORD, messageCount: 1 };
++  const EXPECTED = { ...KNOWN, parentSessionPath: CHILD.parentSession };
++
++  // The orphan in the flat directory; with `copy` its copy in the day slot of
++  // archived-projects/, as an interrupted run of an earlier version leaves it; with
++  // `known` its record in the summary of that month.
++  function prepare(copy: boolean, known: boolean): Setup & { kept: TreeSlot } {
++    const made = setup();
++    const { run, flatDir } = made;
++    const kept = TreeSlot.at(run.treeRoot, CWD, MOMENT);
++    session(join(flatDir, NAME), CHILD, MESSAGE);
++    if (copy) session(join(kept.dayDir, NAME), CHILD, MESSAGE);
++    if (known) {
++      mkdirSync(dirname(kept.summary), { recursive: true });
++      const text = `${JSON.stringify({ version: 1, sessions: [KNOWN] })}\n`;
++      writeFileSync(kept.summary, text);
++    }
++    return { ...made, kept };
++  }
++
++  it("drops the flat file that is a copy in archived-projects/, one record stays", () => {
++    const { run, flatDir, kept } = prepare(true, true);
++    forward(run);
++    const away = TreeSlot.at(run.childRoot, CWD, MOMENT);
++    expect(existsSync(join(flatDir, NAME))).toBe(false);
++    expect(existsSync(join(kept.dayDir, NAME))).toBe(true);
++    expect(existsSync(run.childRoot)).toBe(false);
++    expect(run.summaries.entries(kept.summary)).toEqual([new ArchiveEntry(EXPECTED)]);
++    expect(run.summaries.entries(away.summary)).toEqual([]);
++    expect(run.counts.items()).toEqual(["moved: 1", "warnings: 1"]);
++  });
++
++  it("returns the flat file to archived-projects/ where its record is", () => {
++    const { run, flatDir, kept } = prepare(false, true);
++    forward(run);
++    const away = TreeSlot.at(run.childRoot, CWD, MOMENT);
++    expect(existsSync(join(flatDir, NAME))).toBe(false);
++    expect(existsSync(join(kept.dayDir, NAME))).toBe(true);
++    expect(existsSync(run.childRoot)).toBe(false);
++    expect(run.summaries.entries(kept.summary)).toEqual([new ArchiveEntry(EXPECTED)]);
++    expect(run.summaries.entries(away.summary)).toEqual([]);
++    expect(run.counts.items()).toEqual(["moved: 1", "warnings: 1"]);
++  });
++
++  it("puts the copy in archived-projects/ without a record under one record", () => {
++    const { run, flatDir, kept } = prepare(true, false);
++    forward(run);
++    const away = TreeSlot.at(run.childRoot, CWD, MOMENT);
++    expect(existsSync(join(flatDir, NAME))).toBe(false);
++    expect(existsSync(run.childRoot)).toBe(false);
++    expect(run.summaries.entries(kept.summary).map((entry) => entry.sessionId)).toEqual([
++      ID,
++    ]);
++    expect(run.summaries.entries(away.summary)).toEqual([]);
++  });
++
++  it("puts a child without a copy and a record into archived-children/", () => {
++    const { run, flatDir, kept } = prepare(false, false);
++    forward(run);
++    const away = TreeSlot.at(run.childRoot, CWD, MOMENT);
++    expect(existsSync(join(flatDir, NAME))).toBe(false);
++    expect(existsSync(join(away.dayDir, NAME))).toBe(true);
++    expect(existsSync(kept.dayDir)).toBe(false);
++    expect(run.summaries.entries(away.summary)).toHaveLength(1);
++    expect(run.summaries.entries(kept.summary)).toEqual([]);
++  });
++});
++
+ describe("forward", () => {
+   afterEach(() => {
+     vi.useRealTimers();
+diff -ruN -x .git a/src/server/sessionArchiveCli/forward.ts b/src/server/sessionArchiveCli/forward.ts
+--- a/src/server/sessionArchiveCli/forward.ts	2026-12-09 16:14:39.094090407 +0000
++++ b/src/server/sessionArchiveCli/forward.ts	2026-12-09 22:51:33.423574798 +0000
+@@ -1,6 +1,6 @@
+ import { readdirSync } from "node:fs";
+ import { basename, join } from "node:path";
+-import { removeDir } from "./archiveDirs.js";
++import { removeDir, treeOf, treeRoots, type TreeRoots } from "./archiveDirs.js";
+ import {
+   canonicalCwd,
+   comparePaths,
+@@ -16,7 +16,7 @@
+ import { ArchiveEntry, entryMoment, findProjectFile, TreeSlot } from "./entries.js";
+ import type { EnvContext } from "./env.js";
+ import { moveFile } from "./fileMoves.js";
+-import { createdMs, headerMs, reading, writeJson } from "./files.js";
++import { createdMs, headerMs, readHeader, reading, writeJson } from "./files.js";
+ import { nameEntry, type NamingContext } from "./naming.js";
+ import { pythonStrip } from "./options.js";
+ import { place, type PlaceContext } from "./place.js";
+@@ -33,8 +33,8 @@
+ const SESSION_SUFFIX = ".jsonl";
+ 
+ // The state of the Converter the default mode reads beyond a placement.
+-export interface ForwardContext extends PlaceContext, EnvContext, NamingContext {
+-  readonly treeRoot: string;
++export interface ForwardContext
++  extends PlaceContext, EnvContext, NamingContext, TreeRoots {
+   readonly summaries: Summaries;
+   flush(): void;
+ }
+@@ -126,7 +126,8 @@
+     context.problem(`cannot date session ${sessionId}`);
+     return false;
+   }
+-  const slot = TreeSlot.at(context.treeRoot, cwd, moment);
++  const tree = recordTree(context, source, sessionId, cwd, treeName, moment);
++  const slot = TreeSlot.at(tree, cwd, moment);
+   const target = join(slot.dayDir, treeName);
+   if (!PLACED.has(place(context, source, target, sessionId))) return false;
+   // Under --dry-run the file has not moved.
+@@ -159,10 +160,67 @@
+   const moment = createdMs(sessionId, fileName) ?? headerMs(context, source);
+   if (moment !== undefined || exists(source)) return moment;
+   // An interrupted run may have moved the file already: its header dates it.
+-  const placed = findProjectFile(context, context.treeRoot, cwd, sessionId, fileName);
++  const placed = placedFile(context, cwd, sessionId, fileName);
+   return placed === undefined ? undefined : headerMs(context, placed);
+ }
+ 
++// A file of the session an interrupted run has placed already, in either tree.
++function placedFile(
++  context: ForwardContext,
++  cwd: string,
++  sessionId: string,
++  fileName: string,
++): string | undefined {
++  for (const root of treeRoots(context)) {
++    const found = findProjectFile(context, root, cwd, sessionId, fileName);
++    if (found !== undefined) return found;
++  }
++  return undefined;
++}
++
++// The tree of a record by the parent in the header of its file, or of the file an
++// interrupted run has placed; a file whose header cannot be read goes where it went
++// before, to archived-projects/. The parentSessionPath of the record does not count. A
++// file an interrupted run has placed in the day slot of either tree stays in that tree:
++// the first one that holds it, the tree of the header before the other one.
++function recordTree(
++  context: ForwardContext,
++  source: string,
++  sessionId: string,
++  cwd: string,
++  fileName: string,
++  moment: number,
++): string {
++  const path = exists(source) ? source : placedFile(context, cwd, sessionId, fileName);
++  if (path === undefined) return context.treeRoot;
++  let tree = context.treeRoot;
++  try {
++    tree = treeOf(context, readHeader(context, path)["parentSession"]);
++  } catch (error) {
++    if (!(error instanceof ReadError)) throw error;
++  }
++  const lying = (root: string): boolean =>
++    holdsSession(
++      context,
++      join(TreeSlot.at(root, cwd, moment).dayDir, fileName),
++      sessionId,
++    );
++  const others = treeRoots(context).filter((root) => root !== tree);
++  return [tree, ...others].find(lying) ?? tree;
++}
++
++// Whether the file is there and is the file of this session: another session may have
++// the same name in a slot, and a header that cannot be read is not this session's.
++function holdsSession(context: ForwardContext, path: string, sessionId: string): boolean {
++  if (!exists(path)) return false;
++  try {
++    return readHeader(context, path)["id"] === sessionId;
++  } catch (error) {
++    if (!(error instanceof ReadError)) throw error;
++    return false;
++  }
++}
++
+ // !r of Python as JSON: a string in double quotes where Python puts single ones, a
+ // missing value as None. The message is a text golden does not compare.
+ function shown(value: unknown): string {
+@@ -203,6 +261,38 @@
+   return join(slot.monthDir, basename(named.dayDir));
+ }
+ 
++// The slot of an orphan and the record of its session in the summary of that slot. The
++// tree is the one of the header, unless an earlier run left a copy of the session in the
++// day slot of the other tree or a record in the summary of its month, as an interrupted
++// --reverse or a version without archived-children/ did.
++interface OrphanSlot {
++  readonly slot: TreeSlot;
++  readonly known: ArchiveEntry | undefined;
++}
++
++function orphanSlot(
++  context: ForwardContext,
++  entry: ArchiveEntry,
++  path: string,
++  moment: number,
++): OrphanSlot {
++  const first = treeOf(context, entry.parentSessionPath);
++  const roots = [first, ...treeRoots(context).filter((root) => root !== first)];
++  const slots = roots.map((root): OrphanSlot => {
++    const slot = TreeSlot.at(root, entry.cwd, moment);
++    const known = context.summaries
++      .entries(slot.summary)
++      .find((item) => item.sameSession(entry));
++    return { slot, known };
++  });
++  const own = slots.find(
++    ({ slot, known }) =>
++      known !== undefined ||
++      holdsSession(context, join(slot.dayDir, basename(path)), entry.sessionId),
++  );
++  return own ?? { slot: TreeSlot.at(first, entry.cwd, moment), known: undefined };
++}
++
+ // A session file of the flat directory without an index record: its record comes from
+ // its header and is on disk before the file moves.
+ function forwardOrphan(
+@@ -220,10 +310,7 @@
+     context.problem(`cannot date session file ${path}`);
+     return;
+   }
+-  const slot = TreeSlot.at(context.treeRoot, entry.cwd, moment);
+-  const known = context.summaries
+-    .entries(slot.summary)
+-    .find((item) => item.sameSession(entry));
++  const { slot, known } = orphanSlot(context, entry, path, moment);
+   // --reverse and PI WEB look for the file by the name of the original path it keeps.
+   const keptName = known?.fileName ?? "";
+   const name = keptName === "" ? basename(path) : keptName;
+diff -ruN -x .git a/src/server/sessionArchiveCli/interrupt.child.test.ts b/src/server/sessionArchiveCli/interrupt.child.test.ts
+--- a/src/server/sessionArchiveCli/interrupt.child.test.ts	2026-12-09 16:14:39.094090407 +0000
++++ b/src/server/sessionArchiveCli/interrupt.child.test.ts	2026-12-09 19:01:35.978343346 +0000
+@@ -23,6 +23,7 @@
+   readonly closed: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+   // The write end of the FIFO in place of the daemon marker, open once the worker reads.
+   readonly writer: number;
++  readonly dataDir: string;
+ }
+ 
+ // The text the user decided on, not the one of the source, so changing it fails here.
+@@ -102,7 +103,7 @@
+     }
+   });
+   writers.add(writer);
+-  return { child, output, closed, writer };
++  return { child, output, closed, writer, dataDir };
+ }
+ 
+ async function noticed(started: Started): Promise<void> {
+@@ -129,7 +130,7 @@
+     writers.delete(started.writer);
+     expect(await started.closed).toEqual({ code: null, signal: "SIGINT" });
+     expect(started.output).toEqual({
+-      stdout: "interrupted\nnothing to do\n",
++      stdout: `data dir: ${started.dataDir}\ninterrupted\nnothing to do\n`,
+       stderr: `${NOTICE}\n`,
+     });
+   }, 30_000);
+@@ -139,6 +140,10 @@
+     await noticed(started);
+     started.child.kill("SIGINT");
+     expect(await started.closed).toEqual({ code: null, signal: "SIGINT" });
+-    expect(started.output).toEqual({ stdout: "", stderr: `${NOTICE}\n` });
++    // The data dir line comes before the daemon check the worker waits in.
++    expect(started.output).toEqual({
++      stdout: `data dir: ${started.dataDir}\n`,
++      stderr: `${NOTICE}\n`,
++    });
+   }, 30_000);
+ });
+diff -ruN -x .git a/src/server/sessionArchiveCli/main.test.ts b/src/server/sessionArchiveCli/main.test.ts
+--- a/src/server/sessionArchiveCli/main.test.ts	2026-12-09 16:14:39.098090506 +0000
++++ b/src/server/sessionArchiveCli/main.test.ts	2026-12-09 19:01:35.974343246 +0000
+@@ -46,6 +46,11 @@
+   return { HOME: root, PI_WEB_CONFIG: join(root, "config.json") };
+ }
+ 
++// The first line of every run past the flags.
++function dataLine(): string {
++  return `data dir: ${dataDir}\n`;
++}
++
+ async function run(
+   ...argv: string[]
+ ): Promise<{ code: number; stdout: string; stderr: string }> {
+@@ -97,14 +102,14 @@
+   ])("has nothing to do without a data dir or with an empty one: %j", async (argv) => {
+     expect(await run(...argv, "--data-dir", dataDir)).toEqual({
+       code: 0,
+-      stdout: "nothing to do\n",
++      stdout: `${dataLine()}nothing to do\n`,
+       stderr: "",
+     });
+     await expect(stat(dataDir)).rejects.toThrow();
+     await mkdir(dataDir);
+     expect(await run(...argv, "--data-dir", dataDir)).toEqual({
+       code: 0,
+-      stdout: "nothing to do\n",
++      stdout: `${dataLine()}nothing to do\n`,
+       stderr: "",
+     });
+   });
+@@ -115,6 +120,7 @@
+     ).toEqual({
+       code: 2,
+       stdout:
++        dataLine() +
+         `error: opencode database ${join(root, "opencode.db")} is not a file\n` +
+         "nothing to do\n",
+       stderr: "",
+@@ -127,7 +133,7 @@
+     const daemon = `PI WEB session daemon ${pid} is running for ${dataDir}`;
+     expect(await run("--dry-run", "--data-dir", dataDir)).toEqual({
+       code: 2,
+-      stdout: `error: ${daemon}, stop it first\nnothing to do\n`,
++      stdout: `${dataLine()}error: ${daemon}, stop it first\nnothing to do\n`,
+       stderr: "",
+     });
+   });
+@@ -137,7 +143,7 @@
+     async (pid) => {
+       await writeMarker(pid);
+       const result = await run("--data-dir", dataDir);
+-      expect(result).toEqual({ code: 0, stdout: "nothing to do\n", stderr: "" });
++      expect(result).toEqual({ code: 0, stdout: `${dataLine()}nothing to do\n`, stderr: "" });
+     },
+   );
+ 
+@@ -150,7 +156,7 @@
+     });
+     expect(await run("--data-dir", dataDir)).toEqual({
+       code: 1,
+-      stdout: "problem: a session is left as is\nproblems: 1\n",
++      stdout: `${dataLine()}problem: a session is left as is\nproblems: 1\n`,
+       stderr: "",
+     });
+   });
+@@ -166,7 +172,19 @@
+     );
+     expect(await run("--data-dir", dataDir)).toEqual({
+       code: 2,
+-      stdout: `error: ${message}\nnothing to do\n`,
++      stdout: `${dataLine()}error: ${message}\nnothing to do\n`,
++      stderr: "",
++    });
++  });
++
++  it("prints the data dir of PI_WEB_DATA_DIR resolved from the cwd first", async () => {
++    const stdout = new Sink();
++    const stderr = new Sink();
++    const env = { ...testEnv(), PI_WEB_DATA_DIR: "data" };
++    const code = await main([], { env, cwd: root, stdout, stderr });
++    expect({ code, stdout: stdout.text, stderr: stderr.text }).toEqual({
++      code: 0,
++      stdout: `${dataLine()}nothing to do\n`,
+       stderr: "",
+     });
+   });
+@@ -178,7 +196,7 @@
+     await writeFile(join(dataDir, "projects.json"), "[]\n", "utf8");
+     expect(await runWith(() => true, "--data-dir", dataDir)).toEqual({
+       code: 130,
+-      stdout: "interrupted\nnothing to do\n",
++      stdout: `${dataLine()}interrupted\nnothing to do\n`,
+       stderr: "",
+     });
+   });
+@@ -193,7 +211,7 @@
+     });
+     expect(await runWith(() => true, "--data-dir", dataDir)).toEqual({
+       code: 130,
+-      stdout: "problem: a session is left as is\ninterrupted\nproblems: 1\n",
++      stdout: `${dataLine()}problem: a session is left as is\ninterrupted\nproblems: 1\n`,
+       stderr: "",
+     });
+   });
+@@ -206,7 +224,7 @@
+     });
+     expect(await runWith(() => raised, "--data-dir", dataDir)).toEqual({
+       code: 130,
+-      stdout: "interrupted\nnothing to do\n",
++      stdout: `${dataLine()}interrupted\nnothing to do\n`,
+       stderr: "",
+     });
+   });
+@@ -218,7 +236,7 @@
+     });
+     expect(await runWith(() => true, "--data-dir", dataDir)).toEqual({
+       code: 2,
+-      stdout: "error: No space left on device\nnothing to do\n",
++      stdout: `${dataLine()}error: No space left on device\nnothing to do\n`,
+       stderr: "",
+     });
+   });
+diff -ruN -x .git a/src/server/sessionArchiveCli/main.ts b/src/server/sessionArchiveCli/main.ts
+--- a/src/server/sessionArchiveCli/main.ts	2026-12-09 16:14:39.098090506 +0000
++++ b/src/server/sessionArchiveCli/main.ts	2026-12-09 19:01:35.970343145 +0000
+@@ -51,6 +51,9 @@
+   const say: Say = (message) => {
+     io.stdout.write(`${message}\n`);
+   };
++  // First, before the daemon check and the check of an empty data dir, so a run on the
++  // wrong data dir shows at once; --help and bad flags have returned already.
++  say(`data dir: ${options.dataDir}`);
+   const interrupted = io.interrupted ?? ((): boolean => false);
+   const converter = new Converter(
+     options,
+diff -ruN -x .git a/src/server/sessionArchiveCli/naming.test.ts b/src/server/sessionArchiveCli/naming.test.ts
+--- a/src/server/sessionArchiveCli/naming.test.ts	2026-12-09 16:14:39.098090506 +0000
++++ b/src/server/sessionArchiveCli/naming.test.ts	2026-12-09 19:01:35.978343346 +0000
+@@ -422,7 +422,7 @@
+     // the main thread comes within the wait, so no line of a failure of pi follows.
+     expect(result.code).toBe(130);
+     expect(result.stdout).toBe(
+-      `naming ${name}\u2026\ninterrupted\nmoved: 1, unnamed: 1\n`,
++      `data dir: ${dataDir}\nnaming ${name}\u2026\ninterrupted\nmoved: 1, unnamed: 1\n`,
+     );
+     expect(result.stderr).toBe("");
+     const day = join(dataDir, "archived-projects", "work-p--", "2024", "01", "02");
+@@ -473,7 +473,7 @@
+     const first = files[0]?.name ?? "";
+     expect(result.code).toBe(130);
+     expect(result.stdout).toBe(
+-      `naming ${first}\u2026\ninterrupted\nmoved: 1, unnamed: 1\n`,
++      `data dir: ${dataDir}\nnaming ${first}\u2026\ninterrupted\nmoved: 1, unnamed: 1\n`,
+     );
+     expect(result.stderr).toBe("");
+     expect(readFileSync(second, "utf8")).toBe(secondText);
+diff -ruN -x .git a/src/server/sessionArchiveCli/opencodeDetect.ts b/src/server/sessionArchiveCli/opencodeDetect.ts
+--- a/src/server/sessionArchiveCli/opencodeDetect.ts	2026-12-09 16:14:39.098090506 +0000
++++ b/src/server/sessionArchiveCli/opencodeDetect.ts	2026-12-09 19:01:35.970343145 +0000
+@@ -1,5 +1,7 @@
+ import { join } from "node:path";
++import { treeRoots, type TreeRoots } from "./archiveDirs.js";
+ import { exists, FLAT_DIR_NAME, INDEX_NAME, textOf } from "./common.js";
++import { TreeSlot } from "./entries.js";
+ import { readHeader } from "./files.js";
+ import { isOsError, type FileContext } from "./fileTimes.js";
+ import type { OpencodePlace } from "./opencodeTranscription.js";
+@@ -10,7 +12,7 @@
+ 
+ // What the detection reads of a run. files is the index of the archive tree by session
+ // id that the scan of step 040 fills; its ArchiveIndex fits here once the lanes merge.
+-export interface DetectContext extends FileContext {
++export interface DetectContext extends FileContext, TreeRoots {
+   readonly summaries: Summaries;
+   readonly archive: { readonly files: ReadonlyMap<string, readonly string[]> };
+ }
+@@ -104,10 +106,14 @@
+   place: OpencodePlace,
+ ): string | undefined {
+   const { sessionId } = place.session;
+-  for (const item of context.summaries.entries(place.slot.summary)) {
+-    if (item.sessionId !== sessionId || item.cwd !== place.cwd) continue;
+-    if (readHeader(context, item.originalPath)["id"] === sessionId) {
+-      return item.originalPath;
++  // The month of the session in both trees: a session imported before keeps its tree.
++  for (const root of treeRoots(context)) {
++    const { summary } = TreeSlot.at(root, place.cwd, place.session.created);
++    for (const item of context.summaries.entries(summary)) {
++      if (item.sessionId !== sessionId || item.cwd !== place.cwd) continue;
++      if (readHeader(context, item.originalPath)["id"] === sessionId) {
++        return item.originalPath;
++      }
+     }
+   }
+   return undefined;
+diff -ruN -x .git a/src/server/sessionArchiveCli/opencodeImport.test.ts b/src/server/sessionArchiveCli/opencodeImport.test.ts
+--- a/src/server/sessionArchiveCli/opencodeImport.test.ts	2026-12-09 16:14:39.102090606 +0000
++++ b/src/server/sessionArchiveCli/opencodeImport.test.ts	2026-12-09 22:57:53.555271587 +0000
+@@ -4,12 +4,14 @@
+   mkdirSync,
+   readdirSync,
+   readFileSync,
++  renameSync,
+   rmSync,
+   statSync,
+   utimesSync,
+ } from "node:fs";
+ import { dirname, join } from "node:path";
+ import { afterEach, describe, expect, it, vi } from "vitest";
++import { SUMMARY_VERSION } from "../sessions/sessionArchiveStore.js";
+ import { ArchiveTree, brokenReader, type RunSetup } from "./archiveTree.testSupport.js";
+ import type { Converter } from "./converter.js";
+ import { TreeSlot } from "./entries.js";
+@@ -124,6 +126,15 @@
+   return join(slotOf(session, cwd).dayDir, session.fileName);
+ }
+ 
++// The slot and the file of a child with an imported parent, in archived-children/.
++function childSlotOf(session: OpencodeSession, cwd = CWD): TreeSlot {
++  return TreeSlot.at(tree().child(""), cwd, session.created);
++}
++
++function childTargetOf(session: OpencodeSession, cwd = CWD): string {
++  return join(childSlotOf(session, cwd).dayDir, session.fileName);
++}
++
+ // The file of a session in the default session dir of pi for its cwd.
+ function originOf(session: OpencodeSession, cwd = CWD): string {
+   const name = `--${cwd.slice(1).replaceAll("/", "-")}--`;
+@@ -135,8 +146,11 @@
+   return text.split("\n").map((line) => objectOf(JSON.parse(line)));
+ }
+ 
+-function summaryOf(session: OpencodeSession): Record<string, unknown>[] {
+-  const data = objectOf(JSON.parse(readFileSync(slotOf(session).summary, "utf8")));
++function summaryOf(
++  session: OpencodeSession,
++  slot = slotOf(session),
++): Record<string, unknown>[] {
++  const data = objectOf(JSON.parse(readFileSync(slot.summary, "utf8")));
+   const sessions = data["sessions"];
+   return Array.isArray(sessions) ? sessions.map(objectOf) : [];
+ }
+@@ -312,7 +326,7 @@
+     expect(run.counts.get("present")).toBe(1);
+     expect(run.counts.get("imported")).toBe(1);
+     expect(existsSync(targetOf(parent))).toBe(false);
+-    expect(entriesOf(targetOf(child))[0]).toMatchObject({ parentSession: recorded });
++    expect(entriesOf(childTargetOf(child))[0]).toMatchObject({ parentSession: recorded });
+     expect(said("warning: ")).toEqual([unregistered(CWD, 2)]);
+   });
+ 
+@@ -330,6 +344,61 @@
+     expect(run.counts.get("imported")).toBe(1);
+   });
+ 
++  it("puts a child into archived-children/ and updates one of the old layout in place", () => {
++    const rows = newRows();
++    const parent = add(rows, "ses_p");
++    const child = add(rows, "ses_c", { parent: "ses_p", created: CREATED + 100 });
++    importer(rows).run();
++    expect(existsSync(targetOf(child))).toBe(false);
++    expect(entriesOf(childTargetOf(child))[0]).toMatchObject({
++      parentSession: originOf(parent),
++    });
++    // The layout of earlier releases: the child and its record in archived-projects/.
++    renameSync(childTargetOf(child), targetOf(child));
++    const records = [...summaryOf(parent), ...summaryOf(child, childSlotOf(child))];
++    const text = JSON.stringify({ version: SUMMARY_VERSION, sessions: records });
++    tree().write(slotOf(parent).summary, text);
++    rmSync(childSlotOf(child).summary);
++    ask(rows, "ses_c", CREATED + 200, "more");
++    const run = importer(rows);
++    run.run();
++    expect(run.counts.get("updated")).toBe(1);
++    expect(readFileSync(targetOf(child), "utf8")).toContain("more");
++    expect(existsSync(childTargetOf(child))).toBe(false);
++    const ids = summaryOf(parent).map((record) => record["sessionId"]);
++    expect(ids).toEqual(["ses_p", "ses_c"]);
++  });
++
++  it("gives a child of the old layout without a record its record where it lies", () => {
++    const rows = newRows();
++    const parent = add(rows, "ses_p");
++    const child = add(rows, "ses_c", { parent: "ses_p", created: CREATED + 100 });
++    importer(rows).run();
++    // An import of an earlier release stopped before its summary: the file of the child
++    // lies in its day in archived-projects/ and no record names it.
++    renameSync(childTargetOf(child), targetOf(child));
++    rmSync(childSlotOf(child).summary);
++    ask(rows, "ses_c", CREATED + 200, "more");
++    tree().lines.length = 0;
++    const run = importer(rows);
++    run.run();
++    expect(run.counts.get("updated")).toBe(1);
++    expect(said("warning: ").filter((line) => line.includes("--repair"))).toEqual([]);
++    expect(readFileSync(targetOf(child), "utf8")).toContain("more");
++    expect(existsSync(childTargetOf(child))).toBe(false);
++    expect(existsSync(childSlotOf(child).summary)).toBe(false);
++    const ids = summaryOf(parent).map((record) => record["sessionId"]);
++    expect(ids).toEqual(["ses_p", "ses_c"]);
++    const repair = tree().converter({ mode: "repair" });
++    repair.run();
++    expect(existsSync(targetOf(child))).toBe(false);
++    expect(readFileSync(childTargetOf(child), "utf8")).toContain("more");
++    const kept = summaryOf(parent).map((record) => record["sessionId"]);
++    expect(kept).toEqual(["ses_p"]);
++    const moved = summaryOf(child, childSlotOf(child));
++    expect(moved.map((record) => record["sessionId"])).toEqual(["ses_c"]);
++  });
++
+   it("leaves a session an unreadable file may hold and imports the others", () => {
+     const rows = newRows();
+     const first = add(rows, "ses_a");
+diff -ruN -x .git a/src/server/sessionArchiveCli/opencodeImport.ts b/src/server/sessionArchiveCli/opencodeImport.ts
+--- a/src/server/sessionArchiveCli/opencodeImport.ts	2026-12-09 16:14:39.102090606 +0000
++++ b/src/server/sessionArchiveCli/opencodeImport.ts	2026-12-09 22:51:42.360240439 +0000
+@@ -9,6 +9,7 @@
+ } from "node:fs";
+ import { tmpdir } from "node:os";
+ import { basename, dirname, join } from "node:path";
++import { treeOf, treeRoots, type TreeRoots } from "./archiveDirs.js";
+ import type { ArchiveIndex } from "./archiveIndex.js";
+ import { canonicalCwd, compareCodePoints, exists, INDEX_NAME, textOf } from "./common.js";
+ import { TreeSlot } from "./entries.js";
+@@ -31,8 +32,7 @@
+ 
+ // The state of the Converter the import reads and changes.
+ export interface ImportContext
+-  extends DetectContext, MoveContext, EnvContext, NamingContext {
+-  readonly treeRoot: string;
++  extends DetectContext, MoveContext, EnvContext, NamingContext, TreeRoots {
+   readonly archive: ArchiveIndex;
+   readonly cleanup: Set<string>;
+   scanArchive(): void;
+@@ -90,13 +90,15 @@
+     return undefined;
+   }
+   const sessionDir = context.defaultSessionDir(cwd);
++  // A parent without a file in the archive (skipped, problem) has no origin.
++  const parentPath = run.origins.get(session.parentId ?? "");
+   const place = new OpencodePlace({
+     session,
+     cwd,
+-    slot: TreeSlot.at(context.treeRoot, cwd, session.created),
++    // A child with a parent goes into archived-children/, as PI WEB puts it.
++    slot: TreeSlot.at(treeOf(context, parentPath), cwd, session.created),
+     original: join(sessionDir, session.fileName),
+-    // A parent without a file in the archive (skipped, problem) has no origin.
+-    parentPath: run.origins.get(session.parentId ?? ""),
++    parentPath,
+   });
+   const blocked = context.archive.blocked.get(sessionId);
+   if (blocked !== undefined) {
+@@ -189,9 +191,13 @@
+   const origin = record === undefined ? place.original : record.entry.originalPath;
+   const stored = new SessionFile(context, path);
+   if (!updatable(context, run, stored, origin)) return "present";
+-  // A file moved away without its summary gets its record from --repair, which knows
+-  // the project of the directory it lies in.
+-  const homeless = record === undefined && path !== place.target;
++  // A file without a record in the day slot of either tree, where an earlier version may
++  // have put it, gets its record in the summary of that tree. One moved away from its day
++  // gets it from --repair, which knows the project of the directory it lies in.
++  const lying = treeRoots(context)
++    .map((root) => TreeSlot.at(root, place.cwd, place.session.created))
++    .find((slot) => join(slot.dayDir, basename(place.target)) === path);
++  const homeless = record === undefined && lying === undefined;
+   if (homeless) context.warning(`${path} has no summary record, run --repair to add one`);
+   const transcription = Transcription.updating(run.reader, place, stored);
+   const changed = writeTranscription(context, transcription, path, true);
+@@ -199,7 +205,7 @@
+   const entry = record === undefined ? place.entry(0, undefined) : record.entry.copy();
+   entry.messageCount = transcription.messageCount;
+   entry.name = transcription.name;
+-  const summary = record === undefined ? place.slot.summary : record.summary;
++  const summary = record?.summary ?? (lying ?? place.slot).summary;
+   const naming = entry.name === undefined && context.options.naming !== undefined;
+   if (!homeless && (record === undefined || !entry.equals(record.entry) || naming)) {
+     context.summaries.upsert(summary, entry);
+diff -ruN -x .git a/src/server/sessionArchiveCli/options.ts b/src/server/sessionArchiveCli/options.ts
+--- a/src/server/sessionArchiveCli/options.ts	2026-12-09 16:14:39.106090706 +0000
++++ b/src/server/sessionArchiveCli/options.ts	2026-12-09 19:01:35.970343145 +0000
+@@ -9,11 +9,13 @@
+   "  [--name-limit N] [--name-timeout SECONDS]\n";
+ export const HELP = `${USAGE}
+ Convert the PI WEB session archive between archived-sessions.json and the
+-archived-projects/ tree, repair the tree or import opencode sessions. Stop PI WEB first.
++archived-projects/ and archived-children/ trees, repair the trees or import opencode
++sessions. Stop PI WEB first.
+ 
+   -h, --help              show this help
+-  --reverse               convert archived-projects/ back to archived-sessions.json
+-  --repair                put the files and records of archived-projects/ in place
++  --reverse               convert both trees back to archived-sessions.json
++  --repair                put the files and records of both trees in place, the
++                          sessions with a parent in archived-children/
+   --opencode DB           import or update the sessions of an opencode.db
+   --data-dir DIR          default: $PI_WEB_DATA_DIR or ~/.pi-web
+   --dry-run               report without changes
+diff -ruN -x .git a/src/server/sessionArchiveCli/repair.ts b/src/server/sessionArchiveCli/repair.ts
+--- a/src/server/sessionArchiveCli/repair.ts	2026-12-09 16:14:39.110090806 +0000
++++ b/src/server/sessionArchiveCli/repair.ts	2026-12-09 19:01:35.966343044 +0000
+@@ -1,5 +1,5 @@
+ import { join } from "node:path";
+-import { copyLeftovers, monthsOf } from "./archiveDirs.js";
++import { copyLeftovers, monthsOf, treeRoots } from "./archiveDirs.js";
+ import { FLAT_DIR_NAME } from "./common.js";
+ import {
+   dropLostRecords,
+@@ -22,7 +22,8 @@
+ export function repair(context: RepairContext): void {
+   const { leftovers } = context;
+   context.progress.start(undefined);
+-  const months = monthsOf(context.treeRoot);
++  // Both trees, archived-projects/ first: a file goes to the tree its header names.
++  const months = treeRoots(context).flatMap((root) => monthsOf(root));
+   // Everything is indexed before the first change, with the records of a summary lost
+   // by a failed undo read from its newest backup.
+   for (const monthDir of months) leftovers.readBackup(monthDir);
+@@ -33,7 +34,7 @@
+   }
+   // A header rewrite leaves its unfinished copy next to the file at any depth.
+   const flatDir = join(context.options.dataDir, FLAT_DIR_NAME);
+-  for (const leftover of copyLeftovers(flatDir, context.treeRoot)) {
++  for (const leftover of copyLeftovers(flatDir, treeRoots(context))) {
+     context.checkInterrupt();
+     leftovers.removeLeftover(leftover);
+   }
+diff -ruN -x .git a/src/server/sessionArchiveCli/repairCases.test.ts b/src/server/sessionArchiveCli/repairCases.test.ts
+--- a/src/server/sessionArchiveCli/repairCases.test.ts	2026-12-09 16:14:39.110090806 +0000
++++ b/src/server/sessionArchiveCli/repairCases.test.ts	2026-12-09 19:01:35.978343346 +0000
+@@ -113,6 +113,12 @@
+   return existsSync(path) ? sessionsOf(path) : [];
+ }
+ 
++// The records of the month of STAMP in archived-children/, where --repair puts a child.
++function childRecords(): Fields[] {
++  const path = tree.child(`${PROJECT}/2025/10/summary.json`);
++  return existsSync(path) ? sessionsOf(path) : [];
++}
++
+ function header(path: string): Fields {
+   const [first = ""] = readFileSync(path, "utf8").split("\n");
+   return parsed(first);
+@@ -156,13 +162,14 @@
+   function family(parentAt?: string): { parent: string; child: string } {
+     const parent = tree.write(tree.tree(`${day()}/a.jsonl`), session("ses_parent"));
+     const fork = { parentSession: origin("a.jsonl") };
+-    const child = tree.write(tree.tree(`${day()}/b.jsonl`), session("ses_child", fork));
++    tree.write(tree.tree(`${day()}/b.jsonl`), session("ses_child", fork));
+     const moved = parentAt === undefined ? {} : { originalPath: parentAt };
+     recorded([
+       record("ses_parent", "a.jsonl", moved),
+       record("ses_child", "b.jsonl", { parentSessionPath: origin("a.jsonl") }),
+     ]);
+-    return { parent, child };
++    // The child lies in archived-projects/ as earlier releases put it; --repair moves it.
++    return { parent, child: tree.child(`${day()}/b.jsonl`) };
+   }
+ 
+   it("follows a parent recorded under a dot name", () => {
+@@ -183,7 +190,7 @@
+     converter.run();
+     expect(converter.counts.get("problems")).toBe(0);
+     expect(header(child)["parentSession"]).toBe(moved);
+-    expect(records()).toContainEqual(
++    expect(childRecords()).toContainEqual(
+       expect.objectContaining({ sessionId: "ses_child", parentSessionPath: moved }),
+     );
+   });
+@@ -321,7 +328,8 @@
+   expect(records(OTHER)).toHaveLength(2);
+   expect(records()).toEqual([]);
+   expect(treeFiles((name) => name.startsWith("."))).toEqual([]);
+-  expect(await runMain()).toEqual({ code: 0, stdout: "nothing to do\n" });
++  const nothing = `data dir: ${tree.dataDir}\nnothing to do\n`;
++  expect(await runMain()).toEqual({ code: 0, stdout: nothing });
+ });
+ 
+ describe("repair with a summary write that fails", () => {
+@@ -373,7 +381,8 @@
+     expect(records(OTHER)).toEqual([
+       { ...stored, cwd: "/work/q", originalPath: origin("a.jsonl", OTHER) },
+     ]);
+-    expect(await runMain()).toEqual({ code: 0, stdout: "nothing to do\n" });
++    const nothing = `data dir: ${tree.dataDir}\nnothing to do\n`;
++    expect(await runMain()).toEqual({ code: 0, stdout: nothing });
+   });
+ 
+   it("keeps a record moved between months", async () => {
+@@ -384,7 +393,8 @@
+     expect((await runMain()).code).toBe(0);
+     expect(records()).toEqual([stored]);
+     expect(treeFiles((name) => name === "summary.json")).toEqual([summaryOf()]);
+-    expect(await runMain()).toEqual({ code: 0, stdout: "nothing to do\n" });
++    const nothing = `data dir: ${tree.dataDir}\nnothing to do\n`;
++    expect(await runMain()).toEqual({ code: 0, stdout: nothing });
+   });
+ 
+   it("names every summary with --dry-run", async () => {
+diff -ruN -x .git a/src/server/sessionArchiveCli/repairFiles.test.ts b/src/server/sessionArchiveCli/repairFiles.test.ts
+--- a/src/server/sessionArchiveCli/repairFiles.test.ts	2026-12-09 16:14:39.110090806 +0000
++++ b/src/server/sessionArchiveCli/repairFiles.test.ts	2026-12-09 19:01:35.978343346 +0000
+@@ -63,6 +63,16 @@
+   return tree.tree(`${PROJECT}/2025/10/summary.json`);
+ }
+ 
++// The summary of the month of STAMP and the file c.jsonl of DAY in archived-children/,
++// where --repair puts a child.
++function childSummaryPath(): string {
++  return tree.child(`${PROJECT}/2025/10/summary.json`);
++}
++
++function childFile(): string {
++  return tree.child(`${DAY}/c.jsonl`);
++}
++
+ // The summary of the project of CWD with a record per session id and original path.
+ function recorded(records: Readonly<Record<string, string>>, cwd = CWD): void {
+   tree.write(summaryPath(), ArchiveTree.summary(records, cwd));
+@@ -79,9 +89,13 @@
+   return cwds;
+ }
+ 
+-function recordOf(converter: Converter, sessionId: string): unknown {
++function recordOf(
++  converter: Converter,
++  sessionId: string,
++  summary = summaryPath(),
++): unknown {
+   return converter.summaries
+-    .entries(summaryPath())
++    .entries(summary)
+     .find((entry) => entry.sessionId === sessionId);
+ }
+ 
+@@ -166,8 +180,11 @@
+     const converter = tree.scanned();
+     repaired(converter);
+     const parent = join(converter.defaultSessionDir(CWD), "p.jsonl");
+-    expect(headerOf(path)).toEqual({ ...child, parentSession: parent });
+-    expect(recordOf(converter, "ses_c")).toMatchObject({ parentSessionPath: parent });
++    expect(existsSync(path)).toBe(false);
++    expect(headerOf(childFile())).toEqual({ ...child, parentSession: parent });
++    expect(recordOf(converter, "ses_c", childSummaryPath())).toMatchObject({
++      parentSessionPath: parent,
++    });
+   });
+ 
+   it("finds a parent by its name in the session dir of the cwd", () => {
+@@ -177,7 +194,8 @@
+     const child = header("ses_c", CWD, { parentSession: "/gone/p.jsonl" });
+     const path = tree.write(tree.tree(`${DAY}/c.jsonl`), lines(child));
+     repaired(tree.scanned());
+-    expect(headerOf(path)).toEqual({ ...child, parentSession: found });
++    expect(existsSync(path)).toBe(false);
++    expect(headerOf(childFile())).toEqual({ ...child, parentSession: found });
+   });
+ 
+   it("keeps .. of a session dir, resolved through symlinks as Python does", () => {
+@@ -191,7 +209,8 @@
+     const dir = `${tree.dir}/a/link/../s`;
+     converter.leftovers.knownDirs = [dir];
+     repaired(converter);
+-    expect(headerOf(path)).toEqual({ ...child, parentSession: `${dir}/p.jsonl` });
++    expect(existsSync(path)).toBe(false);
++    expect(headerOf(childFile())).toEqual({ ...child, parentSession: `${dir}/p.jsonl` });
+     expect(tree.lines.filter((line) => line.includes("not found"))).toEqual([]);
+   });
+ 
+@@ -202,9 +221,10 @@
+     repaired(tree.scanned());
+     expect(tree.lines).toEqual([
+       `warning: parent /gone/p.jsonl of ${path} is not found, left as is`,
+-      `updated the record of c.jsonl in ${summaryPath()}`,
++      `moved ${path} to ${tree.child(DAY)}`,
++      `moved the record of c.jsonl to ${childSummaryPath()}`,
+     ]);
+-    expect(headerOf(path)).toEqual(child);
++    expect(headerOf(childFile())).toEqual(child);
+   });
+ 
+   it("takes the name of the last session_info for the record", () => {
+diff -ruN -x .git a/src/server/sessionArchiveCli/repairFiles.ts b/src/server/sessionArchiveCli/repairFiles.ts
+--- a/src/server/sessionArchiveCli/repairFiles.ts	2026-12-09 16:14:39.110090806 +0000
++++ b/src/server/sessionArchiveCli/repairFiles.ts	2026-12-09 19:01:35.966343044 +0000
+@@ -1,5 +1,5 @@
+ import { basename, dirname, join } from "node:path";
+-import { archiveFiles } from "./archiveDirs.js";
++import { archiveFiles, treeRoots } from "./archiveDirs.js";
+ import type { ArchiveRecord, OriginMap, Placement } from "./archiveIndex.js";
+ import {
+   compareCodePoints,
+@@ -71,9 +71,11 @@
+   cwds: ReadonlyMap<string, string>,
+ ): void {
+   const { archive } = context;
+-  // rglob() of Python finds nothing under a missing tree; a directory in it that cannot
+-  // be listed stops the run, as in the scan.
+-  const files = isDir(context.treeRoot) ? archiveFiles(context.treeRoot) : [];
++  // rglob() of Python finds nothing under a missing tree; a directory in either tree
++  // that cannot be listed stops the run, as in the scan.
++  const files = treeRoots(context).flatMap((root) =>
++    isDir(root) ? archiveFiles(root) : [],
++  );
+   const seen = new Set(files.map((path) => fileKey(basename(path))));
+   const sessions = [...archive.records].sort(([first], [second]) =>
+     compareCodePoints(first, second),
+diff -ruN -x .git a/src/server/sessionArchiveCli/repairPlacement.ts b/src/server/sessionArchiveCli/repairPlacement.ts
+--- a/src/server/sessionArchiveCli/repairPlacement.ts	2026-12-09 16:14:39.114090907 +0000
++++ b/src/server/sessionArchiveCli/repairPlacement.ts	2026-12-09 19:01:35.966343044 +0000
+@@ -1,5 +1,5 @@
+ import { basename, dirname, join } from "node:path";
+-import { childDirs } from "./archiveDirs.js";
++import { childDirs, treeOf, treeRoots, type TreeRoots } from "./archiveDirs.js";
+ import type { ArchiveIndex } from "./archiveIndex.js";
+ import { exists, projectDirName } from "./common.js";
+ import { TreeSlot } from "./entries.js";
+@@ -11,8 +11,7 @@
+ import { parseIsoMs } from "./time.js";
+ 
+ // What --repair needs from the run to find the cwd of a project and the place of a file.
+-export interface RepairPlacementContext extends FileContext, EnvContext {
+-  readonly treeRoot: string;
++export interface RepairPlacementContext extends FileContext, EnvContext, TreeRoots {
+   readonly archive: ArchiveIndex;
+   readonly cleanup: Set<string>;
+ }
+@@ -23,7 +22,8 @@
+   const { archive } = context;
+   const registered = context.registeredProjects();
+   const cwds = new Map<string, string>();
+-  for (const projectDir of childDirs(context.treeRoot)) {
++  // A project directory of archived-children/ gets its cwd by the same rules.
++  for (const projectDir of treeRoots(context).flatMap((root) => childDirs(root))) {
+     if (!archive.hasContent(projectDir)) continue;
+     const name = basename(projectDir);
+     const candidates = new Set([...registered, ...archive.cwdsIn(projectDir)]);
+@@ -48,8 +48,8 @@
+   return cwds;
+ }
+ 
+-// The day directory of the session in the project of cwd, unless another file already
+-// takes its name there.
++// The day directory of the session in the project of cwd in the tree its header names,
++// unless another file already takes its name there.
+ export function slot(
+   context: RepairPlacementContext,
+   sessionId: string,
+@@ -61,7 +61,7 @@
+     context.problem(`cannot date session file ${path}`);
+     return undefined;
+   }
+-  const found = TreeSlot.at(context.treeRoot, cwd, at);
++  const found = TreeSlot.at(fileTree(context, path), cwd, at);
+   const target = join(found.dayDir, basename(path));
+   if (target !== path && exists(target)) {
+     // Planned before any move, so no child links to a parent that stays where it is.
+@@ -156,5 +156,11 @@
+   const at = moment(context, sessionId, path);
+   const cwd = cwds.get(context.archive.projectOf(path));
+   if (at === undefined || cwd === undefined) return undefined;
+-  return join(TreeSlot.at(context.treeRoot, cwd, at).dayDir, basename(path));
++  return join(TreeSlot.at(fileTree(context, path), cwd, at).dayDir, basename(path));
++}
++
++// The tree of an indexed file by the parent in the header the scan has read; a file
++// without a readable header goes to archived-projects/.
++function fileTree(context: RepairPlacementContext, path: string): string {
++  return treeOf(context, context.archive.headers.get(path)?.["parentSession"]);
+ }
+diff -ruN -x .git a/src/server/sessionArchiveCli/reverse.ts b/src/server/sessionArchiveCli/reverse.ts
+--- a/src/server/sessionArchiveCli/reverse.ts	2026-12-09 16:14:39.114090907 +0000
++++ b/src/server/sessionArchiveCli/reverse.ts	2026-12-09 19:01:35.970343145 +0000
+@@ -1,6 +1,6 @@
+ import { basename, join } from "node:path";
+ import { SUMMARY_FILE_NAME } from "../sessions/sessionArchiveStore.js";
+-import { monthsOf } from "./archiveDirs.js";
++import { monthsOf, treeRoots, type TreeRoots } from "./archiveDirs.js";
+ import { exists, FLAT_DIR_NAME, INDEX_NAME, PLACED, textOf } from "./common.js";
+ import { entryFile } from "./entries.js";
+ import { writeJson } from "./files.js";
+@@ -10,12 +10,11 @@
+ type IndexRecord = Record<string, unknown>;
+ 
+ // The state of the Converter the reverse mode reads beyond a placement.
+-export interface ReverseContext extends PlaceContext {
+-  readonly treeRoot: string;
++export interface ReverseContext extends PlaceContext, TreeRoots {
+   readonly summaries: Summaries;
+ }
+ 
+-// --reverse: the files of the archive tree go back to the flat directory and the records
++// --reverse: the files of both archive trees go back to the flat directory and the records
+ // of their summaries to the old flat index, merged with the records already there. A test
+ // passes write to fail the write of the index.
+ export function reverse(context: ReverseContext, write = writeJson): void {
+@@ -28,7 +27,7 @@
+   const count = index.length;
+   try {
+     // Every month is listed and every summary read before the first move, as in Python.
+-    const months = monthsOf(context.treeRoot);
++    const months = treeRoots(context).flatMap((root) => monthsOf(root));
+     let total = 0;
+     for (const month of months) {
+       total += context.summaries.entries(join(month, SUMMARY_FILE_NAME)).length;
+diff -ruN -x .git a/src/server/sessions/sessionArchiveStore.children.test.ts b/src/server/sessions/sessionArchiveStore.children.test.ts
+--- a/src/server/sessions/sessionArchiveStore.children.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessions/sessionArchiveStore.children.test.ts	2026-12-09 23:42:01.895200776 +0000
+@@ -0,0 +1,274 @@
++import { constants } from "node:fs";
++import * as fsPromises from "node:fs/promises";
++import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { dirname, join } from "node:path";
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { SessionArchiveStore, type ArchiveSessionInput } from "./sessionArchiveStore.js";
++
++// The same plain copy of node:fs/promises as sessionArchiveStore.test.ts, so vi.spyOn can fail a call.
++vi.mock("node:fs/promises", async (importOriginal) => ({ ...(await importOriginal<typeof fsPromises>()) }));
++
++const tempRoots: string[] = [];
++// UUIDv7 ids of 2026-10-22T14:05:31.123Z and 1.933 s later, so both lie in one day.
++const PARENT_ID = "01a163ee-6873-7c4d-8e5f-0a1b2c3d4e5f";
++const CHILD_ID = "01a163ee-7000-7c4d-8e5f-0a1b2c3d4e60";
++const CREATED = "2026-10-22T14:05:31.123Z";
++const PARENT_FILE = `2026-10-22T14-05-31-125Z_${PARENT_ID}.jsonl`;
++const CHILD_FILE = `2026-10-22T14-05-33-060Z_${CHILD_ID}.jsonl`;
++const PROJECT_CWD = "/workspace/demo";
++const DAY = ["workspace-demo--", "2026", "10", "22"];
++const MONTH = DAY.slice(0, 3);
++
++interface Layout {
++  root: string;
++  projects: string;
++  children: string;
++  parentPath: string;
++  childPath: string;
++  store: SessionArchiveStore;
++}
++
++afterEach(async () => {
++  vi.restoreAllMocks();
++  await Promise.all(tempRoots.splice(0).map((path) => rm(path, { recursive: true, force: true })));
++});
++
++describe("SessionArchiveStore with archived-children", () => {
++  it("archives a family into both trees in one batch and restores the child", async () => {
++    const { projects, children, parentPath, childPath, store } = await layout();
++
++    const [parent, child] = await store.archiveMany([input(PARENT_ID, parentPath), input(CHILD_ID, childPath, parentPath)]);
++
++    expect(parent?.archivePath).toBe(join(projects, ...DAY, PARENT_FILE));
++    expect(child?.archivePath).toBe(join(children, ...DAY, CHILD_FILE));
++    expect(child?.parentSessionPath).toBe(parentPath);
++    expect(await idsIn(join(projects, ...MONTH, "summary.json"))).toEqual([PARENT_ID]);
++    expect(await idsIn(join(children, ...MONTH, "summary.json"))).toEqual([CHILD_ID]);
++    expect((await store.list(PROJECT_CWD)).map((record) => record.archivePath)).toEqual([parent?.archivePath, child?.archivePath]);
++    await expect(store.get(CHILD_ID, PROJECT_CWD)).resolves.toEqual({ sessionId: CHILD_ID, cwd: PROJECT_CWD, archivePath: child?.archivePath });
++
++    await store.restore(CHILD_ID, PROJECT_CWD);
++
++    expect(await exists(childPath)).toBe(true);
++    expect(await readdir(children)).toEqual([]);
++    expect(await exists(join(projects, ...DAY, PARENT_FILE))).toBe(true);
++  });
++
++  it("keeps the whole family in place when the summary of the child cannot be written", async () => {
++    const { projects, children, parentPath, childPath, store } = await layout();
++    const childSummary = join(children, ...MONTH, "summary.json");
++    const realRename = fsPromises.rename;
++    vi.spyOn(fsPromises, "rename").mockImplementation(async (from, to) => {
++      if (String(to) === childSummary) throw nodeError("EACCES");
++      await realRename(from, to);
++    });
++
++    await expect(store.archiveMany([input(PARENT_ID, parentPath), input(CHILD_ID, childPath, parentPath)])).rejects.toThrow("EACCES");
++
++    vi.restoreAllMocks();
++    expect(await exists(parentPath)).toBe(true);
++    expect(await exists(childPath)).toBe(true);
++    expect(await exists(join(projects, "workspace-demo--"))).toBe(false);
++    expect(await exists(children)).toBe(false);
++    await expect(store.list()).resolves.toEqual([]);
++  });
++
++  it("finds, renames, restores, archives again and deletes a child of the old layout", async () => {
++    const { projects, children, parentPath, childPath, store } = await layout();
++    const oldPath = join(projects, ...DAY, CHILD_FILE);
++    await writeSession(oldPath, header(CHILD_ID, parentPath));
++    await rm(childPath);
++    await writeSummary(join(projects, ...MONTH, "summary.json"), [entry(CHILD_ID, childPath, parentPath)]);
++
++    expect((await store.list(PROJECT_CWD)).map((record) => record.archivePath)).toEqual([oldPath]);
++    await expect(store.get(CHILD_ID, PROJECT_CWD)).resolves.toMatchObject({ archivePath: oldPath });
++    await expect(store.rename(CHILD_ID, PROJECT_CWD, "Old child")).resolves.toBe("Old child");
++    expect((await store.list(PROJECT_CWD)).map((record) => record.name)).toEqual(["Old child"]);
++
++    await store.restore(CHILD_ID, PROJECT_CWD);
++    expect(await exists(childPath)).toBe(true);
++    expect(await exists(join(projects, "workspace-demo--"))).toBe(false);
++
++    const archived = await store.archive(input(CHILD_ID, childPath, parentPath));
++    expect(archived.archivePath).toBe(join(children, ...DAY, CHILD_FILE));
++    await store.deleteArchived(CHILD_ID, PROJECT_CWD);
++    expect(await readdir(children)).toEqual([]);
++    await expect(store.list()).resolves.toEqual([]);
++  });
++
++  it("takes a session opened from its archive file in archived-projects for archived and writes nothing", async () => {
++    const { projects, children, parentPath, childPath, store } = await layout();
++    const oldPath = join(projects, ...DAY, CHILD_FILE);
++    await writeSession(oldPath, header(CHILD_ID, parentPath));
++    await rm(childPath);
++    const summary = join(projects, ...MONTH, "summary.json");
++    await writeSummary(summary, [entry(CHILD_ID, childPath, parentPath)]);
++    const before = await readFile(summary, "utf8");
++
++    const record = await store.archive(input(CHILD_ID, oldPath, parentPath));
++
++    expect(record.archivePath).toBe(oldPath);
++    expect(record.originalPath).toBe(childPath);
++    expect(await exists(oldPath)).toBe(true);
++    expect(await exists(children)).toBe(false);
++    await expect(readFile(summary, "utf8")).resolves.toBe(before);
++  });
++
++  it("refuses a session the summary of the other tree lists and keeps the batch in place", async () => {
++    const { projects, children, parentPath, childPath, store } = await layout();
++    const summary = join(projects, ...MONTH, "summary.json");
++    await writeSummary(summary, [entry(CHILD_ID, childPath, parentPath)]);
++    const before = await readFile(summary, "utf8");
++
++    await expect(store.archiveMany([input(PARENT_ID, parentPath), input(CHILD_ID, childPath, parentPath)])).rejects.toThrow("pi-web-archive --repair");
++
++    expect(await exists(parentPath)).toBe(true);
++    expect(await exists(childPath)).toBe(true);
++    expect(await exists(join(projects, ...DAY))).toBe(false);
++    expect(await exists(children)).toBe(false);
++    await expect(readFile(summary, "utf8")).resolves.toBe(before);
++  });
++
++  it("flushes every directory made for a child, the archived-children root and the data dir", async () => {
++    const { root, children, parentPath, childPath, store } = await layout();
++    const realOpen = fsPromises.open;
++    const synced: string[] = [];
++    vi.spyOn(fsPromises, "open").mockImplementation(async (path, flags, mode) => {
++      const handle = await realOpen(path, flags, mode);
++      const realSync = handle.sync.bind(handle);
++      handle.sync = async () => {
++        synced.push(String(path));
++        await realSync();
++      };
++      return handle;
++    });
++
++    await store.archive(input(CHILD_ID, childPath, parentPath));
++
++    // The month is flushed by the write of its summary as well, the other directories only by the flush of the placed file.
++    for (const depth of [1, 2, 3, 4]) expect(synced).toContain(join(children, ...DAY.slice(0, depth)));
++    expect(synced).toContain(children);
++    expect(synced).toContain(root);
++  });
++
++  it("lists a session of both trees once and refuses to restore, rename or delete it", async () => {
++    const { projects, children, parentPath, childPath, store } = await layout();
++    const text = header(CHILD_ID, parentPath);
++    const inProjects = join(projects, ...DAY, CHILD_FILE);
++    const inChildren = join(children, ...DAY, CHILD_FILE);
++    await writeSession(inProjects, text);
++    await writeSession(inChildren, text);
++    await rm(childPath);
++    for (const tree of [projects, children]) await writeSummary(join(tree, ...MONTH, "summary.json"), [entry(CHILD_ID, childPath, parentPath)]);
++
++    expect((await store.list()).map((record) => record.archivePath)).toEqual([inChildren]);
++    await expect(store.get(CHILD_ID, PROJECT_CWD)).resolves.toMatchObject({ archivePath: inChildren });
++    await expect(store.restore(CHILD_ID, PROJECT_CWD)).rejects.toThrow("pi-web-archive --repair");
++    await expect(store.rename(CHILD_ID, PROJECT_CWD, "Name")).rejects.toThrow("pi-web-archive --repair");
++    await expect(store.deleteArchived(CHILD_ID, PROJECT_CWD)).rejects.toThrow("pi-web-archive --repair");
++
++    await expect(readFile(inProjects, "utf8")).resolves.toBe(text);
++    await expect(readFile(inChildren, "utf8")).resolves.toBe(text);
++    expect(await exists(childPath)).toBe(false);
++    expect(await idsIn(join(projects, ...MONTH, "summary.json"))).toEqual([CHILD_ID]);
++    expect(await idsIn(join(children, ...MONTH, "summary.json"))).toEqual([CHILD_ID]);
++  });
++
++  it("lists and gets a session of both trees once when no record names the parent", async () => {
++    const { projects, children, parentPath, childPath, store } = await layout();
++    const text = header(CHILD_ID, parentPath);
++    const inProjects = join(projects, ...DAY, CHILD_FILE);
++    const inChildren = join(children, ...DAY, CHILD_FILE);
++    await writeSession(inProjects, text);
++    await writeSession(inChildren, text);
++    await rm(childPath);
++    for (const tree of [projects, children]) await writeSummary(join(tree, ...MONTH, "summary.json"), [entry(CHILD_ID, childPath)]);
++
++    const listed = await store.list(PROJECT_CWD);
++    expect(listed.map((record) => record.archivePath)).toEqual([inProjects]);
++    await expect(store.get(CHILD_ID, PROJECT_CWD)).resolves.toMatchObject({ archivePath: inProjects });
++    await expect(store.restore(CHILD_ID, PROJECT_CWD)).rejects.toThrow("pi-web-archive --repair");
++    await expect(store.rename(CHILD_ID, PROJECT_CWD, "Name")).rejects.toThrow("pi-web-archive --repair");
++    await expect(store.deleteArchived(CHILD_ID, PROJECT_CWD)).rejects.toThrow("pi-web-archive --repair");
++    await expect(readFile(inProjects, "utf8")).resolves.toBe(text);
++    await expect(readFile(inChildren, "utf8")).resolves.toBe(text);
++    expect(await exists(childPath)).toBe(false);
++  });
++
++  it("lists and gets a session of both trees once when only one record names the parent", async () => {
++    const { projects, children, parentPath, childPath, store } = await layout();
++    const text = header(CHILD_ID, parentPath);
++    const inChildren = join(children, ...DAY, CHILD_FILE);
++    await writeSession(join(projects, ...DAY, CHILD_FILE), text);
++    await writeSession(inChildren, text);
++    await rm(childPath);
++    // The record of an earlier release in archived-projects names no parent.
++    await writeSummary(join(projects, ...MONTH, "summary.json"), [entry(CHILD_ID, childPath)]);
++    await writeSummary(join(children, ...MONTH, "summary.json"), [entry(CHILD_ID, childPath, parentPath)]);
++
++    const listed = await store.list(PROJECT_CWD);
++    expect(listed.map((record) => record.archivePath)).toEqual([inChildren]);
++    expect(listed[0]?.parentSessionPath).toBe(parentPath);
++    await expect(store.get(CHILD_ID, PROJECT_CWD)).resolves.toMatchObject({ archivePath: inChildren });
++  });
++});
++
++/** A temporary data dir with the parent and the child session files in a pi session dir and a store on it. */
++async function layout(): Promise<Layout> {
++  const root = await mkdtemp(join(tmpdir(), "pi-web-archive-children-"));
++  tempRoots.push(root);
++  const projects = join(root, "archived-projects");
++  const parentPath = await writeSession(join(root, "active", PARENT_FILE), header(PARENT_ID));
++  const childPath = await writeSession(join(root, "active", CHILD_FILE), header(CHILD_ID, parentPath));
++  return { root, projects, children: join(root, "archived-children"), parentPath, childPath, store: new SessionArchiveStore(projects) };
++}
++
++async function writeSession(path: string, contents: string): Promise<string> {
++  await mkdir(dirname(path), { recursive: true });
++  await writeFile(path, contents, "utf8");
++  return path;
++}
++
++function header(sessionId: string, parentSession?: string): string {
++  const parent = parentSession === undefined ? {} : { parentSession };
++  return `${JSON.stringify({ type: "session", id: sessionId, timestamp: CREATED, cwd: PROJECT_CWD, ...parent })}\n`;
++}
++
++function input(sessionId: string, path: string, parentSessionPath?: string): ArchiveSessionInput {
++  const parent = parentSessionPath === undefined ? {} : { parentSessionPath };
++  return { sessionId, cwd: PROJECT_CWD, path, created: CREATED, modified: CREATED, messageCount: 1, firstMessage: "hello", ...parent };
++}
++
++function entry(sessionId: string, originalPath: string, parentSessionPath?: string): Record<string, unknown> {
++  const parent = parentSessionPath === undefined ? {} : { parentSessionPath };
++  return { sessionId, cwd: PROJECT_CWD, archivedAt: CREATED, originalPath, messageCount: 1, ...parent };
++}
++
++async function writeSummary(path: string, sessions: readonly Record<string, unknown>[]): Promise<void> {
++  await mkdir(dirname(path), { recursive: true });
++  await writeFile(path, `${JSON.stringify({ version: 1, sessions }, null, 2)}\n`, "utf8");
++}
++
++async function idsIn(path: string): Promise<unknown[]> {
++  const value: unknown = JSON.parse(await readFile(path, "utf8"));
++  if (!isRecord(value) || !Array.isArray(value["sessions"])) throw new Error(`Not a summary: ${path}`);
++  return value["sessions"].map((item: unknown) => (isRecord(item) ? item["sessionId"] : undefined));
++}
++
++function isRecord(value: unknown): value is Record<string, unknown> {
++  return typeof value === "object" && value !== null && !Array.isArray(value);
++}
++
++function nodeError(code: string): NodeJS.ErrnoException {
++  return Object.assign(new Error(code), { code });
++}
++
++async function exists(path: string): Promise<boolean> {
++  try {
++    await access(path, constants.F_OK);
++    return true;
++  } catch {
++    return false;
++  }
++}
+diff -ruN -x .git a/src/server/sessions/sessionArchiveStore.test.ts b/src/server/sessions/sessionArchiveStore.test.ts
+--- a/src/server/sessions/sessionArchiveStore.test.ts	2026-12-09 16:14:39.126091206 +0000
++++ b/src/server/sessions/sessionArchiveStore.test.ts	2026-12-09 19:01:35.962342944 +0000
+@@ -657,9 +657,10 @@
+ 
+     await expect(store.get("abc", rawCwd)).resolves.toMatchObject({ sessionId: "abc", cwd: resolve(rawCwd) });
+     await expect(store.get("abc1", rawCwd)).resolves.toMatchObject({ sessionId: "abc123", cwd: resolve(rawCwd) });
++    // The session with a parent lies in archived-children, listed after archived-projects.
+     await expect(store.list(rawCwd)).resolves.toMatchObject([
+-      { sessionId: "abc123", cwd: resolve(rawCwd), name: "Prefix match", parentSessionPath: "/sessions/root.jsonl" },
+       { sessionId: "abc", cwd: resolve(rawCwd) },
++      { sessionId: "abc123", cwd: resolve(rawCwd), name: "Prefix match", parentSessionPath: "/sessions/root.jsonl" },
+     ]);
+     await expect(store.isArchived("abc1", rawCwd)).resolves.toBe(true);
+     await expect(store.isArchived("missing", rawCwd)).resolves.toBe(false);
+diff -ruN -x .git a/src/server/sessions/sessionArchiveStore.ts b/src/server/sessions/sessionArchiveStore.ts
+--- a/src/server/sessions/sessionArchiveStore.ts	2026-12-09 16:14:39.126091206 +0000
++++ b/src/server/sessions/sessionArchiveStore.ts	2026-12-09 19:01:35.962342944 +0000
+@@ -111,6 +111,12 @@
+   items: DeleteItem[];
+ }
+ 
++/** An archived session record with the tree it was found in. */
++interface TreeRecord {
++  root: string;
++  record: ArchivedSessionRecord;
++}
++
+ export interface ArchiveDay {
+   year: string;
+   month: string;
+@@ -132,14 +138,24 @@
+ export const LINK_FALLBACK_CODES: ReadonlySet<string> = new Set(["EXDEV", "EPERM", "ENOTSUP"]);
+ export const DIR_SYNC_UNSUPPORTED_CODES: ReadonlySet<string> = new Set(["EISDIR", "EPERM", "EINVAL"]);
+ const REPAIR_HINT = "stop PI WEB and run pi-web-archive --repair";
++export const ARCHIVE_TREE_DIR_NAME = "archived-projects";
++/** The tree beside archived-projects for the archived sessions with a parent. */
++export const CHILD_ARCHIVE_TREE_DIR_NAME = "archived-children";
+ 
+ export function defaultSessionArchiveRootDir(env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): string {
+-  return join(piWebDataDir(env, cwd), "archived-projects");
++  return join(piWebDataDir(env, cwd), ARCHIVE_TREE_DIR_NAME);
++}
++
++/** A session whose header names a parent (a subsession, fork, clone or opencode child) is archived in archived-children. */
++export function isArchiveChild(parentSession: unknown): boolean {
++  return typeof parentSession === "string" && parentSession !== "";
+ }
+ 
+ /**
+- * Archive tree `<root>/<project>/YYYY/MM/DD/<session file>` with one
+- * `YYYY/MM/summary.json` per project month. The project directory is the cwd
++ * Archive trees `<root>/<project>/YYYY/MM/DD/<session file>` with one
++ * `YYYY/MM/summary.json` per project month: `rootDir` for sessions without a
++ * parent and `archived-children` beside it for the ones with a parent, both
++ * read wherever a session lies. The project directory is the cwd
+  * encoded like pi session directories without the leading `--`, and the day is
+  * the UTC creation time of the session. Session files are only moved; renaming
+  * appends a pi `session_info` entry. A move places the file at its new path,
+@@ -151,23 +167,33 @@
+   private operationQueue: Promise<void> = Promise.resolve();
+   private readonly summaryCache = new Map<string, CachedSummary>();
+ 
+-  constructor(private readonly rootDir = defaultSessionArchiveRootDir()) {}
++  private readonly childRootDir: string;
+ 
+-  /** Archived sessions of one project, or of every project when `cwd` is omitted. */
++  constructor(private readonly rootDir = defaultSessionArchiveRootDir()) {
++    this.childRootDir = join(dirname(rootDir), CHILD_ARCHIVE_TREE_DIR_NAME);
++  }
++
++  /**
++   * Archived sessions of one project, or of every project when `cwd` is omitted,
++   * from both trees, `rootDir` first. A session listed in both, as an interrupted
++   * move leaves it, comes once, see onePerSession().
++   */
+   async list(cwd?: string): Promise<ArchivedSessionRecord[]> {
+     const canonicalCwd = cwd === undefined ? undefined : canonicalizeStoredCwd(cwd);
+-    const projectDirs = canonicalCwd === undefined ? await this.projectDirs() : [this.projectDir(canonicalCwd)];
+-    const records: ArchivedSessionRecord[] = [];
+-    for (const projectDir of projectDirs) {
+-      for (const summaryPath of await summaryPaths(projectDir)) {
+-        for (const entry of await this.readSummary(summaryPath)) {
+-          if (canonicalCwd !== undefined && entry.cwd !== canonicalCwd) continue;
+-          const archivePath = await archivePathForEntry(entry, dirname(summaryPath));
+-          records.push(recordFromEntry(entry, archivePath, await entryCreatedMs(entry, archivePath)));
++    const found: TreeRecord[] = [];
++    for (const root of this.roots()) {
++      const projectDirs = canonicalCwd === undefined ? await projectDirsOf(root) : [projectDirIn(root, canonicalCwd)];
++      for (const projectDir of projectDirs) {
++        for (const summaryPath of await summaryPaths(projectDir)) {
++          for (const entry of await this.readSummary(summaryPath)) {
++            if (canonicalCwd !== undefined && entry.cwd !== canonicalCwd) continue;
++            const archivePath = await archivePathForEntry(entry, dirname(summaryPath));
++            found.push({ root, record: recordFromEntry(entry, archivePath, await entryCreatedMs(entry, archivePath)) });
++          }
+         }
+       }
+     }
+-    return records;
++    return this.onePerSession(found);
+   }
+ 
+   /**
+@@ -181,7 +207,7 @@
+     const canonicalCwd = canonicalizeStoredCwd(cwd);
+     const createdMs = sessionCreatedAtMs(sessionId);
+     if (createdMs !== undefined) {
+-      const archivePath = await this.findArchivedFile(sessionId, canonicalCwd, createdMs);
++      const archivePath = await this.findArchivedFileInTrees(sessionId, canonicalCwd, createdMs);
+       return archivePath === undefined ? undefined : { sessionId, cwd: canonicalCwd, archivePath };
+     }
+     const records = await this.list(canonicalCwd);
+@@ -207,16 +233,23 @@
+       if (canonicalizeStoredCwd(session.cwd) === "/") throw new Error(`Sessions of the filesystem root / cannot be archived: ${session.sessionId}`);
+     }
+     return this.exclusive(async () => {
++      // A failed batch leaves no empty archived-children behind that it has created.
++      const childRootExisted = await pathExists(this.childRootDir).catch(() => true);
+       const edits = new Map<string, SummaryEntry[]>();
+       const moves: PendingMove[] = [];
+       const records: ArchivedSessionRecord[] = [];
+       try {
+-        for (const session of sessions) records.push(await this.planArchive(session, edits, moves));
++        try {
++          for (const session of sessions) records.push(await this.planArchive(session, edits, moves));
++        } catch (error: unknown) {
++          if (await this.discardMoves(moves)) throw error;
++          throw incompleteUndoError(error);
++        }
++        await this.commitMoves(moves, edits);
+       } catch (error: unknown) {
+-        if (await this.discardMoves(moves)) throw error;
+-        throw incompleteUndoError(error);
++        if (!childRootExisted) await rmdir(this.childRootDir).catch(() => undefined);
++        throw error;
+       }
+-      await this.commitMoves(moves, edits);
+       return records;
+     });
+   }
+@@ -377,17 +410,25 @@
+     if (fileName === "") throw new Error(`Session ${session.sessionId} has no session file`);
+     const createdMs = await sessionCreatedMs(session, fileName);
+     const day = archiveDay(createdMs ?? archiveFallbackTimeMs(session));
+-    const monthDir = join(this.projectDir(cwd), day.year, day.month);
++    const root = this.treeFor(session.parentSessionPath);
++    const monthDir = join(projectDirIn(root, cwd), day.year, day.month);
+     const summaryPath = join(monthDir, SUMMARY_FILE_NAME);
+     const archivePath = join(monthDir, day.day, fileName);
+-    const isArchiveFile = resolve(session.path) === archivePath;
+-    if (isArchiveFile) {
+-      // A session opened from its archive file is archived already: nothing is written.
+-      const archived = (edits.get(summaryPath) ?? await this.readSummary(summaryPath)).find((entry) => entry.sessionId === session.sessionId && entry.cwd === cwd);
+-      if (archived !== undefined) return recordFromEntry(archived, archivePath, await entryCreatedMs(archived, archivePath));
++    for (const treeRoot of this.roots()) {
++      const treeMonthDir = join(projectDirIn(treeRoot, cwd), day.year, day.month);
++      const treeArchivePath = join(treeMonthDir, day.day, fileName);
++      if (resolve(session.path) !== treeArchivePath) continue;
++      // A session opened from its archive file in either tree is archived already: nothing is written.
++      const treeSummaryPath = join(treeMonthDir, SUMMARY_FILE_NAME);
++      const archived = (edits.get(treeSummaryPath) ?? await this.readSummary(treeSummaryPath)).find((entry) => entry.sessionId === session.sessionId && entry.cwd === cwd);
++      if (archived !== undefined) return recordFromEntry(archived, treeArchivePath, await entryCreatedMs(archived, treeArchivePath));
+       // Its original path is unknown here: the record of such a file is what `--repair` restores.
+-      throw new Error(`Cannot archive session ${session.sessionId}: ${archivePath} has no summary entry; ${REPAIR_HINT}`);
++      throw new Error(`Cannot archive session ${session.sessionId}: ${treeArchivePath} has no summary entry; ${REPAIR_HINT}`);
+     }
++    // A record in the other tree, as an interrupted move leaves it, is for `--repair` to sort out.
++    const otherSummaryPath = join(projectDirIn(this.otherTree(root), cwd), day.year, day.month, SUMMARY_FILE_NAME);
++    const listedElsewhere = (edits.get(otherSummaryPath) ?? await this.readSummary(otherSummaryPath)).some((entry) => entry.sessionId === session.sessionId && entry.cwd === cwd);
++    if (listedElsewhere) throw new Error(`Cannot archive session ${session.sessionId}: ${otherSummaryPath} lists it already; ${REPAIR_HINT}`);
+     const entries = await this.summaryEdit(edits, summaryPath);
+     const existingIndex = entries.findIndex((entry) => entry.sessionId === session.sessionId && entry.cwd === cwd);
+     const existing = existingIndex === -1 ? undefined : entries[existingIndex];
+@@ -413,22 +454,43 @@
+     return recordFromEntry(entry, archivePath, createdMs);
+   }
+ 
++  /** The summary entry of a session in either tree; a session in both trees is refused for `--repair` to sort out. */
+   private async findEntry(sessionId: string, cwd: string): Promise<FoundSummaryEntry | undefined> {
+     const canonicalCwd = canonicalizeStoredCwd(cwd);
+-    const projectDir = this.projectDir(canonicalCwd);
+     const createdMs = sessionCreatedAtMs(sessionId);
+-    const paths = createdMs === undefined ? await summaryPaths(projectDir) : [summaryPathFor(projectDir, createdMs)];
+-    for (const summaryPath of paths) {
+-      const entries = await this.readSummary(summaryPath);
+-      const entry = entries.find((candidate) => candidate.sessionId === sessionId && candidate.cwd === canonicalCwd);
+-      if (entry !== undefined) return { entry, entries, summaryPath, archivePath: await archivePathForEntry(entry, dirname(summaryPath)) };
++    const found: FoundSummaryEntry[] = [];
++    for (const root of this.roots()) {
++      const projectDir = projectDirIn(root, canonicalCwd);
++      const paths = createdMs === undefined ? await summaryPaths(projectDir) : [summaryPathFor(projectDir, createdMs)];
++      for (const summaryPath of paths) {
++        const entries = await this.readSummary(summaryPath);
++        const entry = entries.find((candidate) => candidate.sessionId === sessionId && candidate.cwd === canonicalCwd);
++        if (entry === undefined) continue;
++        found.push({ entry, entries, summaryPath, archivePath: await archivePathForEntry(entry, dirname(summaryPath)) });
++        break;
++      }
+     }
+-    return undefined;
++    if (found.length > 1) throw new Error(`Archived session ${sessionId} is in both ${this.rootDir} and ${this.childRootDir}; ${REPAIR_HINT}`);
++    return found[0];
++  }
++
++  /**
++   * The archived file of a session in either tree, without reading summaries. Of a
++   * session in both, as an interrupted move leaves it, the file of the record `list` shows.
++   */
++  private async findArchivedFileInTrees(sessionId: string, cwd: string, createdMs: number): Promise<string | undefined> {
++    const found: string[] = [];
++    for (const root of this.roots()) {
++      const path = await this.findArchivedFile(root, sessionId, cwd, createdMs);
++      if (path !== undefined) found.push(path);
++    }
++    if (found.length < 2) return found[0];
++    return (await this.list(cwd)).find((record) => record.sessionId === sessionId)?.archivePath ?? found[0];
+   }
+ 
+-  private async findArchivedFile(sessionId: string, cwd: string, createdMs: number): Promise<string | undefined> {
++  private async findArchivedFile(root: string, sessionId: string, cwd: string, createdMs: number): Promise<string | undefined> {
+     const day = archiveDay(createdMs);
+-    const dayDir = join(this.projectDir(cwd), day.year, day.month, day.day);
++    const dayDir = join(projectDirIn(root, cwd), day.year, day.month, day.day);
+     const standardPath = join(dayDir, `${sessionFileTimestamp(createdMs)}_${sessionId}.jsonl`);
+     if (await isSessionFileOf(standardPath, sessionId, cwd)) return standardPath;
+     // pi takes the file name time a few milliseconds after the UUIDv7 time.
+@@ -440,12 +502,43 @@
+     return undefined;
+   }
+ 
+-  private projectDir(cwd: string): string {
+-    return join(this.rootDir, archiveProjectDirName(cwd));
++  /** Both trees, `rootDir` first. */
++  private roots(): readonly string[] {
++    return [this.rootDir, this.childRootDir];
++  }
++
++  /** The tree of a session: archived-children for one with a parent, else `rootDir`. */
++  private treeFor(parentSessionPath: unknown): string {
++    return isArchiveChild(parentSessionPath) ? this.childRootDir : this.rootDir;
+   }
+ 
+-  private async projectDirs(): Promise<string[]> {
+-    return (await readDirNames(this.rootDir)).map((name) => join(this.rootDir, name));
++  private otherTree(root: string): string {
++    return root === this.rootDir ? this.childRootDir : this.rootDir;
++  }
++
++  /** The tree a path lies in below its root, if any. */
++  private rootOf(path: string): string | undefined {
++    return this.roots().find((root) => path.startsWith(`${root}${sep}`));
++  }
++
++  /**
++   * Each session once. One tree is picked per session in both trees: archived-children
++   * when any of its records in either tree names a parent, else `rootDir`; the records
++   * of the other tree are dropped, so records that disagree on the parent still give one.
++   */
++  private onePerSession(found: readonly TreeRecord[]): ArchivedSessionRecord[] {
++    const trees = new Map<string, Set<string>>();
++    const withParent = new Set<string>();
++    for (const { root, record } of found) {
++      const key = sessionKey(record);
++      trees.set(key, (trees.get(key) ?? new Set<string>()).add(root));
++      if (isArchiveChild(record.parentSessionPath)) withParent.add(key);
++    }
++    return found.filter(({ root, record }) => {
++      const key = sessionKey(record);
++      if (trees.get(key)?.size !== 2) return true;
++      return root === (withParent.has(key) ? this.childRootDir : this.rootDir);
++    }).map(({ record }) => record);
+   }
+ 
+   private async readSummary(path: string): Promise<readonly SummaryEntry[]> {
+@@ -525,11 +618,13 @@
+       await syncFile(move.destination);
+       let dir = dirname(move.destination);
+       dirs.add(dir);
+-      while (dir.startsWith(`${this.rootDir}${sep}`)) {
++      // Up to the root of the tree the file goes into, the root itself and the data dir.
++      const root = this.rootOf(move.destination);
++      while (root !== undefined && dir.startsWith(`${root}${sep}`)) {
+         dir = dirname(dir);
+         dirs.add(dir);
+       }
+-      if (dir === this.rootDir) dirs.add(dirname(dir));
++      if (dir === root) dirs.add(dirname(dir));
+       if (move.createdDir !== undefined) {
+         // Directories created outside the archive, e.g. a missing pi session directory on restore.
+         for (let created = dirname(move.destination); created.startsWith(move.createdDir); created = dirname(created)) dirs.add(dirname(created));
+@@ -611,10 +706,12 @@
+     this.summaryCache.set(path, { ino: stats.ino, size: stats.size, mtimeMs: stats.mtimeMs, entries: [...entries] });
+   }
+ 
+-  /** Remove `dir` and its parents below the archive root while they are empty. */
++  /** Remove `dir` and its parents below the root of its tree while they are empty. */
+   private async removeEmptyDirs(dir: string): Promise<void> {
++    const root = this.rootOf(dir);
++    if (root === undefined) return;
+     let current = dir;
+-    while (current.startsWith(`${this.rootDir}${sep}`)) {
++    while (current.startsWith(`${root}${sep}`)) {
+       try {
+         await rmdir(current);
+       } catch (error: unknown) {
+@@ -641,6 +738,18 @@
+   return `${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+ }
+ 
++function projectDirIn(root: string, cwd: string): string {
++  return join(root, archiveProjectDirName(cwd));
++}
++
++async function projectDirsOf(root: string): Promise<string[]> {
++  return (await readDirNames(root)).map((name) => join(root, name));
++}
++
++function sessionKey(record: ArchivedSessionRecord): string {
++  return `${record.sessionId}\u0000${record.cwd}`;
++}
++
+ /** Session creation time: from a UUIDv7 id, else from a pi session file name. */
+ export function sessionCreatedAtMs(sessionId: string, fileName?: string): number | undefined {
+   if (UUID_V7_PATTERN.test(sessionId)) return Number.parseInt(`${sessionId.slice(0, 8)}${sessionId.slice(9, 13)}`, 16);
