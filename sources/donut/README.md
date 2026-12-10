@@ -36,6 +36,7 @@ Node with pnpm, the cargo registry, the pnpm store, the Tauri tools, the MSVC CR
   - The browser starts with a host resolver rule for the host of `CLOUD_API_URL`. Pages loaded through a profile proxy are not covered: the proxy resolves their names.
   - The browser starts without the plan; with the mock token, fingerprint generation through it fails with `WAYFERN_GENERATION_UNAVAILABLE`.
   - No spawned browser inherits `WAYFERN_TOKEN` from the environment of Donut. A `wayfernToken` stored in a profile is not passed to the engine in the legacy profile conversion, the launch document or `Wayfern.setFingerprint`, and Donut does not rewrite the profile to remove the key (the key stays on disk until other changes to the profile).
+- `005-cloud-fixture-coverage` – route Cookie Bot and remote session HTTP requests through local cloud fixtures, and skip the remote control bridge for fixture sessions.
 
 ### `patches/windows`
 

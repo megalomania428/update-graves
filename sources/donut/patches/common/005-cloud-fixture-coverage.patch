@@ -1,0 +1,150 @@
+diff -ruN -x .git a/src-tauri/src/cookie_bot.rs b/src-tauri/src/cookie_bot.rs
+--- a/src-tauri/src/cookie_bot.rs	2026-12-10 06:17:36.085304406 +0000
++++ b/src-tauri/src/cookie_bot.rs	2026-12-10 06:28:11.788753871 +0000
+@@ -1559,8 +1559,7 @@
+           builder = builder.json(&payload);
+         }
+ 
+-        let response = builder
+-          .send()
++        let response = crate::cloud_debug::send(builder)
+           .await
+           .map_err(|e| format!("reach backend: {e}"))?;
+ 
+@@ -1588,6 +1587,14 @@
+   use crate::profile::types::SyncMode;
+   use crate::remote_exit::ExitReachability;
+ 
++  #[test]
++  fn cloud_requests_go_through_the_fixtures() {
++    let source = include_str!("cookie_bot.rs");
++    let code = source.split("\nmod tests {").next().unwrap_or_default();
++    assert!(code.contains("crate::cloud_debug::send(builder)"));
++    assert!(!code.contains(".send()"));
++  }
++
+   fn eligible_profile() -> BrowserProfile {
+     BrowserProfile {
+       id: uuid::Uuid::nil(),
+diff -ruN -x .git a/src-tauri/src/mcp_remote.rs b/src-tauri/src/mcp_remote.rs
+--- a/src-tauri/src/mcp_remote.rs	2026-12-10 06:17:36.125305369 +0000
++++ b/src-tauri/src/mcp_remote.rs	2026-12-10 08:57:23.284025540 +0000
+@@ -619,6 +619,12 @@
+ async fn connect() -> Result<(BridgeStream, String), BridgeError> {
+   let token = crate::remote_session::access_token_for_cdp()
+     .map_err(|e| BridgeError::Unauthorized(e.to_string()))?;
++  // A fixture session has no relay behind it, as with the sync stream.
++  if crate::cloud_debug::is_token(&token) {
++    return Err(BridgeError::Unreachable(
++      "cloud-debug-bridge-offline".to_string(),
++    ));
++  }
+   let stream = dial(&token).await?;
+   Ok((stream, token))
+ }
+@@ -986,6 +992,21 @@
+   use super::*;
+ 
+   #[test]
++  fn a_fixture_session_never_dials_the_bridge() {
++    let source = include_str!("mcp_remote.rs");
++    let connect = source
++      .split("async fn connect()")
++      .nth(1)
++      .expect("connect must exist");
++    let body = &connect[..connect.find("\n}").unwrap_or(connect.len())];
++    let guard = body
++      .find("crate::cloud_debug::is_token(&token)")
++      .expect("connect must refuse a fixture session");
++    let dial = body.find("dial(&token)").expect("connect must dial");
++    assert!(guard < dial);
++  }
++
++  #[test]
+   fn bridge_url_keeps_the_disabled_scheme() {
+     assert_eq!(
+       bridge_url(),
+@@ -1669,7 +1690,11 @@
+     let start = source
+       .find("async fn connect()")
+       .expect("connect must exist");
+-    let body = &source[start..start + 400];
++    let end = source[start..]
++      .find("\n}\n")
++      .expect("connect must end at a top-level brace");
++    let body = &source[start..start + end];
++    assert!(body.contains("dial(&token)"), "connect must dial");
+     assert!(
+       !body.contains("refresh_access_token"),
+       "connect() must not refresh; the relay's refusals arrive as close frames, not dial errors"
+diff -ruN -x .git a/src-tauri/src/remote_session.rs b/src-tauri/src/remote_session.rs
+--- a/src-tauri/src/remote_session.rs	2026-12-10 06:17:36.097304695 +0000
++++ b/src-tauri/src/remote_session.rs	2026-12-10 06:28:11.788753871 +0000
+@@ -290,11 +290,11 @@
+         idempotency_key: key.clone(),
+       };
+       async move {
+-        let response = control_client(LAUNCH_TIMEOUT)
++        let request = control_client(LAUNCH_TIMEOUT)
+           .post(&endpoint)
+           .bearer_auth(token)
+-          .json(&body)
+-          .send()
++          .json(&body);
++        let response = crate::cloud_debug::send(request)
+           .await
+           .map_err(|e| format!("reach backend: {e}"))?;
+ 
+@@ -374,10 +374,10 @@
+     .api_call_with_retry(|token| {
+       let endpoint = endpoint.clone();
+       async move {
+-        let response = control_client(CONTROL_TIMEOUT)
++        let request = control_client(CONTROL_TIMEOUT)
+           .delete(&endpoint)
+-          .bearer_auth(token)
+-          .send()
++          .bearer_auth(token);
++        let response = crate::cloud_debug::send(request)
+           .await
+           .map_err(|e| format!("reach backend: {e}"))?;
+ 
+@@ -494,10 +494,10 @@
+     .api_call_with_retry(|token| {
+       let endpoint = endpoint.clone();
+       async move {
+-        let response = control_client(CONTROL_TIMEOUT)
++        let request = control_client(CONTROL_TIMEOUT)
+           .get(&endpoint)
+-          .bearer_auth(token)
+-          .send()
++          .bearer_auth(token);
++        let response = crate::cloud_debug::send(request)
+           .await
+           .map_err(|e| format!("reach backend: {e}"))?;
+ 
+@@ -1213,7 +1213,8 @@
+           request = request.header("Last-Event-ID", id);
+         }
+ 
+-        let response = tokio::time::timeout(STREAM_CONNECT_TIMEOUT, request.send())
++        let sent = crate::cloud_debug::send(request);
++        let response = tokio::time::timeout(STREAM_CONNECT_TIMEOUT, sent)
+           .await
+           .map_err(|_| "reach backend: session stream response timed out".to_string())?
+           .map_err(|e| format!("reach backend: {e}"))?;
+@@ -1384,6 +1385,14 @@
+   use super::*;
+ 
+   #[test]
++  fn cloud_requests_go_through_the_fixtures() {
++    let source = include_str!("remote_session.rs");
++    let code = source.split("\nmod tests {").next().unwrap_or_default();
++    assert_eq!(code.matches("crate::cloud_debug::send(").count(), 4);
++    assert!(!code.contains(".send()"));
++  }
++
++  #[test]
+   fn a_window_launch_names_the_rule_a_profile_breaks() {
+     let mut profile = BrowserProfile {
+       id: uuid::Uuid::new_v4(),
