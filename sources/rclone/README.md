@@ -1,11 +1,11 @@
 # rclone with patches
 
 <!-- markdownlint-disable MD013 -->
-<!-- cspell:ignore goproxy GONOSUMDB GOPRIVATE GONOPROXY GOARM GOMIPS softfloat mips mipsle loong riscv ppc aix illumos dragonfly openbsd netbsd freebsd cmount WinFsp gomod rcx chunker trimpath buildmode azureblob azurefiles protondrive fshttp ctxlog linkbox iclouddrive Debugf Infof Errorf testdata -->
+<!-- cspell:ignore goproxy GONOSUMDB GOPRIVATE GONOPROXY GOARM GOMIPS softfloat mips mipsle loong riscv ppc aix illumos dragonfly openbsd netbsd freebsd cmount WinFsp gomod rcx chunker trimpath buildmode azureblob azurefiles protondrive fshttp ctxlog linkbox iclouddrive Debugf Infof Errorf testdata goroutines -->
 
 Patched build of [rclone](https://github.com/rclone/rclone), distributed in [GitHub Releases](https://github.com/megalomania428/update-graves/releases) as CLI binaries and as a file-based GOPROXY with the Go module `github.com/rclone/rclone` under the path `rclone.invalid`.
 
-`build.yaml` pins commit `e982ff36668f5130d94b4f70409babb3d964df42` of the upstream tag `v1.76.0` with `version: 1.76.0`, `patch: 1` and `patch_width: 3`: the release version is `1.76.0-p002` and the Go module version is `v1.76.0-p002`. Pull requests and manual builds use `1.76.0-p002.dev.<run>.<attempt>` and the shared `v999` draft.
+`build.yaml` pins commit `e982ff36668f5130d94b4f70409babb3d964df42` of the upstream tag `v1.76.0` with `version: 1.76.0`, `patch: 3` and `patch_width: 3`: the release version is `1.76.0-p003` and the Go module version is `v1.76.0-p003`. Pull requests and manual builds use `1.76.0-p003.dev.<run>.<attempt>` and the shared `v999` draft.
 
 The tests job applies the patches and runs `go vet` and the tests of `scripts/ctxlog`. It builds all packages and runs `go vet` on `fs`, `lib` and the backends except `linkbox` and `iclouddrive`, whose upstream code has `go vet` findings; the backends that the patches change, `azureblob/auth`, `ftp`, `protondrive` and `swift`, are among them.
 
@@ -27,7 +27,7 @@ The targets `bin-1` to `bin-9` build five platforms each, listed in `PLATFORMS_L
 
 These are all platforms of `go tool dist list` that rclone builds with `CGO_ENABLED=0`, plus the ARMv6 and ARMv7 variants that the upstream release has for Linux, FreeBSD and NetBSD. The flags follow the table of the upstream release script by architecture name, also for the pairs that the upstream release does not build: every `arm` is built with `GOARM=5`, `arm-v6` with `GOARM=6`, `arm-v7` with `GOARM=7`, every `386` with `GO386=softfloat` and `mips` and `mipsle` with `GOMIPS=softfloat`.
 
-A release has these assets, where `<version>` is the file-name form `1_76_0-p001`:
+A release has these assets, where `<version>` is the file-name form `1_76_0-p003`:
 
 - `rclone-<version>-<os>-<arch>.txz` for every platform above except Windows, with `/` replaced by `-`, such as `rclone-<version>-linux-amd64.txz` and `rclone-<version>-linux-arm-v7.txz` – one binary named like the archive without the extension; the Linux and FreeBSD binaries are fully static, and the build fails if `file` does not report them as statically linked;
 - `rclone-<version>-windows-386.7z`, `rclone-<version>-windows-amd64.7z` and `rclone-<version>-windows-arm64.7z` – the same binary for Windows with `.exe`;
@@ -38,9 +38,9 @@ Installation on Linux x64:
 ```bash
 (
   set -e
-  name='rclone-1_76_0-p001-linux-amd64'
+  name='rclone-1_76_0-p003-linux-amd64'
   url='https://github.com/megalomania428/update-graves/releases/download'
-  url="${url}/rclone-v1.76.0p002/${name}.txz"
+  url="${url}/rclone-v1.76.0p003/${name}.txz"
   dir="$(mktemp -d)"
   trap 'rm -rf "${dir}"' EXIT
   curl -fsSL -o "${dir}/${name}.txz" "${url}" &&
@@ -49,7 +49,7 @@ Installation on Linux x64:
 )
 ```
 
-`rclone version` starts with `rclone v1.76.0-p002`, and the build fails unless the `linux/amd64` binary prints it. All binaries are built with `CGO_ENABLED=0`, `-trimpath` and without symbol tables. The Windows binaries are built like the upstream ones with the tag `cmount` and `-buildmode exe`, so `rclone mount` works there with WinFsp, and carry the version and the icon of rclone in their resources. The other binaries have no build tags; unlike the upstream macOS binaries, the macOS ones are built without cgo.
+`rclone version` starts with `rclone v1.76.0-p003`, and the build fails unless the `linux/amd64` binary prints it. All binaries are built with `CGO_ENABLED=0`, `-trimpath` and without symbol tables. The Windows binaries are built like the upstream ones with the tag `cmount` and `-buildmode exe`, so `rclone mount` works there with WinFsp, and carry the version and the icon of rclone in their resources. The other binaries have no build tags; unlike the upstream macOS binaries, the macOS ones are built without cgo.
 
 ## Context of log calls
 
@@ -74,13 +74,13 @@ The step prints the counts of the calls found, rewritten, left and left with a `
 The archive serves the module `github.com/rclone/rclone` under the path `rclone.invalid`, so a consumer keeps the upstream import paths and replaces the module. The `.invalid` domain is reserved by RFC 6761 and never resolves, so without the file proxy `go` fails at once instead of fetching an unrelated repository. The module requires Go 1.26.0 or newer, and its `go.mod` and `go.sum` are those of upstream: the build fails if the patches change them.
 
 ```bash
-gh release download rclone-v1.76.0p002 -R megalomania428/update-graves \
+gh release download rclone-v1.76.0p003 -R megalomania428/update-graves \
   -p 'rclone-*-goproxy.txz' -D /tmp/rcx
 tar -C /tmp/rcx -xf /tmp/rcx/rclone-*-goproxy.txz
 export GOPROXY="file://$(echo /tmp/rcx/rclone-*-goproxy),https://proxy.golang.org,direct"
 export GONOSUMDB='rclone.invalid'
 go mod edit -require=github.com/rclone/rclone@v1.76.0 \
-  -replace=github.com/rclone/rclone=rclone.invalid@v1.76.0-p002
+  -replace=github.com/rclone/rclone=rclone.invalid@v1.76.0-p003
 go mod tidy
 ```
 
@@ -107,3 +107,7 @@ Never set `GOPRIVATE` or `GONOPROXY` for `rclone.invalid`: they disable every pr
     - If the parent directory is inaccessible or is not a directory, loading the config ends the process with a fatal error, also in a program that embeds rclone and uses the config file.
     - A bad `RCLONE_<OPTION>` of a global options block read on start no longer exits the process: the error is logged and the block gets its defaults.
     - The log level of that block is still taken from `-v`, `-q`, `--log-level` and `RCLONE_LOG_LEVEL`, as upstream. The command line still exits on a bad value.
+- `002-march-cancel` – a cancelled march leaves no goroutines behind:
+  - When the context of a `March` is cancelled, `March.Run` returns only after the goroutines that list and look up the entries of a directory have stopped, also with `--no-traverse`.
+  - Upstream can leave the listing goroutine of a source directory with more than 101 entries blocked forever when a sync, copy or check is cancelled.
+  - Without a cancellation the order of entries, listing errors and their counting stay as upstream.

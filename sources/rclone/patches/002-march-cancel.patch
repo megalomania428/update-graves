@@ -1,0 +1,359 @@
+diff -ruN -x .git a/fs/march/graves_test.go b/fs/march/graves_test.go
+--- a/fs/march/graves_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/fs/march/graves_test.go	2026-12-11 09:05:35.464418712 +0000
+@@ -0,0 +1,254 @@
++package march
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"math"
++	"runtime"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fstest/mockfs"
++	"github.com/rclone/rclone/fstest/mockobject"
++)
++
++// gravesExitDelay keeps a blocked destination call running after the cancellation, so
++// that a March.Run() returning before its goroutines are done is visible for longer
++// than gravesReturnWindow
++const (
++	gravesExitDelay    = 200 * time.Millisecond
++	gravesReturnWindow = 100 * time.Millisecond
++)
++
++// gravesListFs reports its List and NewObject calls and with block set answers them
++// only when ctx is done, except the NewObject call for pass, which is answered at once
++type gravesListFs struct {
++	fs.Fs
++	listed chan struct{}
++	block  bool
++	pass   string
++}
++
++func (f *gravesListFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
++	select {
++	case f.listed <- struct{}{}:
++	default:
++	}
++	if f.block {
++		<-ctx.Done()
++		time.Sleep(gravesExitDelay)
++		return nil, ctx.Err()
++	}
++	return f.Fs.List(ctx, dir)
++}
++
++func (f *gravesListFs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
++	if f.block && remote != f.pass {
++		select {
++		case f.listed <- struct{}{}:
++		default:
++		}
++		<-ctx.Done()
++		time.Sleep(gravesExitDelay)
++		return nil, ctx.Err()
++	}
++	return f.Fs.NewObject(ctx, remote)
++}
++
++// gravesCallback counts its calls and runs srcOnly, if set, on each SrcOnly call
++type gravesCallback struct {
++	srcOnly func()
++	calls   atomic.Int32
++}
++
++func (c *gravesCallback) SrcOnly(src fs.DirEntry) bool {
++	c.calls.Add(1)
++	if c.srcOnly != nil {
++		c.srcOnly()
++	}
++	return false
++}
++
++func (c *gravesCallback) DstOnly(dst fs.DirEntry) bool {
++	c.calls.Add(1)
++	return false
++}
++
++func (c *gravesCallback) Match(ctx context.Context, dst, src fs.DirEntry) bool {
++	c.calls.Add(1)
++	return false
++}
++
++func gravesMockFs(ctx context.Context, t *testing.T, name string, entries int) *gravesListFs {
++	f, err := mockfs.NewFs(ctx, name, "", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for i := range entries {
++		f.(*mockfs.Fs).AddObject(mockobject.Object(fmt.Sprintf("file%04d", i)))
++	}
++	return &gravesListFs{Fs: f, listed: make(chan struct{}, 1)}
++}
++
++const gravesJobFrame = "march.(*March).processJob"
++
++// gravesGoroutines polls until at most want goroutines run and at most wantJobs of
++// them are in processJob, or timeout passes, and returns both counts and the stacks
++func gravesGoroutines(want, wantJobs int, timeout time.Duration) (int, int, string) {
++	deadline := time.Now().Add(timeout)
++	buf := make([]byte, 1<<20)
++	for {
++		n := runtime.NumGoroutine()
++		stacks := string(buf[:runtime.Stack(buf, true)])
++		jobs := 0
++		for _, stack := range strings.Split(stacks, "\n\n") {
++			if strings.Contains(stack, gravesJobFrame) {
++				jobs++
++			}
++		}
++		if (n <= want && jobs <= wantJobs) || time.Now().After(deadline) {
++			return n, jobs, stacks
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++}
++
++func TestMarch_Run(t *testing.T) {
++	type fields struct {
++		NoTraverse bool
++	}
++	type args struct {
++		entries  int
++		blockDst bool
++		// holdLookups blocks all destination lookups but the first one, so that
++		// matchListings fails while the other lookups are still running
++		holdLookups bool
++	}
++	tests := []struct {
++		name      string
++		fields    fields
++		args      args
++		wantErr   error
++		wantCalls int32
++	}{
++		{
++			name:      "cancel while the destination is listed",
++			args:      args{entries: 800, blockDst: true},
++			wantErr:   context.Canceled,
++			wantCalls: 0,
++		},
++		{
++			name:      "cancel on the first source entry",
++			args:      args{entries: 800},
++			wantErr:   context.Canceled,
++			wantCalls: 1,
++		},
++		{
++			name:      "cancel on the first source entry without traversing",
++			fields:    fields{NoTraverse: true},
++			args:      args{entries: 800},
++			wantErr:   context.Canceled,
++			wantCalls: 1,
++		},
++		{
++			name:      "cancel while the destination is looked up without traversing",
++			fields:    fields{NoTraverse: true},
++			args:      args{entries: 800, blockDst: true},
++			wantErr:   context.Canceled,
++			wantCalls: 0,
++		},
++		{
++			name:      "cancel while the other destinations are looked up without traversing",
++			fields:    fields{NoTraverse: true},
++			args:      args{entries: 800, holdLookups: true},
++			wantErr:   context.Canceled,
++			wantCalls: 1,
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			ctx, _ := fs.AddConfig(context.Background())
++			warm := &March{
++				Ctx:        ctx,
++				Fsrc:       gravesMockFs(ctx, t, "warm-src", 3),
++				Fdst:       gravesMockFs(ctx, t, "warm-dst", 3),
++				Callback:   &gravesCallback{},
++				NoTraverse: tt.fields.NoTraverse,
++			}
++			if err := warm.Run(ctx); err != nil {
++				t.Fatalf("warm up March.Run() error = %v", err)
++			}
++			before, beforeJobs, _ := gravesGoroutines(0, 0, 500*time.Millisecond)
++			ctx, cancel := context.WithCancel(ctx)
++			defer cancel()
++			src := gravesMockFs(ctx, t, "src", tt.args.entries)
++			dst := gravesMockFs(ctx, t, "dst", 0)
++			callback := &gravesCallback{}
++			if tt.args.blockDst {
++				// Every source entry exists in the destination, so a SrcOnly call means
++				// that a destination got lost in the cancellation
++				dst = gravesMockFs(ctx, t, "dst", tt.args.entries)
++				dst.block = true
++				go func() {
++					<-src.listed
++					<-dst.listed
++					cancel()
++				}()
++			} else {
++				callback.srcOnly = cancel
++				if tt.args.holdLookups {
++					dst.block = true
++					dst.pass = "file0000"
++					// Cancel only once another lookup is blocked, otherwise the other
++					// lookups may see the cancelled context before they start and no
++					// goroutine is left for an early return of March.Run() to expose
++					callback.srcOnly = func() {
++						select {
++						case <-dst.listed:
++						case <-time.After(10 * time.Second):
++							t.Errorf("no other destination lookup started")
++						}
++						cancel()
++					}
++				}
++			}
++			m := &March{
++				Ctx:        ctx,
++				Fsrc:       src,
++				Fdst:       dst,
++				Callback:   callback,
++				NoTraverse: tt.fields.NoTraverse,
++			}
++			errc := make(chan error, 1)
++			go func() {
++				errc <- m.Run(ctx)
++			}()
++			select {
++			case err := <-errc:
++				if !errors.Is(err, tt.wantErr) {
++					t.Errorf("March.Run() error = %v, wantErr %v", err, tt.wantErr)
++				}
++			case <-time.After(30 * time.Second):
++				t.Fatal("March.Run() did not return after the cancellation")
++			}
++			if calls := callback.calls.Load(); calls != tt.wantCalls {
++				t.Errorf("March.Run() made %d callback calls, want %d", calls, tt.wantCalls)
++			}
++			// Only instantly finishing tails of the dispatcher goroutines may be left
++			if _, jobs, stacks := gravesGoroutines(
++				math.MaxInt, beforeJobs, gravesReturnWindow); jobs > beforeJobs {
++				t.Errorf("%d processJob goroutines still run when March.Run() returned, "+
++					"want %d\n%s", jobs, beforeJobs, stacks)
++			}
++			after, jobs, stacks := gravesGoroutines(before, beforeJobs, 10*time.Second)
++			if after > before || jobs > beforeJobs {
++				t.Errorf("%d goroutines after March.Run(), %d in processJob, want %d and %d\n%s",
++					after, jobs, before, beforeJobs, stacks)
++			}
++		})
++	}
++}
+diff -ruN -x .git a/fs/march/march.go b/fs/march/march.go
+--- a/fs/march/march.go	2026-12-11 07:12:43.596360684 +0000
++++ b/fs/march/march.go	2026-12-11 07:13:47.957906635 +0000
+@@ -331,6 +331,10 @@
+ 		if src == nil {
+ 			src, srcHasMore = <-srcChan
+ 			srcName = m.srcKey(src)
++			// A source listing stopped by the cancellation closes srcChan early
++			if !srcHasMore && m.aborting() {
++				return m.Ctx.Err()
++			}
+ 		}
+ 		// If the source listing is finished and we don't need
+ 		// dst-only entries, cancel the dst listing early.
+@@ -341,6 +345,11 @@
+ 		if dst == nil {
+ 			dst, dstHasMore = <-dstChan
+ 			dstName = m.dstKey(dst)
++			// After the cancellation dstChan may be closed early or, without
++			// traversing, carry a destination whose lookup was cancelled
++			if m.aborting() {
++				return m.Ctx.Err()
++			}
+ 		}
+ 		if !srcHasMore && !dstHasMore {
+ 			break
+@@ -417,7 +426,11 @@
+ 		wg.Go(func() {
+ 			srcListErr = m.srcListDir(m.Ctx, job.srcRemote, func(entries fs.DirEntries) error {
+ 				for _, entry := range entries {
+-					srcChan <- entry
++					select {
++					case <-m.Ctx.Done():
++						return m.Ctx.Err()
++					case srcChan <- entry:
++					}
+ 				}
+ 				return nil
+ 			})
+@@ -464,8 +477,14 @@
+ 		// Create the tasks from the originalSrcChan. These are put into matchTasks for
+ 		// processing and dstMatches so they can be retrieved in order.
+ 		go func() {
++			// Close matchTasks on every return so that the workers finish
++			defer close(matchTasks)
+ 			for src := range originalSrcChan {
+-				srcChan <- src
++				select {
++				case <-m.Ctx.Done():
++					return
++				case srcChan <- src:
++				}
+ 				dstMatch := make(chan fs.DirEntry, 1)
+ 				matchTasks <- matchTask{
+ 					src:      src,
+@@ -473,7 +492,6 @@
+ 				}
+ 				dstMatches <- dstMatch
+ 			}
+-			close(matchTasks)
+ 		}()
+ 
+ 		// Get the tasks from the queue and find a matching object.
+@@ -509,11 +527,21 @@
+ 
+ 		// Read the matches in order and send them to dstChan if found.
+ 		wg.Go(func() {
++			cancelled := false
+ 			for dstMatch := range dstMatches {
+ 				dst := <-dstMatch
++				if cancelled {
++					// Keep draining dstMatches so that the workers finish
++					continue
++				}
+ 				// Note that dst may be nil here
+ 				// We send these on so we don't deadlock the reader
+-				dstChan <- dst
++				select {
++				case <-m.Ctx.Done():
++					// Sending later matches would pair them with the wrong sources
++					cancelled = true
++				case dstChan <- dst:
++				}
+ 			}
+ 			close(srcChan)
+ 			close(dstChan)
+@@ -555,12 +583,11 @@
+ 			})
+ 		}
+ 	})
++	// Wait for listings to complete, also when matching failed, and report errors
++	wg.Wait()
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-
+-	// Wait for listings to complete and report errors
+-	wg.Wait()
+ 	if srcListErr != nil {
+ 		if job.srcRemote != "" {
+ 			fs.ErrorfCtx(m.Ctx, job.srcRemote, "error reading source directory: %v", srcListErr)
