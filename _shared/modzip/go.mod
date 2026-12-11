@@ -1,5 +1,5 @@
 module modzip
 
-go 1.26.11
+go 1.27.5
 
 require golang.org/x/mod v0.42.0

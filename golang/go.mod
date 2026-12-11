@@ -1,6 +1,6 @@
 module github.com/megalomania428/update-graves/golang
 
-go 1.26.12
+go 1.27.5
 
 require (
 	github.com/megalomania428/go-lib-ci v1.0.5
