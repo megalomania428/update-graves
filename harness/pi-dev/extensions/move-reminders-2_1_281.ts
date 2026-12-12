@@ -430,12 +430,9 @@ export default function prependClaudeCodePrompt (pi: ExtensionAPI): void {
             { role: 'user', content: reminders.map((text) => ({ type: 'text', text })) },
             ...filteredMessages
           ],
-          system: system.map((text, index) => ({
+          system: system.map((text) => ({
             type: 'text',
-            text,
-            ...(index > 0 && index < variant.system.length
-              ? { cache_control: { type: 'ephemeral' } }
-              : {})
+            text
           }))
         }
       : {
