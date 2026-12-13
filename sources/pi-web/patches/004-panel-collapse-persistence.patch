@@ -1,6 +1,6 @@
-diff -ruN a/src/client/src/appShell/navigationState.ts b/src/client/src/appShell/navigationState.ts
---- a/src/client/src/appShell/navigationState.ts	2026-09-18 15:44:39.213101675 +0000
-+++ b/src/client/src/appShell/navigationState.ts	2026-09-18 15:48:21.094326277 +0000
+diff -ruN -x .git a/src/client/src/appShell/navigationState.ts b/src/client/src/appShell/navigationState.ts
+--- a/src/client/src/appShell/navigationState.ts	2026-12-13 16:55:46.130214995 +0000
++++ b/src/client/src/appShell/navigationState.ts	2026-12-13 16:55:58.110486542 +0000
 @@ -1,4 +1,5 @@
  import type { ReactiveController, ReactiveControllerHost } from "lit";
 +import { readStoredPanelCollapse, writeStoredPanelCollapse, type PanelCollapseStorage } from "./panelCollapseController";
@@ -43,10 +43,10 @@ diff -ruN a/src/client/src/appShell/navigationState.ts b/src/client/src/appShell
      this.host.requestUpdate();
    }
  }
-diff -ruN a/src/client/src/appShell/panelCollapseController.ts b/src/client/src/appShell/panelCollapseController.ts
---- a/src/client/src/appShell/panelCollapseController.ts	2026-09-18 15:47:49.802026932 +0000
-+++ b/src/client/src/appShell/panelCollapseController.ts	2026-09-18 15:48:10.134226299 +0000
-@@ -1,37 +1,69 @@
+diff -ruN -x .git a/src/client/src/appShell/panelCollapseController.ts b/src/client/src/appShell/panelCollapseController.ts
+--- a/src/client/src/appShell/panelCollapseController.ts	2026-12-13 16:55:46.130214995 +0000
++++ b/src/client/src/appShell/panelCollapseController.ts	2026-12-13 16:55:58.110486542 +0000
+@@ -1,37 +1,77 @@
  import type { ReactiveController, ReactiveControllerHost } from "lit";
  import type { AppState } from "../appState";
  
@@ -57,6 +57,10 @@ diff -ruN a/src/client/src/appShell/panelCollapseController.ts b/src/client/src/
 +  workspacePanelCollapsed?: boolean;
 +  navigationSections?: string[];
 +  archivedSessionsExpanded?: boolean;
++  /** Session tree mode: true collapses every subtree except the exceptions. */
++  sessionTreeCollapsed?: boolean;
++  /** Session ids whose subtree goes against the mode, most recent last. */
++  sessionTreeExceptions?: string[];
 +}
 +
 +export interface PanelCollapseControllerOptions {
@@ -64,6 +68,8 @@ diff -ruN a/src/client/src/appShell/panelCollapseController.ts b/src/client/src/
 +}
 +
 +export const PANEL_COLLAPSE_STORAGE_KEY = "pi-web:panel-collapse:v1";
++/** Most recent session tree exceptions kept; older ones fall back to the mode. */
++export const SESSION_TREE_EXCEPTIONS_LIMIT = 500;
 +
 +interface StoredPanelCollapseEnvelope {
 +  version: 1;
@@ -71,6 +77,8 @@ diff -ruN a/src/client/src/appShell/panelCollapseController.ts b/src/client/src/
 +  workspacePanelCollapsed?: boolean;
 +  navigationSections?: string[];
 +  archivedSessionsExpanded?: boolean;
++  sessionTreeCollapsed?: boolean;
++  sessionTreeExceptions?: string[];
 +}
 +
  export class PanelCollapseController implements ReactiveController {
@@ -122,7 +130,7 @@ diff -ruN a/src/client/src/appShell/panelCollapseController.ts b/src/client/src/
      this.host.requestUpdate();
    }
  
-@@ -43,6 +75,13 @@
+@@ -43,6 +83,13 @@
        ...(this.workspacePanelCollapsed ? ["workspace-panel-collapsed"] : []),
      ].join(" ");
    }
@@ -136,7 +144,7 @@ diff -ruN a/src/client/src/appShell/panelCollapseController.ts b/src/client/src/
  }
  
  export function mainViewClass(mainView: AppState["mainView"]): "navigation-view" | "chat-view" | "workspace-view" {
-@@ -50,3 +89,66 @@
+@@ -50,3 +97,69 @@
    if (mainView === "chat") return "chat-view";
    return "workspace-view";
  }
@@ -167,6 +175,8 @@ diff -ruN a/src/client/src/appShell/panelCollapseController.ts b/src/client/src/
 +    if (merged.workspacePanelCollapsed !== undefined) envelope.workspacePanelCollapsed = merged.workspacePanelCollapsed;
 +    if (merged.navigationSections !== undefined) envelope.navigationSections = merged.navigationSections;
 +    if (merged.archivedSessionsExpanded !== undefined) envelope.archivedSessionsExpanded = merged.archivedSessionsExpanded;
++    if (merged.sessionTreeCollapsed !== undefined) envelope.sessionTreeCollapsed = merged.sessionTreeCollapsed;
++    if (merged.sessionTreeExceptions !== undefined) envelope.sessionTreeExceptions = merged.sessionTreeExceptions.slice(-SESSION_TREE_EXCEPTIONS_LIMIT);
 +    storage.setItem(PANEL_COLLAPSE_STORAGE_KEY, JSON.stringify(envelope));
 +  } catch {
 +    // Ignore localStorage quota/privacy errors; the collapse state still applies in memory for this tab.
@@ -177,16 +187,17 @@ diff -ruN a/src/client/src/appShell/panelCollapseController.ts b/src/client/src/
 +function parseStoredPanelCollapse(value: unknown): PanelCollapsePreferences | undefined {
 +  if (!isRecord(value) || value["version"] !== 1) return undefined;
 +  const preferences: PanelCollapsePreferences = {};
-+  for (const key of ["navigationPanelCollapsed", "workspacePanelCollapsed", "archivedSessionsExpanded"] as const) {
++  for (const key of ["navigationPanelCollapsed", "workspacePanelCollapsed", "archivedSessionsExpanded", "sessionTreeCollapsed"] as const) {
 +    const field = value[key];
 +    if (field === undefined) continue;
 +    if (typeof field !== "boolean") return undefined;
 +    preferences[key] = field;
 +  }
-+  const navigationSections = value["navigationSections"];
-+  if (navigationSections !== undefined) {
-+    if (!Array.isArray(navigationSections) || !navigationSections.every((section): section is string => typeof section === "string")) return undefined;
-+    preferences.navigationSections = navigationSections;
++  for (const key of ["navigationSections", "sessionTreeExceptions"] as const) {
++    const field = value[key];
++    if (field === undefined) continue;
++    if (!Array.isArray(field) || !field.every((item): item is string => typeof item === "string")) return undefined;
++    preferences[key] = field;
 +  }
 +  return preferences;
 +}
@@ -203,31 +214,1384 @@ diff -ruN a/src/client/src/appShell/panelCollapseController.ts b/src/client/src/
 +function isRecord(value: unknown): value is Record<string, unknown> {
 +  return typeof value === "object" && value !== null;
 +}
-diff -ruN a/src/client/src/components/SessionList.ts b/src/client/src/components/SessionList.ts
---- a/src/client/src/components/SessionList.ts	2026-09-18 15:44:39.225101717 +0000
-+++ b/src/client/src/components/SessionList.ts	2026-09-18 15:48:35.042426477 +0000
-@@ -6,6 +6,7 @@
+diff -ruN -x .git a/src/client/src/components/SessionList.scroll.test.ts b/src/client/src/components/SessionList.scroll.test.ts
+--- a/src/client/src/components/SessionList.scroll.test.ts	2026-12-13 16:55:46.142215267 +0000
++++ b/src/client/src/components/SessionList.scroll.test.ts	2026-12-13 16:57:08.424085757 +0000
+@@ -2,16 +2,51 @@
+ 
+ import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
+ import type { SessionInfo } from "../api";
++import { PANEL_COLLAPSE_STORAGE_KEY, readStoredPanelCollapse, writeStoredPanelCollapse } from "../appShell/panelCollapseController";
+ import { SessionList } from "./SessionList";
+ 
+ let scrollIntoView: MockInstance;
+ 
++class FakeResizeObserver {
++  static instances: FakeResizeObserver[] = [];
++  disconnected = false;
++  constructor(private readonly callback: () => void) {
++    FakeResizeObserver.instances.push(this);
++  }
++  observe(): void {
++    return;
++  }
++  disconnect(): void {
++    this.disconnected = true;
++  }
++  fire(): void {
++    this.callback();
++  }
++}
++
++/** happy-dom has no layout: `visible` decides whether rows report client rects. */
++const layout = { visible: true };
++
++function rectList(rects: DOMRect[]): DOMRectList {
++  return Object.assign(rects.slice(), { item: (index: number) => rects[index] ?? null });
++}
++
++function fireResize(): void {
++  for (const observer of FakeResizeObserver.instances) if (!observer.disconnected) observer.fire();
++}
++
+ beforeEach(() => {
++  layout.visible = true;
++  FakeResizeObserver.instances = [];
++  vi.stubGlobal("ResizeObserver", FakeResizeObserver);
++  vi.spyOn(Element.prototype, "getClientRects").mockImplementation(() => rectList(layout.visible ? [new DOMRect(0, 0, 100, 20)] : []));
+   scrollIntoView = vi.spyOn(Element.prototype, "scrollIntoView");
+ });
+ 
+ afterEach(() => {
++  vi.unstubAllGlobals();
+   vi.restoreAllMocks();
++  localStorage.clear();
+   document.body.replaceChildren();
+ });
+ 
+@@ -111,6 +146,264 @@
+     expect(scrollIntoView).not.toHaveBeenCalled();
+   });
+ });
++
++describe("SessionList reveal inside collapsed session trees", () => {
++  it("scrolls to a selection whose row is listed only later under an expanded parent", async () => {
++    const root = session("root");
++    const child = session("child", { parentSessionPath: root.path });
++    const list = await renderSessionList({ sessions: [root], selected: child });
++    scrollIntoView.mockClear();
++
++    list.sessions = [root, child];
++    await settled(list);
++    await settled(list);
++
++    expect(list.shadowRoot?.querySelector(".action-row.selected")).not.toBeNull();
++    expect(scrollIntoView).toHaveBeenCalledOnce();
++  });
++
++  it("keeps every ancestor of the selection expanded when the exceptions are full", async () => {
++    writeStoredPanelCollapse({ sessionTreeCollapsed: true, sessionTreeExceptions: ["root", ...Array.from({ length: 499 }, (_, index) => `filler-${String(index)}`)] });
++    const root = session("root");
++    const middle = session("middle", { parentSessionPath: root.path });
++    const leaf = session("leaf", { parentSessionPath: middle.path });
++
++    const list = await renderSessionList({ sessions: [root, middle, leaf], selected: leaf });
++    await settled(list);
++
++    expect(list.shadowRoot?.querySelector(".action-row.selected")).not.toBeNull();
++  });
++
++  it("expands the collapsed parent when a restore moves the selected row under it", async () => {
++    writeStoredPanelCollapse({ sessionTreeCollapsed: true });
++    const root = session("root");
++    const archived = session("child", { parentSessionPath: root.path, archived: true, archivedAt: "2026-06-09T00:00:00.000Z" });
++    const list = await renderSessionList({ sessions: [root, archived], selected: archived });
++
++    const restored = session("child", { parentSessionPath: root.path });
++    list.sessions = [root, restored];
++    list.selected = restored;
++    await settled(list);
++    await settled(list);
++
++    expect(list.shadowRoot?.querySelector(".action-row.selected:not(.archived)")).not.toBeNull();
++  });
++});
++
++describe("SessionList reveal of a row that appears later", () => {
++  const root = session("root");
++  const child = session("child", { parentSessionPath: root.path });
++
++  it("scrolls once when the list and a new selected object with the same id arrive in one update", async () => {
++    const list = await renderSessionList({ sessions: [root], selected: child });
++    scrollIntoView.mockClear();
++
++    list.sessions = [root, child];
++    list.selected = { ...child };
++    await settled(list);
++    await settled(list);
++
++    expect(list.shadowRoot?.querySelector(".action-row.selected")).not.toBeNull();
++    expect(scrollIntoView).toHaveBeenCalledOnce();
++  });
++
++  it("scrolls once and expands the ancestors when they are collapsed", async () => {
++    writeStoredPanelCollapse({ sessionTreeCollapsed: true });
++    const list = await renderSessionList({ sessions: [root], selected: child });
++    scrollIntoView.mockClear();
++
++    list.sessions = [root, child];
++    list.selected = { ...child };
++    await settled(list);
++    await settled(list);
++
++    expect(list.shadowRoot?.querySelector(".action-row.selected")).not.toBeNull();
++    expect(list.shadowRoot?.querySelector(".tree-toggle")?.getAttribute("aria-expanded")).toBe("true");
++    expect(scrollIntoView).toHaveBeenCalledOnce();
++  });
++
++  it("does not scroll on later updates with the same id", async () => {
++    const list = await renderSessionList({ sessions: [root], selected: child });
++    list.sessions = [root, child];
++    list.selected = { ...child };
++    await settled(list);
++    await settled(list);
++    scrollIntoView.mockClear();
++
++    list.sessions = [root, { ...child, messageCount: 2 }];
++    list.selected = { ...child, messageCount: 2 };
++    await settled(list);
++    await settled(list);
++
++    expect(scrollIntoView).not.toHaveBeenCalled();
++  });
++
++  it("scrolls once, not twice, when the selection changes to another listed row", async () => {
++    const other = session("other");
++    const list = await renderSessionList({ sessions: [root, child, other], selected: other });
++    scrollIntoView.mockClear();
++
++    list.selected = child;
++    await settled(list);
++    await settled(list);
++
++    expect(scrollIntoView).toHaveBeenCalledOnce();
++  });
++});
++
++describe("SessionList reveal while the list is not displayed", () => {
++  const root = session("root");
++  const child = session("child", { parentSessionPath: root.path });
++  const grandchild = session("grandchild", { parentSessionPath: child.path });
++
++  it("scrolls to the selected row once when the list becomes visible", async () => {
++    layout.visible = false;
++    const list = await renderSessionList({ sessions: [root, child], selected: child });
++    expect(scrollIntoView).not.toHaveBeenCalled();
++
++    fireResize();
++    expect(scrollIntoView).not.toHaveBeenCalled();
++
++    layout.visible = true;
++    fireResize();
++    expect(scrollIntoView).toHaveBeenCalledOnce();
++    expect(scrollIntoView.mock.contexts[0]).toBe(list.shadowRoot?.querySelector(".action-row.selected"));
++    expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
++
++    fireResize();
++    expect(scrollIntoView).toHaveBeenCalledOnce();
++  });
++
++  it("expands the collapsed ancestors of a hidden selection and scrolls when the list is shown", async () => {
++    writeStoredPanelCollapse({ sessionTreeCollapsed: true });
++    layout.visible = false;
++    const list = await renderSessionList({ sessions: [root, child, grandchild], selected: grandchild });
++    await settled(list);
++    expect(scrollIntoView).not.toHaveBeenCalled();
++    expect(list.shadowRoot?.querySelector(".action-row.selected")).not.toBeNull();
++
++    layout.visible = true;
++    fireResize();
++
++    expect(scrollIntoView).toHaveBeenCalledOnce();
++    expect(scrollIntoView.mock.contexts[0]).toBe(list.shadowRoot?.querySelector(".action-row.selected"));
++  });
++
++  it("scrolls to the new selection, not the old one, when the selection changes before the list is shown", async () => {
++    layout.visible = false;
++    const list = await renderSessionList({ sessions: [root, child, grandchild], selected: child });
++
++    list.selected = grandchild;
++    await settled(list);
++    layout.visible = true;
++    fireResize();
++
++    expect(scrollIntoView).toHaveBeenCalledOnce();
++    expect(scrollIntoView.mock.contexts[0]).toBe(list.shadowRoot?.querySelector(".action-row.selected"));
++    expect(list.shadowRoot?.querySelector(".action-row.selected")?.getAttribute("title")).toBe(grandchild.path);
++  });
++
++  it("does not scroll when the selection is cleared before the list is shown", async () => {
++    layout.visible = false;
++    const list = await renderSessionList({ sessions: [root, child], selected: child });
++
++    Reflect.set(list, "selected", undefined);
++    await settled(list);
++    layout.visible = true;
++    fireResize();
++
++    expect(scrollIntoView).not.toHaveBeenCalled();
++  });
++
++  it("scrolls right away, without waiting, when the list is displayed", async () => {
++    await renderSessionList({ sessions: [root, child], selected: child });
++
++    expect(scrollIntoView).toHaveBeenCalledOnce();
++    expect(FakeResizeObserver.instances.filter((observer) => !observer.disconnected)).toHaveLength(0);
++  });
++
++  it("stops watching when the list is removed while waiting", async () => {
++    layout.visible = false;
++    const list = await renderSessionList({ sessions: [root, child], selected: child });
++
++    list.remove();
++    layout.visible = true;
++    fireResize();
++
++    expect(scrollIntoView).not.toHaveBeenCalled();
++  });
++});
++
++describe("SessionList reveal when another tab already expanded the ancestors", () => {
++  const root = session("root");
++  const child = session("child", { parentSessionPath: root.path });
++  const grandchild = session("grandchild", { parentSessionPath: child.path });
++
++  it("renders and scrolls to the selected row once, though no storage event arrived", async () => {
++    writeStoredPanelCollapse({ sessionTreeCollapsed: true, sessionTreeExceptions: [] });
++    const list = await renderSessionList({ sessions: [root, child] });
++    expect(list.shadowRoot?.querySelector(".action-row.selected")).toBeNull();
++    writeStoredPanelCollapse({ sessionTreeCollapsed: false, sessionTreeExceptions: [] });
++    scrollIntoView.mockClear();
++
++    list.selected = child;
++    await settled(list);
++    await settled(list);
++
++    expect(list.shadowRoot?.querySelector(".action-row.selected")).not.toBeNull();
++    expect(list.shadowRoot?.querySelector(".tree-toggle")?.getAttribute("aria-expanded")).toBe("true");
++    expect(scrollIntoView).toHaveBeenCalledOnce();
++    expect(scrollIntoView.mock.contexts[0]).toBe(list.shadowRoot?.querySelector(".action-row.selected"));
++  });
++
++  it("scrolls once in total when the late storage event arrives afterwards", async () => {
++    writeStoredPanelCollapse({ sessionTreeCollapsed: true, sessionTreeExceptions: [] });
++    const list = await renderSessionList({ sessions: [root, child] });
++    writeStoredPanelCollapse({ sessionTreeCollapsed: false, sessionTreeExceptions: [] });
++    scrollIntoView.mockClear();
++
++    list.selected = child;
++    await settled(list);
++    window.dispatchEvent(new StorageEvent("storage", { key: PANEL_COLLAPSE_STORAGE_KEY }));
++    await settled(list);
++    await settled(list);
++
++    expect(list.shadowRoot?.querySelector(".action-row.selected")).not.toBeNull();
++    expect(scrollIntoView).toHaveBeenCalledOnce();
++  });
++
++  it("takes the exceptions of the other tab into memory when the ancestors stay expanded there", async () => {
++    writeStoredPanelCollapse({ sessionTreeCollapsed: true, sessionTreeExceptions: [] });
++    const list = await renderSessionList({ sessions: [root, child, grandchild] });
++    writeStoredPanelCollapse({ sessionTreeCollapsed: false, sessionTreeExceptions: [grandchild.id] });
++    scrollIntoView.mockClear();
++
++    list.selected = grandchild;
++    await settled(list);
++    await settled(list);
++
++    expect(list.shadowRoot?.querySelector(".action-row.selected")).not.toBeNull();
++    expect(scrollIntoView).toHaveBeenCalledOnce();
++    expect(readStoredPanelCollapse().sessionTreeExceptions).toEqual([grandchild.id]);
++  });
++
++  it("does not scroll again for later updates of the same selection", async () => {
++    writeStoredPanelCollapse({ sessionTreeCollapsed: true, sessionTreeExceptions: [] });
++    const list = await renderSessionList({ sessions: [root, child] });
++    writeStoredPanelCollapse({ sessionTreeCollapsed: false, sessionTreeExceptions: [] });
++    list.selected = child;
++    await settled(list);
++    await settled(list);
++    scrollIntoView.mockClear();
++
++    list.sessions = [root, { ...child, messageCount: 2 }];
++    list.selected = { ...child, messageCount: 2 };
++    await settled(list);
++    await settled(list);
++
++    expect(scrollIntoView).not.toHaveBeenCalled();
++  });
++});
+ 
+ async function renderSessionList(options: { sessions: SessionInfo[]; selected?: SessionInfo; collapsed?: boolean }): Promise<SessionList> {
+   const list = new SessionList();
+diff -ruN -x .git a/src/client/src/components/SessionList.selection.test.ts b/src/client/src/components/SessionList.selection.test.ts
+--- a/src/client/src/components/SessionList.selection.test.ts	2026-12-13 16:55:46.142215267 +0000
++++ b/src/client/src/components/SessionList.selection.test.ts	2026-12-13 16:57:08.424085757 +0000
+@@ -1,10 +1,12 @@
+ // @vitest-environment happy-dom
+ 
+-import { afterEach, describe, expect, it } from "vitest";
++import { afterEach, describe, expect, it, vi } from "vitest";
+ import type { SessionInfo } from "../api";
++import { PANEL_COLLAPSE_STORAGE_KEY, readStoredPanelCollapse, writeStoredPanelCollapse } from "../appShell/panelCollapseController";
+ import { SessionList } from "./SessionList";
+ 
+ afterEach(() => {
++  vi.restoreAllMocks();
+   document.body.replaceChildren();
+   localStorage.clear();
+ });
+@@ -114,6 +116,502 @@
+   });
+ });
+ 
++describe("SessionList bulk selection with collapsed session trees", () => {
++  it("drops selected rows that collapsing their parent hides", async () => {
++    const root = session("root");
++    const child = session("child", { parentSessionPath: root.path });
++    const list = await renderSessionList([root, child]);
++    currentSelectionToggle(list).click();
++    await list.updateComplete;
++    toolbarButton(list, "Select visible")?.click();
++    await list.updateComplete;
++    expect(checkedBoxes(list)).toHaveLength(2);
++
++    list.shadowRoot?.querySelector<HTMLButtonElement>(".tree-toggle")?.click();
++    await list.updateComplete;
++    await list.updateComplete;
++
++    expect(checkedBoxes(list)).toHaveLength(1);
++    expect(toolbarButton(list, "Clear selected (1)")).not.toBeNull();
++  });
++
++  it("drops selected rows that the collapse-all button hides", async () => {
++    const root = session("root");
++    const child = session("child", { parentSessionPath: root.path });
++    const list = await renderSessionList([root, child]);
++    currentSelectionToggle(list).click();
++    await list.updateComplete;
++    toolbarButton(list, "Select visible")?.click();
++    await list.updateComplete;
++    expect(checkedBoxes(list)).toHaveLength(2);
++
++    list.shadowRoot?.querySelector<HTMLButtonElement>(".tree-toggle-all")?.click();
++    await list.updateComplete;
++    await list.updateComplete;
++
++    expect(checkedBoxes(list)).toHaveLength(1);
++    expect(toolbarButton(list, "Clear selected (1)")).not.toBeNull();
++  });
++
++  it("drops selected archived rows that the collapse-all button hides", async () => {
++    const archivedAt = "2026-06-09T00:00:00.000Z";
++    const root = session("archived-root", { archived: true, archivedAt });
++    const child = session("archived-child", { parentSessionPath: root.path, archived: true, archivedAt });
++    const list = await renderSessionList([session("current"), root, child]);
++    archivedSectionToggle(list)?.click();
++    await list.updateComplete;
++    archivedSelectionToggle(list).click();
++    await list.updateComplete;
++    toolbarButton(list, "Select visible")?.click();
++    await list.updateComplete;
++    expect(checkedBoxes(list)).toHaveLength(2);
++
++    list.shadowRoot?.querySelector<HTMLButtonElement>(".tree-toggle-all")?.click();
++    await list.updateComplete;
++    await list.updateComplete;
++
++    expect(checkedBoxes(list)).toHaveLength(1);
++    expect(toolbarButton(list, "Clear selected (1)")).not.toBeNull();
++  });
++
++  it("follows a tree collapsed in another tab and drops the selected rows it hides", async () => {
++    const root = session("root");
++    const child = session("child", { parentSessionPath: root.path });
++    const list = await renderSessionList([root, child]);
++    currentSelectionToggle(list).click();
++    await list.updateComplete;
++    toolbarButton(list, "Select visible")?.click();
++    await list.updateComplete;
++    expect(checkedBoxes(list)).toHaveLength(2);
++
++    writeStoredPanelCollapse({ sessionTreeCollapsed: true, sessionTreeExceptions: [] });
++    window.dispatchEvent(new StorageEvent("storage", { key: PANEL_COLLAPSE_STORAGE_KEY }));
++    await list.updateComplete;
++    await list.updateComplete;
++
++    expect(list.shadowRoot?.querySelector(".tree-toggle")?.getAttribute("aria-expanded")).toBe("false");
++    expect(toolbarButton(list, "Clear selected (1)")).not.toBeNull();
++  });
++
++  it("drops selected archived rows that collapsing their archived parent hides", async () => {
++    const archivedAt = "2026-06-09T00:00:00.000Z";
++    const root = session("archived-root", { archived: true, archivedAt });
++    const child = session("archived-child", { parentSessionPath: root.path, archived: true, archivedAt });
++    const list = await renderSessionList([session("current"), root, child]);
++    archivedSectionToggle(list)?.click();
++    await list.updateComplete;
++    archivedSelectionToggle(list).click();
++    await list.updateComplete;
++    toolbarButton(list, "Select visible")?.click();
++    await list.updateComplete;
++    expect(checkedBoxes(list)).toHaveLength(2);
++
++    list.shadowRoot?.querySelector<HTMLButtonElement>(".action-row.archived .tree-toggle")?.click();
++    await list.updateComplete;
++    await list.updateComplete;
++
++    expect(checkedBoxes(list)).toHaveLength(1);
++    expect(toolbarButton(list, "Clear selected (1)")).not.toBeNull();
++  });
++
++  it("drops selected archived rows hidden when revealing a current selection pushes out the oldest exception", async () => {
++    const archivedAt = "2026-06-09T00:00:00.000Z";
++    const kept = session("kept", { archived: true, archivedAt });
++    const keptChild = session("kept-child", { parentSessionPath: kept.path, archived: true, archivedAt });
++    const other = session("other");
++    const otherChild = session("other-child", { parentSessionPath: other.path });
++    writeStoredPanelCollapse({ sessionTreeCollapsed: true, sessionTreeExceptions: ["kept", ...Array.from({ length: 499 }, (_, index) => `filler-${String(index)}`)] });
++    const list = await renderSessionList([kept, keptChild, other, otherChild]);
++    archivedSectionToggle(list)?.click();
++    await list.updateComplete;
++    archivedSelectionToggle(list).click();
++    await list.updateComplete;
++    toolbarButton(list, "Select visible")?.click();
++    await list.updateComplete;
++    expect(checkedBoxes(list)).toHaveLength(2);
++
++    list.selected = otherChild;
++    await list.updateComplete;
++    await list.updateComplete;
++
++    expect(checkedBoxes(list)).toHaveLength(1);
++    expect(toolbarButton(list, "Clear selected (1)")).not.toBeNull();
++  });
++
++  it("drops selected rows hidden when revealing another selection pushes out the oldest exception", async () => {
++    const kept = session("kept");
++    const keptChild = session("kept-child", { parentSessionPath: kept.path });
++    const other = session("other");
++    const otherChild = session("other-child", { parentSessionPath: other.path });
++    writeStoredPanelCollapse({ sessionTreeCollapsed: true, sessionTreeExceptions: ["kept", ...Array.from({ length: 499 }, (_, index) => `filler-${String(index)}`)] });
++    const list = await renderSessionList([kept, keptChild, other, otherChild]);
++    currentSelectionToggle(list).click();
++    await list.updateComplete;
++    toolbarButton(list, "Select visible")?.click();
++    await list.updateComplete;
++    expect(checkedBoxes(list)).toHaveLength(3);
++
++    list.selected = otherChild;
++    await list.updateComplete;
++    await list.updateComplete;
++
++    expect(checkedBoxes(list)).toHaveLength(2);
++    expect(toolbarButton(list, "Clear selected (2)")).not.toBeNull();
++  });
++});
++
++describe("SessionList opening the selection with collapsed session trees", () => {
++  const archivedAt = "2026-06-09T00:00:00.000Z";
++  const collapseAll = () => { writeStoredPanelCollapse({ sessionTreeCollapsed: true, sessionTreeExceptions: [] }); };
++
++  it("selects nothing in Current when its only session is hidden by a collapsed archived parent", async () => {
++    const parent = session("archived-parent", { archived: true, archivedAt });
++    const child = session("current-child", { parentSessionPath: parent.path });
++    collapseAll();
++    const list = await renderSessionList([parent, child]);
++
++    currentSelectionToggle(list).click();
++    await list.updateComplete;
++
++    expect(checkedBoxes(list)).toHaveLength(0);
++    expect(toolbarButton(list, "Archive")?.disabled ?? true).toBe(true);
++    expect(toolbarButton(list, "Mark read")?.disabled ?? true).toBe(true);
++
++    list.shadowRoot?.querySelector<HTMLButtonElement>(".tree-toggle-all")?.click();
++    await list.updateComplete;
++    await list.updateComplete;
++
++    expect(checkedBoxes(list)).toHaveLength(0);
++    expect(toolbarButton(list, "Select visible")).not.toBeNull();
++  });
++
++  it("selects only the visible session in Current when hidden sessions sit below it", async () => {
++    const root = session("root");
++    const child = session("child", { parentSessionPath: root.path });
++    collapseAll();
++    const list = await renderSessionList([root, child]);
++
++    currentSelectionToggle(list).click();
++    await list.updateComplete;
++
++    expect(checkedBoxes(list)).toHaveLength(1);
++    expect(toolbarButton(list, "Clear selected (1)")).not.toBeNull();
++
++    list.shadowRoot?.querySelector<HTMLButtonElement>(".tree-toggle-all")?.click();
++    await list.updateComplete;
++    await list.updateComplete;
++
++    expect(checkedBoxes(list)).toHaveLength(1);
++    expect(toolbarButton(list, "Clear selected (1)")).not.toBeNull();
++  });
++
++  it("selects only the collapsed archived parent in Archived when its children are hidden", async () => {
++    const root = session("archived-root", { archived: true, archivedAt });
++    const child = session("archived-child", { parentSessionPath: root.path, archived: true, archivedAt });
++    collapseAll();
++    const list = await renderSessionList([session("current"), root, child]);
++    archivedSectionToggle(list)?.click();
++    await list.updateComplete;
++
++    archivedSelectionToggle(list).click();
++    await list.updateComplete;
++
++    expect(checkedBoxes(list)).toHaveLength(1);
++    expect(toolbarButton(list, "Clear selected (1)")).not.toBeNull();
++  });
++
++  it("keeps selecting the only session in both sections when no subtree is collapsed", async () => {
++    const archived = session("archived-only", { archived: true, archivedAt });
++    const list = await renderSessionList([session("current-only"), archived]);
++    archivedSectionToggle(list)?.click();
++    await list.updateComplete;
++
++    currentSelectionToggle(list).click();
++    archivedSelectionToggle(list).click();
++    await list.updateComplete;
++
++    expect(checkedBoxes(list)).toHaveLength(2);
++  });
++
++  it("selects nothing automatically when an expanded tree shows several sessions", async () => {
++    const root = session("root");
++    const child = session("child", { parentSessionPath: root.path });
++    const list = await renderSessionList([root, child]);
++
++    currentSelectionToggle(list).click();
++    await list.updateComplete;
++
++    expect(checkedBoxes(list)).toHaveLength(0);
++    expect(toolbarButton(list, "Select visible")).not.toBeNull();
++  });
++});
++
++describe("SessionList tree state shared by several tabs", () => {
++  const rootX = session("root-x");
++  const childX = session("child-x", { parentSessionPath: rootX.path });
++  const rootY = session("root-y");
++  const childY = session("child-y", { parentSessionPath: rootY.path });
++  const forest = [rootX, childX, rootY, childY];
++
++  it("keeps both rows collapsed when two tabs collapse different rows before any storage event", async () => {
++    const tabA = await renderSessionList(forest);
++    const tabB = await renderSessionList(forest);
++
++    rowToggle(tabA, "root-x").click();
++    rowToggle(tabB, "root-y").click();
++    await tabA.updateComplete;
++    await tabB.updateComplete;
++
++    expect(readTree()).toEqual({ sessionTreeCollapsed: false, sessionTreeExceptions: ["root-x", "root-y"] });
++    const reloaded = await renderSessionList(forest);
++    expect(rowToggle(reloaded, "root-x").getAttribute("aria-expanded")).toBe("false");
++    expect(rowToggle(reloaded, "root-y").getAttribute("aria-expanded")).toBe("false");
++    expect(tabB.shadowRoot?.querySelectorAll(".action-row")).toHaveLength(2);
++  });
++
++  it("keeps the collapse-all of another tab when this tab collapses a row", async () => {
++    const tabA = await renderSessionList(forest);
++    const tabB = await renderSessionList(forest);
++
++    tabA.shadowRoot?.querySelector<HTMLButtonElement>(".tree-toggle-all")?.click();
++    rowToggle(tabB, "root-y").click();
++    await tabB.updateComplete;
++
++    expect(readTree()).toEqual({ sessionTreeCollapsed: true, sessionTreeExceptions: [] });
++    expect(rowToggle(await renderSessionList(forest), "root-x").getAttribute("aria-expanded")).toBe("false");
++  });
++
++  it("keeps the exceptions of another tab when this tab expands a row in collapse-all mode", async () => {
++    writeStoredPanelCollapse({ sessionTreeCollapsed: true, sessionTreeExceptions: [] });
++    const tabA = await renderSessionList(forest);
++    const tabB = await renderSessionList(forest);
++
++    rowToggle(tabA, "root-x").click();
++    rowToggle(tabB, "root-y").click();
++
++    expect(readTree()).toEqual({ sessionTreeCollapsed: true, sessionTreeExceptions: ["root-x", "root-y"] });
++  });
++
++  it("collapses a row the tab showed expanded even when another tab already collapsed everything", async () => {
++    const tabA = await renderSessionList(forest);
++    const tabB = await renderSessionList(forest);
++
++    tabA.shadowRoot?.querySelector<HTMLButtonElement>(".tree-toggle-all")?.click();
++    rowToggle(tabB, "root-x").click();
++    await tabB.updateComplete;
++
++    expect(rowToggle(tabB, "root-x").getAttribute("aria-expanded")).toBe("false");
++    expect(rowToggle(tabB, "root-y").getAttribute("aria-expanded")).toBe("false");
++  });
++
++  it("keeps the exceptions of another tab when revealing the ancestors of a selection", async () => {
++    writeStoredPanelCollapse({ sessionTreeCollapsed: true, sessionTreeExceptions: [] });
++    const tabA = await renderSessionList(forest);
++    const tabB = await renderSessionList(forest);
++
++    rowToggle(tabA, "root-y").click();
++    tabB.selected = childX;
++    await tabB.updateComplete;
++    await tabB.updateComplete;
++
++    expect(readTree()).toEqual({ sessionTreeCollapsed: true, sessionTreeExceptions: ["root-y", "root-x"] });
++    expect(tabB.shadowRoot?.querySelector(".action-row.selected")).not.toBeNull();
++  });
++
++  it("keeps the most recent 500 exceptions when another tab stored a full list", async () => {
++    const filler = Array.from({ length: 499 }, (_, index) => `filler-${String(index)}`);
++    writeStoredPanelCollapse({ sessionTreeCollapsed: true, sessionTreeExceptions: filler });
++    const tab = await renderSessionList(forest);
++
++    rowToggle(tab, "root-x").click();
++    rowToggle(tab, "root-y").click();
++
++    const exceptions = readTree().sessionTreeExceptions ?? [];
++    expect(exceptions).toHaveLength(500);
++    expect(exceptions.slice(-2)).toEqual(["root-x", "root-y"]);
++    expect(exceptions).not.toContain("filler-0");
++  });
++
++  it("still follows a change of another tab delivered by a storage event", async () => {
++    const tabA = await renderSessionList(forest);
++    const tabB = await renderSessionList(forest);
++
++    rowToggle(tabA, "root-x").click();
++    window.dispatchEvent(new StorageEvent("storage", { key: PANEL_COLLAPSE_STORAGE_KEY }));
++    await tabB.updateComplete;
++
++    expect(rowToggle(tabB, "root-x").getAttribute("aria-expanded")).toBe("false");
++    expect(rowToggle(tabB, "root-y").getAttribute("aria-expanded")).toBe("true");
++  });
++
++  it("applies the row button and collapse-all in memory when the storage is unavailable", async () => {
++    const tab = await renderSessionList(forest);
++    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new Error("storage disabled"); });
++    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("storage disabled"); });
++
++    rowToggle(tab, "root-x").click();
++    await tab.updateComplete;
++    expect(rowToggle(tab, "root-x").getAttribute("aria-expanded")).toBe("false");
++    rowToggle(tab, "root-y").click();
++    await tab.updateComplete;
++    expect(rowToggle(tab, "root-x").getAttribute("aria-expanded")).toBe("false");
++    expect(rowToggle(tab, "root-y").getAttribute("aria-expanded")).toBe("false");
++    expect(tab.shadowRoot?.querySelectorAll(".action-row")).toHaveLength(2);
++
++    rowToggle(tab, "root-x").click();
++    await tab.updateComplete;
++    expect(rowToggle(tab, "root-x").getAttribute("aria-expanded")).toBe("true");
++    expect(rowToggle(tab, "root-y").getAttribute("aria-expanded")).toBe("false");
++
++    tab.shadowRoot?.querySelector<HTMLButtonElement>(".tree-toggle-all")?.click();
++    await tab.updateComplete;
++    expect(tab.shadowRoot?.querySelectorAll(".action-row")).toHaveLength(2);
++    tab.shadowRoot?.querySelector<HTMLButtonElement>(".tree-toggle-all")?.click();
++    await tab.updateComplete;
++    expect(tab.shadowRoot?.querySelectorAll(".action-row")).toHaveLength(4);
++  });
++});
++
++describe("SessionList action menu of a row hidden by the tree", () => {
++  const root = session("root");
++  const child = session("child", { parentSessionPath: root.path });
++
++  async function openChildMenu(): Promise<SessionList> {
++    const list = await renderSessionList([root, child]);
++    rowMenuToggle(list, "child").click();
++    await list.updateComplete;
++    expect(list.shadowRoot?.querySelector(".action-menu-panel")).not.toBeNull();
++    return list;
++  }
++
++  it("closes the menu when the row button collapses the parent, and does not bring it back on expanding", async () => {
++    const list = await openChildMenu();
++
++    rowToggle(list, "root").click();
++    await list.updateComplete;
++    expect(list.shadowRoot?.querySelector(".action-menu-panel")).toBeNull();
++
++    rowToggle(list, "root").click();
++    await list.updateComplete;
++    expect(list.shadowRoot?.querySelector(".action-menu-panel")).toBeNull();
++  });
++
++  it("closes the menu when the collapse-all button hides the row", async () => {
++    const list = await openChildMenu();
++
++    list.shadowRoot?.querySelector<HTMLButtonElement>(".tree-toggle-all")?.click();
++    await list.updateComplete;
++    list.shadowRoot?.querySelector<HTMLButtonElement>(".tree-toggle-all")?.click();
++    await list.updateComplete;
++
++    expect(list.shadowRoot?.querySelector(".action-menu-panel")).toBeNull();
++  });
++
++  it("closes the menu when a storage event from another tab hides the row", async () => {
++    const list = await openChildMenu();
++
++    writeStoredPanelCollapse({ sessionTreeCollapsed: true, sessionTreeExceptions: [] });
++    window.dispatchEvent(new StorageEvent("storage", { key: PANEL_COLLAPSE_STORAGE_KEY }));
++    await list.updateComplete;
++    writeStoredPanelCollapse({ sessionTreeCollapsed: false, sessionTreeExceptions: [] });
++    window.dispatchEvent(new StorageEvent("storage", { key: PANEL_COLLAPSE_STORAGE_KEY }));
++    await list.updateComplete;
++
++    expect(list.shadowRoot?.querySelector(".action-menu-panel")).toBeNull();
++  });
++
++  it("keeps the menu of a row that stays visible", async () => {
++    const list = await renderSessionList([root, child, session("other")]);
++    rowMenuToggle(list, "other").click();
++    await list.updateComplete;
++
++    rowToggle(list, "root").click();
++    await list.updateComplete;
++
++    expect(list.shadowRoot?.querySelector(".action-menu-panel")).not.toBeNull();
++  });
++});
++
++describe("SessionList stored expansion of Archived", () => {
++  const archivedAt = "2026-06-09T00:00:00.000Z";
++  const current = session("current");
++  const archived = session("archived", { archived: true, archivedAt });
++  const archivedRows = (list: SessionList) => list.shadowRoot?.querySelectorAll(".action-row.archived").length;
++
++  it("keeps Archived expanded when the first list is empty and archived sessions arrive later", async () => {
++    writeStoredPanelCollapse({ archivedSessionsExpanded: true });
++    const list = await renderSessionList([]);
++
++    list.sessions = [current, archived];
++    await list.updateComplete;
++    await list.updateComplete;
++
++    expect(archivedSectionToggle(list)?.getAttribute("aria-expanded")).toBe("true");
++    expect(archivedRows(list)).toBe(1);
++    expect(readStoredPanelCollapse().archivedSessionsExpanded).toBe(true);
++  });
++
++  it("keeps Archived expanded over lists with only current sessions before the archived ones arrive", async () => {
++    writeStoredPanelCollapse({ archivedSessionsExpanded: true });
++    const list = await renderSessionList([current]);
++    list.sessions = [current, session("other")];
++    await list.updateComplete;
++
++    list.sessions = [current, archived];
++    await list.updateComplete;
++    await list.updateComplete;
++
++    expect(archivedSectionToggle(list)?.getAttribute("aria-expanded")).toBe("true");
++    expect(readStoredPanelCollapse().archivedSessionsExpanded).toBe(true);
++  });
++
++  it("collapses Archived once the last archived session is restored", async () => {
++    writeStoredPanelCollapse({ archivedSessionsExpanded: true });
++    const list = await renderSessionList([current, archived]);
++    expect(archivedRows(list)).toBe(1);
++
++    list.sessions = [current, { ...archived, archived: false }];
++    await list.updateComplete;
++    expect(archivedSectionToggle(list)).toBeNull();
++
++    list.sessions = [current, archived];
++    await list.updateComplete;
++    await list.updateComplete;
++
++    expect(archivedSectionToggle(list)?.getAttribute("aria-expanded")).toBe("false");
++    expect(archivedRows(list)).toBe(0);
++  });
++
++  it("starts collapsed when nothing is stored", async () => {
++    const list = await renderSessionList([current, archived]);
++
++    expect(archivedSectionToggle(list)?.getAttribute("aria-expanded")).toBe("false");
++  });
++});
++
++function rowToggle(list: SessionList, sessionId: string): HTMLButtonElement {
++  const button = rowOf(list, sessionId).querySelector<HTMLButtonElement>(".tree-toggle");
++  if (button === null) throw new Error(`Expected the tree toggle of ${sessionId}`);
++  return button;
++}
++
++function rowMenuToggle(list: SessionList, sessionId: string): HTMLButtonElement {
++  const button = rowOf(list, sessionId).querySelector<HTMLButtonElement>(".action-menu-toggle");
++  if (button === null) throw new Error(`Expected the menu button of ${sessionId}`);
++  return button;
++}
++
++function rowOf(list: SessionList, sessionId: string): HTMLElement {
++  const row = [...(list.shadowRoot?.querySelectorAll<HTMLElement>(".action-row") ?? [])].find((candidate) => candidate.getAttribute("title") === `/sessions/${sessionId}.jsonl`);
++  if (row === undefined) throw new Error(`Expected the row of ${sessionId}`);
++  return row;
++}
++
++function readTree(): { sessionTreeCollapsed: boolean | undefined; sessionTreeExceptions: string[] | undefined } {
++  const { sessionTreeCollapsed, sessionTreeExceptions } = readStoredPanelCollapse();
++  return { sessionTreeCollapsed, sessionTreeExceptions };
++}
++
+ async function renderSessionList(sessions: SessionInfo[]): Promise<SessionList> {
+   const list = new SessionList();
+   list.sessions = sessions;
+diff -ruN -x .git a/src/client/src/components/SessionList.test.ts b/src/client/src/components/SessionList.test.ts
+--- a/src/client/src/components/SessionList.test.ts	2026-12-13 16:55:46.146215357 +0000
++++ b/src/client/src/components/SessionList.test.ts	2026-12-13 16:55:58.114486633 +0000
+@@ -15,7 +15,7 @@
+   templateValues,
+   type TemplateEventHandler,
+ } from "../templateInspection.testSupport";
+-import { SessionList, sessionRowActivityKind, sessionRowsForCurrentTree, sessionRowUnread, unreadSessionCount } from "./SessionList";
++import { ancestorRowIds, SessionList, sessionRowActivityKind, sessionRowParentIds, sessionRowsForCurrentTree, sessionRowUnread, sessionTreeRows, unreadSessionCount } from "./SessionList";
+ 
+ describe("sessionRowActivityKind", () => {
+   const idle = sessionStatus("s");
+@@ -193,6 +193,36 @@
+   });
+ });
+ 
++describe("session tree collapse", () => {
++  const root = session("root");
++  const child = session("child", { parentSessionPath: root.path });
++  const grandchild = session("grandchild", { parentSessionPath: child.path });
++  const sibling = session("sibling");
++  const rows = sessionRowsForCurrentTree([root, child, grandchild, sibling]);
++
++  it("counts every descendant of a row in its section and hides the subtree of a collapsed row", () => {
++    const tree = sessionTreeRows(rows, (sessionId) => sessionId !== "root");
++
++    expect(tree.map((entry) => ({ id: entry.row.session.id, descendantCount: entry.descendantCount, expanded: entry.expanded, hidden: entry.hiddenRows.map((row) => row.session.id) }))).toEqual([
++      { id: "root", descendantCount: 2, expanded: false, hidden: ["child", "grandchild"] },
++      { id: "sibling", descendantCount: 0, expanded: true, hidden: [] },
++    ]);
++  });
++
++  it("hides only the subtree of a collapsed row below an expanded one", () => {
++    const tree = sessionTreeRows(rows, (sessionId) => sessionId !== "child");
++
++    expect(tree.map((entry) => entry.row.session.id)).toEqual(["root", "child", "sibling"]);
++  });
++
++  it("lists parent rows and the ancestors of a row nearest first", () => {
++    expect(sessionRowParentIds(rows)).toEqual(["root", "child"]);
++    expect(ancestorRowIds(rows, "grandchild")).toEqual(["child", "root"]);
++    expect(ancestorRowIds(rows, "sibling")).toEqual([]);
++    expect(ancestorRowIds(rows, "missing")).toBeUndefined();
++  });
++});
++
+ function rowSummaries(rows: ReturnType<typeof sessionRowsForCurrentTree>) {
+   return rows.map((row) => ({ id: row.session.id, depth: row.depth, hasMissingParent: row.hasMissingParent }));
+ }
+diff -ruN -x .git a/src/client/src/components/SessionList.ts b/src/client/src/components/SessionList.ts
+--- a/src/client/src/components/SessionList.ts	2026-12-13 16:55:46.146215357 +0000
++++ b/src/client/src/components/SessionList.ts	2026-12-13 16:56:35.319331692 +0000
+@@ -6,8 +6,9 @@
  import { isArchivableSessionInfo, isTransientNewSessionInfo } from "../sessionPersistence";
  import { normalizeSessionPath } from "../sessionPaths";
  import { isSessionActive } from "../../../shared/activity";
-+import { readStoredPanelCollapse, writeStoredPanelCollapse } from "../appShell/panelCollapseController";
++import { PANEL_COLLAPSE_STORAGE_KEY, SESSION_TREE_EXCEPTIONS_LIMIT, readStoredPanelCollapse, writeStoredPanelCollapse } from "../appShell/panelCollapseController";
  import { actionMenuPanelStyle } from "./actionMenu";
- import { renderActionActivityIndicator, type ActivityIndicatorKind } from "./activityBadge";
+-import { renderActionActivityIndicator, type ActivityIndicatorKind } from "./activityBadge";
++import { renderActionActivityIndicator, renderActivityIndicator, type ActivityIndicatorKind } from "./activityBadge";
  import type { KeyboardNavigableSection } from "./navigationFocus";
-@@ -67,7 +68,7 @@
+ import { activateSelectableRow, focusSelectedOrFirstSelectableRow, handleSelectableRowKeyboard } from "./selectableRow";
+ import { listStyles, scrollBoundaryShadow } from "./shared";
+@@ -31,6 +32,19 @@
+   hasMissingParent: boolean;
+ }
+ 
++/** A listed row with its place in the subtree collapse state of its section. */
++export interface SessionTreeRow {
++  row: SessionRow;
++  /** Rows below this one in its section tree, shown or hidden. */
++  descendantCount: number;
++  expanded: boolean;
++  /** Rows hidden under this collapsed row; empty while it is expanded. */
++  hiddenRows: SessionRow[];
++}
++
++/** Outcome of a pending ancestor reveal for the selected row. */
++type TreeRevealResult = "missing" | "listed" | "expanded";
++
+ type SessionSelectionScope = "current" | "archived";
+ 
+ @customElement("session-list")
+@@ -67,7 +81,16 @@
  
    @state() private openMenuSessionId: string | undefined;
    @state() private menuStyle = "";
 -  @state() private archivedExpanded = false;
 +  @state() private archivedExpanded = readStoredPanelCollapse().archivedSessionsExpanded ?? false;
++  @state() private treeCollapsed = readStoredPanelCollapse().sessionTreeCollapsed ?? false;
++  @state() private treeExceptions: readonly string[] = readStoredPanelCollapse().sessionTreeExceptions ?? [];
++  /** Newly selected session whose collapsed ancestors still expand once its row is listed. */
++  private pendingRevealSessionId: string | undefined;
++  /** Selected session whose row had no layout (hidden list) when it was to be scrolled into view. */
++  private deferredScrollSessionId: string | undefined;
++  private visibilityObserver: ResizeObserver | undefined;
++  /** The stored expansion of Archived survives the lists that were empty before any archived session came. */
++  private hadArchivedSessions = false;
    @state() private selectionScopes: ReadonlySet<SessionSelectionScope> = new Set();
    @state() private selectedSessionIds: ReadonlySet<string> = new Set();
  
-@@ -453,6 +454,7 @@
+@@ -76,29 +99,52 @@
+     this.openMenuSessionId = undefined;
+   };
  
++  /** Another tab changed the stored tree: follow it, so the next click starts from what that tab shows. */
++  private readonly onStorage = (event: StorageEvent) => {
++    if (event.key !== null && event.key !== PANEL_COLLAPSE_STORAGE_KEY) return;
++    this.reloadTreeState();
++    this.deselectHiddenSessions();
++    this.closeMenuOfHiddenRow();
++  };
++
+   override connectedCallback(): void {
+     super.connectedCallback();
+     document.addEventListener("click", this.onDocumentClick);
++    window.addEventListener("storage", this.onStorage);
+   }
+ 
+   override disconnectedCallback(): void {
+     document.removeEventListener("click", this.onDocumentClick);
++    window.removeEventListener("storage", this.onStorage);
++    this.cancelDeferredScroll();
+     super.disconnectedCallback();
+   }
+ 
+   protected override updated(changed: PropertyValues<this>): void {
+     if (changed.has("sessions")) {
+       if (this.openMenuSessionId !== undefined && !this.sessions.some((session) => session.id === this.openMenuSessionId)) this.openMenuSessionId = undefined;
+-      if (!this.sessions.some((session) => session.archived === true)) this.archivedExpanded = false;
++      const hasArchived = this.sessions.some((session) => session.archived === true);
++      if (!hasArchived && this.hadArchivedSessions) this.archivedExpanded = false;
++      this.hadArchivedSessions = hasArchived;
+       this.pruneSelectedSessionIds();
++      this.deselectHiddenSessions();
+     }
+     if (changed.has("collapsed") && this.collapsed) this.openMenuSessionId = undefined;
+     const previousSelected = changed.get("selected");
++    const restored = previousSelected?.archived === true && this.selected?.archived !== true;
++    const selectionMoved = changed.has("selected") && (previousSelected?.id !== this.selected?.id || restored);
++    if (selectionMoved) this.pendingRevealSessionId = this.selected?.id;
++    if (this.deferredScrollSessionId !== undefined && this.deferredScrollSessionId !== this.selected?.id) this.cancelDeferredScroll();
++    const reveal = this.pendingRevealSessionId === undefined ? "missing" : this.revealSelectedAncestors(this.pendingRevealSessionId);
+     if (changed.has("selected") && this.selected?.archived === true && (previousSelected?.id !== this.selected.id || previousSelected.archived !== true) && !this.archivedExpanded) {
+       this.archivedExpanded = true;
+       void this.updateComplete.then(() => { this.scrollSelectedIntoView(); });
+       return;
+     }
++    if (reveal === "expanded" || (reveal === "listed" && !selectionMoved)) {
++      void this.updateComplete.then(() => { if (!this.collapsed) this.scrollSelectedIntoView(); });
++      return;
++    }
+     if (this.shouldRevealSelectedRow(changed)) this.scrollSelectedIntoView();
+   }
+ 
+@@ -125,25 +171,29 @@
+   }
+ 
+   override render() {
+-    const currentRows = sessionRowsForCurrentTree(this.sessions);
+-    const currentRowIds = new Set(currentRows.map((row) => row.session.id));
++    const { currentRows, archivedRows } = this.sectionRows();
+     const currentSelectableSessions = currentRows.map((row) => row.session).filter((session) => sessionSelectionScope(session) === "current");
+-    const archivedRows = sessionRows(this.sessions.filter((session) => session.archived === true && !currentRowIds.has(session.id)));
+     const descendantCounts = unarchivedDescendantCounts(this.sessions);
+     const unreadCount = unreadSessionCount(currentSelectableSessions, this.unreadSessionIds);
++    const isExpanded = (sessionId: string) => this.isTreeExpanded(sessionId);
++    const currentTree = sessionTreeRows(currentRows, isExpanded);
++    const archivedTree = sessionTreeRows(archivedRows, isExpanded);
++    const visibleCurrentSessions = currentTree.map((tree) => tree.row.session).filter((session) => sessionSelectionScope(session) === "current");
++    const visibleArchivedSessions = archivedTree.map((tree) => tree.row.session);
++    const parentIds = [...sessionRowParentIds(currentRows), ...sessionRowParentIds(archivedRows)];
+     return html`
+       <section>
+-        ${this.renderHeading(currentRows.length + archivedRows.length, currentSelectableSessions, unreadCount)}
++        ${this.renderHeading(currentRows.length + archivedRows.length, currentSelectableSessions, visibleCurrentSessions, unreadCount, parentIds)}
+         ${this.collapsed ? null : html`
+           <div class="list-body">
+-            ${this.renderCurrentSelectionToolbar(currentSelectableSessions)}
++            ${this.renderCurrentSelectionToolbar(visibleCurrentSessions)}
+             ${this.startingCount > 0 ? this.renderStartingSession() : null}
+-            ${currentRows.map((row) => this.renderSession(row, descendantCounts.get(row.session.id) ?? 0, "current"))}
++            ${currentTree.map((tree) => this.renderSession(tree, descendantCounts.get(tree.row.session.id) ?? 0, "current"))}
+             ${archivedRows.length > 0 ? html`
+-              ${this.renderArchivedHeading(archivedRows.map((row) => row.session))}
++              ${this.renderArchivedHeading(archivedRows.map((row) => row.session), visibleArchivedSessions)}
+               ${this.archivedExpanded ? html`
+-                ${this.renderArchivedSelectionToolbar(archivedRows.map((row) => row.session))}
+-                ${archivedRows.map((row) => this.renderSession(row, descendantCounts.get(row.session.id) ?? 0, "archived"))}
++                ${this.renderArchivedSelectionToolbar(visibleArchivedSessions)}
++                ${archivedTree.map((tree) => this.renderSession(tree, descendantCounts.get(tree.row.session.id) ?? 0, "archived"))}
+               ` : null}
+             ` : null}
+           </div>
+@@ -152,13 +202,25 @@
+     `;
+   }
+ 
+-  private renderHeading(sessionCount: number, currentSessions: SessionInfo[], unreadCount: number) {
++  private sectionRows(): { currentRows: SessionRow[]; archivedRows: SessionRow[] } {
++    const currentRows = sessionRowsForCurrentTree(this.sessions);
++    const currentRowIds = new Set(currentRows.map((row) => row.session.id));
++    const archivedRows = sessionRows(this.sessions.filter((session) => session.archived === true && !currentRowIds.has(session.id)));
++    return { currentRows, archivedRows };
++  }
++
++  private isTreeExpanded(sessionId: string): boolean {
++    return this.treeCollapsed === this.treeExceptions.includes(sessionId);
++  }
++
++  private renderHeading(sessionCount: number, currentSessions: SessionInfo[], visibleSessions: SessionInfo[], unreadCount: number, parentIds: readonly string[]) {
+     if (!this.collapsible) {
+       return html`
+         <h2>
+           <span class="plain-heading">Sessions</span>
+           ${this.renderUnreadCount(unreadCount)}
+-          ${this.renderCurrentSelectionButton(currentSessions)}
++          ${this.renderCurrentSelectionButton(currentSessions, visibleSessions)}
++          ${this.renderTreeToggleAllButton(parentIds)}
+           ${this.renderCleanupButton()}
+           ${this.renderStartButton()}
+         </h2>
+@@ -170,7 +232,8 @@
+       <h2>
+         <button class="section-toggle" aria-expanded=${String(!this.collapsed)} @click=${() => { this.onToggleCollapsed?.(); }}><span class="section-title"><span class="section-name">${this.collapsed ? "▸" : "▾"} Sessions</span>${this.collapsed ? html`<small class="section-selected" dir="auto" title=${selectedTitle}>${selectedSummary}</small>` : null}</span></button>
+         ${this.renderUnreadCount(unreadCount)}
+-        ${this.renderCurrentSelectionButton(currentSessions)}
++        ${this.renderCurrentSelectionButton(currentSessions, visibleSessions)}
++        ${this.renderTreeToggleAllButton(parentIds)}
+         <small class="section-count">${sessionCount}</small>
+         ${this.renderCleanupButton()}
+         ${this.renderStartButton()}
+@@ -184,10 +247,22 @@
+     return html`<small class="section-unread-count" title=${label}>${label}</small>`;
+   }
+ 
+-  private renderCurrentSelectionButton(currentSessions: SessionInfo[]) {
++  private renderCurrentSelectionButton(currentSessions: SessionInfo[], visibleSessions: SessionInfo[]) {
+     if (this.collapsed || currentSessions.length === 0) return null;
+     const active = this.selectionScopes.has("current");
+-    return html`<button class="bulk-select-entry ${active ? "selected" : ""}" title=${active ? "Close current session selection" : "Select current sessions"} aria-label=${active ? "Close current session selection" : "Select current sessions"} aria-expanded=${String(active)} aria-pressed=${String(active)} @click=${(event: MouseEvent) => { event.stopPropagation(); this.toggleSelection("current", currentSessions); }}>☑</button>`;
++    return html`<button class="bulk-select-entry ${active ? "selected" : ""}" title=${active ? "Close current session selection" : "Select current sessions"} aria-label=${active ? "Close current session selection" : "Select current sessions"} aria-expanded=${String(active)} aria-pressed=${String(active)} @click=${(event: MouseEvent) => { event.stopPropagation(); this.toggleSelection("current", visibleSessions); }}>☑</button>`;
++  }
++
++  /**
++   * One button for every subtree in both sections: it collapses all of them when
++   * any parent is expanded, hidden ones inside collapsed ancestors included, and
++   * expands all of them otherwise.
++   */
++  private renderTreeToggleAllButton(parentIds: readonly string[]) {
++    if (this.collapsed || parentIds.length === 0) return null;
++    const collapse = parentIds.some((sessionId) => this.isTreeExpanded(sessionId));
++    const label = collapse ? "Collapse all session trees" : "Expand all session trees";
++    return html`<button class="tree-toggle-all" title=${label} aria-label=${label} @click=${(event: MouseEvent) => { event.stopPropagation(); this.toggleTreeAll(parentIds); }}>${collapse ? "⊟" : "⊞"}</button>`;
+   }
+ 
+   private renderCleanupButton() {
+@@ -211,12 +286,12 @@
+     `;
+   }
+ 
+-  private renderArchivedHeading(archivedSessions: SessionInfo[]) {
++  private renderArchivedHeading(archivedSessions: SessionInfo[], visibleSessions: SessionInfo[]) {
+     const active = this.selectionScopes.has("archived");
+     return html`
+       <h2 class="subheading">
+         <button class="section-toggle" aria-expanded=${String(this.archivedExpanded)} @click=${() => { this.toggleArchived(); }}><span>${this.archivedExpanded ? "▾" : "▸"} Archived</span></button>
+-        ${this.archivedExpanded ? html`<button class="bulk-select-entry ${active ? "selected" : ""}" title=${active ? "Close archived session selection" : "Select archived sessions"} aria-label=${active ? "Close archived session selection" : "Select archived sessions"} aria-expanded=${String(active)} aria-pressed=${String(active)} @click=${() => { this.toggleSelection("archived", archivedSessions); }}>☑</button>` : null}
++        ${this.archivedExpanded ? html`<button class="bulk-select-entry ${active ? "selected" : ""}" title=${active ? "Close archived session selection" : "Select archived sessions"} aria-label=${active ? "Close archived session selection" : "Select archived sessions"} aria-expanded=${String(active)} aria-pressed=${String(active)} @click=${() => { this.toggleSelection("archived", visibleSessions); }}>☑</button>` : null}
+         <small class="section-count">${archivedSessions.length}</small>
+       </h2>
+     `;
+@@ -272,7 +347,8 @@
+       : html`<button @click=${() => { this.clearSelection(scope); }}>Clear selected (${selectedCount})</button>`;
+   }
+ 
+-  private renderSession(row: SessionRow, descendantCount: number, scope: SessionSelectionScope) {
++  private renderSession(tree: SessionTreeRow, descendantCount: number, scope: SessionSelectionScope) {
++    const { row } = tree;
+     const { session } = row;
+     const cappedDepth = Math.min(row.depth, 2);
+     const canBulkSelect = sessionSelectionScope(session) === scope;
+@@ -296,7 +372,7 @@
+       >
+         <div class="action-main ${selectionActive ? "selecting" : ""}">
+           ${showsCheckbox ? html`<input class="session-checkbox" type="checkbox" aria-label=${`Select ${sessionLabel(session)}`} .checked=${bulkSelected} @click=${(event: MouseEvent) => { event.stopPropagation(); }} @change=${() => { this.toggleSelected(session.id); }}>` : null}
+-          <span class="action-name-line"><span class="action-name" dir="auto">${this.renderRowMarker(row)}${sessionLabel(session)}</span>${this.renderRowBadges(row)}</span><small>${this.renderSessionMetaPrefix(session, status, activity)}${String(session.messageCount)} messages</small>
++          <span class="action-name-line"><span class="action-name" dir="auto">${this.renderRowMarker(row)}${sessionLabel(session)}</span>${this.renderRowBadges(row)}${this.renderTreeToggle(tree)}</span><small>${this.renderSessionMetaPrefix(session, status, activity)}${String(session.messageCount)} messages</small>
+           ${this.renderActivity(indicatorKind, unread)}
+         </div>
+         <div class="action-menu">
+@@ -348,6 +424,26 @@
+     return html`<span class="row-badges"><span class="badge">depth ${row.depth}</span></span>`;
+   }
+ 
++  /**
++   * Subtree toggle of a row with children in its section, after the badges. It
++   * is a real button, so row keys skip it and Tab, Enter and Space reach it.
++   * While collapsed it carries the work mark and the unread flag of the rows it
++   * hides.
++   */
++  private renderTreeToggle(tree: SessionTreeRow) {
++    if (tree.descendantCount === 0) return null;
++    const count = String(tree.descendantCount);
++    const label = `${tree.expanded ? "Collapse" : "Expand"} ${count} descendant ${tree.descendantCount === 1 ? "session" : "sessions"}`;
++    return html`<button class="tree-toggle" title=${label} aria-label=${label} aria-expanded=${String(tree.expanded)} @click=${(event: MouseEvent) => { event.stopPropagation(); this.toggleTreeRow(tree.row.session.id); }}>${tree.expanded ? "▾" : "▸"} ${count}${tree.expanded ? null : this.renderHiddenActivity(tree.hiddenRows)}</button>`;
++  }
++
++  private renderHiddenActivity(rows: readonly SessionRow[]) {
++    const kinds = rows.map(({ session }) => sessionRowActivityKind(session, this.statuses[session.id], this.activities[session.id], this.sending[session.id] === true));
++    const kind = kinds.includes("sending") ? "sending" : kinds.includes("session") ? "session" : undefined;
++    const unread = rows.some(({ session }) => sessionRowUnread(session, this.unreadSessionIds));
++    return renderActivityIndicator(kind, kind === "sending" ? "Hidden session sending a message" : "Hidden session active", unread ? "Unread activity in hidden sessions" : undefined);
++  }
++
+   private handleSessionKeydown(event: KeyboardEvent, session: SessionInfo, scope: SessionSelectionScope): void {
+     handleSelectableRowKeyboard(event, {
+       activate: () => { this.activateSessionRow(session, scope); },
+@@ -451,8 +547,104 @@
+     this.openMenuSessionId = sessionId;
+   }
+ 
++  private reloadTreeState(): void {
++    const stored = readStoredPanelCollapse();
++    this.treeCollapsed = stored.sessionTreeCollapsed ?? false;
++    this.treeExceptions = stored.sessionTreeExceptions ?? [];
++  }
++
++  /**
++   * The tree state another tab may have stored since this tab last looked. A change
++   * is applied on top of it, so one tab never overwrites the other tab's change with
++   * its own stale copy. Without readable storage the tab's own state stands.
++   */
++  private currentTreeState(): { collapsed: boolean; exceptions: readonly string[] } {
++    const stored = readStoredPanelCollapse();
++    return { collapsed: stored.sessionTreeCollapsed ?? this.treeCollapsed, exceptions: stored.sessionTreeExceptions ?? this.treeExceptions };
++  }
++
++  private toggleTreeRow(sessionId: string): void {
++    const expand = !this.isTreeExpanded(sessionId);
++    const { collapsed, exceptions } = this.currentTreeState();
++    this.treeCollapsed = collapsed;
++    this.treeExceptions = collapsed === expand
++      ? appendTreeExceptions(exceptions, [sessionId])
++      : exceptions.filter((candidate) => candidate !== sessionId);
++    this.persistTreeState();
++  }
++
++  private toggleTreeAll(parentIds: readonly string[]): void {
++    this.treeCollapsed = parentIds.some((sessionId) => this.isTreeExpanded(sessionId));
++    this.treeExceptions = [];
++    this.persistTreeState();
++  }
++
++  /** Collapsing hides rows; bulk actions must never reach a selected row the user cannot see. */
++  private deselectHiddenSessions(): void {
++    if (this.selectedSessionIds.size === 0) return;
++    const { currentRows, archivedRows } = this.sectionRows();
++    const isExpanded = (sessionId: string) => this.isTreeExpanded(sessionId);
++    const visible = new Set([...sessionTreeRows(currentRows, isExpanded), ...sessionTreeRows(archivedRows, isExpanded)].map((tree) => tree.row.session.id));
++    const next = new Set([...this.selectedSessionIds].filter((sessionId) => visible.has(sessionId)));
++    if (next.size !== this.selectedSessionIds.size) this.selectedSessionIds = next;
++  }
++
++  /**
++   * Expand every collapsed ancestor of a newly selected row in its own section.
++   * The pending reveal ends once the row is listed, so later refreshes of the
++   * same selection never expand anything again. In the collapse-all mode every
++   * ancestor is refreshed as the most recent exception, so the limit never drops
++   * one of them. Returns `missing` while the row
++   * is not listed, `expanded` when ancestors expanded and `listed` otherwise.
++   */
++  private revealSelectedAncestors(sessionId: string): TreeRevealResult {
++    const { currentRows, archivedRows } = this.sectionRows();
++    const rows = currentRows.some((row) => row.session.id === sessionId) ? currentRows : archivedRows;
++    const ancestors = ancestorRowIds(rows, sessionId);
++    if (ancestors === undefined) return "missing";
++    const { collapsed, exceptions } = this.currentTreeState();
++    const collapsedAncestors = ancestors.filter((ancestorId) => collapsed !== exceptions.includes(ancestorId));
++    if (collapsedAncestors.length === 0) {
++      const stale = collapsed !== this.treeCollapsed || exceptions.length !== this.treeExceptions.length || exceptions.some((id, index) => id !== this.treeExceptions[index]);
++      if (stale) {
++        this.treeCollapsed = collapsed;
++        this.treeExceptions = exceptions;
++        this.deselectHiddenSessions();
++        this.closeMenuOfHiddenRow();
++      }
++      const isExpanded = (candidate: string) => this.isTreeExpanded(candidate);
++      if (!sessionTreeRows(rows, isExpanded).some((tree) => tree.row.session.id === sessionId)) return "missing";
++      this.pendingRevealSessionId = undefined;
++      return stale ? "expanded" : "listed";
++    }
++    this.pendingRevealSessionId = undefined;
++    this.treeCollapsed = collapsed;
++    this.treeExceptions = collapsed
++      ? appendTreeExceptions(exceptions, ancestors)
++      : exceptions.filter((candidate) => !collapsedAncestors.includes(candidate));
++    this.persistTreeState();
++    return "expanded";
++  }
++
++  /** The action menu of a row the tree just hid would reappear at its old position when the row returns. */
++  private closeMenuOfHiddenRow(): void {
++    if (this.openMenuSessionId === undefined) return;
++    const { currentRows, archivedRows } = this.sectionRows();
++    const isExpanded = (sessionId: string) => this.isTreeExpanded(sessionId);
++    const visible = [...sessionTreeRows(currentRows, isExpanded), ...sessionTreeRows(archivedRows, isExpanded)];
++    if (!visible.some((tree) => tree.row.session.id === this.openMenuSessionId)) this.openMenuSessionId = undefined;
++  }
++
++  /** Every change of the tree state goes through here, so no hidden row stays selected. */
++  private persistTreeState(): void {
++    writeStoredPanelCollapse({ sessionTreeCollapsed: this.treeCollapsed, sessionTreeExceptions: [...this.treeExceptions] });
++    this.deselectHiddenSessions();
++    this.closeMenuOfHiddenRow();
++  }
++
    private toggleArchived() {
      this.archivedExpanded = !this.archivedExpanded;
 +    writeStoredPanelCollapse({ archivedSessionsExpanded: this.archivedExpanded });
      if (!this.archivedExpanded) {
        this.openMenuSessionId = undefined;
        if (this.selectionScopes.has("archived")) this.closeSelection("archived");
+@@ -461,7 +653,37 @@
+   }
+ 
+   private scrollSelectedIntoView(): void {
+-    this.renderRoot.querySelector<HTMLElement>(".action-row.selected")?.scrollIntoView({ block: "nearest" });
++    const row = this.renderRoot.querySelector<HTMLElement>(".action-row.selected");
++    if (row === null) return;
++    if (row.getClientRects().length === 0) {
++      this.deferScrollUntilVisible();
++      return;
++    }
++    this.cancelDeferredScroll();
++    row.scrollIntoView({ block: "nearest" });
++  }
++
++  /** A hidden list has no layout, so scrolling does nothing: wait until the list gets a size. */
++  private deferScrollUntilVisible(): void {
++    this.deferredScrollSessionId = this.selected?.id;
++    if (this.visibilityObserver !== undefined || typeof ResizeObserver === "undefined") return;
++    this.visibilityObserver = new ResizeObserver(() => { this.runDeferredScroll(); });
++    this.visibilityObserver.observe(this);
++  }
++
++  private runDeferredScroll(): void {
++    const sessionId = this.deferredScrollSessionId;
++    if (sessionId === undefined) return;
++    const row = this.selected?.id === sessionId ? this.renderRoot.querySelector<HTMLElement>(".action-row.selected") : null;
++    if (row !== null && row.getClientRects().length === 0) return;
++    this.cancelDeferredScroll();
++    row?.scrollIntoView({ block: "nearest" });
++  }
++
++  private cancelDeferredScroll(): void {
++    this.deferredScrollSessionId = undefined;
++    this.visibilityObserver?.disconnect();
++    this.visibilityObserver = undefined;
+   }
+ 
+   private renderSessionMetaPrefix(session: SessionInfo, status: SessionStatus | undefined, activity: SessionActivity | undefined) {
+@@ -480,10 +702,11 @@
+   }
+ 
+   static override styles = [listStyles, css`
+-    h2 { min-height: 30px; }
++    h2 { min-height: 30px; flex-wrap: wrap; row-gap: 4px; }
++    h2 > .section-toggle { flex: 1 1 24px; width: auto; min-width: 24px; }
+     h2 > .section-count { flex: 0 0 auto; display: inline; color: var(--pi-muted); font-size: inherit; }
+     h2 > .section-unread-count { flex: 0 0 auto; display: inline; color: var(--pi-accent); font-size: inherit; text-transform: none; }
+-    .bulk-select-entry { box-sizing: border-box; flex: 0 0 auto; display: inline-grid; place-items: center; width: 30px; height: 30px; padding: 0; font-size: 13px; line-height: 1; text-transform: none; }
++    .bulk-select-entry, .tree-toggle-all { box-sizing: border-box; flex: 0 0 auto; display: inline-grid; place-items: center; width: 30px; height: 30px; padding: 0; font-size: 13px; line-height: 1; text-transform: none; }
+     .start-session-button { box-sizing: border-box; flex: 0 0 auto; display: inline-grid; place-items: center; min-width: 30px; height: 30px; padding: 0 9px; }
+     .cleanup-entry { flex: 0 0 auto; padding: 5px 7px; font-size: 12px; text-transform: none; }
+     .bulk-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 6px; }
+@@ -497,6 +720,9 @@
+     /* Badges must not sit inside the line-clamped title, or a long name hides them entirely. */
+     .row-badges { flex: 0 0 auto; display: flex; align-items: flex-start; gap: 4px; }
+     .row-badges .badge { margin-left: 0; white-space: nowrap; }
++    .tree-toggle { flex: 0 0 auto; display: inline-flex; align-items: center; padding: 0 5px; border: 1px solid var(--pi-border); border-radius: 999px; background: transparent; color: var(--pi-muted); font-size: 11px; line-height: 16px; white-space: nowrap; cursor: pointer; }
++    .tree-toggle:hover, .tree-toggle:focus-visible { color: var(--pi-text); }
++    .tree-toggle > .activity-indicator, .tree-toggle > .unread-ring { margin: 0 0 0 4px; }
+     /* Same glyph as a normal child marker, dimmed: the row is a child whose parent is not displayed here. */
+     .orphan-marker { color: var(--pi-dim); opacity: .65; }
+     .selection-toolbar { position: sticky; top: 0; z-index: 4; }
+@@ -514,6 +740,54 @@
+   `];
+ }
+ 
++/**
++ * The rows of a section tree that stay visible, each with its subtree size.
++ * Rows come in depth-first order, so a subtree is the run of following rows
++ * that are deeper than its root.
++ */
++export function sessionTreeRows(rows: readonly SessionRow[], isExpanded: (sessionId: string) => boolean): SessionTreeRow[] {
++  const visible: SessionTreeRow[] = [];
++  let index = 0;
++  while (index < rows.length) {
++    const row = rows[index];
++    if (row === undefined) break;
++    let end = index + 1;
++    while (end < rows.length && (rows[end]?.depth ?? -1) > row.depth) end += 1;
++    const descendantCount = end - index - 1;
++    const expanded = descendantCount === 0 || isExpanded(row.session.id);
++    visible.push({ row, descendantCount, expanded, hiddenRows: expanded ? [] : rows.slice(index + 1, end) });
++    index = expanded ? index + 1 : end;
++  }
++  return visible;
++}
++
++/** Ids of the rows that have at least one child row in their section tree. */
++export function sessionRowParentIds(rows: readonly SessionRow[]): string[] {
++  return rows.filter((row, index) => (rows[index + 1]?.depth ?? -1) > row.depth).map((row) => row.session.id);
++}
++
++/** Ids of the rows above `sessionId` in its section tree, nearest first, or undefined when the row is not listed. */
++export function ancestorRowIds(rows: readonly SessionRow[], sessionId: string): string[] | undefined {
++  const index = rows.findIndex((row) => row.session.id === sessionId);
++  const target = rows[index];
++  if (target === undefined) return undefined;
++  const ancestors: string[] = [];
++  let depth = target.depth;
++  for (let cursor = index - 1; cursor >= 0 && depth > 0; cursor -= 1) {
++    const row = rows[cursor];
++    if (row === undefined || row.depth >= depth) continue;
++    ancestors.push(row.session.id);
++    depth = row.depth;
++  }
++  return ancestors;
++}
++
++/** Adds ids at the end, moving ones already present, and keeps the most recent limit. */
++function appendTreeExceptions(exceptions: readonly string[], sessionIds: readonly string[]): string[] {
++  const added = new Set(sessionIds);
++  return [...exceptions.filter((sessionId) => !added.has(sessionId)), ...sessionIds].slice(-SESSION_TREE_EXCEPTIONS_LIMIT);
++}
++
+ export function unreadSessionCount(
+   sessions: readonly SessionInfo[],
+   unreadSessionIds: ReadonlySet<string>,

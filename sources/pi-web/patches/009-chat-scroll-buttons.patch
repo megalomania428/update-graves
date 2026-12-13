@@ -1,6 +1,6 @@
 diff -ruN -x .git a/src/client/src/appShell/navigationState.test.ts b/src/client/src/appShell/navigationState.test.ts
---- a/src/client/src/appShell/navigationState.test.ts	2026-10-25 11:02:12.368259764 +0000
-+++ b/src/client/src/appShell/navigationState.test.ts	2026-10-25 11:04:30.043771390 +0000
+--- a/src/client/src/appShell/navigationState.test.ts	2026-12-13 16:55:46.126214904 +0000
++++ b/src/client/src/appShell/navigationState.test.ts	2026-12-13 16:57:20.768367424 +0000
 @@ -4,14 +4,14 @@
  describe("navigationState", () => {
    it("defaults to the first incomplete selection section", () => {
@@ -28,8 +28,8 @@ diff -ruN -x .git a/src/client/src/appShell/navigationState.test.ts b/src/client
  
    it("does not mutate expanded section on desktop layouts", () => {
 diff -ruN -x .git a/src/client/src/appShell/navigationState.ts b/src/client/src/appShell/navigationState.ts
---- a/src/client/src/appShell/navigationState.ts	2026-10-25 11:04:29.871767030 +0000
-+++ b/src/client/src/appShell/navigationState.ts	2026-10-25 11:04:30.043771390 +0000
+--- a/src/client/src/appShell/navigationState.ts	2026-12-13 16:57:13.980212502 +0000
++++ b/src/client/src/appShell/navigationState.ts	2026-12-13 16:57:20.772367515 +0000
 @@ -1,7 +1,7 @@
  import type { ReactiveController, ReactiveControllerHost } from "lit";
  import { readStoredPanelCollapse, writeStoredPanelCollapse, type PanelCollapseStorage } from "./panelCollapseController";
@@ -47,9 +47,505 @@ diff -ruN -x .git a/src/client/src/appShell/navigationState.ts b/src/client/src/
    return "sessions";
  }
  
+diff -ruN -x .git a/src/client/src/appShell/panelResizeController.test.ts b/src/client/src/appShell/panelResizeController.test.ts
+--- a/src/client/src/appShell/panelResizeController.test.ts	2026-12-13 16:55:46.130214995 +0000
++++ b/src/client/src/appShell/panelResizeController.test.ts	2026-12-13 16:58:28.025906398 +0000
+@@ -1,10 +1,14 @@
+-import { describe, expect, it } from "vitest";
++import type { ReactiveControllerHost } from "lit";
++import { describe, expect, it, vi } from "vitest";
+ import {
+   clampPanelWidth,
++  effectiveProjectsShare,
+   PANEL_SIZE_STORAGE_KEY,
++  PanelResizeController,
+   panelResizeDelta,
+   panelWidthFromDrag,
+   panelWidthFromKeyboard,
++  projectsShareFromKeyboard,
+   readStoredPanelSizes,
+   writeStoredPanelSizes,
+ } from "./panelResizeController";
+@@ -74,8 +78,235 @@
+     expect(readStoredPanelSizes(storage)).toEqual({});
+     expect(() => { writeStoredPanelSizes({ navigationPanelWidth: 260 }, storage); }).not.toThrow();
+   });
++
++  it("keeps the projects share within the minimum heights and stores it with the widths", () => {
++    expect(effectiveProjectsShare(0.05, 400)).toBeCloseTo(0.2);
++    expect(effectiveProjectsShare(0.95, 400)).toBeCloseTo(0.8);
++    expect(effectiveProjectsShare(0.05, 120)).toBeCloseTo(0.05);
++    expect(projectsShareFromKeyboard(0.5, "ArrowUp", 400)).toBeCloseTo(0.44);
++    expect(projectsShareFromKeyboard(0.5, "ArrowDown", 400, true)).toBeCloseTo(0.68);
++    expect(projectsShareFromKeyboard(0.5, "ArrowLeft", 400)).toBeUndefined();
++
++    const storage = new FakeStorage();
++    writeStoredPanelSizes({ navigationProjectsShare: 0.3 }, storage);
++    expect(readStoredPanelSizes(storage)).toEqual({ navigationProjectsShare: 0.3 });
++  });
++});
++
++describe("panel sizes shared by several tabs", () => {
++  it("keeps the share of another tab when this tab resizes a panel", () => {
++    const storage = new CountingStorage();
++    const tabA = new PanelResizeController(fakeHost(), { storage });
++    const tabB = new PanelResizeController(fakeHost(), { storage });
++
++    tabA.resizeProjectsShare(0.3223);
++    tabB.resizePanel("navigation", 300);
++
++    expect(storedSizes(storage)).toEqual({ navigationPanelWidth: 300, navigationProjectsShare: 0.3223 });
++    expect(new PanelResizeController(fakeHost(), { storage }).projectsShare()).toBe(0.3223);
++  });
++
++  it("keeps the stored share and writes nothing for a click on the divider without a change", () => {
++    const storage = new CountingStorage();
++    const tabA = new PanelResizeController(fakeHost(), { storage });
++    const tabB = new PanelResizeController(fakeHost(), { storage });
++    tabA.resizeProjectsShare(0.3223);
++    const writes = storage.writes;
++
++    tabB.persistPanelSizes();
++
++    expect(storage.writes).toBe(writes);
++    expect(storedSizes(storage)).toEqual({ navigationProjectsShare: 0.3223 });
++  });
++
++  it("does not write twice for one change", () => {
++    const storage = new CountingStorage();
++    const tab = new PanelResizeController(fakeHost(), { storage });
++
++    tab.resizePanel("workspace", 600, { persist: false });
++    tab.persistPanelSizes();
++    tab.persistPanelSizes();
++
++    expect(storage.writes).toBe(1);
++  });
++
++  it("keeps the widths of another tab when this tab moves the divider", () => {
++    const storage = new CountingStorage();
++    const tabA = new PanelResizeController(fakeHost(), { storage });
++    const tabB = new PanelResizeController(fakeHost(), { storage });
++    tabA.resizePanel("navigation", 260);
++    tabA.resizePanel("workspace", 640);
++
++    tabB.resizeProjectsShare(0.4, { persist: false });
++    tabB.persistPanelSizes();
++
++    expect(storedSizes(storage)).toEqual({ navigationPanelWidth: 260, workspacePanelWidth: 640, navigationProjectsShare: 0.4 });
++  });
++
++  it("removes only the share when this tab resets the share", () => {
++    const storage = new CountingStorage();
++    const tabA = new PanelResizeController(fakeHost(), { storage });
++    tabA.resizePanel("navigation", 260);
++    tabA.resizeProjectsShare(0.3);
++    const tabB = new PanelResizeController(fakeHost(), { storage });
++    tabA.resizePanel("workspace", 640);
++
++    tabB.resetProjectsShare();
++
++    expect(storedSizes(storage)).toEqual({ navigationPanelWidth: 260, workspacePanelWidth: 640 });
++  });
++
++  it("removes only the width of the reset side", () => {
++    const storage = new CountingStorage();
++    const tabA = new PanelResizeController(fakeHost(), { storage });
++    const tabB = new PanelResizeController(fakeHost(), { storage });
++    tabA.resizeProjectsShare(0.3);
++    tabA.resizePanel("workspace", 640);
++    tabB.resizePanel("navigation", 260);
++
++    tabB.resetPanel("navigation");
++
++    expect(storedSizes(storage)).toEqual({ workspacePanelWidth: 640, navigationProjectsShare: 0.3 });
++  });
++
++  it("clears every stored size on Reset Panel Sizes", () => {
++    const storage = new CountingStorage();
++    const tabB = new PanelResizeController(fakeHost(), { storage });
++    tabB.resizePanel("navigation", 260);
++    const tabA = new PanelResizeController(fakeHost(), { storage });
++    tabA.resizeProjectsShare(0.3);
++    tabA.resizePanel("workspace", 640);
++
++    tabB.resetPanels();
++
++    expect(storage.value(PANEL_SIZE_STORAGE_KEY)).toBeUndefined();
++  });
++
++  it("stores a new size after Reset Panel Sizes without bringing back cleared ones", () => {
++    const storage = new CountingStorage();
++    const tab = new PanelResizeController(fakeHost(), { storage });
++    tab.resizePanel("navigation", 260);
++    tab.resizeProjectsShare(0.3);
++
++    tab.resetPanels({ persist: false });
++    tab.resizePanel("workspace", 600, { persist: false });
++    tab.persistPanelSizes();
++
++    expect(storedSizes(storage)).toEqual({ workspacePanelWidth: 600 });
++  });
++
++  describe("resets in a tab that holds no value of its own", () => {
++    function tabsWithStoredSizes(): { storage: CountingStorage; tabB: PanelResizeController } {
++      const storage = new CountingStorage();
++      const tabB = new PanelResizeController(fakeHost(), { storage });
++      const tabA = new PanelResizeController(fakeHost(), { storage });
++      tabA.resizeProjectsShare(0.3);
++      tabA.resizePanel("navigation", 260);
++      tabA.resizePanel("workspace", 640);
++      return { storage, tabB };
++    }
++
++    it("removes only the share stored by another tab on a share reset", () => {
++      const { storage, tabB } = tabsWithStoredSizes();
++
++      tabB.resetProjectsShare();
++
++      expect(storedSizes(storage)).toEqual({ navigationPanelWidth: 260, workspacePanelWidth: 640 });
++      expect(new PanelResizeController(fakeHost(), { storage }).projectsShare()).toBeUndefined();
++    });
++
++    it("removes only the width of that side stored by another tab on a width reset", () => {
++      const { storage, tabB } = tabsWithStoredSizes();
++
++      tabB.resetPanel("workspace");
++
++      expect(storedSizes(storage)).toEqual({ navigationPanelWidth: 260, navigationProjectsShare: 0.3 });
++    });
++
++    it("clears everything stored by another tab on Reset Panel Sizes", () => {
++      const { storage, tabB } = tabsWithStoredSizes();
++
++      tabB.resetPanels();
++
++      expect(storage.value(PANEL_SIZE_STORAGE_KEY)).toBeUndefined();
++      const reloaded = new PanelResizeController(fakeHost(), { storage });
++      expect(reloaded.projectsShare()).toBeUndefined();
++      expect(reloaded.panelWidth("navigation")).toBe(340);
++    });
++
++    it("removes the reset field when the reset waits for the end of the gesture", () => {
++      const { storage, tabB } = tabsWithStoredSizes();
++
++      tabB.resetProjectsShare({ persist: false });
++      expect(storedSizes(storage).navigationProjectsShare).toBe(0.3);
++      tabB.persistPanelSizes();
++
++      expect(storedSizes(storage)).toEqual({ navigationPanelWidth: 260, workspacePanelWidth: 640 });
++    });
++
++    it("does not change what the tab shows", () => {
++      const storage = new CountingStorage();
++      const requestUpdate = vi.fn();
++      const tabB = new PanelResizeController({ ...fakeHost(), requestUpdate }, { storage });
++      new PanelResizeController(fakeHost(), { storage }).resizeProjectsShare(0.3);
++
++      tabB.resetProjectsShare();
++      tabB.resetPanel("navigation");
++      tabB.resetPanels();
++
++      expect(requestUpdate).not.toHaveBeenCalled();
++      expect(tabB.projectsShare()).toBeUndefined();
++      expect(tabB.panelWidth("navigation")).toBe(340);
++    });
++
++    it("still resets a value the tab holds, as before", () => {
++      const storage = new CountingStorage();
++      const tab = new PanelResizeController(fakeHost(), { storage });
++      tab.resizeProjectsShare(0.3);
++      tab.resizePanel("navigation", 260);
++
++      tab.resetProjectsShare();
++      expect(storedSizes(storage)).toEqual({ navigationPanelWidth: 260 });
++      tab.resetPanel("navigation");
++
++      expect(storage.value(PANEL_SIZE_STORAGE_KEY)).toBeUndefined();
++    });
++
++    it("writes the sizes of this tab when the reset meets unreadable storage", () => {
++      const storage = new UnreadableStorage();
++      const tab = new PanelResizeController(fakeHost(), { storage });
++      tab.resizePanel("navigation", 260);
++
++      tab.resetPanel("workspace");
++
++      expect(storage.written).toEqual({ version: 1, navigationPanelWidth: 260 });
++    });
++  });
++
++  it("writes the sizes of this tab as they are when the storage cannot be read", () => {
++    const storage = new UnreadableStorage();
++    const tab = new PanelResizeController(fakeHost(), { storage });
++
++    tab.resizePanel("navigation", 260);
++    tab.resizeProjectsShare(0.3);
++
++    expect(storage.written).toEqual({ version: 1, navigationPanelWidth: 260, navigationProjectsShare: 0.3 });
++  });
+ });
+ 
++function fakeHost(): ReactiveControllerHost {
++  return {
++    addController: () => undefined,
++    removeController: () => undefined,
++    requestUpdate: () => undefined,
++    updateComplete: Promise.resolve(true),
++  };
++}
++
++function storedSizes(storage: FakeStorage): ReturnType<typeof readStoredPanelSizes> {
++  return readStoredPanelSizes(storage);
++}
++
+ class FakeStorage {
+   private readonly values = new Map<string, string>();
+ 
+@@ -113,3 +344,28 @@
+     throw new Error("blocked");
+   }
+ }
++
++class CountingStorage extends FakeStorage {
++  writes = 0;
++
++  override setItem(key: string, value: string): void {
++    this.writes += 1;
++    super.setItem(key, value);
++  }
++}
++
++class UnreadableStorage {
++  written: unknown;
++
++  getItem(): string | null {
++    throw new Error("blocked");
++  }
++
++  setItem(_key: string, value: string): void {
++    this.written = JSON.parse(value);
++  }
++
++  removeItem(): void {
++    return;
++  }
++}
+diff -ruN -x .git a/src/client/src/appShell/panelResizeController.ts b/src/client/src/appShell/panelResizeController.ts
+--- a/src/client/src/appShell/panelResizeController.ts	2026-12-13 16:55:46.130214995 +0000
++++ b/src/client/src/appShell/panelResizeController.ts	2026-12-13 16:57:34.888689927 +0000
+@@ -13,6 +13,8 @@
+ export interface PanelSizePreferences {
+   navigationPanelWidth?: number;
+   workspacePanelWidth?: number;
++  /** Projects share of the projects/sessions pair in the navigation panel, 0…1. */
++  navigationProjectsShare?: number;
+ }
+ 
+ export interface PanelResizeControllerOptions {
+@@ -35,21 +37,33 @@
+ export type PanelSizeStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+ export type PanelResizeConstraintsBySide = Partial<Record<ResizablePanelSide, PanelResizeConstraints>>;
+ 
++const PANEL_SIZE_FIELDS = ["navigationPanelWidth", "workspacePanelWidth", "navigationProjectsShare"] as const satisfies readonly (keyof PanelSizePreferences)[];
++
+ export const PANEL_SIZE_STORAGE_KEY = "pi-web:panel-sizes:v1";
+ export const PANEL_RESIZE_CONSTRAINTS = {
+   navigation: { minWidth: 180, maxWidth: 4096, defaultWidth: 340, keyboardStep: 24, largeKeyboardStep: 72 },
+   workspace: { minWidth: 240, maxWidth: 4096, defaultWidth: 480, keyboardStep: 24, largeKeyboardStep: 72 },
+ } as const satisfies Record<ResizablePanelSide, PanelResizeConstraints>;
+ 
++/** Each of the projects and sessions sections keeps this height when the pair has room for both. */
++export const NAVIGATION_SPLIT_MIN_HEIGHT = 80;
++export const NAVIGATION_SPLIT_DEFAULT_SHARE = 0.5;
++export const NAVIGATION_SPLIT_KEYBOARD_STEP = 24;
++export const NAVIGATION_SPLIT_LARGE_KEYBOARD_STEP = 72;
++
+ interface StoredPanelSizeEnvelope {
+   version: 1;
+   navigationPanelWidth?: number;
+   workspacePanelWidth?: number;
++  navigationProjectsShare?: number;
+ }
+ 
+ export class PanelResizeController implements ReactiveController {
+   private readonly storage: PanelSizeStorage | undefined;
+   private panelSizes: PanelSizePreferences;
++  /** Fields this tab changed since the last write: only these go over what another tab stored. */
++  private readonly changedFields = new Set<keyof PanelSizePreferences>();
++  private clearedAll = false;
+ 
+   constructor(private readonly host: ReactiveControllerHost, options: PanelResizeControllerOptions = {}) {
+     host.addController(this);
+@@ -73,26 +87,69 @@
+     const nextWidth = clampPanelWidth(side, width);
+     if (this.storedPanelWidth(side) === nextWidth) return;
+     this.panelSizes = panelSizesWithWidth(this.panelSizes, side, nextWidth);
++    this.changedFields.add(widthField(side));
+     if (options.persist !== false) this.persistPanelSizes();
+     this.host.requestUpdate();
+   }
+ 
+   resetPanel(side: ResizablePanelSide, options: PanelResetOptions = {}): void {
+-    if (this.storedPanelWidth(side) === undefined) return;
++    const shown = this.storedPanelWidth(side) !== undefined;
+     this.panelSizes = panelSizesWithoutSide(this.panelSizes, side);
++    this.changedFields.add(widthField(side));
++    if (options.persist !== false) this.persistPanelSizes();
++    if (shown) this.host.requestUpdate();
++  }
++
++  /** Stored projects share of the projects/sessions pair, or undefined for an even split. */
++  projectsShare(): number | undefined {
++    return this.panelSizes.navigationProjectsShare;
++  }
++
++  resizeProjectsShare(share: number, options: PanelResizeOptions = {}): void {
++    const nextShare = roundProjectsShare(share);
++    if (this.panelSizes.navigationProjectsShare === nextShare) return;
++    this.panelSizes = { ...this.panelSizes, navigationProjectsShare: nextShare };
++    this.changedFields.add("navigationProjectsShare");
+     if (options.persist !== false) this.persistPanelSizes();
+     this.host.requestUpdate();
+   }
+ 
++  resetProjectsShare(options: PanelResetOptions = {}): void {
++    const shown = this.panelSizes.navigationProjectsShare !== undefined;
++    const next = { ...this.panelSizes };
++    delete next.navigationProjectsShare;
++    this.panelSizes = next;
++    this.changedFields.add("navigationProjectsShare");
++    if (options.persist !== false) this.persistPanelSizes();
++    if (shown) this.host.requestUpdate();
++  }
++
+   resetPanels(options: PanelResetOptions = {}): void {
+-    if (this.panelSizes.navigationPanelWidth === undefined && this.panelSizes.workspacePanelWidth === undefined) return;
++    const shown = PANEL_SIZE_FIELDS.some((field) => this.panelSizes[field] !== undefined);
+     this.panelSizes = {};
++    this.clearedAll = true;
++    this.changedFields.clear();
+     if (options.persist !== false) this.persistPanelSizes();
+-    this.host.requestUpdate();
++    if (shown) this.host.requestUpdate();
+   }
+ 
++  /**
++   * Writes what this tab changed on top of what is stored now, so another tab's
++   * widths and share survive. Nothing changed means nothing is written. When the
++   * storage cannot be read, this tab's own sizes are written as they are.
++   */
+   persistPanelSizes(): void {
+-    writeStoredPanelSizes(this.panelSizes, this.storage);
++    if (!this.clearedAll && this.changedFields.size === 0) return;
++    const stored = this.storage === undefined ? undefined : readableStoredPanelSizes(this.storage);
++    const base = stored === undefined ? this.panelSizes : this.clearedAll ? {} : stored;
++    const next: PanelSizePreferences = {};
++    for (const field of PANEL_SIZE_FIELDS) {
++      const value = stored !== undefined && this.changedFields.has(field) ? this.panelSizes[field] : base[field];
++      if (value !== undefined) next[field] = value;
++    }
++    writeStoredPanelSizes(next, this.storage);
++    this.changedFields.clear();
++    this.clearedAll = false;
+   }
+ 
+   shellStyle(constraintsBySide: PanelResizeConstraintsBySide = {}): string {
+@@ -139,6 +196,51 @@
+   return Math.round(Math.min(Math.max(width, constraints.minWidth), constraints.maxWidth));
+ }
+ 
++export function clampProjectsShare(share: number): number {
++  if (!Number.isFinite(share)) return NAVIGATION_SPLIT_DEFAULT_SHARE;
++  return Math.min(Math.max(share, 0), 1);
++}
++
++/**
++ * The projects share shown for a pair `pairHeight` px tall: each section keeps
++ * NAVIGATION_SPLIT_MIN_HEIGHT while the pair has room for both, otherwise the
++ * share applies as stored.
++ */
++export function effectiveProjectsShare(share: number, pairHeight: number): number {
++  const clamped = clampProjectsShare(share);
++  if (!Number.isFinite(pairHeight) || pairHeight < NAVIGATION_SPLIT_MIN_HEIGHT * 2) return clamped;
++  const minShare = NAVIGATION_SPLIT_MIN_HEIGHT / pairHeight;
++  return Math.min(Math.max(clamped, minShare), 1 - minShare);
++}
++
++/** ↑ moves the border up and ↓ down by a pixel step converted to a share of the pair. */
++export function projectsShareFromKeyboard(share: number, key: string, pairHeight: number, largeStep = false): number | undefined {
++  if (!(pairHeight > 0)) return undefined;
++  const step = (largeStep ? NAVIGATION_SPLIT_LARGE_KEYBOARD_STEP : NAVIGATION_SPLIT_KEYBOARD_STEP) / pairHeight;
++  if (key === "ArrowUp") return effectiveProjectsShare(share - step, pairHeight);
++  if (key === "ArrowDown") return effectiveProjectsShare(share + step, pairHeight);
++  return undefined;
++}
++
++function widthField(side: ResizablePanelSide): "navigationPanelWidth" | "workspacePanelWidth" {
++  return side === "navigation" ? "navigationPanelWidth" : "workspacePanelWidth";
++}
++
++/** Unlike `readStoredPanelSizes`, tells an unreadable storage from an empty one. */
++function readableStoredPanelSizes(storage: PanelSizeStorage): PanelSizePreferences | undefined {
++  try {
++    const raw = storage.getItem(PANEL_SIZE_STORAGE_KEY);
++    if (raw === null || raw === "") return {};
++    return parseStoredPanelSizes(JSON.parse(raw));
++  } catch {
++    return undefined;
++  }
++}
++
++function roundProjectsShare(share: number): number {
++  return Math.round(clampProjectsShare(share) * 10000) / 10000;
++}
++
+ export function readStoredPanelSizes(storage: PanelSizeStorage | undefined = browserPanelSizeStorage()): PanelSizePreferences {
+   try {
+     const raw = storage?.getItem(PANEL_SIZE_STORAGE_KEY);
+@@ -153,13 +255,14 @@
+ export function writeStoredPanelSizes(panelSizes: PanelSizePreferences, storage: PanelSizeStorage | undefined = browserPanelSizeStorage()): void {
+   if (storage === undefined) return;
+   try {
+-    if (panelSizes.navigationPanelWidth === undefined && panelSizes.workspacePanelWidth === undefined) {
++    if (panelSizes.navigationPanelWidth === undefined && panelSizes.workspacePanelWidth === undefined && panelSizes.navigationProjectsShare === undefined) {
+       storage.removeItem(PANEL_SIZE_STORAGE_KEY);
+       return;
+     }
+     const envelope: StoredPanelSizeEnvelope = { version: 1 };
+     if (panelSizes.navigationPanelWidth !== undefined) envelope.navigationPanelWidth = clampPanelWidth("navigation", panelSizes.navigationPanelWidth);
+     if (panelSizes.workspacePanelWidth !== undefined) envelope.workspacePanelWidth = clampPanelWidth("workspace", panelSizes.workspacePanelWidth);
++    if (panelSizes.navigationProjectsShare !== undefined) envelope.navigationProjectsShare = roundProjectsShare(panelSizes.navigationProjectsShare);
+     storage.setItem(PANEL_SIZE_STORAGE_KEY, JSON.stringify(envelope));
+   } catch {
+     // Ignore localStorage quota/privacy errors; the resized layout still applies in memory for this tab.
+@@ -173,6 +276,8 @@
+   const workspaceWidth = parseStoredPanelWidth(value["workspacePanelWidth"]);
+   if (navigationWidth !== undefined) panelSizes.navigationPanelWidth = clampPanelWidth("navigation", navigationWidth);
+   if (workspaceWidth !== undefined) panelSizes.workspacePanelWidth = clampPanelWidth("workspace", workspaceWidth);
++  const projectsShare = parseStoredPanelWidth(value["navigationProjectsShare"]);
++  if (projectsShare !== undefined) panelSizes.navigationProjectsShare = roundProjectsShare(projectsShare);
+   return panelSizes;
+ }
+ 
+@@ -186,10 +291,10 @@
+ }
+ 
+ function panelSizesWithoutSide(panelSizes: PanelSizePreferences, side: ResizablePanelSide): PanelSizePreferences {
+-  if (side === "navigation") {
+-    return panelSizes.workspacePanelWidth === undefined ? {} : { workspacePanelWidth: panelSizes.workspacePanelWidth };
+-  }
+-  return panelSizes.navigationPanelWidth === undefined ? {} : { navigationPanelWidth: panelSizes.navigationPanelWidth };
++  const next = { ...panelSizes };
++  if (side === "navigation") delete next.navigationPanelWidth;
++  else delete next.workspacePanelWidth;
++  return next;
+ }
+ 
+ function keyboardResizeDelta(side: ResizablePanelSide, key: string, step: number): number | undefined {
 diff -ruN -x .git a/src/client/src/components/ChatView.test.ts b/src/client/src/components/ChatView.test.ts
---- a/src/client/src/components/ChatView.test.ts	2026-10-25 11:02:12.376259970 +0000
-+++ b/src/client/src/components/ChatView.test.ts	2026-10-25 11:04:30.047771491 +0000
+--- a/src/client/src/components/ChatView.test.ts	2026-12-13 16:55:46.138215176 +0000
++++ b/src/client/src/components/ChatView.test.ts	2026-12-13 16:57:20.772367515 +0000
 @@ -17,6 +17,7 @@
    chatMessageMetadataLabel,
    chatQueuedMessageSections,
@@ -84,8 +580,8 @@ diff -ruN -x .git a/src/client/src/components/ChatView.test.ts b/src/client/src/
    const messages: ChatLine[] = [
      { role: "assistant", parts: [{ type: "toolCall", toolName: "read", summary: "inspect a file" }] },
 diff -ruN -x .git a/src/client/src/components/ChatView.ts b/src/client/src/components/ChatView.ts
---- a/src/client/src/components/ChatView.ts	2026-10-25 11:04:29.927768449 +0000
-+++ b/src/client/src/components/ChatView.ts	2026-10-25 11:04:30.047771491 +0000
+--- a/src/client/src/components/ChatView.ts	2026-12-13 16:57:20.720366328 +0000
++++ b/src/client/src/components/ChatView.ts	2026-12-13 16:57:20.772367515 +0000
 @@ -125,6 +125,19 @@
    return `g:${String(endIndex)}`;
  }
@@ -200,8 +696,8 @@ diff -ruN -x .git a/src/client/src/components/ChatView.ts b/src/client/src/compo
      if (this.scrollToBottomFrame !== undefined) return;
      this.scrollToBottomFrame = requestAnimationFrame(() => {
 diff -ruN -x .git a/src/client/src/components/PiWebApp.ts b/src/client/src/components/PiWebApp.ts
---- a/src/client/src/components/PiWebApp.ts	2026-10-25 11:04:29.883767334 +0000
-+++ b/src/client/src/components/PiWebApp.ts	2026-10-25 11:04:30.051771593 +0000
+--- a/src/client/src/components/PiWebApp.ts	2026-12-13 16:57:20.656364867 +0000
++++ b/src/client/src/components/PiWebApp.ts	2026-12-13 16:57:20.776367606 +0000
 @@ -51,10 +51,9 @@
  import { readSettingsSection, writeSettingsSection, type SettingsSection } from "../settingsRoute";
  import { applyActiveShortcutPreferences } from "../shortcutPreferences";
@@ -224,12 +720,16 @@ diff -ruN -x .git a/src/client/src/components/PiWebApp.ts b/src/client/src/compo
          .sessions=${this.state.sessions}
          .sessionStatuses=${this.state.sessionStatuses}
          .sessionActivities=${this.state.sessionActivities}
-@@ -1302,18 +1299,14 @@
+@@ -1302,18 +1299,18 @@
          .collapsible=${true}
          .compact=${this.appShell.isMobileNavigationLayout}
          .projectsCollapsed=${this.navigationSections.isCollapsed("projects")}
 -        .workspacesCollapsed=${this.navigationSections.isCollapsed("workspaces")}
          .sessionsCollapsed=${this.navigationSections.isCollapsed("sessions")}
++        .projectsShare=${this.panelResize.projectsShare()}
++        .onResizeProjectsShare=${(share: number) => { this.panelResize.resizeProjectsShare(share, { persist: false }); }}
++        .onResizeProjectsShareEnd=${() => { this.panelResize.persistPanelSizes(); }}
++        .onResetProjectsShare=${() => { this.panelResize.resetProjectsShare(); }}
          .workspaceLabelItems=${(workspace: Workspace) => this.workspaceLabelItems(workspace)}
          .refreshControl=${this.appShell.shouldShowAppRefreshInHeader() ? this.renderAppRefresh() : undefined}
          .onShowActions=${() => { this.setState({ actionPaletteOpen: true }); }}
@@ -244,7 +744,7 @@ diff -ruN -x .git a/src/client/src/components/PiWebApp.ts b/src/client/src/compo
          .onArchivedCollapsed=${() => { this.sessions.clearSelectionAfterArchivedCollapse(); }}
          .onStartSession=${() => this.startSessionFromNavigation()}
          .onSelectSession=${(session: SessionInfo) => this.selectNavigationItem("sessions", "chat", () => this.sessions.selectSession(session))}
-@@ -1462,11 +1455,11 @@
+@@ -1462,11 +1459,11 @@
        return this.state.projects.length === 0
          ? {
              title: "No projects yet",
@@ -258,7 +758,7 @@ diff -ruN -x .git a/src/client/src/components/PiWebApp.ts b/src/client/src/compo
            };
      }
      if (this.state.isLoadingWorkspaces) {
-@@ -1482,17 +1475,17 @@
+@@ -1482,17 +1479,17 @@
        };
      }
      return {
@@ -280,7 +780,16 @@ diff -ruN -x .git a/src/client/src/components/PiWebApp.ts b/src/client/src/compo
    }
  
    private mobilePanelBadge(panel: QualifiedWorkspacePanelContribution): unknown {
-@@ -1655,14 +1648,6 @@
+@@ -1629,7 +1626,7 @@
+       {
+         id: "app.layout.reset-panel-sizes",
+         title: "Reset Panel Sizes",
+-        description: "Restore all side panels to their default widths",
++        description: "Restore side panel widths and the projects/sessions split",
+         group: "View",
+         run: () => { this.resetResizablePanels(); },
+       },
+@@ -1655,14 +1652,6 @@
          run: () => this.focusNavigationSection("projects"),
        },
        {
@@ -295,7 +804,7 @@ diff -ruN -x .git a/src/client/src/components/PiWebApp.ts b/src/client/src/compo
          id: "app.navigation.focus-sessions",
          title: "Focus Sessions",
          description: "Move keyboard focus to the sessions list",
-@@ -2277,7 +2262,6 @@
+@@ -2277,7 +2266,6 @@
          .machine=${this.state.selectedMachine}
          .locationIndicator=${this.appShell.isPwaDisplayMode}
          .project=${this.state.selectedProject}
@@ -304,8 +813,8 @@ diff -ruN -x .git a/src/client/src/components/PiWebApp.ts b/src/client/src/compo
          .refreshControl=${this.appShell.shouldShowAppRefreshInContextBar() ? this.renderAppRefresh() : undefined}
          .onOpenSection=${(section: NavigationSection) => { this.openNavigationSection(section); }}
 diff -ruN -x .git a/src/client/src/components/ProjectList.ts b/src/client/src/components/ProjectList.ts
---- a/src/client/src/components/ProjectList.ts	2026-10-25 11:02:12.388260278 +0000
-+++ b/src/client/src/components/ProjectList.ts	2026-10-25 11:04:30.051771593 +0000
+--- a/src/client/src/components/ProjectList.ts	2026-12-13 16:55:46.142215267 +0000
++++ b/src/client/src/components/ProjectList.ts	2026-12-13 16:57:20.776367606 +0000
 @@ -1,17 +1,34 @@
 -import { LitElement, html, type PropertyValues } from "lit";
 +import { LitElement, css, html, noChange, type PropertyValues, type TemplateResult } from "lit";
@@ -571,8 +1080,8 @@ diff -ruN -x .git a/src/client/src/components/ProjectList.ts b/src/client/src/co
 +  return `project-menu-${projectId.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
  }
 diff -ruN -x .git a/src/client/src/components/appShell/AppContextBar.ts b/src/client/src/components/appShell/AppContextBar.ts
---- a/src/client/src/components/appShell/AppContextBar.ts	2026-10-25 11:02:12.396260483 +0000
-+++ b/src/client/src/components/appShell/AppContextBar.ts	2026-10-25 11:04:30.051771593 +0000
+--- a/src/client/src/components/appShell/AppContextBar.ts	2026-12-13 16:55:46.150215448 +0000
++++ b/src/client/src/components/appShell/AppContextBar.ts	2026-12-13 16:57:20.776367606 +0000
 @@ -1,6 +1,6 @@
  import { LitElement, css, html } from "lit";
  import { customElement, property, query, state } from "lit/decorators.js";
@@ -626,8 +1135,8 @@ diff -ruN -x .git a/src/client/src/components/appShell/AppContextBar.ts b/src/cl
    const name = session?.name?.trim();
    const firstMessage = session?.firstMessage.trim();
 diff -ruN -x .git a/src/client/src/components/appShell/AppNavigationPanel.test.ts b/src/client/src/components/appShell/AppNavigationPanel.test.ts
---- a/src/client/src/components/appShell/AppNavigationPanel.test.ts	2026-10-25 11:02:12.396260483 +0000
-+++ b/src/client/src/components/appShell/AppNavigationPanel.test.ts	2026-10-25 11:04:30.051771593 +0000
+--- a/src/client/src/components/appShell/AppNavigationPanel.test.ts	2026-12-13 16:55:46.150215448 +0000
++++ b/src/client/src/components/appShell/AppNavigationPanel.test.ts	2026-12-13 16:57:20.780367698 +0000
 @@ -1,13 +1,12 @@
  // @vitest-environment happy-dom
  
@@ -693,17 +1202,30 @@ diff -ruN -x .git a/src/client/src/components/appShell/AppNavigationPanel.test.t
 -  return { id, projectId, path: `/repo/${id}`, label: id, isMain: true, effectiveConfig: {} };
 -}
 diff -ruN -x .git a/src/client/src/components/appShell/AppNavigationPanel.ts b/src/client/src/components/appShell/AppNavigationPanel.ts
---- a/src/client/src/components/appShell/AppNavigationPanel.ts	2026-10-25 11:02:12.396260483 +0000
-+++ b/src/client/src/components/appShell/AppNavigationPanel.ts	2026-10-25 11:04:30.051771593 +0000
-@@ -10,7 +10,6 @@
+--- a/src/client/src/components/appShell/AppNavigationPanel.ts	2026-12-13 16:55:46.150215448 +0000
++++ b/src/client/src/components/appShell/AppNavigationPanel.ts	2026-12-13 16:57:20.780367698 +0000
+@@ -1,17 +1,18 @@
+ import { LitElement, css, html } from "lit";
+-import { customElement, property, query } from "lit/decorators.js";
++import { customElement, property, query, state } from "lit/decorators.js";
+ import type { Machine, MachineHealth, Project, SessionActivity, SessionInfo, SessionStatus, Workspace } from "../../api";
+ import type { MachineStatusSnapshot } from "../../../../shared/machineStatus";
+ import type { WorkspaceLabelItem } from "../../plugins/types";
+ import { selectedMachineId } from "../../controllers/types";
+ import type { NavigationSection } from "../../appShell/navigationState";
+ import { NAVIGATION_SECTION_ORDER } from "../../appShell/navigationState";
++import { NAVIGATION_SPLIT_DEFAULT_SHARE, effectiveProjectsShare } from "../../appShell/panelResizeController";
+ import type { KeyboardNavigableSection } from "../navigationFocus";
  import "../MachineList";
  import "../MachineSwitcher";
  import "../ProjectList";
 -import "../WorkspaceList";
  import "../SessionList";
++import "./AppNavigationSplitControl";
  
  export type NavigationFocusTarget = NavigationSection | "chat";
-@@ -25,7 +24,6 @@
+ 
+@@ -25,7 +26,6 @@
    @property({ attribute: false }) machineStatusSnapshots: Record<string, MachineStatusSnapshot> = {};
    @property({ attribute: false }) projects: Project[] = [];
    @property({ attribute: false }) selectedProject?: Project;
@@ -711,7 +1233,7 @@ diff -ruN -x .git a/src/client/src/components/appShell/AppNavigationPanel.ts b/s
    @property({ attribute: false }) selectedWorkspace?: Workspace;
    @property({ attribute: false }) sessions: SessionInfo[] = [];
    @property({ attribute: false }) selectedSession?: SessionInfo;
-@@ -33,26 +31,21 @@
+@@ -33,26 +33,26 @@
    @property({ attribute: false }) sessionStatuses: Record<string, SessionStatus> = {};
    @property({ attribute: false }) sendingPrompts: Record<string, true> = {};
    @property({ attribute: false }) unreadSessionIds: ReadonlySet<string> = new Set();
@@ -726,6 +1248,11 @@ diff -ruN -x .git a/src/client/src/components/appShell/AppNavigationPanel.ts b/s
    @property({ type: Boolean }) sessionsCollapsed = false;
    @property({ type: Number }) startingSessionCount = 0;
    @property({ type: Boolean }) canStartSession = false;
++  /** Stored projects share of the projects/sessions pair; undefined splits the pair in half. */
++  @property({ type: Number }) projectsShare?: number;
++  @property({ attribute: false }) onResizeProjectsShare?: (share: number) => void;
++  @property({ attribute: false }) onResizeProjectsShareEnd?: () => void;
++  @property({ attribute: false }) onResetProjectsShare?: () => void;
    @property({ attribute: false }) onShowActions?: () => void;
    @property({ attribute: false }) onToggleMachines?: () => void;
    @property({ attribute: false }) onToggleProjects?: () => void;
@@ -738,15 +1265,33 @@ diff -ruN -x .git a/src/client/src/components/appShell/AppNavigationPanel.ts b/s
    @property({ attribute: false }) onStartSession?: () => void | Promise<void>;
    @property({ attribute: false }) onSelectSession?: (session: SessionInfo) => void | Promise<void>;
    @property({ attribute: false }) onArchiveSession?: (session: SessionInfo) => void | Promise<void>;
-@@ -76,7 +69,6 @@
+@@ -76,15 +76,31 @@
    @query("machine-list") private machineList?: KeyboardNavigableSection;
    @query("machine-switcher") private machineSwitcher?: KeyboardNavigableSection;
    @query("project-list") private projectList?: KeyboardNavigableSection;
 -  @query("workspace-list") private workspaceList?: KeyboardNavigableSection;
    @query("session-list") private sessionList?: KeyboardNavigableSection;
  
++  /** Combined height of the projects and sessions sections, measured on each of them to keep both at their minimum. */
++  @state() private pairHeight = 0;
++  private readonly pairResizeObserver = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(() => { this.measurePairHeight(); });
++
++  override connectedCallback(): void {
++    super.connectedCallback();
++    this.observePairSections();
++  }
++
++  protected override firstUpdated(): void {
++    this.observePairSections();
++  }
++
++  override disconnectedCallback(): void {
++    this.pairResizeObserver?.disconnect();
++    super.disconnectedCallback();
++  }
++
    async focusSection(section: NavigationSection): Promise<boolean> {
-@@ -84,7 +76,6 @@
+     await this.updateComplete;
      switch (section) {
        case "machines": return await this.focusNavigableSection(this.compact ? this.machineList : this.machineSwitcher);
        case "projects": return await this.focusNavigableSection(this.projectList);
@@ -754,8 +1299,11 @@ diff -ruN -x .git a/src/client/src/components/appShell/AppNavigationPanel.ts b/s
        case "sessions": return await this.focusNavigableSection(this.sessionList);
      }
    }
-@@ -127,6 +118,9 @@
+@@ -125,8 +141,12 @@
+         ></machine-list>
+       ` : null}
        <project-list
++        style=${this.splitSectionStyle("projects")}
          .projects=${this.projects}
          .selected=${this.selectedProject}
 +        .selectedWorkspace=${this.selectedWorkspace}
@@ -764,7 +1312,7 @@ diff -ruN -x .git a/src/client/src/components/appShell/AppNavigationPanel.ts b/s
          .statusSnapshot=${this.selectedMachineStatusSnapshot()}
          .collapsible=${this.collapsible}
          .collapsed=${this.projectsCollapsed}
-@@ -137,22 +131,6 @@
+@@ -137,23 +157,17 @@
          .onFocusNextSection=${() => { this.focusNextFrom("projects"); }}
          .onCancelKeyboardNavigation=${() => { this.cancelKeyboardNavigation(); }}
        ></project-list>
@@ -784,14 +1332,63 @@ diff -ruN -x .git a/src/client/src/components/appShell/AppNavigationPanel.ts b/s
 -        .onFocusNextSection=${() => { this.focusNextFrom("workspaces"); }}
 -        .onCancelKeyboardNavigation=${() => { this.cancelKeyboardNavigation(); }}
 -      ></workspace-list>
++      ${this.showsSplitControl() ? html`
++        <app-navigation-split-control
++          .share=${this.displayedProjectsShare()}
++          .pairHeight=${this.pairHeight}
++          .onResize=${(share: number) => { this.onResizeProjectsShare?.(share); }}
++          .onResizeEnd=${() => { this.onResizeProjectsShareEnd?.(); }}
++          .onReset=${() => { this.onResetProjectsShare?.(); }}
++        ></app-navigation-split-control>
++      ` : null}
        <session-list
++        style=${this.splitSectionStyle("sessions")}
          .sessions=${this.sessions}
          .statuses=${this.sessionStatuses}
-@@ -227,10 +205,9 @@
+         .activities=${this.sessionActivities}
+@@ -216,6 +230,34 @@
+     void this.onCancelKeyboardNavigation?.();
+   }
+ 
++  /** The separator lives on the desktop only: the mobile accordion never opens both sections. */
++  private showsSplitControl(): boolean {
++    return !this.compact && !this.projectsCollapsed && !this.sessionsCollapsed;
++  }
++
++  private displayedProjectsShare(): number {
++    return effectiveProjectsShare(this.projectsShare ?? NAVIGATION_SPLIT_DEFAULT_SHARE, this.pairHeight);
++  }
++
++  private splitSectionStyle(section: "projects" | "sessions"): string {
++    if (!this.showsSplitControl()) return "";
++    const share = this.displayedProjectsShare();
++    return `flex-grow: ${String(section === "projects" ? share : 1 - share)};`;
++  }
++
++  /** Both sections are always rendered; observing them catches section toggles that leave the panel size unchanged. */
++  private observePairSections(): void {
++    for (const section of this.renderRoot.querySelectorAll("project-list, session-list")) this.pairResizeObserver?.observe(section);
++  }
++
++  private measurePairHeight(): void {
++    const projects = this.renderRoot.querySelector("project-list");
++    const sessions = this.renderRoot.querySelector("session-list");
++    if (projects === null || sessions === null) return;
++    const height = projects.getBoundingClientRect().height + sessions.getBoundingClientRect().height;
++    if (Math.abs(height - this.pairHeight) >= 1) this.pairHeight = height;
++  }
++
+   static override styles = css`
+     :host { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+     :host([compact]) { flex: 1 1 auto; }
+@@ -226,11 +268,11 @@
+     .header-actions { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; }
      /* Expanded sections share the panel height equally, so collapsing one
         section distributes its space to every remaining section, not just the
-        session list. Collapsed sections keep only their heading height. */
+-       session list. Collapsed sections keep only their heading height. */
 -    machine-list, project-list, workspace-list, session-list { flex: 1 1 0px; min-height: 0; overflow: hidden; border-bottom: 1px solid var(--pi-border-muted); }
++       session list. Collapsed sections keep only their heading height. On the
++       desktop the projects/sessions separator sets their flex-grow inline. */
 +    machine-list, project-list, session-list { flex: 1 1 0px; min-height: 0; overflow: hidden; border-bottom: 1px solid var(--pi-border-muted); }
      machine-list[collapsed],
      project-list[collapsed],
@@ -799,9 +1396,618 @@ diff -ruN -x .git a/src/client/src/components/appShell/AppNavigationPanel.ts b/s
      session-list[collapsed] { flex: 0 0 auto; min-height: auto; overflow: hidden; }
      button { border: 1px solid var(--pi-border); border-radius: 8px; background: var(--pi-surface); color: var(--pi-text); padding: 7px 9px; cursor: pointer; }
    `;
+diff -ruN -x .git a/src/client/src/components/appShell/AppNavigationSplitControl.test.ts b/src/client/src/components/appShell/AppNavigationSplitControl.test.ts
+--- a/src/client/src/components/appShell/AppNavigationSplitControl.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/client/src/components/appShell/AppNavigationSplitControl.test.ts	2026-12-13 16:57:54.121129710 +0000
+@@ -0,0 +1,425 @@
++// @vitest-environment happy-dom
++
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { AppNavigationSplitControl } from "./AppNavigationSplitControl";
++
++beforeEach(() => {
++  vi.useFakeTimers({ toFake: ["Date"] });
++});
++
++afterEach(() => {
++  vi.useRealTimers();
++  document.body.replaceChildren();
++});
++
++describe("AppNavigationSplitControl", () => {
++  it("applies the release position, also after returning to the start", async () => {
++    const shares: number[] = [];
++    const control = new AppNavigationSplitControl();
++    control.share = 0.5;
++    control.pairHeight = 400;
++    control.onResize = (share) => { shares.push(share); };
++    document.body.append(control);
++    await control.updateComplete;
++    const handle = control.shadowRoot?.querySelector<HTMLElement>(".split-handle");
++    if (handle === null || handle === undefined) throw new Error("Expected the split handle");
++    handle.setPointerCapture = () => undefined;
++    handle.releasePointerCapture = () => undefined;
++
++    pointer(handle, "pointerdown", 100, "mouse");
++    pointer(handle, "pointermove", 140, "mouse");
++    pointer(handle, "pointerup", 110, "mouse");
++    expect(shares[shares.length - 1]).toBeCloseTo(0.525);
++
++    pointer(handle, "pointerdown", 100, "mouse");
++    pointer(handle, "pointermove", 140, "mouse");
++    pointer(handle, "pointerup", 100, "mouse");
++    expect(shares[shares.length - 1]).toBeCloseTo(0.5);
++  });
++
++  it("resets only on two taps without a drag between them", async () => {
++    let resets = 0;
++    const control = new AppNavigationSplitControl();
++    control.share = 0.5;
++    control.pairHeight = 400;
++    control.onResize = () => undefined;
++    control.onReset = () => { resets += 1; };
++    document.body.append(control);
++    await control.updateComplete;
++    const handle = control.shadowRoot?.querySelector<HTMLElement>(".split-handle");
++    if (handle === null || handle === undefined) throw new Error("Expected the split handle");
++    handle.setPointerCapture = () => undefined;
++    handle.releasePointerCapture = () => undefined;
++
++    tap(handle, "touch");
++    pointer(handle, "pointerdown", 100, "touch");
++    pointer(handle, "pointermove", 140, "touch");
++    pointer(handle, "pointerup", 140, "touch");
++    tap(handle, "touch");
++    expect(resets).toBe(0);
++
++    pointer(handle, "pointerdown", 100, "touch");
++    pointer(handle, "pointermove", 140, "touch");
++    pointer(handle, "pointercancel", 140, "touch");
++    tap(handle, "touch");
++    expect(resets).toBe(0);
++
++    tap(handle, "touch");
++    expect(resets).toBe(1);
++  });
++
++  it("keeps the dragged share when a native double click follows a click and a drag", async () => {
++    const { handle, shares, resets } = await renderControl();
++
++    tap(handle, "mouse");
++    drag(handle, "mouse");
++    doubleClick(handle);
++
++    expect(resets()).toBe(0);
++    expect(shares[shares.length - 1]).toBeCloseTo(0.6);
++  });
++
++  it.each([50, 450, 900])("resets exactly once on a mouse double click %i ms apart", async (gap) => {
++    const { handle, resets } = await renderControl();
++
++    tap(handle, "mouse");
++    vi.advanceTimersByTime(gap);
++    tap(handle, "mouse");
++    expect(resets()).toBe(0);
++    const event = doubleClick(handle);
++
++    expect(resets()).toBe(1);
++    expect(event.defaultPrevented).toBe(true);
++  });
++
++  it("does not reset on a mouse double click after a drag followed by a click", async () => {
++    const { handle, resets } = await renderControl();
++
++    drag(handle, "mouse");
++    tap(handle, "mouse");
++    doubleClick(handle);
++
++    expect(resets()).toBe(0);
++  });
++
++  it("does not reset on a mouse double click after a canceled sequence between the clicks", async () => {
++    const { handle, resets } = await renderControl();
++
++    tap(handle, "mouse");
++    pointer(handle, "pointerdown", 100, "mouse");
++    pointer(handle, "pointercancel", 100, "mouse");
++    tap(handle, "mouse");
++    doubleClick(handle);
++    expect(resets()).toBe(0);
++
++    tap(handle, "mouse");
++    doubleClick(handle);
++    expect(resets()).toBe(1);
++  });
++
++  it("does not reset on two mouse clicks without a native double click", async () => {
++    const { handle, resets } = await renderControl();
++
++    tap(handle, "mouse");
++    tap(handle, "mouse");
++    vi.advanceTimersByTime(450);
++    tap(handle, "mouse");
++
++    expect(resets()).toBe(0);
++  });
++
++  it("ignores a lone native double click without two taps before it", async () => {
++    const { handle, resets } = await renderControl();
++
++    const lone = doubleClick(handle);
++    expect(lone.defaultPrevented).toBe(true);
++    tap(handle, "mouse");
++    doubleClick(handle);
++
++    expect(resets()).toBe(0);
++  });
++
++  it("does not reset on a native double click after a drag, then resets on two fresh mouse clicks", async () => {
++    const { handle, resets } = await renderControl();
++
++    tap(handle, "mouse");
++    drag(handle, "mouse");
++    doubleClick(handle);
++    expect(resets()).toBe(0);
++
++    tap(handle, "mouse");
++    tap(handle, "mouse");
++    doubleClick(handle);
++    expect(resets()).toBe(1);
++    doubleClick(handle);
++    expect(resets()).toBe(1);
++  });
++
++  it.each(["touch", "pen"])("resets exactly once on two %s taps, also when a native double click follows", async (type) => {
++    const { handle, resets } = await renderControl();
++
++    tap(handle, type);
++    vi.advanceTimersByTime(300);
++    tap(handle, type);
++    expect(resets()).toBe(1);
++    const event = doubleClick(handle);
++
++    expect(resets()).toBe(1);
++    expect(event.defaultPrevented).toBe(true);
++  });
++
++  it("resets on two touch taps that send no native double click", async () => {
++    const { handle, resets } = await renderControl();
++
++    tap(handle, "touch");
++    tap(handle, "touch");
++
++    expect(resets()).toBe(1);
++  });
++
++  it("does not reset on two touch taps further apart than the tap interval", async () => {
++    const { handle, resets } = await renderControl();
++
++    tap(handle, "touch");
++    vi.advanceTimersByTime(450);
++    tap(handle, "touch");
++
++    expect(resets()).toBe(0);
++  });
++
++  it("does not reset on touch taps with a drag between them, nor on a native double click after them", async () => {
++    const { handle, resets } = await renderControl();
++
++    tap(handle, "touch");
++    drag(handle, "touch");
++    tap(handle, "touch");
++    doubleClick(handle);
++
++    expect(resets()).toBe(0);
++  });
++
++  it("does not reset on a touch tap, a mouse drag and a touch tap within the tap interval", async () => {
++    const { handle, resets } = await renderControl();
++
++    tap(handle, "touch");
++    drag(handle, "mouse");
++    vi.advanceTimersByTime(100);
++    tap(handle, "touch");
++
++    expect(resets()).toBe(0);
++  });
++
++  it("does not reset on a mouse click, a touch drag and a mouse click with a native double click", async () => {
++    const { handle, resets } = await renderControl();
++
++    tap(handle, "mouse");
++    drag(handle, "touch");
++    tap(handle, "mouse");
++    doubleClick(handle);
++
++    expect(resets()).toBe(0);
++  });
++
++  it("does not reset on a touch tap, a mouse click and a touch tap within the tap interval", async () => {
++    const { handle, resets } = await renderControl();
++
++    tap(handle, "touch");
++    tap(handle, "mouse");
++    tap(handle, "touch");
++
++    expect(resets()).toBe(0);
++  });
++
++  it("does not reset on a mouse click, a touch tap and a mouse click with a native double click", async () => {
++    const { handle, resets } = await renderControl();
++
++    tap(handle, "mouse");
++    tap(handle, "touch");
++    tap(handle, "mouse");
++    doubleClick(handle);
++
++    expect(resets()).toBe(0);
++  });
++
++  it("does not reset on touch taps separated by a canceled mouse pointer", async () => {
++    const { handle, resets } = await renderControl();
++
++    tap(handle, "touch");
++    pointer(handle, "pointercancel", 100, "mouse");
++    tap(handle, "touch");
++
++    expect(resets()).toBe(0);
++  });
++
++  it("does not reset on mouse clicks separated by a canceled touch pointer", async () => {
++    const { handle, resets } = await renderControl();
++
++    tap(handle, "mouse");
++    pointer(handle, "pointerdown", 100, "touch", 7);
++    pointer(handle, "pointercancel", 100, "touch", 7);
++    tap(handle, "mouse");
++    doubleClick(handle);
++
++    expect(resets()).toBe(0);
++  });
++
++  it("still resets once on a mouse double click and on two touch taps after mixed gestures", async () => {
++    const { handle, resets } = await renderControl();
++
++    tap(handle, "touch");
++    drag(handle, "mouse");
++    tap(handle, "mouse");
++    tap(handle, "mouse");
++    doubleClick(handle);
++    expect(resets()).toBe(1);
++
++    tap(handle, "touch");
++    tap(handle, "touch");
++    expect(resets()).toBe(2);
++  });
++
++  it("keeps following the first finger when a second finger touches the handle", async () => {
++    const { handle, shares, ends } = await renderControl();
++
++    pointer(handle, "pointerdown", 100, "touch", 1);
++    pointer(handle, "pointermove", 140, "touch", 1);
++    pointer(handle, "pointerdown", 100, "touch", 2);
++    pointer(handle, "pointermove", 180, "touch", 2);
++    pointer(handle, "pointermove", 160, "touch", 1);
++    pointer(handle, "pointerup", 100, "touch", 2);
++    expect(ends()).toBe(0);
++    pointer(handle, "pointerup", 160, "touch", 1);
++
++    expect(shares[shares.length - 1]).toBeCloseTo(0.65);
++    expect(ends()).toBe(1);
++  });
++
++  it("starts a new drag once the first finger is released", async () => {
++    const { handle, shares, ends } = await renderControl();
++
++    pointer(handle, "pointerdown", 100, "touch", 1);
++    pointer(handle, "pointerdown", 100, "touch", 2);
++    pointer(handle, "pointerup", 100, "touch", 1);
++    expect(ends()).toBe(1);
++
++    pointer(handle, "pointerdown", 100, "touch", 2);
++    pointer(handle, "pointermove", 140, "touch", 2);
++    pointer(handle, "pointerup", 140, "touch", 2);
++
++    expect(shares[shares.length - 1]).toBeCloseTo(0.6);
++    expect(ends()).toBe(2);
++  });
++
++  it("does not count a second finger's tap during a drag as a tap of the first", async () => {
++    const { handle, resets } = await renderControl();
++
++    pointer(handle, "pointerdown", 100, "touch", 1);
++    pointer(handle, "pointerdown", 100, "touch", 2);
++    pointer(handle, "pointerup", 100, "touch", 2);
++    pointer(handle, "pointermove", 140, "touch", 1);
++    pointer(handle, "pointerup", 140, "touch", 1);
++    tap(handle, "touch");
++
++    expect(resets()).toBe(0);
++  });
++
++  describe("before the pair is measured", () => {
++    it("does not reset on a mouse drag past the tolerance, then a click and a native double click", async () => {
++      const { handle, shares, resets } = await renderControl(0);
++
++      drag(handle, "mouse");
++      tap(handle, "mouse");
++      doubleClick(handle);
++
++      expect(resets()).toBe(0);
++      expect(shares).toEqual([]);
++    });
++
++    it("does not reset on a mouse click, a drag and a click with a native double click", async () => {
++      const { handle, shares, resets } = await renderControl(0);
++
++      tap(handle, "mouse");
++      drag(handle, "mouse");
++      tap(handle, "mouse");
++      doubleClick(handle);
++
++      expect(resets()).toBe(0);
++      expect(shares).toEqual([]);
++    });
++
++    it("does not reset on a touch drag followed by a touch tap", async () => {
++      const { handle, shares, resets } = await renderControl(0);
++
++      drag(handle, "touch");
++      tap(handle, "touch");
++
++      expect(resets()).toBe(0);
++      expect(shares).toEqual([]);
++    });
++
++    it("does not reset on a touch tap, a drag and a touch tap", async () => {
++      const { handle, resets } = await renderControl(0);
++
++      tap(handle, "touch");
++      drag(handle, "touch");
++      vi.advanceTimersByTime(100);
++      tap(handle, "touch");
++
++      expect(resets()).toBe(0);
++    });
++
++    it("still resets on two mouse clicks and on two touch taps that stay within the tolerance", async () => {
++      const { handle, resets } = await renderControl(0);
++
++      tap(handle, "mouse");
++      tap(handle, "mouse");
++      doubleClick(handle);
++      expect(resets()).toBe(1);
++
++      vi.advanceTimersByTime(1000);
++      tap(handle, "touch");
++      tap(handle, "touch");
++      expect(resets()).toBe(2);
++    });
++  });
++});
++
++async function renderControl(pairHeight = 400): Promise<{ handle: HTMLElement; shares: number[]; resets: () => number; ends: () => number }> {
++  let resets = 0;
++  let ends = 0;
++  const shares: number[] = [];
++  const control = new AppNavigationSplitControl();
++  control.share = 0.5;
++  control.pairHeight = pairHeight;
++  control.onResize = (share) => { shares.push(share); };
++  control.onReset = () => { resets += 1; };
++  control.onResizeEnd = () => { ends += 1; };
++  document.body.append(control);
++  await control.updateComplete;
++  const handle = control.shadowRoot?.querySelector<HTMLElement>(".split-handle");
++  if (handle === null || handle === undefined) throw new Error("Expected the split handle");
++  handle.setPointerCapture = () => undefined;
++  handle.releasePointerCapture = () => undefined;
++  return { handle, shares, resets: () => resets, ends: () => ends };
++}
++
++function tap(target: HTMLElement, pointerType: string): void {
++  pointer(target, "pointerdown", 100, pointerType);
++  pointer(target, "pointerup", 100, pointerType);
++}
++
++function drag(target: HTMLElement, pointerType: string): void {
++  pointer(target, "pointerdown", 100, pointerType);
++  pointer(target, "pointermove", 140, pointerType);
++  pointer(target, "pointerup", 140, pointerType);
++}
++
++function doubleClick(target: HTMLElement): MouseEvent {
++  const event = new MouseEvent("dblclick", { bubbles: true, composed: true, cancelable: true });
++  target.dispatchEvent(event);
++  return event;
++}
++
++function pointer(target: HTMLElement, type: string, clientY: number, pointerType: string, pointerId = 1): void {
++  target.dispatchEvent(new PointerEvent(type, { bubbles: true, composed: true, button: 0, pointerId, clientY, pointerType }));
++}
+diff -ruN -x .git a/src/client/src/components/appShell/AppNavigationSplitControl.ts b/src/client/src/components/appShell/AppNavigationSplitControl.ts
+--- a/src/client/src/components/appShell/AppNavigationSplitControl.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/client/src/components/appShell/AppNavigationSplitControl.ts	2026-12-13 16:57:42.868872336 +0000
+@@ -0,0 +1,176 @@
++import { LitElement, css, html } from "lit";
++import { customElement, property } from "lit/decorators.js";
++import { NAVIGATION_SPLIT_DEFAULT_SHARE, effectiveProjectsShare, projectsShareFromKeyboard } from "../../appShell/panelResizeController";
++
++interface ActiveSplitResize {
++  pointerId: number;
++  startClientY: number;
++  startShare: number;
++  handle: HTMLElement;
++  moved: boolean;
++}
++
++const RESIZE_KEYS = new Set(["ArrowUp", "ArrowDown"]);
++const DOUBLE_TAP_RESET_MS = 420;
++const TAP_MOVE_TOLERANCE_PX = 4;
++const SPLIT_LABEL = "Resize projects and sessions";
++
++/**
++ * Horizontal separator between the projects and sessions sections, modeled on
++ * the panel edge control: it reports the projects share while dragging or on
++ * ↑/↓ and leaves storing it to the owner, which persists once a drag ends.
++ */
++@customElement("app-navigation-split-control")
++export class AppNavigationSplitControl extends LitElement {
++  /** Projects share of the pair as shown, already kept within the minimum heights. */
++  @property({ type: Number }) share = NAVIGATION_SPLIT_DEFAULT_SHARE;
++  /** Combined height of both sections in px; drag and key steps convert with it. */
++  @property({ type: Number }) pairHeight = 0;
++  @property({ attribute: false }) onResize?: (share: number) => void;
++  @property({ attribute: false }) onResizeEnd?: () => void;
++  @property({ attribute: false }) onReset?: () => void;
++
++  private activeResize: ActiveSplitResize | undefined;
++  private lastTapAt = 0;
++  private mouseTapStreak = 0;
++
++  override disconnectedCallback(): void {
++    this.finishActiveResize();
++    super.disconnectedCallback();
++  }
++
++  override render() {
++    return html`
++      <div
++        class="split-handle"
++        role="separator"
++        tabindex="0"
++        aria-label=${SPLIT_LABEL}
++        title=${`${SPLIT_LABEL}. Double-click or double-tap to reset.`}
++        aria-orientation="horizontal"
++        aria-valuemin="0"
++        aria-valuemax="100"
++        aria-valuenow=${String(Math.round(this.share * 100))}
++        @pointerdown=${(event: PointerEvent) => { this.onPointerDown(event); }}
++        @pointermove=${(event: PointerEvent) => { this.onPointerMove(event); }}
++        @pointerup=${(event: PointerEvent) => { this.onPointerUp(event); }}
++        @pointercancel=${(event: PointerEvent) => { this.onPointerCancel(event); }}
++        @dblclick=${(event: MouseEvent) => { this.onDoubleClick(event); }}
++        @keydown=${(event: KeyboardEvent) => { this.onKeyDown(event); }}
++      ></div>
++    `;
++  }
++
++  private onPointerDown(event: PointerEvent): void {
++    if (event.button !== 0 || this.activeResize !== undefined) return;
++    const handle = event.currentTarget;
++    if (!(handle instanceof HTMLElement)) return;
++    event.preventDefault();
++    event.stopPropagation();
++    handle.setPointerCapture(event.pointerId);
++    this.activeResize = { pointerId: event.pointerId, startClientY: event.clientY, startShare: this.share, handle, moved: false };
++    this.toggleAttribute("resizing", true);
++  }
++
++  private onPointerMove(event: PointerEvent): void {
++    const activeResize = this.activeResize;
++    if (activeResize?.pointerId !== event.pointerId) return;
++    event.preventDefault();
++    this.resizeToPointer(activeResize, event.clientY);
++  }
++
++  private onPointerUp(event: PointerEvent): void {
++    const activeResize = this.activeResize;
++    if (activeResize?.pointerId !== event.pointerId) return;
++    event.preventDefault();
++    this.resizeToPointer(activeResize, event.clientY);
++    this.finishActiveResize();
++    if (activeResize.moved) this.forgetTaps();
++    else if (event.pointerType === "mouse") {
++      this.lastTapAt = 0;
++      this.mouseTapStreak = Math.min(this.mouseTapStreak + 1, 2);
++    } else {
++      this.mouseTapStreak = 0;
++      this.registerTapForReset();
++    }
++  }
++
++  /** A drag, a cancel or a tap of the other kind breaks any tap sequence awaiting its second tap. */
++  private forgetTaps(): void {
++    this.lastTapAt = 0;
++    this.mouseTapStreak = 0;
++  }
++
++  /** Past the tap tolerance the border follows the pointer, release position included. */
++  private resizeToPointer(activeResize: ActiveSplitResize, clientY: number): void {
++    if (!activeResize.moved && Math.abs(clientY - activeResize.startClientY) <= TAP_MOVE_TOLERANCE_PX) return;
++    activeResize.moved = true;
++    if (this.pairHeight <= 0) return;
++    const share = activeResize.startShare + (clientY - activeResize.startClientY) / this.pairHeight;
++    this.onResize?.(effectiveProjectsShare(share, this.pairHeight));
++  }
++
++  private onPointerCancel(event: PointerEvent): void {
++    this.forgetTaps();
++    if (this.activeResize?.pointerId !== event.pointerId) return;
++    this.finishActiveResize();
++  }
++
++  /**
++   * The browser decides what a mouse double click is, using the OS interval, so a
++   * mouse resets on that event, but only when no drag broke the last two clicks.
++   * Touch and pen taps count their own interval; their double click is ignored.
++   */
++  private onDoubleClick(event: MouseEvent): void {
++    event.preventDefault();
++    event.stopPropagation();
++    if (this.mouseTapStreak < 2) return;
++    this.mouseTapStreak = 0;
++    this.reset();
++  }
++
++  private onKeyDown(event: KeyboardEvent): void {
++    if (!RESIZE_KEYS.has(event.key)) return;
++    const share = projectsShareFromKeyboard(this.share, event.key, this.pairHeight, event.shiftKey);
++    if (share === undefined) return;
++    event.preventDefault();
++    event.stopPropagation();
++    this.onResize?.(share);
++    this.onResizeEnd?.();
++  }
++
++  private registerTapForReset(): void {
++    const now = Date.now();
++    if (now - this.lastTapAt <= DOUBLE_TAP_RESET_MS) {
++      this.lastTapAt = 0;
++      this.reset();
++      return;
++    }
++    this.lastTapAt = now;
++  }
++
++  private reset(): void {
++    this.finishActiveResize();
++    this.onReset?.();
++  }
++
++  private finishActiveResize(): void {
++    const activeResize = this.activeResize;
++    if (activeResize === undefined) return;
++    try {
++      activeResize.handle.releasePointerCapture(activeResize.pointerId);
++    } catch {
++      // Pointer capture may already be gone if the browser canceled the drag.
++    }
++    this.activeResize = undefined;
++    this.toggleAttribute("resizing", false);
++    this.onResizeEnd?.();
++  }
++
++  static override styles = css`
++    :host { position: relative; flex: 0 0 auto; display: block; height: 0; z-index: 2; }
++    .split-handle { position: absolute; inset: -5px 0; cursor: row-resize; touch-action: none; outline: none; }
++    .split-handle::after { content: ""; position: absolute; top: 50%; right: 0; left: 0; height: 1px; transform: translateY(-50%); background: transparent; transition: height .12s ease, background .12s ease, opacity .12s ease; }
++    .split-handle:hover::after, .split-handle:focus-visible::after, :host([resizing]) .split-handle::after { height: 3px; background: var(--pi-accent); opacity: .72; }
++  `;
++}
 diff -ruN -x .git a/src/client/src/components/shared.ts b/src/client/src/components/shared.ts
---- a/src/client/src/components/shared.ts	2026-10-25 11:04:29.923768348 +0000
-+++ b/src/client/src/components/shared.ts	2026-10-25 11:04:30.055771694 +0000
+--- a/src/client/src/components/shared.ts	2026-12-13 16:57:20.724366419 +0000
++++ b/src/client/src/components/shared.ts	2026-12-13 16:57:20.780367698 +0000
 @@ -370,6 +370,11 @@
      .notification-header { gap: 4px; padding-inline: 8px; }
      .notification-list { padding-inline: 8px; }
@@ -815,8 +2021,8 @@ diff -ruN -x .git a/src/client/src/components/shared.ts b/src/client/src/compone
    .scroll-marker { display: block; height: 0; overflow: hidden; pointer-events: none; }
    .activity-dock { position: absolute; left: 16px; right: 16px; bottom: 12px; z-index: 20; display: flex; align-items: center; gap: 8px; min-width: 0; box-sizing: border-box; border: 1px solid var(--pi-border); border-radius: 999px; background: var(--pi-bg-overlay); color: var(--pi-muted); padding: 8px 12px; font-size: 13px; pointer-events: none; box-shadow: 0 8px 28px var(--pi-shadow); backdrop-filter: blur(6px); }
 diff -ruN -x .git a/src/client/src/controllers/workspaceController.ts b/src/client/src/controllers/workspaceController.ts
---- a/src/client/src/controllers/workspaceController.ts	2026-10-25 11:02:12.416260997 +0000
-+++ b/src/client/src/controllers/workspaceController.ts	2026-10-25 11:04:30.055771694 +0000
+--- a/src/client/src/controllers/workspaceController.ts	2026-12-13 16:55:46.162215720 +0000
++++ b/src/client/src/controllers/workspaceController.ts	2026-12-13 16:57:20.780367698 +0000
 @@ -61,7 +61,7 @@
        const workspaces = await this.api.workspaces(project.id, machineId);
        if (selectedMachineId(this.getState()) !== machineId || this.getState().selectedProject?.id !== project.id) return;
@@ -827,8 +2033,8 @@ diff -ruN -x .git a/src/client/src/controllers/workspaceController.ts b/src/clie
        else if (target?.updateUrl !== false) this.updateUrl();
      } catch (error) {
 diff -ruN -x .git a/src/client/src/controllers/workspaceSelection.test.ts b/src/client/src/controllers/workspaceSelection.test.ts
---- a/src/client/src/controllers/workspaceSelection.test.ts	2026-10-25 11:02:12.416260997 +0000
-+++ b/src/client/src/controllers/workspaceSelection.test.ts	2026-10-25 11:04:30.055771694 +0000
+--- a/src/client/src/controllers/workspaceSelection.test.ts	2026-12-13 16:55:46.162215720 +0000
++++ b/src/client/src/controllers/workspaceSelection.test.ts	2026-12-13 16:57:20.784367789 +0000
 @@ -4,28 +4,16 @@
  import { InMemoryWorkspaceSelectionMemory, selectPreferredWorkspace, SessionStorageWorkspaceSelectionMemory } from "./workspaceSelection";
  
@@ -865,8 +2071,8 @@ diff -ruN -x .git a/src/client/src/controllers/workspaceSelection.test.ts b/src/
  });
  
 diff -ruN -x .git a/src/client/src/controllers/workspaceSelection.ts b/src/client/src/controllers/workspaceSelection.ts
---- a/src/client/src/controllers/workspaceSelection.ts	2026-10-25 11:02:12.416260997 +0000
-+++ b/src/client/src/controllers/workspaceSelection.ts	2026-10-25 11:04:30.055771694 +0000
+--- a/src/client/src/controllers/workspaceSelection.ts	2026-12-13 16:55:46.166215811 +0000
++++ b/src/client/src/controllers/workspaceSelection.ts	2026-12-13 16:57:20.784367789 +0000
 @@ -45,12 +45,7 @@
    }
  }

@@ -1,6 +1,6 @@
 diff -ruN -x .git a/src/client/src/chatGroups.ts b/src/client/src/chatGroups.ts
---- a/src/client/src/chatGroups.ts	2026-11-29 10:33:30.151191001 +0000
-+++ b/src/client/src/chatGroups.ts	2026-11-29 12:13:19.371685994 +0000
+--- a/src/client/src/chatGroups.ts	2026-12-13 12:59:19.420538084 +0000
++++ b/src/client/src/chatGroups.ts	2026-12-13 12:59:24.192655483 +0000
 @@ -108,6 +108,6 @@
  
  function isReadablePart(message: ChatLine, part: ChatPart): boolean {
@@ -10,17 +10,17 @@ diff -ruN -x .git a/src/client/src/chatGroups.ts b/src/client/src/chatGroups.ts
    return part.type === "text" && (message.role === "user" || message.role === "assistant" || message.role === "system" || message.role === "bash");
  }
 diff -ruN -x .git a/src/client/src/chatHistoryCache.ts b/src/client/src/chatHistoryCache.ts
---- a/src/client/src/chatHistoryCache.ts	2026-11-29 10:33:30.151191001 +0000
-+++ b/src/client/src/chatHistoryCache.ts	2026-11-29 12:13:19.375686100 +0000
+--- a/src/client/src/chatHistoryCache.ts	2026-12-13 12:59:19.420538084 +0000
++++ b/src/client/src/chatHistoryCache.ts	2026-12-13 12:59:24.304658238 +0000
 @@ -1,4 +1,4 @@
 -const CACHE_PREFIX = "pi-web:chat-history:v3:";
-+const CACHE_PREFIX = "pi-web:chat-history:v4:";
++const CACHE_PREFIX = "pi-web:chat-history:v5:";
  const CACHE_TTL_MS = 30 * 60 * 1000;
  
  export interface RawMessagePage {
 diff -ruN -x .git a/src/client/src/chatMessages.ts b/src/client/src/chatMessages.ts
---- a/src/client/src/chatMessages.ts	2026-11-29 10:33:30.195192083 +0000
-+++ b/src/client/src/chatMessages.ts	2026-11-29 14:25:30.924244710 +0000
+--- a/src/client/src/chatMessages.ts	2026-12-13 12:59:20.004552451 +0000
++++ b/src/client/src/chatMessages.ts	2026-12-13 12:59:24.196655581 +0000
 @@ -52,7 +52,14 @@
  }
  
@@ -101,7 +101,7 @@ diff -ruN -x .git a/src/client/src/chatMessages.ts b/src/client/src/chatMessages
        }
 diff -ruN -x .git a/src/client/src/chatNotice.ts b/src/client/src/chatNotice.ts
 --- a/src/client/src/chatNotice.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/client/src/chatNotice.ts	2026-11-29 12:13:19.219681976 +0000
++++ b/src/client/src/chatNotice.ts	2026-12-13 12:59:24.196655581 +0000
 @@ -0,0 +1,25 @@
 +import { SESSION_NOTICE_DETAILS_BYTES, SESSION_NOTICE_TEXT_BYTES } from "../../shared/sessionNotice";
 +import type { ChatLine, ChatPart } from "./components/shared";
@@ -130,7 +130,7 @@ diff -ruN -x .git a/src/client/src/chatNotice.ts b/src/client/src/chatNotice.ts
 +}
 diff -ruN -x .git a/src/client/src/chatNotices.test.ts b/src/client/src/chatNotices.test.ts
 --- a/src/client/src/chatNotices.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/client/src/chatNotices.test.ts	2026-11-29 14:23:56.994014666 +0000
++++ b/src/client/src/chatNotices.test.ts	2026-12-13 12:59:24.196655581 +0000
 @@ -0,0 +1,391 @@
 +import { describe, expect, it } from "vitest";
 +import { groupChatMessages } from "./chatGroups";
@@ -524,8 +524,8 @@ diff -ruN -x .git a/src/client/src/chatNotices.test.ts b/src/client/src/chatNoti
 +  });
 +});
 diff -ruN -x .git a/src/client/src/chatTranscript.ts b/src/client/src/chatTranscript.ts
---- a/src/client/src/chatTranscript.ts	2026-11-29 10:33:30.195192083 +0000
-+++ b/src/client/src/chatTranscript.ts	2026-11-29 14:25:30.916244520 +0000
+--- a/src/client/src/chatTranscript.ts	2026-12-13 12:59:20.004552451 +0000
++++ b/src/client/src/chatTranscript.ts	2026-12-13 12:59:24.196655581 +0000
 @@ -21,6 +21,8 @@
    content: unknown;
    details: unknown;
@@ -674,7 +674,7 @@ diff -ruN -x .git a/src/client/src/chatTranscript.ts b/src/client/src/chatTransc
  function appendLine(messages: ChatLine[], line: ChatLine): ChatLine[] {
 diff -ruN -x .git a/src/client/src/components/ChatView.notices.test.ts b/src/client/src/components/ChatView.notices.test.ts
 --- a/src/client/src/components/ChatView.notices.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/client/src/components/ChatView.notices.test.ts	2026-11-29 12:13:19.219681976 +0000
++++ b/src/client/src/components/ChatView.notices.test.ts	2026-12-13 12:59:24.196655581 +0000
 @@ -0,0 +1,82 @@
 +// @vitest-environment happy-dom
 +
@@ -759,8 +759,8 @@ diff -ruN -x .git a/src/client/src/components/ChatView.notices.test.ts b/src/cli
 +  });
 +});
 diff -ruN -x .git a/src/client/src/components/ChatView.ts b/src/client/src/components/ChatView.ts
---- a/src/client/src/components/ChatView.ts	2026-11-29 10:33:30.159191199 +0000
-+++ b/src/client/src/components/ChatView.ts	2026-11-29 12:13:19.379686205 +0000
+--- a/src/client/src/components/ChatView.ts	2026-12-13 12:59:19.424538182 +0000
++++ b/src/client/src/components/ChatView.ts	2026-12-13 12:59:24.200655679 +0000
 @@ -5,6 +5,7 @@
  import { chatCardKey, chatCardOpen, eventsGroupDisclosureMode, groupDisclosureOpen, lastDisclosureCards, lastEventsGroupIndex, type PiWebPartDisclosureKind } from "../chatDisclosureModes";
  import { chatGroupPartLabel, DEFAULT_EVENTS_GROUP_LIMIT, groupChatMessages, summarizeChatGroup, type ChatGroup } from "../chatGroups";
@@ -802,8 +802,8 @@ diff -ruN -x .git a/src/client/src/components/ChatView.ts b/src/client/src/compo
        <details class="part tool-result" ?open=${this.partOpen("toolResult", cardKey, part.isError)}>
          <summary>${part.isError ? "✖" : "✓"} ${part.toolName} result</summary>
 diff -ruN -x .git a/src/client/src/components/shared.ts b/src/client/src/components/shared.ts
---- a/src/client/src/components/shared.ts	2026-11-29 10:33:30.199192182 +0000
-+++ b/src/client/src/components/shared.ts	2026-11-29 14:25:16.879910907 +0000
+--- a/src/client/src/components/shared.ts	2026-12-13 12:59:20.008552550 +0000
++++ b/src/client/src/components/shared.ts	2026-12-13 12:59:24.200655679 +0000
 @@ -1,5 +1,6 @@
  import { css, html, svg, type TemplateResult } from "lit";
  import type { AskUserOutcome } from "../../../shared/apiTypes";
@@ -857,8 +857,8 @@ diff -ruN -x .git a/src/client/src/components/shared.ts b/src/client/src/compone
    .msg-actions { flex: 0 0 auto; display: inline-flex; gap: 6px; opacity: 0; transition: opacity .12s ease; }
 diff -ruN -x .git a/src/server/sessions/piSessionService.notices.test.ts b/src/server/sessions/piSessionService.notices.test.ts
 --- a/src/server/sessions/piSessionService.notices.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/server/sessions/piSessionService.notices.test.ts	2026-11-29 14:28:45.860889078 +0000
-@@ -0,0 +1,251 @@
++++ b/src/server/sessions/piSessionService.notices.test.ts	2026-12-13 12:59:24.304658238 +0000
+@@ -0,0 +1,270 @@
 +import { SessionManager } from "@earendil-works/pi-coding-agent";
 +import { describe, expect, it } from "vitest";
 +import type { SessionUiEvent } from "../../shared/apiTypes.js";
@@ -934,6 +934,25 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.notices.test.ts b/src/s
 +      { role: "system", source: "compaction", content: "Compacted history:\n\nshort", timestamp: TIME },
 +      { role: "notice", customType: "llm-retry", level: "error", text: "after compaction", details: "line 1\n  line 2", entryId: "n2", timestamp: TIME },
 +      { role: "user", content: [{ type: "text", text: "second" }] },
++    ]);
++    await service.dispose();
++  });
++
++  it("turns every usage entry into its own usage card with a summary and the whole entry as details", async () => {
++    const warm = { type: "usage", id: "u1", parentId: null, timestamp: TIME, kind: "cache_warm", provider: "anthropic", model: "claude-opus-5-5", usage: { cacheRead: 112653, cost: { total: 0.0225586 } } };
++    const bare = { type: "usage", id: "u2", parentId: "u1", timestamp: TIME, usage: { cacheRead: "many", cost: { total: -1 } } };
++    const nearThousand = { type: "usage", id: "u3", parentId: "u2", timestamp: TIME, usage: { cacheRead: 999.6 } };
++    const nearMillion = { type: "usage", id: "u4", parentId: "u3", timestamp: TIME, usage: { cacheRead: 999_999 } };
++    const { service } = await onlineService(() => [userEntry("first"), warm, bare, nearThousand, nearMillion]);
++
++    const page = await service.messages(sessionRef("session-1"));
++
++    expect(page.total).toBe(5);
++    expect(page.messages.slice(1)).toEqual([
++      { role: "notice", customType: "usage", level: "info", text: "cache_warm claude-opus-5-5: $0.0226, cache read 112.65k", details: JSON.stringify(warm, null, 2), entryId: "u1", timestamp: TIME },
++      { role: "notice", customType: "usage", level: "info", text: "usage entry", details: JSON.stringify(bare, null, 2), entryId: "u2", timestamp: TIME },
++      { role: "notice", customType: "usage", level: "info", text: "cache read 1.00k", details: JSON.stringify(nearThousand, null, 2), entryId: "u3", timestamp: TIME },
++      { role: "notice", customType: "usage", level: "info", text: "cache read 1.00M", details: JSON.stringify(nearMillion, null, 2), entryId: "u4", timestamp: TIME },
 +    ]);
 +    await service.dispose();
 +  });
@@ -1111,8 +1130,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.notices.test.ts b/src/s
 +  });
 +});
 diff -ruN -x .git a/src/server/sessions/piSessionService.promptQueue.test.ts b/src/server/sessions/piSessionService.promptQueue.test.ts
---- a/src/server/sessions/piSessionService.promptQueue.test.ts	2026-11-29 10:33:30.047188446 +0000
-+++ b/src/server/sessions/piSessionService.promptQueue.test.ts	2026-11-29 14:23:56.998014760 +0000
+--- a/src/server/sessions/piSessionService.promptQueue.test.ts	2026-12-13 12:58:37.571508492 +0000
++++ b/src/server/sessions/piSessionService.promptQueue.test.ts	2026-12-13 12:59:24.200655679 +0000
 @@ -52,6 +52,9 @@
  
      await service.prompt(sessionRef("echo-session"), "Build the thing");
@@ -1124,8 +1143,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.promptQueue.test.ts b/s
      // The client optimistically renders command-forwarded prompts (e.g. /skill:*),
      // so the server must not publish a second copy via message.append.
 diff -ruN -x .git a/src/server/sessions/piSessionService.spawnSubsession.test.ts b/src/server/sessions/piSessionService.spawnSubsession.test.ts
---- a/src/server/sessions/piSessionService.spawnSubsession.test.ts	2026-11-29 10:33:30.179191690 +0000
-+++ b/src/server/sessions/piSessionService.spawnSubsession.test.ts	2026-11-29 12:13:19.379686205 +0000
+--- a/src/server/sessions/piSessionService.spawnSubsession.test.ts	2026-12-13 12:59:19.760546449 +0000
++++ b/src/server/sessions/piSessionService.spawnSubsession.test.ts	2026-12-13 12:59:24.204655778 +0000
 @@ -1082,6 +1082,37 @@
        await service.dispose();
      });
@@ -1165,8 +1184,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.spawnSubsession.test.ts
        const { service } = subsessionService({ allowed: true, cwd: "/workspace" });
        await service.start("/workspace");
 diff -ruN -x .git a/src/server/sessions/piSessionService.toolInput.test.ts b/src/server/sessions/piSessionService.toolInput.test.ts
---- a/src/server/sessions/piSessionService.toolInput.test.ts	2026-11-29 10:33:30.207192378 +0000
-+++ b/src/server/sessions/piSessionService.toolInput.test.ts	2026-11-29 14:23:56.998014760 +0000
+--- a/src/server/sessions/piSessionService.toolInput.test.ts	2026-12-13 12:59:20.012552648 +0000
++++ b/src/server/sessions/piSessionService.toolInput.test.ts	2026-12-13 12:59:24.204655778 +0000
 @@ -322,7 +322,7 @@
      branch.push({ type: "message", message: { role: "user", content: "hello" } });
      const after = await service.streamSnapshot(sessionRef("session-1"));
@@ -1177,8 +1196,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.toolInput.test.ts b/src
      release();
      await running;
 diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/sessions/piSessionService.ts
---- a/src/server/sessions/piSessionService.ts	2026-11-29 10:33:30.211192477 +0000
-+++ b/src/server/sessions/piSessionService.ts	2026-11-29 14:25:30.932244900 +0000
+--- a/src/server/sessions/piSessionService.ts	2026-12-13 12:59:20.016552747 +0000
++++ b/src/server/sessions/piSessionService.ts	2026-12-13 12:59:24.304658238 +0000
 @@ -31,6 +31,7 @@
  import type { ClientArchiveSessionsResponse, ClientCommand, ClientCommandResult, ClientMessagePage, ClientSession, ClientSessionCleanupExecuteResponse, ClientSessionCleanupPreviewResponse, ClientSessionModel, ClientSessionModelCatalogEntry, ClientSessionStatus, ClientSessionTreeForkRequest, ClientSessionTreeForkResult, ClientSessionTreeNavigateRequest, ClientSessionTreeNavigateResult, ClientThinkingLevel, SessionRunningShell, SessionRunningTool, SessionStreamSnapshot, SessionUiEvent } from "../types.js";
  import { projectBrowserMessage, projectBrowserMessageResponse } from "../browserMessageProjection.js";
@@ -1259,7 +1278,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
        const level = getString(entry, "thinkingLevel");
        if (level !== undefined) thinkingLevel = level;
      }
-+    else if (entry["type"] === "custom" && options.notices === true) {
++    else if ((entry["type"] === "custom" || entry["type"] === "usage") && options.notices === true) {
 +      const notice = sessionNoticeMessage(entry);
 +      if (notice !== undefined) messages.push(notice);
 +    }
@@ -1280,20 +1299,22 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  
 diff -ruN -x .git a/src/server/sessions/sessionNoticeEntry.ts b/src/server/sessions/sessionNoticeEntry.ts
 --- a/src/server/sessions/sessionNoticeEntry.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/server/sessions/sessionNoticeEntry.ts	2026-11-29 14:24:13.926416219 +0000
-@@ -0,0 +1,58 @@
++++ b/src/server/sessions/sessionNoticeEntry.ts	2026-12-13 12:59:24.300658140 +0000
+@@ -0,0 +1,121 @@
 +import { SESSION_NOTICE_DETAILS_BYTES, SESSION_NOTICE_TEXT_BYTES, type SessionNoticeLevel, type SessionNoticeMessage } from "../../shared/sessionNotice.js";
 +
 +const NOTICE_LEVELS: readonly SessionNoticeLevel[] = ["info", "warning", "error"];
 +
 +/**
 + * The chat line of a `custom` session entry that an extension marked as a notice
-+ * with `data.notice.text`, or undefined for any other entry. Only the browser
-+ * transcript uses it: pi keeps `custom` entries out of the model context, and
-+ * subsession tools must not see them either.
++ * with `data.notice.text`, or of a `usage` entry, or undefined for any other
++ * entry. Only the browser transcript uses it: pi keeps both out of the model
++ * context, and subsession tools must not see them either.
 + */
 +export function sessionNoticeMessage(entry: unknown): SessionNoticeMessage | undefined {
-+  if (!isRecord(entry) || entry["type"] !== "custom") return undefined;
++  if (!isRecord(entry)) return undefined;
++  if (entry["type"] === "usage") return usageNoticeMessage(entry);
++  if (entry["type"] !== "custom") return undefined;
 +  const data = entry["data"];
 +  const notice = isRecord(data) ? data["notice"] : undefined;
 +  if (!isRecord(notice)) return undefined;
@@ -1321,6 +1342,67 @@ diff -ruN -x .git a/src/server/sessions/sessionNoticeEntry.ts b/src/server/sessi
 +}
 +
 +/**
++ * The card of a `usage` entry, which pi writes for model calls outside the
++ * conversation such as prompt cache warming. Every entry is its own card: the
++ * text names the call and its cost, the details carry the whole entry.
++ */
++function usageNoticeMessage(entry: Record<string, unknown>): SessionNoticeMessage {
++  const text = truncateNoticeString(usageNoticeText(entry), SESSION_NOTICE_TEXT_BYTES);
++  const details = usageNoticeDetails(entry);
++  const entryId = nonEmptyString(entry["id"]);
++  const timestamp = nonEmptyString(entry["timestamp"]);
++  return {
++    role: "notice",
++    customType: "usage",
++    level: "info",
++    text: text.message,
++    ...(text.truncated ? { textTruncated: true } : {}),
++    ...(details === undefined ? {} : { details: details.message }),
++    ...(details?.truncated === true ? { detailsTruncated: true } : {}),
++    ...(entryId === undefined ? {} : { entryId }),
++    ...(timestamp === undefined ? {} : { timestamp }),
++  };
++}
++
++/** `<kind> <model>: $<cost>, cache read <tokens>` without missing or invalid parts, or `usage entry`. */
++function usageNoticeText(entry: Record<string, unknown>): string {
++  const rawUsage = entry["usage"];
++  const usage = isRecord(rawUsage) ? rawUsage : undefined;
++  const rawCost = usage?.["cost"];
++  const cost = isRecord(rawCost) ? rawCost : undefined;
++  const totalCost = nonNegativeNumber(cost?.["total"]);
++  const cacheRead = nonNegativeNumber(usage?.["cacheRead"]);
++  const subject = [nonEmptyString(entry["kind"]), nonEmptyString(entry["model"])].filter((part) => part !== undefined).join(" ");
++  const figures = [
++    ...(totalCost === undefined ? [] : [`$${totalCost.toFixed(4)}`]),
++    ...(cacheRead === undefined ? [] : [`cache read ${formatTokenCount(cacheRead)}`]),
++  ].join(", ");
++  if (subject === "") return figures === "" ? "usage entry" : figures;
++  return figures === "" ? subject : `${subject}: ${figures}`;
++}
++
++function usageNoticeDetails(entry: Record<string, unknown>): { message: string; truncated: boolean } | undefined {
++  try {
++    return truncateNoticeString(JSON.stringify(entry, null, 2), SESSION_NOTICE_DETAILS_BYTES);
++  } catch {
++    // A live entry comes from the extension host and may not serialize; the card stays without details.
++    return undefined;
++  }
++}
++
++function formatTokenCount(count: number): string {
++  const rounded = Math.round(count);
++  if (rounded < 1000) return String(rounded);
++  const thousands = (count / 1000).toFixed(2);
++  if (Number(thousands) < 1000) return `${thousands}k`;
++  return `${(count / 1_000_000).toFixed(2)}M`;
++}
++
++function nonNegativeNumber(value: unknown): number | undefined {
++  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
++}
++
++/**
 + * Cuts a string to `maxBytes` of UTF-8 on a code point boundary, like the tray
 + * does. This runs on every history build, so the work is bounded by the limit
 + * and not by the length of the string: nothing is encoded per code point and a
@@ -1342,8 +1424,8 @@ diff -ruN -x .git a/src/server/sessions/sessionNoticeEntry.ts b/src/server/sessi
 +}
 diff -ruN -x .git a/src/shared/sessionNotice.ts b/src/shared/sessionNotice.ts
 --- a/src/shared/sessionNotice.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/shared/sessionNotice.ts	2026-11-29 12:13:19.219681976 +0000
-@@ -0,0 +1,23 @@
++++ b/src/shared/sessionNotice.ts	2026-12-13 12:59:24.300658140 +0000
+@@ -0,0 +1,24 @@
 +/** UTF-8 byte caps of a notice entry's text and details in the chat, cut at a code point boundary. */
 +export const SESSION_NOTICE_TEXT_BYTES = 8 * 1024;
 +export const SESSION_NOTICE_DETAILS_BYTES = 64 * 1024;
@@ -1351,8 +1433,9 @@ diff -ruN -x .git a/src/shared/sessionNotice.ts b/src/shared/sessionNotice.ts
 +export type SessionNoticeLevel = "info" | "warning" | "error";
 +
 +/**
-+ * A pi `custom` session entry with a valid `data.notice`, as history pages and
-+ * live `message.append` events carry it. The flags mark a cut text or details.
++ * A pi `custom` session entry with a valid `data.notice`, or a `usage` entry, as
++ * history pages and live `message.append` events carry it. The flags mark a cut
++ * text or details.
 + */
 +export interface SessionNoticeMessage {
 +  role: "notice";
