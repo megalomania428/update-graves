@@ -1,0 +1,2362 @@
+diff -ruN -x .git a/packages/ai/src/types.ts b/packages/ai/src/types.ts
+--- a/packages/ai/src/types.ts	2026-12-12 15:48:53.490252033 +0000
++++ b/packages/ai/src/types.ts	2026-12-12 17:17:31.163922010 +0000
+@@ -107,6 +107,13 @@
+ // Base options all providers share
+ export type CacheRetention = "none" | "short" | "long";
+ 
++/**
++ * Best-effort prompt cache lifetime in seconds for each retention tier a request can ask for.
++ * A missing tier means the lifetime is unknown and pi does not warm such caches,
++ * except on the built-in Anthropic and Z.AI endpoints, which have a fallback lifetime.
++ */
++export type ModelPromptCache = Partial<Record<Exclude<CacheRetention, "none">, number>>;
++
+ export type Transport = "sse" | "websocket" | "websocket-cached" | "auto";
+ 
+ /** Provider-scoped environment overrides. Values take precedence over process.env. */
+@@ -854,6 +861,8 @@
+ 	thinkingLevelMap?: ThinkingLevelMap;
+ 	input: ("text" | "image")[];
+ 	cost: ModelCost;
++	/** Prompt cache lifetimes per retention tier. Without a tier pi does not warm the cache, except on built-in Anthropic and Z.AI endpoints. */
++	promptCache?: ModelPromptCache;
+ 	contextWindow: number;
+ 	maxTokens: number;
+ 	/** Default sampling parameters for this model. See {@link StreamOptions.samplingParams}; per-request keys override these. */
+diff -ruN -x .git a/packages/ai/test/cache-retention.test.ts b/packages/ai/test/cache-retention.test.ts
+--- a/packages/ai/test/cache-retention.test.ts	2026-12-12 15:48:53.502252335 +0000
++++ b/packages/ai/test/cache-retention.test.ts	2026-12-12 15:49:42.539486967 +0000
+@@ -240,6 +240,13 @@
+ 	});
+ 
+ 	describe("OpenAI Responses Provider", () => {
++		it.each(["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-6-astra"] as const)(
++			"does not enable cache warming from the documented TTL alone for %s",
++			(modelId) => {
++				expect(getModel("openai", modelId).promptCache).toBeUndefined();
++			},
++		);
++
+ 		it.skipIf(!process.env.OPENAI_API_KEY)(
+ 			"should not set prompt_cache_retention when PI_CACHE_RETENTION is not set",
+ 			async () => {
+diff -ruN -x .git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
+--- a/packages/coding-agent/src/core/agent-session.ts	2026-12-12 15:48:53.618255253 +0000
++++ b/packages/coding-agent/src/core/agent-session.ts	2026-12-12 15:49:52.359734433 +0000
+@@ -53,6 +53,7 @@
+ import { normalizeToolResultImages } from "../utils/tool-result-images.ts";
+ import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.ts";
+ import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
++import type { CacheWarmer, CacheWarmingStatus } from "./cache-warmer.ts";
+ import {
+ 	type CompactionPreparation,
+ 	type CompactionResult,
+@@ -104,7 +105,7 @@
+ import { exportSessionToJsonl } from "./session-export.ts";
+ import type { BranchSummaryEntry, CompactionEntry, SessionEntry, SessionManager } from "./session-manager.ts";
+ import { getLatestCompactionEntry } from "./session-manager.ts";
+-import type { SettingsManager } from "./settings-manager.ts";
++import type { CacheWarmingMode, SettingsManager } from "./settings-manager.ts";
+ import type { SlashCommandInfo } from "./slash-commands.ts";
+ import { createSyntheticSourceInfo, type SourceInfo } from "./source-info.ts";
+ import { type BuildSystemPromptOptions, buildSystemPrompt } from "./system-prompt.ts";
+@@ -210,6 +211,8 @@
+ 	customTools?: ToolDefinition[];
+ 	/** Canonical model/auth runtime used by coding-agent internals. */
+ 	modelRuntime: ModelRuntime;
++	/** Keeps the prompt cache entry of the last session request warm. */
++	cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
+ 	/** Initial active built-in tool names. Default: [read, bash, edit, write] */
+ 	initialActiveToolNames?: string[];
+ 	/** Optional allowlist of tool names. When provided, only these tool names are exposed. */
+@@ -369,6 +372,7 @@
+ 	private _extensionErrorUnsubscriber?: () => void;
+ 
+ 	private _modelRuntime: ModelRuntime;
++	private _cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
+ 
+ 	// Tool registry for extension getTools/setTools
+ 	private _toolRegistry: Map<string, AgentTool> = new Map();
+@@ -390,6 +394,10 @@
+ 		this._customTools = config.customTools ?? [];
+ 		this._cwd = config.cwd;
+ 		this._modelRuntime = config.modelRuntime;
++		this._cacheWarmer = config.cacheWarmer;
++		if (this._cacheWarmer) {
++			this._cacheWarmer.onWarmed = (entry) => this._emit({ type: "entry_appended", entry });
++		}
+ 		this._extensionRunnerRef = config.extensionRunnerRef;
+ 		this._initialActiveToolNames = config.initialActiveToolNames;
+ 		this._allowedToolNames = config.allowedToolNames ? new Set(config.allowedToolNames) : undefined;
+@@ -627,6 +635,7 @@
+ 	}
+ 
+ 	private async _emitAgentSettled(): Promise<void> {
++		this._cacheWarmer?.onAgentSettled();
+ 		this._isAgentRunActive = false;
+ 		try {
+ 			await this._extensionRunner.emit({ type: "agent_settled" });
+@@ -894,6 +903,10 @@
+ 		);
+ 		this._disconnectFromAgent();
+ 		this._eventListeners = [];
++		if (this._cacheWarmer) {
++			this._cacheWarmer.onWarmed = undefined;
++			this._cacheWarmer.cancel();
++		}
+ 		cleanupSessionResources(this.sessionId);
+ 	}
+ 
+@@ -906,6 +919,17 @@
+ 		return this.agent.state;
+ 	}
+ 
++	/** Current cache-warming state and the policy inputs that produced it. */
++	get cacheWarmingStatus(): CacheWarmingStatus | undefined {
++		return this._cacheWarmer?.status;
++	}
++
++	/** Persist the cache-warming mode and immediately reconcile active warming. */
++	setCacheWarmingMode(mode: CacheWarmingMode): void {
++		this.settingsManager.setCacheWarmingMode(mode);
++		this._cacheWarmer?.onModeChanged();
++	}
++
+ 	/** Current model (may be undefined if not yet selected) */
+ 	get model(): Model<any> | undefined {
+ 		return this.agent.state.model;
+@@ -3337,7 +3361,9 @@
+ 		const usageTotals = createUsageTotals();
+ 
+ 		for (const entry of this.sessionManager.getEntries()) {
+-			if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
++			if (entry.type === "usage") {
++				addUsageToTotals(usageTotals, entry.usage);
++			} else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
+ 				addUsageToTotals(usageTotals, entry.usage);
+ 			}
+ 			if (entry.type !== "message") continue;
+diff -ruN -x .git a/packages/coding-agent/src/core/cache-stats.ts b/packages/coding-agent/src/core/cache-stats.ts
+--- a/packages/coding-agent/src/core/cache-stats.ts	2026-12-12 15:48:53.618255253 +0000
++++ b/packages/coding-agent/src/core/cache-stats.ts	2026-12-12 15:49:42.543487069 +0000
+@@ -117,7 +117,17 @@
+ 			prev = undefined;
+ 			continue;
+ 		}
+-		if (entry.type === "message" && entry.message.role === "assistant") {
++		if (entry.type === "usage" && entry.kind === "cache_warm") {
++			const promptTokens = entry.usage.input + entry.usage.cacheRead + entry.usage.cacheWrite;
++			if (promptTokens > 0) {
++				prev = {
++					promptTokens,
++					modelKey: `${entry.provider}/${entry.model}`,
++					timestamp: Date.parse(entry.timestamp),
++					reportedCache: true,
++				};
++			}
++		} else if (entry.type === "message" && entry.message.role === "assistant") {
+ 			const miss = detectMiss(prev, entry.message, models);
+ 			if (miss) {
+ 				totals.missedTokens += miss.missedTokens;
+diff -ruN -x .git a/packages/coding-agent/src/core/cache-warmer.ts b/packages/coding-agent/src/core/cache-warmer.ts
+--- a/packages/coding-agent/src/core/cache-warmer.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/packages/coding-agent/src/core/cache-warmer.ts	2026-12-12 17:57:33.299203798 +0000
+@@ -0,0 +1,528 @@
++import {
++	type Api,
++	type Context,
++	calculateCost,
++	type Model,
++	type ModelsSimpleStreamOptions,
++	type SimpleStreamOptions,
++	type Usage,
++} from "@earendil-works/pi-ai";
++import { getProviderEnvValue } from "@earendil-works/pi-ai/utils/provider-env";
++import type { ModelRuntime } from "./model-runtime.ts";
++import type { SessionEntry, SessionManager, UsageEntry } from "./session-manager.ts";
++import type { CacheWarmingMode } from "./settings-manager.ts";
++
++/** Streaming warming never continues past this long after the real request that started it. */
++const MAX_WARMING_AGE_MS = 60 * 60_000;
++/** Idle warming uses a shorter horizon because continuation estimates become less reliable with age. */
++const MAX_IDLE_WARMING_AGE_MS = 30 * 60_000;
++/** A refresh is sent only when it is expected to save at least this many dollars. */
++const CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS = 0.05;
++/**
++ * Chance that a real request arrives before the cache entry expires while the
++ * agent sits idle. Measured from our own usage; per-session estimates were not
++ * better than this constant.
++ */
++const IDLE_CONTINUATION_PROBABILITY = 0.15;
++
++/** Pause before the first retry of a failed refresh; it doubles per failure and stops after `CACHE_WARMING_MAX_RETRIES`. */
++const CACHE_WARMING_RETRY_DELAY_MS = 5_000;
++/** Short cap: the margin before expiry grows with the TTL (180 s at 3600 s), so a deadline alone would allow dozens of requests. */
++const CACHE_WARMING_MAX_RETRIES = 4;
++
++/** Refresh at 90% of the TTL while preserving at least ten seconds of margin. */
++export function getCacheWarmingDelayMs(ttlMs: number): number | undefined {
++	if (ttlMs <= 10_000) return undefined;
++	return Math.max(1, Math.floor(Math.min(ttlMs * 0.9, ttlMs - 10_000)));
++}
++
++/** Prompt cache lifetime in seconds of a built-in endpoint, for models without their own `promptCache` tier. */
++interface FallbackPromptCache {
++	provider: string;
++	api: Api;
++	baseUrl: string;
++	promptCache: Partial<Record<"short" | "long", number>>;
++}
++
++/**
++ * The model data of this release carries no `promptCache`. Only the built-in endpoints
++ * below get a fallback, so custom models on other endpoints and proxies stay unwarmed.
++ */
++const FALLBACK_PROMPT_CACHES: readonly FallbackPromptCache[] = [
++	{
++		provider: "anthropic",
++		api: "anthropic-messages",
++		baseUrl: "https://api.anthropic.com",
++		promptCache: { short: 300, long: 3600 },
++	},
++	{
++		provider: "zai",
++		api: "openai-completions",
++		baseUrl: "https://api.z.ai/api/coding/paas/v4",
++		promptCache: { short: 300 },
++	},
++];
++
++function getFallbackPromptCacheSeconds(model: Model<Api>, retention: "short" | "long"): number | undefined {
++	const baseUrl = model.baseUrl.replace(/\/+$/, "");
++	const fallback = FALLBACK_PROMPT_CACHES.find(
++		(entry) => entry.provider === model.provider && entry.api === model.api && entry.baseUrl === baseUrl,
++	);
++	if (!fallback) return undefined;
++	// Without long retention support the Anthropic adapter sends the default five-minute cache.
++	const longUnsupported =
++		model.api === "anthropic-messages" &&
++		(model as Model<"anthropic-messages">).compat?.supportsLongCacheRetention === false;
++	return fallback.promptCache[retention === "long" && longUnsupported ? "short" : retention];
++}
++
++/**
++ * Lifetime of the prompt cache entry a request writes, from the model's
++ * `promptCache` tier for the retention the request used, or else the built-in
++ * endpoint fallback. Undefined when neither has a lifetime for that tier or
++ * caching is off.
++ */
++export function getPromptCacheTtlMs(model: Model<Api>, options: SimpleStreamOptions | undefined): number | undefined {
++	const retention =
++		options?.cacheRetention ??
++		(getProviderEnvValue("PI_CACHE_RETENTION", options?.env) === "long" ? "long" : "short");
++	if (retention === "none") return undefined;
++	const seconds = model.promptCache?.[retention] ?? getFallbackPromptCacheSeconds(model, retention);
++	return seconds === undefined ? undefined : seconds * 1000;
++}
++
++/**
++ * Whether replaying the request with a one-token output cap leaves its cache
++ * entry untouched. Anthropic's budget-based thinking (Claude models without
++ * adaptive thinking) derives `budget_tokens` from `max_tokens`; the replay
++ * would get a different budget, which Anthropic keys the message cache on,
++ * and the model could still think for thousands of tokens.
++ */
++export function isReplayable(model: Model<Api>, options: SimpleStreamOptions | undefined): boolean {
++	if (!options?.reasoning || model.api !== "anthropic-messages") return true;
++	return (model as Model<"anthropic-messages">).compat?.forceAdaptiveThinking === true;
++}
++
++/** Prompt size of the most recent real request on the branch, as reported by the provider. */
++function lastPromptTokens(entries: SessionEntry[]): number {
++	for (let index = entries.length - 1; index >= 0; index--) {
++		const entry = entries[index];
++		if (entry.type === "message" && entry.message.role === "assistant") {
++			const usage = entry.message.usage;
++			return usage.input + usage.cacheRead + usage.cacheWrite;
++		}
++	}
++	return 0;
++}
++
++function price(
++	model: Model<Api>,
++	tokens: Partial<Pick<Usage, "input" | "output" | "cacheRead" | "cacheWrite">>,
++): number {
++	const usage: Usage = {
++		input: 0,
++		output: 0,
++		cacheRead: 0,
++		cacheWrite: 0,
++		totalTokens: 0,
++		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
++		...tokens,
++	};
++	return calculateCost(model, usage).total;
++}
++
++export type CacheWarmingAction = "warm" | "stop";
++
++/** Inputs and outcome of one warm-or-stop decision, as shown by `/session`. */
++export interface CacheWarmingDecision {
++	/** "streaming" while the agent run that sent the request is still active. */
++	phase: "streaming" | "idle";
++	/** Price of this refresh: a cache read of the prompt plus one output token. */
++	warmCost: number;
++	/** Extra price of the next real request if the cache entry is lost. */
++	missCost: number;
++	/** Estimated chance that a real request arrives before the entry expires. */
++	continuationProbability: number;
++	/** `continuationProbability * missCost - warmCost`. */
++	expectedSavings: number;
++	/** False when the prompt size or the model's prices are unknown. */
++	economicsAvailable: boolean;
++	/** Pi's decision: "warm" when `expectedSavings` is at least $0.05. */
++	action: CacheWarmingAction;
++}
++
++/**
++ * Fired before each refresh with pi's decision filled in. Everything else an
++ * extension might want (model, idle state, context size) is on the context.
++ */
++export interface CacheWarmingDecisionEvent
++	extends Pick<CacheWarmingDecision, "warmCost" | "missCost" | "continuationProbability" | "action"> {
++	type: "cache_warming_decision";
++}
++
++export interface CacheWarmingDecisionEventResult {
++	/** Override whether this refresh is sent. "stop" ends warming until the next real request. */
++	action?: CacheWarmingAction;
++}
++
++export interface CacheWarmingStatus {
++	/** "scheduled": a refresh timer is armed; "refreshing": a warm request is in flight. */
++	state: "inactive" | "scheduled" | "refreshing";
++	/** Why nothing is scheduled. */
++	reason?: string;
++	nextWarmAt?: number;
++	/** The pending decision, or the decision that stopped warming. */
++	decision?: CacheWarmingDecision;
++	/** True when an extension changed `decision.action`. */
++	extensionOverride?: boolean;
++}
++
++/** The request whose prompt cache entry should be kept warm, exactly as it was sent. */
++export interface CacheWarmRequest {
++	model: Model<Api>;
++	context: Context;
++	options: ModelsSimpleStreamOptions;
++}
++
++interface ActiveRun extends CacheWarmRequest {
++	/** False once the session's model or messages no longer match the request. */
++	isCurrent: () => boolean;
++	ttlMs: number;
++	delayMs: number;
++	/**
++	 * Latest safe time to send the next refresh, leaving half the original expiry margin.
++	 * Counted from the last successful cache write, so failed refreshes never extend it.
++	 */
++	refreshDeadlineAt: number;
++	/** Failed refreshes since the last successful cache write. */
++	failedRefreshes: number;
++	startedAt: number;
++	controller: AbortController;
++	phase: "streaming" | "idle";
++	nextWarmAt: number;
++	/** Set while a refresh that an extension forced is in flight. */
++	extensionOverride: boolean;
++	timer?: ReturnType<typeof setTimeout>;
++}
++
++/**
++ * Keeps one prompt cache entry alive by re-sending its request with a
++ * one-token output cap before the entry expires. `start` replaces any
++ * previous run; warm requests never extend the fixed safety windows.
++ */
++export class CacheWarmer {
++	private run?: ActiveRun;
++	private inactive: CacheWarmingStatus;
++	private readonly models: Pick<ModelRuntime, "streamSimple">;
++	private readonly sessionManager: Pick<SessionManager, "appendUsage" | "getBranch">;
++	private readonly getMode: () => CacheWarmingMode;
++	/** Lets extensions override `event.action`; failures fall back to pi's decision. */
++	private readonly decide: (event: CacheWarmingDecisionEvent) => Promise<CacheWarmingAction>;
++	/** Called with the persisted usage entry after each successful refresh. */
++	onWarmed?: (entry: UsageEntry) => void;
++
++	constructor(
++		models: Pick<ModelRuntime, "streamSimple">,
++		sessionManager: Pick<SessionManager, "appendUsage" | "getBranch">,
++		getMode: () => CacheWarmingMode,
++		decide: (event: CacheWarmingDecisionEvent) => Promise<CacheWarmingAction> = async (event) => event.action,
++	) {
++		this.models = models;
++		this.sessionManager = sessionManager;
++		this.getMode = getMode;
++		this.decide = decide;
++		this.inactive = { state: "inactive", reason: "waiting for first request" };
++	}
++
++	get status(): CacheWarmingStatus {
++		if (this.getMode() === "off") return { state: "inactive", reason: "cache warming disabled" };
++		const run = this.run;
++		if (!run) return this.inactive;
++		if (!run.isCurrent()) return { state: "inactive", reason: "conversation context changed" };
++		const decision = this.evaluate(run);
++		const refreshing = run.timer === undefined;
++		if (!decision.economicsAvailable && !refreshing) {
++			return { state: "inactive", reason: "cache economics unavailable" };
++		}
++		return {
++			state: refreshing ? "refreshing" : "scheduled",
++			nextWarmAt: run.nextWarmAt,
++			decision,
++			extensionOverride: run.extensionOverride,
++		};
++	}
++
++	/** Keep the prompt cache entry written by `request` warm while `isCurrent` holds. */
++	start(request: CacheWarmRequest, isCurrent: () => boolean): void {
++		this.clearRun();
++		const mode = this.getMode();
++		if (mode === "off") {
++			this.stop("cache warming disabled");
++			return;
++		}
++		if (!isReplayable(request.model, request.options)) {
++			this.stop("request cannot be replayed safely");
++			return;
++		}
++		const ttlMs = getPromptCacheTtlMs(request.model, request.options);
++		if (ttlMs === undefined) {
++			this.stop(
++				request.options.cacheRetention === "none"
++					? "request disabled prompt caching"
++					: "cache lifetime unavailable",
++			);
++			return;
++		}
++		const delayMs = getCacheWarmingDelayMs(ttlMs);
++		if (delayMs === undefined) {
++			this.stop("cache lifetime unavailable");
++			return;
++		}
++		this.run = {
++			...request,
++			isCurrent,
++			ttlMs,
++			delayMs,
++			refreshDeadlineAt: 0,
++			failedRefreshes: 0,
++			startedAt: Date.now(),
++			controller: new AbortController(),
++			phase: "streaming",
++			nextWarmAt: 0,
++			extensionOverride: false,
++		};
++		this.schedule(this.run);
++	}
++
++	onAgentSettled(): void {
++		const run = this.run;
++		if (!run) return;
++		if (this.getMode() === "streaming") {
++			this.stop("agent run settled");
++			return;
++		}
++		run.phase = "idle";
++		const deadline = run.startedAt + MAX_IDLE_WARMING_AGE_MS;
++		if (run.nextWarmAt > deadline || Date.now() >= deadline) {
++			this.stop("30-minute idle safety limit reached");
++		}
++	}
++
++	/** Reconcile an active run after the persisted warming mode changes. */
++	onModeChanged(): void {
++		const run = this.run;
++		if (!run) return;
++		const reason = this.getModeStopReason(run);
++		if (reason) this.stop(reason);
++	}
++
++	cancel(): void {
++		this.stop("inactive");
++	}
++
++	private clearRun(): void {
++		const run = this.run;
++		if (!run) return;
++		this.run = undefined;
++		if (run.timer) clearTimeout(run.timer);
++		run.controller.abort();
++	}
++
++	private stop(reason: string, stopped?: Pick<CacheWarmingStatus, "decision" | "extensionOverride">): void {
++		this.clearRun();
++		this.inactive = { state: "inactive", reason, ...stopped };
++	}
++
++	/** `cacheWritten` is false after a failed refresh, which leaves the cache entry's age unchanged. */
++	private schedule(run: ActiveRun, cacheWritten = true): void {
++		run.extensionOverride = false;
++		if (!cacheWritten && run.failedRefreshes >= CACHE_WARMING_MAX_RETRIES) {
++			this.stop("refresh failed repeatedly");
++			return;
++		}
++		const retryDelayMs = CACHE_WARMING_RETRY_DELAY_MS * 2 ** run.failedRefreshes;
++		run.nextWarmAt = Date.now() + (cacheWritten ? run.delayMs : retryDelayMs);
++		if (cacheWritten) {
++			run.failedRefreshes = 0;
++			// A timer can run late after sleep or event-loop blockage. Keep half of
++			// the planned pre-expiry margin for that delay and request dispatch; a
++			// late refresh is likely a full-price cache write, not a cache warm.
++			run.refreshDeadlineAt = run.nextWarmAt + Math.floor((run.ttlMs - run.delayMs) / 2);
++		} else if (run.nextWarmAt > run.refreshDeadlineAt) {
++			this.stop("refresh failed and the cache entry would expire before a retry");
++			return;
++		} else {
++			run.failedRefreshes++;
++		}
++		const deadline = run.startedAt + (run.phase === "idle" ? MAX_IDLE_WARMING_AGE_MS : MAX_WARMING_AGE_MS);
++		if (run.nextWarmAt > deadline || Date.now() >= deadline) {
++			this.stop(run.phase === "idle" ? "30-minute idle safety limit reached" : "one-hour safety limit reached");
++			return;
++		}
++		run.timer = setTimeout(() => void this.refresh(run), Math.max(0, run.nextWarmAt - Date.now()));
++		run.timer.unref?.();
++	}
++
++	private async refresh(run: ActiveRun): Promise<void> {
++		run.timer = undefined;
++		if (!this.validateRun(run)) return;
++		if (this.refreshDeadlineMissed(run)) return;
++		let decision: CacheWarmingDecision;
++		let action: CacheWarmingAction;
++		// The phase only ever moves from streaming to idle, so this asks at most twice.
++		for (let phase = run.phase; ; phase = run.phase) {
++			decision = this.evaluate(run);
++			action = decision.action;
++			try {
++				action = await this.decide({
++					type: "cache_warming_decision",
++					warmCost: decision.warmCost,
++					missCost: decision.missCost,
++					continuationProbability: decision.continuationProbability,
++					action,
++				});
++			} catch {
++				// Extension failures fall back to pi's own decision.
++			}
++			if (!this.validateRun(run) || this.refreshDeadlineMissed(run)) return;
++			// The agent may have settled while the extension was deciding; a decision made
++			// for the old phase (probability 1 while streaming) no longer applies.
++			if (run.phase === phase) break;
++		}
++		const extensionOverride = action !== decision.action;
++		if (action === "stop") {
++			const reason = extensionOverride
++				? "stopped by extension"
++				: decision.economicsAvailable
++					? "expected savings below threshold"
++					: "cache economics unavailable";
++			this.stop(reason, { decision, extensionOverride });
++			return;
++		}
++
++		run.extensionOverride = extensionOverride;
++		let cacheWritten = false;
++		try {
++			const message = await this.models
++				.streamSimple(run.model, run.context, {
++					...run.options,
++					maxTokens: 1,
++					maxRetries: 0,
++					signal: run.controller.signal,
++				})
++				.result();
++			if (!this.validateRun(run)) return;
++			if (message.stopReason !== "error" && message.stopReason !== "aborted") {
++				cacheWritten = true;
++				const entry = this.sessionManager.appendUsage(
++					"cache_warm",
++					message.provider,
++					message.responseModel ?? message.model,
++					message.usage,
++					extensionOverride ? "extension override" : undefined,
++				);
++				this.onWarmed?.(entry);
++			}
++		} catch {
++			// Cache warming is best-effort and must not affect the active agent run.
++		}
++		if (this.run === run) this.schedule(run, cacheWritten);
++	}
++
++	private refreshDeadlineMissed(run: ActiveRun): boolean {
++		if (Date.now() <= run.refreshDeadlineAt) return false;
++		this.stop("cache refresh deadline missed");
++		return true;
++	}
++
++	private validateRun(run: ActiveRun): boolean {
++		if (this.run !== run) return false;
++		const reason = this.getModeStopReason(run) ?? (!run.isCurrent() ? "conversation context changed" : undefined);
++		if (!reason) return true;
++		this.stop(reason);
++		return false;
++	}
++
++	private getModeStopReason(run: ActiveRun): string | undefined {
++		const mode = this.getMode();
++		if (mode === "off") return "cache warming disabled";
++		if (mode === "streaming" && run.phase === "idle") return "agent run settled";
++		return undefined;
++	}
++
++	private evaluate(run: ActiveRun): CacheWarmingDecision {
++		const model = run.model;
++		const promptTokens = lastPromptTokens(this.sessionManager.getBranch());
++		const cacheHitCost = price(model, { cacheRead: promptTokens });
++		const cacheMissCost = price(
++			model,
++			model.cost.cacheWrite > 0 ? { cacheWrite: promptTokens } : { input: promptTokens },
++		);
++		const warmCost = price(model, { cacheRead: promptTokens, output: 1 });
++		const missCost = Math.max(0, cacheMissCost - cacheHitCost);
++		const continuationProbability = run.phase === "idle" ? IDLE_CONTINUATION_PROBABILITY : 1;
++		const economicsAvailable = promptTokens > 0 && (cacheHitCost > 0 || cacheMissCost > 0);
++		const expectedSavings = continuationProbability * missCost - warmCost;
++		return {
++			phase: run.phase,
++			warmCost,
++			missCost,
++			continuationProbability,
++			expectedSavings,
++			economicsAvailable,
++			action: expectedSavings >= CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS ? "warm" : "stop",
++		};
++	}
++}
++
++function formatDollars(value: number): string {
++	return value < 0 ? `-$${Math.abs(value).toFixed(3)}` : `$${value.toFixed(3)}`;
++}
++
++function formatCacheWarmingEconomics(decision: CacheWarmingDecision): string {
++	if (!decision.economicsAvailable) return "cache economics unavailable";
++	const probability = Math.round(decision.continuationProbability * 100);
++	const probabilityText =
++		decision.phase === "streaming"
++			? `${probability}% continuation probability while agent is running`
++			: `${probability}% continuation probability`;
++	const comparison = decision.action === "warm" ? ">=" : "<";
++	return `${probabilityText}, expected savings ${formatDollars(decision.expectedSavings)} ${comparison} $${CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS.toFixed(3)}`;
++}
++
++function formatCacheWarmingDecisionTime(nextWarmAt: number | undefined, now: number): string {
++	if (nextWarmAt === undefined || nextWarmAt <= now) return "Decision now";
++	let remainingSeconds = Math.ceil((nextWarmAt - now) / 1000);
++	const hours = Math.floor(remainingSeconds / 3600);
++	remainingSeconds %= 3600;
++	const minutes = Math.floor(remainingSeconds / 60);
++	const seconds = remainingSeconds % 60;
++	const parts: string[] = [];
++	if (hours > 0) parts.push(`${hours}h`);
++	if (minutes > 0) parts.push(`${minutes}m`);
++	if (seconds > 0 || parts.length === 0) parts.push(`${seconds}s`);
++	return `Decision in ${parts.join(" ")}`;
++}
++
++/** One-line status for `/session`. */
++export function formatCacheWarmingStatus(status: CacheWarmingStatus, now = Date.now()): string {
++	const decision = status.decision;
++	// A decision is attached once pi (or an extension) acted on it; "inactive"
++	// without one never got that far.
++	if (!decision || (status.state === "inactive" && !decision.economicsAvailable && !status.extensionOverride)) {
++		return `Inactive (${status.reason ?? "unknown reason"})`;
++	}
++	const details = status.extensionOverride
++		? `extension override, ${formatCacheWarmingEconomics(decision)}`
++		: `${formatCacheWarmingEconomics(decision)} -> ${decision.action}`;
++	if (status.state === "inactive") return `Stopped (${details})`;
++	if (status.state === "refreshing") return `Warming cache (${details})`;
++	return `${formatCacheWarmingDecisionTime(status.nextWarmAt, now)} (${details})`;
++}
++
++/** One-line transcript text for the total cost of one or more consecutive cache warms. */
++export function formatCacheWarmingUsage(totalCost: number, note?: string): string {
++	const noteText = note ? ` (${note})` : "";
++	const cost = totalCost.toFixed(6).replace(/(\.\d{3}\d*?)0+$/, "$1");
++	return `Cache warmed${noteText}: $${cost}`;
++}
+diff -ruN -x .git a/packages/coding-agent/src/core/extensions/index.ts b/packages/coding-agent/src/core/extensions/index.ts
+--- a/packages/coding-agent/src/core/extensions/index.ts	2026-12-12 15:48:53.626255455 +0000
++++ b/packages/coding-agent/src/core/extensions/index.ts	2026-12-12 15:49:42.547487169 +0000
+@@ -40,6 +40,8 @@
+ 	BeforeProviderRequestEvent,
+ 	BeforeProviderRequestEventResult,
+ 	BuildSystemPromptOptions,
++	CacheWarmingDecisionEvent,
++	CacheWarmingDecisionEventResult,
+ 	// Context
+ 	CompactOptions,
+ 	// Events - Agent
+diff -ruN -x .git a/packages/coding-agent/src/core/extensions/runner.ts b/packages/coding-agent/src/core/extensions/runner.ts
+--- a/packages/coding-agent/src/core/extensions/runner.ts	2026-12-12 15:48:53.626255455 +0000
++++ b/packages/coding-agent/src/core/extensions/runner.ts	2026-12-12 15:50:17.396365652 +0000
+@@ -6,6 +6,7 @@
+ import type { ImageContent, Model, Provider, ProviderHeaders } from "@earendil-works/pi-ai";
+ import type { KeyId } from "@earendil-works/pi-tui";
+ import { type Theme, theme } from "../../modes/interactive/theme/theme.ts";
++import type { CacheWarmingAction } from "../cache-warmer.ts";
+ import type { ResourceDiagnostic } from "../diagnostics.ts";
+ import type { KeybindingsConfig } from "../keybindings.ts";
+ import type { ModelRegistry } from "../model-registry.ts";
+@@ -17,6 +18,8 @@
+ 	BeforeAgentStartEventResult,
+ 	BeforeProviderHeadersEvent,
+ 	BeforeProviderRequestEvent,
++	CacheWarmingDecisionEvent,
++	CacheWarmingDecisionEventResult,
+ 	CompactOptions,
+ 	ContextEvent,
+ 	ContextEventResult,
+@@ -130,6 +133,7 @@
+ 	| ToolResultEvent
+ 	| UserBashEvent
+ 	| ContextEvent
++	| CacheWarmingDecisionEvent
+ 	| BeforeProviderRequestEvent
+ 	| BeforeProviderHeadersEvent
+ 	| BeforeAgentStartEvent
+@@ -882,6 +886,33 @@
+ 		return result as RunnerEmitResult<TEvent>;
+ 	}
+ 
++	/** Returns the event's own action unless a handler overrides it; the last override wins. */
++	async emitCacheWarmingDecision(event: CacheWarmingDecisionEvent): Promise<CacheWarmingAction> {
++		const ctx = this.createContext();
++		let action = event.action;
++
++		for (const ext of this.extensions) {
++			const handlers = ext.handlers.get(event.type);
++			if (!handlers || handlers.length === 0) continue;
++
++			for (const handler of handlers) {
++				try {
++					const result = (await handler(event, ctx)) as CacheWarmingDecisionEventResult | undefined;
++					if (result?.action !== undefined) action = result.action;
++				} catch (err) {
++					this.emitError({
++						extensionPath: ext.path,
++						event: event.type,
++						error: err instanceof Error ? err.message : String(err),
++						stack: err instanceof Error ? err.stack : undefined,
++					});
++				}
++			}
++		}
++
++		return action;
++	}
++
+ 	async emitMessageEnd(event: MessageEndEvent): Promise<AgentMessage | undefined> {
+ 		const ctx = this.createContext();
+ 		let currentMessage = event.message;
+diff -ruN -x .git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
+--- a/packages/coding-agent/src/core/extensions/types.ts	2026-12-12 15:48:53.626255455 +0000
++++ b/packages/coding-agent/src/core/extensions/types.ts	2026-12-12 17:17:31.163922010 +0000
+@@ -47,6 +47,7 @@
+ import type { Static, TSchema } from "typebox";
+ import type { Theme } from "../../modes/interactive/theme/theme.ts";
+ import type { BashResult } from "../bash-executor.ts";
++import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../cache-warmer.ts";
+ import type { CompactionPreparation, CompactionResult } from "../compaction/index.ts";
+ import type { EventBus } from "../event-bus.ts";
+ import type { ExecOptions, ExecResult } from "../exec.ts";
+@@ -1088,6 +1089,7 @@
+ 	| ResourcesDiscoverEvent
+ 	| SessionEvent
+ 	| ContextEvent
++	| CacheWarmingDecisionEvent
+ 	| BeforeProviderRequestEvent
+ 	| BeforeProviderHeadersEvent
+ 	| AfterProviderResponseEvent
+@@ -1122,6 +1124,8 @@
+ 
+ export type BeforeProviderRequestEventResult = unknown;
+ 
++export type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../cache-warmer.ts";
++
+ export interface ToolCallEventResult {
+ 	/** Block tool execution. To modify arguments, mutate `event.input` in place instead. */
+ 	block?: boolean;
+@@ -1274,6 +1278,10 @@
+ 	on(event: "session_tree", handler: ExtensionHandler<SessionTreeEvent>): void;
+ 	on(event: "context", handler: ExtensionHandler<ContextEvent, ContextEventResult>): void;
+ 	on(
++		event: "cache_warming_decision",
++		handler: ExtensionHandler<CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult>,
++	): void;
++	on(
+ 		event: "before_provider_request",
+ 		handler: ExtensionHandler<BeforeProviderRequestEvent, BeforeProviderRequestEventResult>,
+ 	): void;
+@@ -1574,6 +1582,8 @@
+ 	input: ("text" | "image")[];
+ 	/** Per-million-token cost rates and optional request-wide input pricing tiers. */
+ 	cost: Model<Api>["cost"];
++	/** Best-effort prompt cache lifetime in seconds per retention tier. Without a tier cache warming is off, except on built-in Anthropic and Z.AI endpoints. */
++	promptCache?: Model<Api>["promptCache"];
+ 	/** Maximum context window size in tokens. */
+ 	contextWindow: number;
+ 	/** Maximum output tokens. */
+diff -ruN -x .git a/packages/coding-agent/src/core/index.ts b/packages/coding-agent/src/core/index.ts
+--- a/packages/coding-agent/src/core/index.ts	2026-12-12 15:48:53.626255455 +0000
++++ b/packages/coding-agent/src/core/index.ts	2026-12-12 15:49:42.551487270 +0000
+@@ -26,6 +26,7 @@
+ 	createAgentSessionServices,
+ } from "./agent-session-services.ts";
+ export { type BashExecutorOptions, type BashResult, executeBashWithOperations } from "./bash-executor.ts";
++export type { CacheWarmingDecision, CacheWarmingStatus } from "./cache-warmer.ts";
+ export type { CompactionResult } from "./compaction/index.ts";
+ export { createEventBus, type EventBus, type EventBusController } from "./event-bus.ts";
+ export { areExperimentalFeaturesEnabled } from "./experimental.ts";
+@@ -39,6 +40,8 @@
+ 	type BeforeAgentStartEvent,
+ 	type BeforeAgentStartEventResult,
+ 	type BuildSystemPromptOptions,
++	type CacheWarmingDecisionEvent,
++	type CacheWarmingDecisionEventResult,
+ 	type ContextEvent,
+ 	defineTool,
+ 	discoverAndLoadExtensions,
+diff -ruN -x .git a/packages/coding-agent/src/core/model-config.ts b/packages/coding-agent/src/core/model-config.ts
+--- a/packages/coding-agent/src/core/model-config.ts	2026-12-12 15:48:53.626255455 +0000
++++ b/packages/coding-agent/src/core/model-config.ts	2026-12-12 15:50:17.408365954 +0000
+@@ -158,6 +158,10 @@
+ 	...ModelCostRatesSchema,
+ 	tiers: Type.Optional(Type.Array(ModelCostTierSchema)),
+ });
++const ModelPromptCacheSchema = Type.Object({
++	short: Type.Optional(Type.Number({ exclusiveMinimum: 0 })),
++	long: Type.Optional(Type.Number({ exclusiveMinimum: 0 })),
++});
+ 
+ const ModelDefinitionSchema = Type.Object({
+ 	id: Type.String({ minLength: 1 }),
+@@ -168,6 +172,7 @@
+ 	thinkingLevelMap: Type.Optional(ThinkingLevelMapSchema),
+ 	input: Type.Optional(Type.Array(Type.Union([Type.Literal("text"), Type.Literal("image")]))),
+ 	cost: Type.Optional(ModelCostSchema),
++	promptCache: Type.Optional(ModelPromptCacheSchema),
+ 	contextWindow: Type.Optional(Type.Number()),
+ 	maxTokens: Type.Optional(Type.Number()),
+ 	samplingParams: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+@@ -189,6 +194,7 @@
+ 			tiers: Type.Optional(Type.Array(ModelCostTierSchema)),
+ 		}),
+ 	),
++	promptCache: Type.Optional(ModelPromptCacheSchema),
+ 	contextWindow: Type.Optional(Type.Number()),
+ 	maxTokens: Type.Optional(Type.Number()),
+ 	samplingParams: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+diff -ruN -x .git a/packages/coding-agent/src/core/provider-composer.ts b/packages/coding-agent/src/core/provider-composer.ts
+--- a/packages/coding-agent/src/core/provider-composer.ts	2026-12-12 15:48:53.630255555 +0000
++++ b/packages/coding-agent/src/core/provider-composer.ts	2026-12-12 15:49:42.551487270 +0000
+@@ -61,6 +61,7 @@
+ 		thinkingLevelMap?: Model<Api>["thinkingLevelMap"];
+ 		input: ("text" | "image")[];
+ 		cost: Model<Api>["cost"];
++		promptCache?: Model<Api>["promptCache"];
+ 		contextWindow: number;
+ 		maxTokens: number;
+ 		samplingParams?: Record<string, unknown>;
+@@ -118,6 +119,7 @@
+ 					tiers: override.cost.tiers ?? model.cost.tiers,
+ 				}
+ 			: model.cost,
++		promptCache: override.promptCache ? { ...model.promptCache, ...override.promptCache } : model.promptCache,
+ 		contextWindow: override.contextWindow ?? model.contextWindow,
+ 		maxTokens: override.maxTokens ?? model.maxTokens,
+ 		samplingParams: override.samplingParams
+@@ -157,6 +159,7 @@
+ 		thinkingLevelMap: definition.thinkingLevelMap,
+ 		input: (definition.input ?? ["text"]) as ("text" | "image")[],
+ 		cost: definition.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
++		promptCache: definition.promptCache,
+ 		contextWindow: definition.contextWindow ?? 128000,
+ 		maxTokens: definition.maxTokens ?? 16384,
+ 		samplingParams: definition.samplingParams,
+diff -ruN -x .git a/packages/coding-agent/src/core/sdk.ts b/packages/coding-agent/src/core/sdk.ts
+--- a/packages/coding-agent/src/core/sdk.ts	2026-12-12 15:48:53.634255656 +0000
++++ b/packages/coding-agent/src/core/sdk.ts	2026-12-12 17:16:48.526815919 +0000
+@@ -1,10 +1,12 @@
+ import { join } from "node:path";
+ import { Agent, type AgentMessage, setDefaultStreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
++import type { Context, ModelsSimpleStreamOptions, Tool } from "@earendil-works/pi-ai";
+ import { clampThinkingLevel, type Message, type Model, streamSimple } from "@earendil-works/pi-ai/compat";
+ import { getAgentDir } from "../config.ts";
+ import { resolvePath } from "../utils/paths.ts";
+ import { AgentSession } from "./agent-session.ts";
+ import { formatNoModelsAvailableMessage } from "./auth-guidance.ts";
++import { CacheWarmer } from "./cache-warmer.ts";
+ import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
+ import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
+ import { convertToLlm } from "./messages.ts";
+@@ -302,6 +304,72 @@
+ 	};
+ 
+ 	const extensionRunnerRef: { current?: ExtensionRunner } = {};
++	const cacheWarmer = new CacheWarmer(
++		modelRuntime,
++		sessionManager,
++		() => settingsManager.getCacheWarmingMode(),
++		async (event) => extensionRunnerRef.current?.emitCacheWarmingDecision(event) ?? event.action,
++	);
++	const buildRequestOptions = (
++		requestModel: Model<any>,
++		options: ModelsSimpleStreamOptions = {},
++	): ModelsSimpleStreamOptions => {
++		const providerRetrySettings = settingsManager.getProviderRetrySettings();
++		const httpIdleTimeoutMs = settingsManager.getHttpIdleTimeoutMs();
++		const effectiveTimeoutMs = httpIdleTimeoutMs === 0 ? 2147483647 : httpIdleTimeoutMs;
++		const headerRunner = extensionRunnerRef.current;
++		return {
++			...options,
++			timeoutMs: options.timeoutMs ?? providerRetrySettings.timeoutMs ?? effectiveTimeoutMs,
++			websocketConnectTimeoutMs: options.websocketConnectTimeoutMs ?? settingsManager.getWebSocketConnectTimeoutMs(),
++			maxRetries: options.maxRetries ?? providerRetrySettings.maxRetries,
++			maxRetryDelayMs: options.maxRetryDelayMs ?? providerRetrySettings.maxRetryDelayMs,
++			transformHeaders: async (requestHeaders) => {
++				const headers = mergeProviderAttributionHeaders(
++					requestModel,
++					settingsManager,
++					options.sessionId,
++					requestHeaders,
++				);
++				return headerRunner?.hasHandlers("before_provider_headers")
++					? headerRunner.emitBeforeProviderHeaders(headers ?? {})
++					: (headers ?? {});
++			},
++		};
++	};
++	// The system prompt and tool definitions are part of the cached prefix, so the
++	// warmed request is only reusable while the agent would send the same ones.
++	const requestPrefixKey = (systemPrompt: string | undefined, tools: readonly Tool[] | undefined) =>
++		JSON.stringify([systemPrompt, tools?.map((tool) => [tool.name, tool.description, tool.parameters])]);
++	const cacheContextIsCurrent = (requestModel: Model<any>, requestContext: Context) => {
++		const messages = agent.state.messages;
++		const prefixKey = requestPrefixKey(requestContext.systemPrompt, requestContext.tools);
++		return () => {
++			const currentModel = agent.state.model;
++			const currentMessages = agent.state.messages;
++			return (
++				currentModel.provider === requestModel.provider &&
++				currentModel.id === requestModel.id &&
++				messages.length <= currentMessages.length &&
++				messages.every((message, index) => currentMessages[index] === message) &&
++				requestPrefixKey(agent.state.systemPrompt, agent.state.tools) === prefixKey
++			);
++		};
++	};
++	const transformProviderPayload = async (payload: unknown) => {
++		const runner = extensionRunnerRef.current;
++		if (!runner?.hasHandlers("before_provider_request")) return payload;
++		return runner.emitBeforeProviderRequest(payload);
++	};
++	const handleProviderResponse: NonNullable<ModelsSimpleStreamOptions["onResponse"]> = async (response) => {
++		const runner = extensionRunnerRef.current;
++		if (!runner?.hasHandlers("after_provider_response")) return;
++		await runner.emit({
++			type: "after_provider_response",
++			status: response.status,
++			headers: response.headers,
++		});
++	};
+ 
+ 	agent = new Agent({
+ 		initialState: {
+@@ -312,52 +380,19 @@
+ 		},
+ 		convertToLlm: convertToLlmWithBlockImages,
+ 		streamFn: async (model, context, options) => {
+-			const providerRetrySettings = settingsManager.getProviderRetrySettings();
+-			const httpIdleTimeoutMs = settingsManager.getHttpIdleTimeoutMs();
+-			// SDKs treat timeout=0 as 0ms (immediate timeout), not "no timeout".
+-			// Use max int32 to effectively disable the timeout.
+-			const effectiveTimeoutMs = httpIdleTimeoutMs === 0 ? 2147483647 : httpIdleTimeoutMs;
+-			const timeoutMs = options?.timeoutMs ?? providerRetrySettings.timeoutMs ?? effectiveTimeoutMs;
+-			const websocketConnectTimeoutMs =
+-				options?.websocketConnectTimeoutMs ?? settingsManager.getWebSocketConnectTimeoutMs();
+-			const headerRunner = extensionRunnerRef.current;
+-			return modelRuntime.streamSimple(model, context, {
+-				...options,
+-				timeoutMs,
+-				websocketConnectTimeoutMs,
+-				maxRetries: options?.maxRetries ?? providerRetrySettings.maxRetries,
+-				maxRetryDelayMs: options?.maxRetryDelayMs ?? providerRetrySettings.maxRetryDelayMs,
+-				transformHeaders: async (requestHeaders) => {
+-					const headers = mergeProviderAttributionHeaders(
+-						model,
+-						settingsManager,
+-						options?.sessionId,
+-						requestHeaders,
+-					);
+-					return headerRunner?.hasHandlers("before_provider_headers")
+-						? headerRunner.emitBeforeProviderHeaders(headers ?? {})
+-						: (headers ?? {});
+-				},
+-			});
+-		},
+-		onPayload: async (payload, _model) => {
+-			const runner = extensionRunnerRef.current;
+-			if (!runner?.hasHandlers("before_provider_request")) {
+-				return payload;
+-			}
+-			return runner.emitBeforeProviderRequest(payload);
+-		},
+-		onResponse: async (response, _model) => {
+-			const runner = extensionRunnerRef.current;
+-			if (!runner?.hasHandlers("after_provider_response")) {
+-				return;
++			const requestOptions = buildRequestOptions(model, options);
++			// Compaction and summaries use their own routing ids; only session requests
++			// replace the cache entry, so warming restarts from them. Keep warming while
++			// the current transcript still extends the request's prefix. Agent state may
++			// shallow-copy the messages array or refresh the model object without changing
++			// the provider request, so top-level object identity is not a valid cache key.
++			if (options?.sessionId === sessionManager.getSessionId()) {
++				cacheWarmer.start({ model, context, options: requestOptions }, cacheContextIsCurrent(model, context));
+ 			}
+-			await runner.emit({
+-				type: "after_provider_response",
+-				status: response.status,
+-				headers: response.headers,
+-			});
++			return modelRuntime.streamSimple(model, context, requestOptions);
+ 		},
++		onPayload: transformProviderPayload,
++		onResponse: handleProviderResponse,
+ 		sessionId: sessionManager.getSessionId(),
+ 		transformContext: async (messages) => {
+ 			const runner = extensionRunnerRef.current;
+@@ -394,12 +429,14 @@
+ 		resourceLoader,
+ 		customTools: options.customTools,
+ 		modelRuntime,
++		cacheWarmer,
+ 		initialActiveToolNames,
+ 		allowedToolNames,
+ 		excludedToolNames,
+ 		extensionRunnerRef,
+ 		sessionStartEvent: options.sessionStartEvent,
+ 	});
++
+ 	const extensionsResult = resourceLoader.getExtensions();
+ 
+ 	return {
+diff -ruN -x .git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
+--- a/packages/coding-agent/src/core/session-manager.ts	2026-12-12 15:48:53.634255656 +0000
++++ b/packages/coding-agent/src/core/session-manager.ts	2026-12-12 15:49:42.551487270 +0000
+@@ -66,6 +66,17 @@
+ 	modelId: string;
+ }
+ 
++export interface UsageEntry extends SessionEntryBase {
++	type: "usage";
++	/** Arbitrary usage category, such as "cache_warm". */
++	kind: string;
++	provider: string;
++	model: string;
++	usage: Usage;
++	/** Optional human-readable qualifier for usage notices. */
++	note?: string;
++}
++
+ export interface CompactionEntry<T = unknown> extends SessionEntryBase {
+ 	type: "compaction";
+ 	summary: string;
+@@ -145,6 +156,7 @@
+ 	| SessionMessageEntry
+ 	| ThinkingLevelChangeEntry
+ 	| ModelChangeEntry
++	| UsageEntry
+ 	| CompactionEntry
+ 	| BranchSummaryEntry
+ 	| CustomEntry
+@@ -1107,6 +1119,23 @@
+ 		return entry.id;
+ 	}
+ 
++	/** Append model-attributed usage that does not participate in LLM context. Returns the appended entry. */
++	appendUsage(kind: string, provider: string, model: string, usage: Usage, note?: string): UsageEntry {
++		const entry: UsageEntry = {
++			type: "usage",
++			id: generateId(this.byId),
++			parentId: this.leafId,
++			timestamp: new Date().toISOString(),
++			kind,
++			provider,
++			model,
++			usage,
++			...(note ? { note } : {}),
++		};
++		this._appendEntry(entry);
++		return entry;
++	}
++
+ 	/** Append a compaction summary as child of current leaf, then advance leaf. Returns entry id. */
+ 	appendCompaction<T = unknown>(
+ 		summary: string,
+diff -ruN -x .git a/packages/coding-agent/src/core/settings-manager.ts b/packages/coding-agent/src/core/settings-manager.ts
+--- a/packages/coding-agent/src/core/settings-manager.ts	2026-12-12 15:48:53.634255656 +0000
++++ b/packages/coding-agent/src/core/settings-manager.ts	2026-12-12 15:49:42.555487371 +0000
+@@ -61,6 +61,10 @@
+ 
+ export type MermaidRenderingMode = "off" | "final" | "streaming";
+ 
++/** Cache-warming profile. "idle" also warms between agent runs. */
++export const CACHE_WARMING_MODES = ["off", "streaming", "idle"] as const;
++export type CacheWarmingMode = (typeof CACHE_WARMING_MODES)[number];
++
+ export interface MarkdownSettings {
+ 	codeBlockIndent?: string; // default: "  "
+ 	mermaid?: MermaidRenderingMode; // default: "streaming"
+@@ -138,6 +142,7 @@
+ 	sessionDir?: string; // Custom session storage directory (same format as --session-dir CLI flag)
+ 	httpProxy?: string; // Proxy URL applied as HTTP_PROXY and HTTPS_PROXY for Pi-managed HTTP clients
+ 	httpIdleTimeoutMs?: number; // HTTP header/body idle timeout in milliseconds; 0 disables it
++	cacheWarming?: CacheWarmingMode; // default: "streaming"; global only because each refresh costs money
+ 	websocketConnectTimeoutMs?: number; // WebSocket connect/open handshake timeout in milliseconds; 0 disables it
+ 	tuiMode?: TuiMode; // default: "regular"
+ 	fullscreenExitOutput?: FullscreenExitOutput; // default: "transcript"; no effect in regular TUI mode
+@@ -900,6 +905,18 @@
+ 		this.save();
+ 	}
+ 
++	/** Read from global settings only because warming costs money. */
++	getCacheWarmingMode(): CacheWarmingMode {
++		const mode = this.globalSettings.cacheWarming;
++		return mode !== undefined && CACHE_WARMING_MODES.includes(mode) ? mode : "streaming";
++	}
++
++	setCacheWarmingMode(mode: CacheWarmingMode): void {
++		this.globalSettings.cacheWarming = mode;
++		this.markModified("cacheWarming");
++		this.save();
++	}
++
+ 	getProviderRetrySettings(): { timeoutMs?: number; maxRetries?: number; maxRetryDelayMs: number } {
+ 		return {
+ 			timeoutMs: this.settings.retry?.provider?.timeoutMs,
+diff -ruN -x .git a/packages/coding-agent/src/core/usage-totals.ts b/packages/coding-agent/src/core/usage-totals.ts
+--- a/packages/coding-agent/src/core/usage-totals.ts	2026-12-12 15:48:53.642255857 +0000
++++ b/packages/coding-agent/src/core/usage-totals.ts	2026-12-12 15:49:42.555487371 +0000
+@@ -33,7 +33,7 @@
+ 	tokens: number;
+ }
+ 
+-/** Group attributable assistant usage by model and all other usage into a separate bucket. */
++/** Group model-attributed usage by model and all other usage into a separate bucket. */
+ export function getUsageCostBreakdown(entries: SessionEntry[]): UsageCostBreakdownEntry[] {
+ 	const totalsByKey = new Map<string, UsageTotals>();
+ 
+@@ -43,6 +43,9 @@
+ 		if (entry.type === "message" && entry.message.role === "assistant") {
+ 			key = `${entry.message.provider}/${entry.message.responseModel ?? entry.message.model}`;
+ 			usage = entry.message.usage;
++		} else if (entry.type === "usage") {
++			key = `${entry.provider}/${entry.model}`;
++			usage = entry.usage;
+ 		} else if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.usage) {
+ 			key = "Tools/summaries";
+ 			usage = entry.message.usage;
+diff -ruN -x .git a/packages/coding-agent/src/index.ts b/packages/coding-agent/src/index.ts
+--- a/packages/coding-agent/src/index.ts	2026-12-12 15:48:53.654256159 +0000
++++ b/packages/coding-agent/src/index.ts	2026-12-12 15:50:17.384365349 +0000
+@@ -24,6 +24,7 @@
+ 	type SessionStats,
+ } from "./core/agent-session.ts";
+ export { readStoredCredential } from "./core/auth-storage.ts";
++export type { CacheWarmingDecision, CacheWarmingStatus } from "./core/cache-warmer.ts";
+ // Compaction
+ export {
+ 	type BranchPreparation,
+@@ -65,6 +66,8 @@
+ 	BeforeProviderRequestEvent,
+ 	BeforeProviderRequestEventResult,
+ 	BuildSystemPromptOptions,
++	CacheWarmingDecisionEvent,
++	CacheWarmingDecisionEventResult,
+ 	CompactOptions,
+ 	ContextEvent,
+ 	ContextUsage,
+@@ -256,6 +259,7 @@
+ 	type ThinkingLevelChangeEntry,
+ } from "./core/session-manager.ts";
+ export {
++	type CacheWarmingMode,
+ 	type CompactionSettings,
+ 	type DefaultProjectTrust,
+ 	type FullscreenExitOutput,
+diff -ruN -x .git a/packages/coding-agent/src/modes/interactive/components/footer.ts b/packages/coding-agent/src/modes/interactive/components/footer.ts
+--- a/packages/coding-agent/src/modes/interactive/components/footer.ts	2026-12-12 15:48:53.666256461 +0000
++++ b/packages/coding-agent/src/modes/interactive/components/footer.ts	2026-12-12 15:49:42.555487371 +0000
+@@ -89,7 +89,9 @@
+ 		let latestCacheHitRate: number | undefined;
+ 
+ 		for (const entry of this.session.sessionManager.getEntries()) {
+-			if (entry.type === "message" && entry.message.role === "assistant") {
++			if (entry.type === "usage") {
++				addUsageToTotals(usageTotals, entry.usage);
++			} else if (entry.type === "message" && entry.message.role === "assistant") {
+ 				addUsageToTotals(usageTotals, entry.message.usage);
+ 
+ 				const latestPromptTokens =
+diff -ruN -x .git a/packages/coding-agent/src/modes/interactive/components/settings-selector.ts b/packages/coding-agent/src/modes/interactive/components/settings-selector.ts
+--- a/packages/coding-agent/src/modes/interactive/components/settings-selector.ts	2026-12-12 15:48:53.670256561 +0000
++++ b/packages/coding-agent/src/modes/interactive/components/settings-selector.ts	2026-12-12 15:49:42.555487371 +0000
+@@ -12,12 +12,14 @@
+ 	Text,
+ } from "@earendil-works/pi-tui";
+ import { formatHttpIdleTimeoutMs, HTTP_IDLE_TIMEOUT_CHOICES } from "../../../core/http-dispatcher.ts";
+-import type {
+-	DefaultProjectTrust,
+-	FullscreenExitOutput,
+-	MermaidRenderingMode,
+-	TuiMode,
+-	WarningSettings,
++import {
++	CACHE_WARMING_MODES,
++	type CacheWarmingMode,
++	type DefaultProjectTrust,
++	type FullscreenExitOutput,
++	type MermaidRenderingMode,
++	type TuiMode,
++	type WarningSettings,
+ } from "../../../core/settings-manager.ts";
+ import { getSettingsListTheme, parseAutoThemeSetting, type TerminalTheme, theme } from "../theme/theme.ts";
+ import { DynamicBorder } from "./dynamic-border.ts";
+@@ -60,6 +62,7 @@
+ 	followUpMode: "all" | "one-at-a-time";
+ 	transport: Transport;
+ 	httpIdleTimeoutMs: number;
++	cacheWarmingMode: CacheWarmingMode;
+ 	thinkingLevel: ThinkingLevel;
+ 	availableThinkingLevels: ThinkingLevel[];
+ 	modelThinkingLevels: Record<string, ThinkingLevel>;
+@@ -99,6 +102,7 @@
+ 	onFollowUpModeChange: (mode: "all" | "one-at-a-time") => void;
+ 	onTransportChange: (transport: Transport) => void;
+ 	onHttpIdleTimeoutMsChange: (timeoutMs: number) => void;
++	onCacheWarmingModeChange: (mode: CacheWarmingMode) => void;
+ 	onModelThinkingLevelChange: (provider: string, modelId: string, level: ThinkingLevel) => void;
+ 	onModelThinkingLevelRemove: (provider: string, modelId: string) => void;
+ 	onThemeChange: (theme: string) => void;
+@@ -496,6 +500,14 @@
+ 				values: HTTP_IDLE_TIMEOUT_CHOICES.map((choice) => choice.label),
+ 			},
+ 			{
++				id: "cache-warming-mode",
++				label: "Cache warming",
++				description:
++					"off; streaming while the agent runs; idle also between runs while continuation stays profitable",
++				currentValue: config.cacheWarmingMode,
++				values: [...CACHE_WARMING_MODES],
++			},
++			{
+ 				id: "hide-thinking",
+ 				label: "Hide thinking",
+ 				description: "Hide thinking blocks in assistant responses",
+@@ -863,6 +875,9 @@
+ 						}
+ 						break;
+ 					}
++					case "cache-warming-mode":
++						callbacks.onCacheWarmingModeChange(newValue as CacheWarmingMode);
++						break;
+ 					case "hide-thinking":
+ 						callbacks.onHideThinkingBlockChange(newValue === "true");
+ 						break;
+diff -ruN -x .git a/packages/coding-agent/src/modes/interactive/components/tree-selector.ts b/packages/coding-agent/src/modes/interactive/components/tree-selector.ts
+--- a/packages/coding-agent/src/modes/interactive/components/tree-selector.ts	2026-12-12 15:48:53.670256561 +0000
++++ b/packages/coding-agent/src/modes/interactive/components/tree-selector.ts	2026-12-12 15:49:42.559487472 +0000
+@@ -338,6 +338,7 @@
+ 
+ 		this.filteredNodes = this.flatNodes.filter((flatNode) => {
+ 			const entry = flatNode.node.entry;
++			if (entry.type === "usage") return false;
+ 			const isCurrentLeaf = entry.id === this.currentLeafId;
+ 
+ 			// Skip assistant messages with only tool calls (no text) unless error/aborted
+diff -ruN -x .git a/packages/coding-agent/src/modes/interactive/interactive-mode.ts b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
+--- a/packages/coding-agent/src/modes/interactive/interactive-mode.ts	2026-12-12 15:48:53.674256662 +0000
++++ b/packages/coding-agent/src/modes/interactive/interactive-mode.ts	2026-12-12 15:50:00.979951714 +0000
+@@ -64,6 +64,7 @@
+ 	computeCacheWaste,
+ 	detectCacheMiss,
+ } from "../../core/cache-stats.ts";
++import { formatCacheWarmingStatus, formatCacheWarmingUsage } from "../../core/cache-warmer.ts";
+ import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "../../core/defaults.ts";
+ import type {
+ 	AutocompleteProviderFactory,
+@@ -91,7 +92,12 @@
+ import { DefaultPackageManager } from "../../core/package-manager.ts";
+ import type { ResourceDiagnostic } from "../../core/resource-loader.ts";
+ import { formatMissingSessionCwdPrompt, MissingSessionCwdError } from "../../core/session-cwd.ts";
+-import { type SessionEntry, SessionManager, sessionEntryToContextMessages } from "../../core/session-manager.ts";
++import {
++	type SessionEntry,
++	SessionManager,
++	sessionEntryToContextMessages,
++	type UsageEntry,
++} from "../../core/session-manager.ts";
+ import type { FullscreenExitOutput, TuiMode } from "../../core/settings-manager.ts";
+ import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.ts";
+ import type { SourceInfo } from "../../core/source-info.ts";
+@@ -230,7 +236,7 @@
+ 	usage: Usage;
+ };
+ 
+-type RenderSessionItem = AgentMessage | Extract<SessionEntry, { type: "custom" }> | CompactionCostNotice;
++type RenderSessionItem = AgentMessage | Extract<SessionEntry, { type: "custom" | "usage" }> | CompactionCostNotice;
+ 
+ function isCustomSessionEntry(item: RenderSessionItem): item is Extract<SessionEntry, { type: "custom" }> {
+ 	return "type" in item && item.type === "custom";
+@@ -240,6 +246,10 @@
+ 	return "type" in item && item.type === "compaction_cost";
+ }
+ 
++function isUsageSessionEntry(item: RenderSessionItem): item is Extract<SessionEntry, { type: "usage" }> {
++	return "type" in item && item.type === "usage";
++}
++
+ const DEAD_TERMINAL_ERROR_CODES = new Set(["EIO", "EPIPE", "ENOTCONN"]);
+ 
+ function isDeadTerminalError(error: unknown): boolean {
+@@ -416,6 +426,8 @@
+ 	private lastEscapeTime = 0;
+ 	private changelogMarkdown: string | undefined = undefined;
+ 	private startupNoticesShown = false;
++	/** Last cache-warming notice, extended in place while it is the last chat line. */
++	private cacheWarmingNotice: { component: Text; total: { cost: number }; note: string | undefined } | undefined;
+ 	private anthropicSubscriptionWarningShown = false;
+ 
+ 	// Status line tracking (for mutating immediately-sequential status updates)
+@@ -3203,6 +3215,9 @@
+ 				if (event.entry.type === "custom") {
+ 					this.addCustomEntryToChat(event.entry);
+ 					this.ui.requestRender();
++				} else if (event.entry.type === "usage" && event.entry.kind === "cache_warm") {
++					this.addCacheWarmingUsage(event.entry);
++					this.ui.requestRender();
+ 				}
+ 				break;
+ 
+@@ -3689,8 +3704,8 @@
+ 	): void {
+ 		this.pendingTools.clear();
+ 		const renderedPendingTools = new Map<string, ToolExecutionComponent>();
+-		// Cache-miss notices are not persisted; re-derive them from the full entry
+-		// list and re-inject them after the assistant messages that paid for them.
++		// Cache misses are not persisted, unlike successful cache-warming usage.
++		// Re-derive them and inject them after the assistant messages that paid for them.
+ 		const cacheMisses = this.settingsManager.getShowCacheMissNotices()
+ 			? collectCacheMisses(this.sessionManager.getEntries(), this.session.modelRuntime)
+ 			: new Map<AssistantMessage, CacheMiss>();
+@@ -3705,6 +3720,10 @@
+ 				this.addCustomEntryToChat(item);
+ 				continue;
+ 			}
++			if (isUsageSessionEntry(item)) {
++				this.addCacheWarmingUsage(item);
++				continue;
++			}
+ 			if (isCompactionCostNotice(item)) {
+ 				this.addCompactionCostNotice(item);
+ 				continue;
+@@ -3784,7 +3803,7 @@
+ 		options: { updateFooter?: boolean; populateHistory?: boolean } = {},
+ 	): void {
+ 		const items = entries.flatMap((entry): RenderSessionItem[] => {
+-			if (entry.type === "custom") {
++			if (entry.type === "custom" || (entry.type === "usage" && entry.kind === "cache_warm")) {
+ 				return [entry];
+ 			}
+ 			const messages = sessionEntryToContextMessages(entry);
+@@ -3796,6 +3815,22 @@
+ 		this.renderSessionItems(items, options);
+ 	}
+ 
++	private addCacheWarmingUsage(entry: UsageEntry): void {
++		if (!this.settingsManager.getShowCacheMissNotices()) return;
++		// Back-to-back warms collapse into one line with the cumulative cost.
++		const previous = this.cacheWarmingNotice;
++		if (previous && this.chatContainer.children.at(-1) === previous.component && previous.note === entry.note) {
++			previous.total.cost += entry.usage.cost.total;
++			previous.component.setText(theme.fg("dim", formatCacheWarmingUsage(previous.total.cost, previous.note)));
++			return;
++		}
++		const total = { cost: entry.usage.cost.total };
++		const component = new Text(theme.fg("dim", formatCacheWarmingUsage(total.cost, entry.note)), 1, 0);
++		this.cacheWarmingNotice = { component, total, note: entry.note };
++		this.chatContainer.addChild(new Spacer(1));
++		this.chatContainer.addChild(component);
++	}
++
+ 	/**
+ 	 * Render billing usage for a compaction or branch summary. The notice is derived
+ 	 * from persisted summary usage and is not stored as a separate session entry.
+@@ -4574,6 +4609,7 @@
+ 					followUpMode: this.session.followUpMode,
+ 					transport: this.settingsManager.getTransport(),
+ 					httpIdleTimeoutMs: this.settingsManager.getHttpIdleTimeoutMs(),
++					cacheWarmingMode: this.settingsManager.getCacheWarmingMode(),
+ 					thinkingLevel: this.settingsManager.getDefaultThinkingLevel() ?? DEFAULT_THINKING_LEVEL,
+ 					availableThinkingLevels: [...THINKING_LEVEL_OPTIONS],
+ 					modelThinkingLevels: this.settingsManager.getAllModelThinkingLevels(),
+@@ -4647,6 +4683,10 @@
+ 						configureHttpDispatcher(timeoutMs);
+ 						this.showStatus(`HTTP idle timeout: ${formatHttpIdleTimeoutMs(timeoutMs)}`);
+ 					},
++					onCacheWarmingModeChange: (mode) => {
++						this.session.setCacheWarmingMode(mode);
++						this.showStatus(`Cache warming: ${mode}`);
++					},
+ 					onModelThinkingLevelChange: (provider, modelId, level) => {
+ 						this.settingsManager.setModelThinkingLevel(provider, modelId, level);
+ 						// If the override is for the current model, apply it to the session too
+@@ -6226,6 +6266,16 @@
+ 		info += `${theme.fg("dim", "Output:")} ${stats.tokens.output.toLocaleString()}\n`;
+ 		info += `${theme.fg("dim", "Total:")} ${stats.tokens.total.toLocaleString()}\n`;
+ 
++		const cacheWarmingStatus = this.session.cacheWarmingStatus;
++		info += `\n${theme.bold("Cache Warming")}\n`;
++		info += `${theme.fg("dim", "Mode:")} ${this.settingsManager.getCacheWarmingMode()}\n`;
++		info += `${theme.fg("dim", "Status:")} ${cacheWarmingStatus ? formatCacheWarmingStatus(cacheWarmingStatus) : "Inactive (cache warming unavailable)"}\n`;
++		const decision = cacheWarmingStatus?.decision;
++		if (decision?.economicsAvailable) {
++			info += `${theme.fg("dim", "Cache miss penalty:")} $${decision.missCost.toFixed(3)}\n`;
++			info += `${theme.fg("dim", "Refresh cost:")} $${decision.warmCost.toFixed(3)}\n`;
++		}
++
+ 		if (stats.cost > 0 || cacheWaste.missedTokens > 0) {
+ 			info += `\n${theme.bold("Cost")}\n`;
+ 			info += `${theme.fg("dim", "Total:")} $${stats.cost.toFixed(3)}`;
+diff -ruN -x .git a/packages/coding-agent/test/agent-session-stats.test.ts b/packages/coding-agent/test/agent-session-stats.test.ts
+--- a/packages/coding-agent/test/agent-session-stats.test.ts	2026-12-12 15:48:53.690257065 +0000
++++ b/packages/coding-agent/test/agent-session-stats.test.ts	2026-12-12 15:49:42.563487572 +0000
+@@ -208,6 +208,39 @@
+ 		}
+ 	});
+ 
++	it("includes cache-warming usage exactly once without adding messages", async () => {
++		const { session, sessionManager } = await createSession();
++
++		try {
++			sessionManager.appendUsage(
++				"cache_warm",
++				"anthropic",
++				model.id,
++				{
++					input: 2,
++					output: 1,
++					cacheRead: 97,
++					cacheWrite: 0,
++					totalTokens: 100,
++					cost: { input: 0.001, output: 0.002, cacheRead: 0.007, cacheWrite: 0, total: 0.01 },
++				},
++				"extension override",
++			);
++
++			const [entry] = sessionManager.getEntries();
++			expect(entry).toMatchObject({ type: "usage", kind: "cache_warm", note: "extension override" });
++			const stats = session.getSessionStats();
++			expect(stats.tokens).toEqual({ input: 2, output: 1, cacheRead: 97, cacheWrite: 0, total: 100 });
++			expect(stats.totalMessages).toBe(0);
++			expect(sessionManager.buildSessionContext().messages).toEqual([]);
++			expect(getUsageCostBreakdown(sessionManager.getEntries())).toEqual([
++				{ key: `anthropic/${model.id}`, cost: 0.01, tokens: 100 },
++			]);
++		} finally {
++			session.dispose();
++		}
++	});
++
+ 	it("includes tool result usage in session totals", async () => {
+ 		const { session, sessionManager } = await createSession();
+ 
+diff -ruN -x .git a/packages/coding-agent/test/cache-stats.test.ts b/packages/coding-agent/test/cache-stats.test.ts
+--- a/packages/coding-agent/test/cache-stats.test.ts	2026-12-12 15:48:53.694257166 +0000
++++ b/packages/coding-agent/test/cache-stats.test.ts	2026-12-12 15:49:42.567487673 +0000
+@@ -46,6 +46,26 @@
+ 	return { type: "message", id: "x", parentId: null, timestamp: "", message } as SessionEntry;
+ }
+ 
++function usageEntry(kind: string, timestamp: number): SessionEntry {
++	return {
++		type: "usage",
++		id: `usage-${kind}`,
++		parentId: null,
++		timestamp: new Date(timestamp).toISOString(),
++		kind,
++		provider: "test",
++		model: "test-model",
++		usage: {
++			input: 0,
++			output: 0,
++			cacheRead: 100_000,
++			cacheWrite: 0,
++			totalTokens: 100_000,
++			cost: zeroCost,
++		},
++	};
++}
++
+ // Turn 1: fresh 100k cache write at $3.75/M
+ const turn1 = assistant({ cacheWrite: 100_000, cost: { cacheWrite: 0.375 }, timestamp: 0 });
+ // Turn 2: healthy, everything read back at $0.30/M
+@@ -127,6 +147,20 @@
+ 		expect(miss?.modelChanged).toBe(true);
+ 	});
+ 
++	it("uses only cache-warm usage entries as cache refreshes", () => {
++		const missMessage = assistant({ cacheWrite: 110_000, cost: { cacheWrite: 0.4125 }, timestamp: 600_000 });
++
++		const afterCacheWarm = detectCacheMiss([entry(turn1), usageEntry("cache_warm", 500_000)], missMessage, models);
++		const afterOtherUsage = detectCacheMiss(
++			[entry(turn1), usageEntry("custom_operation", 500_000)],
++			missMessage,
++			models,
++		);
++
++		expect(afterCacheWarm?.idleMs).toBe(100_000);
++		expect(afterOtherUsage?.idleMs).toBe(600_000);
++	});
++
+ 	it("returns undefined for healthy turns", () => {
+ 		const healthy = assistant({
+ 			cacheRead: 105_000,
+diff -ruN -x .git a/packages/coding-agent/test/cache-warmer.test.ts b/packages/coding-agent/test/cache-warmer.test.ts
+--- a/packages/coding-agent/test/cache-warmer.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/packages/coding-agent/test/cache-warmer.test.ts	2026-12-12 17:57:23.594971023 +0000
+@@ -0,0 +1,569 @@
++import type {
++	Api,
++	AssistantMessage,
++	AssistantMessageEventStream,
++	Model,
++	ModelsSimpleStreamOptions,
++	Usage,
++} from "@earendil-works/pi-ai";
++import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { AuthStorage } from "../src/core/auth-storage.ts";
++import {
++	CacheWarmer,
++	type CacheWarmingAction,
++	type CacheWarmingDecision,
++	type CacheWarmingDecisionEvent,
++	type CacheWarmRequest,
++	formatCacheWarmingStatus,
++	formatCacheWarmingUsage,
++	getCacheWarmingDelayMs,
++	getPromptCacheTtlMs,
++	isReplayable,
++} from "../src/core/cache-warmer.ts";
++import { createEventBus } from "../src/core/event-bus.ts";
++import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
++import { ExtensionRunner } from "../src/core/extensions/runner.ts";
++import type { ExtensionFactory } from "../src/core/extensions/types.ts";
++import { type SessionEntry, SessionManager, type UsageEntry } from "../src/core/session-manager.ts";
++import type { CacheWarmingMode } from "../src/core/settings-manager.ts";
++import { createInMemoryModelRegistry } from "./model-runtime-test-utils.ts";
++
++const adaptiveModel: Model<Api> = {
++	...getBuiltinModel("anthropic", "claude-opus-4-6"),
++	promptCache: { short: 300, long: 3600 },
++};
++const budgetModel: Model<Api> = {
++	...getBuiltinModel("anthropic", "claude-sonnet-4-5"),
++	promptCache: { short: 300, long: 3600 },
++};
++const openaiModel: Model<Api> = {
++	...getBuiltinModel("openai", "gpt-5"),
++	promptCache: { short: 300, long: 86_400 },
++};
++// OpenAI has no fallback lifetime, so this model has no cache lifetime at all.
++const unknownModel: Model<Api> = { ...openaiModel, promptCache: undefined };
++
++const warmUsage: Usage = {
++	input: 0,
++	output: 1,
++	cacheRead: 100,
++	cacheWrite: 0,
++	totalTokens: 101,
++	cost: { input: 0, output: 0, cacheRead: 0.01, cacheWrite: 0, total: 0.01 },
++};
++
++function response(model: Model<Api>, stopReason: AssistantMessage["stopReason"] = "length"): AssistantMessage {
++	return {
++		role: "assistant",
++		content: [],
++		api: model.api,
++		provider: model.provider,
++		model: model.id,
++		usage: warmUsage,
++		stopReason,
++		timestamp: 0,
++	};
++}
++
++function branchWithPrompt(promptTokens: number): SessionEntry[] {
++	return [
++		{
++			type: "message",
++			id: "a",
++			parentId: null,
++			timestamp: new Date(0).toISOString(),
++			message: {
++				...response(adaptiveModel),
++				usage: { ...warmUsage, output: 10, cacheRead: promptTokens, totalTokens: promptTokens + 10 },
++			},
++		},
++	];
++}
++
++function fakeRuntime(
++	options: {
++		result?: (model: Model<Api>) => Promise<AssistantMessage>;
++		decide?: (event: CacheWarmingDecisionEvent) => CacheWarmingAction | Promise<CacheWarmingAction>;
++		mode?: CacheWarmingMode;
++		branch?: SessionEntry[];
++	} = {},
++) {
++	const calls: Array<{ model: Model<Api>; options: ModelsSimpleStreamOptions | undefined }> = [];
++	const events: CacheWarmingDecisionEvent[] = [];
++	const warmedEntries: UsageEntry[] = [];
++	const usageManager = SessionManager.inMemory();
++	const appendUsage = vi.fn(usageManager.appendUsage.bind(usageManager));
++	const state = { mode: options.mode ?? "idle", branch: options.branch ?? branchWithPrompt(100_000) };
++	const warmer = new CacheWarmer(
++		{
++			streamSimple: (model, _context, streamOptions) => {
++				calls.push({ model, options: streamOptions });
++				return {
++					result: () => (options.result ?? (async (m: Model<Api>) => response(m)))(model),
++				} as unknown as AssistantMessageEventStream;
++			},
++		},
++		{ appendUsage, getBranch: () => state.branch },
++		() => state.mode,
++		async (event) => {
++			events.push(event);
++			return options.decide?.(event) ?? event.action;
++		},
++	);
++	warmer.onWarmed = (entry) => warmedEntries.push(entry);
++	return { warmer, calls, events, warmedEntries, appendUsage, state };
++}
++
++function request(model: Model<Api> = adaptiveModel, options: ModelsSimpleStreamOptions = {}): CacheWarmRequest {
++	return { model, context: { messages: [] }, options };
++}
++
++const current = () => true;
++
++afterEach(() => vi.useRealTimers());
++
++describe("cache warming", () => {
++	it("derives eligibility and timing from retention and provider behavior", () => {
++		expect([
++			getPromptCacheTtlMs(adaptiveModel, undefined),
++			getPromptCacheTtlMs(adaptiveModel, { cacheRetention: "long" }),
++			getPromptCacheTtlMs(adaptiveModel, { cacheRetention: "none" }),
++			getPromptCacheTtlMs(adaptiveModel, { env: { PI_CACHE_RETENTION: "long" } }),
++			getPromptCacheTtlMs(openaiModel, { cacheRetention: "long" }),
++			getPromptCacheTtlMs(unknownModel, undefined),
++		]).toEqual([300_000, 3_600_000, undefined, 3_600_000, 86_400_000, undefined]);
++		expect([getCacheWarmingDelayMs(300_000), getCacheWarmingDelayMs(60_000), getCacheWarmingDelayMs(10_000)]).toEqual(
++			[270_000, 50_000, undefined],
++		);
++		expect([
++			isReplayable(budgetModel, { reasoning: "medium" }),
++			isReplayable(budgetModel, undefined),
++			isReplayable(adaptiveModel, { reasoning: "medium" }),
++			isReplayable(openaiModel, { reasoning: "medium" }),
++		]).toEqual([false, true, true, true]);
++	});
++
++	it("replays profitable requests and preserves options across repeated refreshes", async () => {
++		vi.useFakeTimers();
++		const { warmer, calls, events, appendUsage, warmedEntries } = fakeRuntime();
++		const signal = new AbortController().signal;
++		const transformHeaders = async () => ({});
++
++		warmer.start(request(adaptiveModel, { reasoning: "high", signal, sessionId: "s", transformHeaders }), current);
++		await vi.advanceTimersByTimeAsync(270_000);
++
++		expect(calls[0]).toMatchObject({
++			model: adaptiveModel,
++			options: { reasoning: "high", sessionId: "s", transformHeaders, maxTokens: 1, maxRetries: 0 },
++		});
++		expect(calls[0].options?.signal).not.toBe(signal);
++		expect(events[0]).toMatchObject({
++			type: "cache_warming_decision",
++			continuationProbability: 1,
++			action: "warm",
++		});
++		expect(events[0].missCost).toBeCloseTo(0.575);
++		expect(events[0].warmCost).toBeCloseTo(0.050025);
++		expect(appendUsage).toHaveBeenCalledWith(
++			"cache_warm",
++			adaptiveModel.provider,
++			adaptiveModel.id,
++			warmUsage,
++			undefined,
++		);
++		expect(warmedEntries).toEqual([appendUsage.mock.results[0]?.value]);
++
++		await vi.advanceTimersByTimeAsync(270_000);
++		expect(calls).toHaveLength(2);
++		warmer.cancel();
++	});
++
++	it("does not issue refreshes after their safe deadline", async () => {
++		vi.useFakeTimers();
++		vi.setSystemTime(0);
++		const { warmer, calls } = fakeRuntime();
++		warmer.start(request(), current);
++
++		// A five-minute cache is scheduled for 4m30s and retains 15 seconds of
++		// the 30-second expiry margin. Simulate a timer delayed by sleep.
++		vi.setSystemTime(285_001);
++		vi.clearAllTimers();
++		const internal = warmer as unknown as { run: object | undefined; refresh: (run: object) => Promise<void> };
++		if (!internal.run) throw new Error("expected an active cache-warming run");
++		await internal.refresh(internal.run);
++
++		expect(calls).toHaveLength(0);
++		expect(warmer.status).toMatchObject({ state: "inactive", reason: "cache refresh deadline missed" });
++	});
++
++	it("rechecks the deadline after an extension decision", async () => {
++		vi.useFakeTimers();
++		vi.setSystemTime(0);
++		const { warmer, calls } = fakeRuntime({
++			decide: async () => {
++				await Promise.resolve();
++				vi.setSystemTime(285_001);
++				return "warm" as const;
++			},
++		});
++		warmer.start(request(), current);
++		vi.clearAllTimers();
++		const internal = warmer as unknown as { run: object | undefined; refresh: (run: object) => Promise<void> };
++		if (!internal.run) throw new Error("expected an active cache-warming run");
++		await internal.refresh(internal.run);
++
++		expect(calls).toHaveLength(0);
++		expect(warmer.status).toMatchObject({ state: "inactive", reason: "cache refresh deadline missed" });
++	});
++
++	it("applies economic decisions and extension overrides", async () => {
++		vi.useFakeTimers();
++		const unprofitable = fakeRuntime({ branch: branchWithPrompt(5_000) });
++		unprofitable.warmer.start(request(), current);
++		await vi.advanceTimersByTimeAsync(270_000);
++		expect(unprofitable.calls).toHaveLength(0);
++		expect(unprofitable.warmer.status).toMatchObject({
++			state: "inactive",
++			decision: { action: "stop", economicsAvailable: true },
++			extensionOverride: false,
++		});
++
++		const forced = fakeRuntime({ branch: branchWithPrompt(5_000), decide: () => "warm" });
++		forced.warmer.start(request(), current);
++		await vi.advanceTimersByTimeAsync(270_000);
++		expect(forced.calls).toHaveLength(1);
++		expect(forced.warmedEntries[0]?.note).toBe("extension override");
++		forced.warmer.cancel();
++
++		const vetoed = fakeRuntime({ decide: () => "stop" });
++		vetoed.warmer.start(request(), current);
++		await vi.advanceTimersByTimeAsync(270_000);
++		expect(vetoed.calls).toHaveLength(0);
++		expect(vetoed.warmer.status).toMatchObject({ state: "inactive", extensionOverride: true });
++
++		const unavailable = fakeRuntime({ branch: branchWithPrompt(0) });
++		unavailable.warmer.start(request(), current);
++		expect(unavailable.warmer.status).toMatchObject({
++			state: "inactive",
++			reason: "cache economics unavailable",
++		});
++		await vi.advanceTimersByTimeAsync(270_000);
++		expect(unavailable.calls).toHaveLength(0);
++	});
++
++	it("stops for unsupported requests, context changes, and mode changes", async () => {
++		vi.useFakeTimers();
++		const unsupported = fakeRuntime();
++		unsupported.state.mode = "off";
++		unsupported.warmer.start(request(), current);
++		expect(unsupported.warmer.status.reason).toBe("cache warming disabled");
++		unsupported.state.mode = "idle";
++		unsupported.warmer.start(request(unknownModel), current);
++		expect(unsupported.warmer.status.reason).toBe("cache lifetime unavailable");
++		unsupported.warmer.start(request(budgetModel, { reasoning: "high" }), current);
++		expect(unsupported.warmer.status.reason).toBe("request cannot be replayed safely");
++
++		let stillCurrent = true;
++		unsupported.warmer.start(request(), () => stillCurrent);
++		stillCurrent = false;
++		expect(unsupported.warmer.status.reason).toBe("conversation context changed");
++		await vi.advanceTimersByTimeAsync(270_000);
++		expect(unsupported.calls).toHaveLength(0);
++
++		unsupported.warmer.start(request(), current);
++		unsupported.state.mode = "off";
++		await vi.advanceTimersByTimeAsync(270_000);
++		expect(unsupported.calls).toHaveLength(0);
++
++		const streaming = fakeRuntime({ mode: "streaming", branch: branchWithPrompt(400_000) });
++		streaming.warmer.start(request(), current);
++		streaming.warmer.onAgentSettled();
++		expect(streaming.warmer.status.reason).toBe("agent run settled");
++	});
++
++	it("aborts replaced requests and does not record failed refreshes", async () => {
++		vi.useFakeTimers();
++		let release!: () => void;
++		const pending = fakeRuntime({
++			result: (model) =>
++				new Promise((resolve) => {
++					release = () => resolve(response(model));
++				}),
++		});
++		pending.warmer.start(request(), current);
++		await vi.advanceTimersByTimeAsync(270_000);
++		pending.warmer.start(request(), current);
++		expect(pending.calls[0].options?.signal?.aborted).toBe(true);
++		release();
++		pending.warmer.cancel();
++		await vi.advanceTimersByTimeAsync(600_000);
++		expect(pending.calls).toHaveLength(1);
++
++		const failed = fakeRuntime({ result: async (model) => response(model, "error") });
++		failed.warmer.start(request(), current);
++		await vi.advanceTimersByTimeAsync(270_000);
++		expect(failed.appendUsage).not.toHaveBeenCalled();
++		failed.warmer.cancel();
++	});
++
++	it.each([
++		["error responses", async (model: Model<Api>) => response(model, "error")],
++		["aborted responses", async (model: Model<Api>) => response(model, "aborted")],
++		[
++			"rejected requests",
++			async () => {
++				throw new Error("429 rate limited");
++			},
++		],
++	])("retries failed refreshes only until the original expiry deadline (%s)", async (_name, failure) => {
++		vi.useFakeTimers();
++		vi.setSystemTime(0);
++		const sentAt: number[] = [];
++		const { warmer, calls, appendUsage } = fakeRuntime({
++			result: (model) => {
++				sentAt.push(Date.now());
++				return failure(model);
++			},
++		});
++		warmer.start(request(), current);
++
++		await vi.advanceTimersByTimeAsync(270_000);
++		expect(warmer.status).toMatchObject({ state: "scheduled", nextWarmAt: 275_000 });
++		await vi.advanceTimersByTimeAsync(600_000);
++
++		// The deadline stays at 285 s, 15 s after the planned refresh, however often refreshes
++		// fail. The pause doubles (5 s, then 10 s), so the third retry would land at 305 s.
++		expect(sentAt).toEqual([270_000, 275_000, 285_000]);
++		expect(calls).toHaveLength(3);
++		expect(appendUsage).not.toHaveBeenCalled();
++		expect(warmer.status).toMatchObject({
++			state: "inactive",
++			reason: "refresh failed and the cache entry would expire before a retry",
++		});
++	});
++
++	it("backs off and caps retries for a long-tier entry whose refreshes keep failing", async () => {
++		vi.useFakeTimers();
++		vi.setSystemTime(0);
++		const sentAt: number[] = [];
++		const { warmer, calls, appendUsage } = fakeRuntime({
++			result: async () => {
++				sentAt.push(Date.now());
++				throw new Error("429 rate limited");
++			},
++		});
++		warmer.start(request(adaptiveModel, { cacheRetention: "long" }), current);
++
++		await vi.advanceTimersByTimeAsync(3_240_000);
++		expect(sentAt).toEqual([3_240_000]);
++		await vi.advanceTimersByTimeAsync(600_000);
++
++		// Pauses of 5, 10, 20 and 40 s instead of a request every 5 s until the 3420 s deadline.
++		expect(sentAt).toEqual([3_240_000, 3_245_000, 3_255_000, 3_275_000, 3_315_000]);
++		expect(calls).toHaveLength(5);
++		expect(appendUsage).not.toHaveBeenCalled();
++		expect(warmer.status).toMatchObject({ state: "inactive", reason: "refresh failed repeatedly" });
++	});
++
++	it("starts the retry backoff over after a successful refresh", async () => {
++		vi.useFakeTimers();
++		vi.setSystemTime(0);
++		const outcomes = ["error", "error", "length", "error", "length"] as const;
++		const sentAt: number[] = [];
++		const { warmer, calls } = fakeRuntime({
++			result: async (model) => {
++				sentAt.push(Date.now());
++				return response(model, outcomes[calls.length - 1]);
++			},
++		});
++		warmer.start(request(), current);
++
++		// Failures at 270 s and 275 s double the pause to 10 s; the success at 285 s resets it.
++		await vi.advanceTimersByTimeAsync(285_000);
++		expect(sentAt).toEqual([270_000, 275_000, 285_000]);
++		expect(warmer.status).toMatchObject({ state: "scheduled", nextWarmAt: 555_000 });
++
++		// A failure of the next refresh is retried after 5 s again, not after the doubled pause.
++		await vi.advanceTimersByTimeAsync(275_000);
++		expect(sentAt).toEqual([270_000, 275_000, 285_000, 555_000, 560_000]);
++		warmer.cancel();
++	});
++
++	it("counts the retry deadline from the last successful refresh", async () => {
++		vi.useFakeTimers();
++		vi.setSystemTime(0);
++		const outcomes = ["error", "length", "error", "length"] as const;
++		const { warmer, calls, appendUsage } = fakeRuntime({
++			result: async (model) => response(model, outcomes[calls.length - 1]),
++		});
++		warmer.start(request(), current);
++
++		await vi.advanceTimersByTimeAsync(275_000);
++		expect(calls).toHaveLength(2);
++		expect(warmer.status).toMatchObject({ state: "scheduled", nextWarmAt: 545_000 });
++
++		// The next failure is retried at 550 s: the deadline moved to 560 s with the success.
++		await vi.advanceTimersByTimeAsync(275_000);
++		expect(calls).toHaveLength(4);
++		expect(appendUsage).toHaveBeenCalledTimes(2);
++		expect(warmer.status).toMatchObject({ state: "scheduled", nextWarmAt: 820_000 });
++		warmer.cancel();
++	});
++
++	it("takes a new decision when the agent settles while an extension is deciding", async () => {
++		vi.useFakeTimers();
++		let release!: () => void;
++		const gate = new Promise<void>((resolve) => {
++			release = resolve;
++		});
++		const { warmer, calls, events } = fakeRuntime({
++			decide: async (event) => {
++				if (events.length === 1) await gate;
++				return event.action;
++			},
++		});
++		warmer.start(request(), current);
++		await vi.advanceTimersByTimeAsync(270_000);
++		warmer.onAgentSettled();
++		release();
++		await vi.advanceTimersByTimeAsync(1);
++
++		expect(events.map((event) => event.continuationProbability)).toEqual([1, 0.15]);
++		expect(calls).toHaveLength(0);
++		expect(warmer.status).toMatchObject({
++			state: "inactive",
++			reason: "expected savings below threshold",
++			decision: { phase: "idle", action: "stop" },
++		});
++	});
++
++	it("lets an extension override the decision it was asked again after the agent settled", async () => {
++		vi.useFakeTimers();
++		let release!: () => void;
++		const gate = new Promise<void>((resolve) => {
++			release = resolve;
++		});
++		const { warmer, calls, events, warmedEntries } = fakeRuntime({
++			decide: async () => {
++				if (events.length === 1) await gate;
++				return "warm" as const;
++			},
++		});
++		warmer.start(request(), current);
++		await vi.advanceTimersByTimeAsync(270_000);
++		warmer.onAgentSettled();
++		release();
++		await vi.advanceTimersByTimeAsync(1);
++
++		expect(events).toHaveLength(2);
++		expect(calls).toHaveLength(1);
++		expect(warmedEntries[0]?.note).toBe("extension override");
++		warmer.cancel();
++	});
++
++	it("applies a slow extension decision unchanged while the agent state is the same", async () => {
++		vi.useFakeTimers();
++		let release!: () => void;
++		const gate = new Promise<void>((resolve) => {
++			release = resolve;
++		});
++		const stopped = fakeRuntime({
++			decide: async () => {
++				await gate;
++				return "stop" as const;
++			},
++		});
++		stopped.warmer.start(request(), current);
++		await vi.advanceTimersByTimeAsync(270_000);
++		release();
++		await vi.advanceTimersByTimeAsync(1);
++
++		expect(stopped.events).toHaveLength(1);
++		expect(stopped.calls).toHaveLength(0);
++		expect(stopped.warmer.status).toMatchObject({ reason: "stopped by extension", extensionOverride: true });
++	});
++
++	it("stops without asking again when streaming-only warming settles during the decision", async () => {
++		vi.useFakeTimers();
++		let release!: () => void;
++		const gate = new Promise<void>((resolve) => {
++			release = resolve;
++		});
++		const { warmer, calls, events } = fakeRuntime({
++			mode: "streaming",
++			decide: async (event) => {
++				await gate;
++				return event.action;
++			},
++		});
++		warmer.start(request(), current);
++		await vi.advanceTimersByTimeAsync(270_000);
++		warmer.onAgentSettled();
++		release();
++		await vi.advanceTimersByTimeAsync(1);
++
++		expect(events).toHaveLength(1);
++		expect(calls).toHaveLength(0);
++		expect(warmer.status.reason).toBe("agent run settled");
++	});
++
++	it("formats status and usage entries", () => {
++		const decision: CacheWarmingDecision = {
++			phase: "idle",
++			warmCost: 0.013,
++			missCost: 0.621,
++			continuationProbability: 0.6,
++			expectedSavings: 0.36,
++			economicsAvailable: true,
++			action: "warm",
++		};
++		expect(formatCacheWarmingStatus({ state: "scheduled", nextWarmAt: 222_000, decision }, 0)).toBe(
++			"Decision in 3m 42s (60% continuation probability, expected savings $0.360 >= $0.050 -> warm)",
++		);
++		const usage = {
++			...warmUsage,
++			cost: { input: 0.00004, output: 0.00005, cacheRead: 0.02940725, cacheWrite: 0, total: 0.02949725 },
++		};
++		const entry = SessionManager.inMemory().appendUsage(
++			"cache_warm",
++			adaptiveModel.provider,
++			adaptiveModel.id,
++			usage,
++			"extension override",
++		);
++		expect(formatCacheWarmingUsage(entry.usage.cost.total, entry.note)).toBe(
++			"Cache warmed (extension override): $0.029497",
++		);
++	});
++});
++
++describe("ExtensionRunner.emitCacheWarmingDecision", () => {
++	it("uses the last extension override", async () => {
++		const runtime = createExtensionRuntime();
++		const eventBus = createEventBus();
++		const factories: ExtensionFactory[] = [
++			(pi) => {
++				pi.on("cache_warming_decision", () => ({ action: "warm" }));
++			},
++			(pi) => {
++				pi.on("cache_warming_decision", () => ({ action: "stop" }));
++			},
++		];
++		const extensions = [];
++		for (const factory of factories) {
++			extensions.push(await loadExtensionFromFactory(factory, process.cwd(), eventBus, runtime));
++		}
++		const modelRegistry = await createInMemoryModelRegistry(AuthStorage.inMemory());
++		const runner = new ExtensionRunner(extensions, runtime, process.cwd(), SessionManager.inMemory(), modelRegistry);
++		const event: CacheWarmingDecisionEvent = {
++			type: "cache_warming_decision",
++			warmCost: 0.05,
++			missCost: 0.5,
++			continuationProbability: 0.15,
++			action: "warm",
++		};
++
++		expect(await runner.emitCacheWarmingDecision(event)).toBe("stop");
++	});
++});
+diff -ruN -x .git a/packages/coding-agent/test/model-registry.test.ts b/packages/coding-agent/test/model-registry.test.ts
+--- a/packages/coding-agent/test/model-registry.test.ts	2026-12-12 15:48:53.742258373 +0000
++++ b/packages/coding-agent/test/model-registry.test.ts	2026-12-12 15:50:17.428366458 +0000
+@@ -747,6 +747,34 @@
+ 			expect(opus?.samplingParams).toBeUndefined();
+ 		});
+ 
++		test("custom model and model override carry prompt cache lifetimes", async () => {
++			writeRawModelsJson({
++				openrouter: {
++					baseUrl: "https://my-proxy.example.com/v1",
++					api: "openai-completions",
++					models: [{ id: "custom/cached-model", promptCache: { short: 120 } }],
++					modelOverrides: {
++						"anthropic/claude-sonnet-4": { promptCache: { short: 300 } },
++					},
++				},
++				anthropic: {
++					modelOverrides: {
++						"claude-sonnet-4-6": { promptCache: { long: 1800 } },
++					},
++				},
++			});
++
++			const registry = await createModelRegistry(authStorage, modelsJsonPath);
++			const openrouter = getModelsForProvider(registry, "openrouter");
++
++			expect(registry.getError()).toBeUndefined();
++			expect(openrouter.find((m) => m.id === "custom/cached-model")?.promptCache).toEqual({ short: 120 });
++			expect(openrouter.find((m) => m.id === "anthropic/claude-sonnet-4")?.promptCache).toEqual({ short: 300 });
++			expect(openrouter.find((m) => m.id === "anthropic/claude-opus-4")?.promptCache).toBeUndefined();
++			// Overrides merge per tier with the built-in catalog; the pi-ai 0.85.1 data has no promptCache.
++			expect(registry.find("anthropic", "claude-sonnet-4-6")?.promptCache).toEqual({ long: 1800 });
++		});
++
+ 		test("model override with compat.openRouterRouting", async () => {
+ 			writeRawModelsJson({
+ 				openrouter: {
+diff -ruN -x .git a/packages/coding-agent/test/sdk-stream-options.test.ts b/packages/coding-agent/test/sdk-stream-options.test.ts
+--- a/packages/coding-agent/test/sdk-stream-options.test.ts	2026-12-12 15:48:53.754258675 +0000
++++ b/packages/coding-agent/test/sdk-stream-options.test.ts	2026-12-12 17:18:25.289323103 +0000
+@@ -51,9 +51,8 @@
+ 		};
+ 	}
+ 
+-	function createDoneStream(api: Api) {
+-		const stream = createAssistantMessageEventStream();
+-		const message: AssistantMessage = {
++	function createDoneMessage(api: Api, promptTokens = 0): AssistantMessage {
++		return {
+ 			role: "assistant",
+ 			content: [{ type: "text", text: "ok" }],
+ 			api,
+@@ -62,15 +61,19 @@
+ 			usage: {
+ 				input: 0,
+ 				output: 0,
+-				cacheRead: 0,
++				cacheRead: promptTokens,
+ 				cacheWrite: 0,
+-				totalTokens: 0,
++				totalTokens: promptTokens,
+ 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+ 			},
+ 			stopReason: "stop",
+ 			timestamp: Date.now(),
+ 		};
+-		stream.end(message);
++	}
++
++	function createDoneStream(api: Api, promptTokens = 0) {
++		const stream = createAssistantMessageEventStream();
++		stream.end(createDoneMessage(api, promptTokens));
+ 		return stream;
+ 	}
+ 
+@@ -123,6 +126,136 @@
+ 		}
+ 	}
+ 
++	async function createCacheWarmingSession(populate?: (manager: SessionManager, model: Model<Api>) => void) {
++		const model: Model<Api> = {
++			...createModel("anthropic-messages"),
++			cost: { input: 10, output: 50, cacheRead: 0.25, cacheWrite: 12.5 },
++			promptCache: { short: 300 },
++		};
++		const authStorage = AuthStorage.create(join(agentDir, "auth.json"));
++		await authStorage.modify(model.provider, async () => ({ type: "api_key", key: "test-api-key" }));
++		const modelRegistry = await createModelRegistry(authStorage, join(agentDir, "models.json"));
++		let providerCalls = 0;
++		modelRegistry.registerProvider(model.provider, {
++			api: model.api,
++			streamSimple: () => {
++				providerCalls++;
++				return createDoneStream(model.api, 100_000);
++			},
++		});
++		const sessionManager = SessionManager.inMemory(cwd);
++		populate?.(sessionManager, model);
++		const { session } = await createAgentSession({
++			cwd,
++			agentDir,
++			model,
++			modelRuntime: getModelRuntime(modelRegistry),
++			settingsManager: SettingsManager.inMemory({ cacheWarming: "idle" }),
++			sessionManager,
++		});
++		return {
++			session,
++			providerCalls: () => providerCalls,
++			dispose: () => {
++				session.dispose();
++				modelRegistry.unregisterProvider(model.provider);
++			},
++		};
++	}
++
++	it("schedules cache warming after a completed session request", async () => {
++		const fixture = await createCacheWarmingSession();
++		try {
++			await fixture.session.prompt("test");
++			expect(fixture.session.cacheWarmingStatus?.nextWarmAt).toBeGreaterThan(Date.now());
++
++			// Equivalent shallow copies remain current, but removing the request prefix does not.
++			fixture.session.agent.state.messages = [...fixture.session.agent.state.messages];
++			fixture.session.agent.state.model = { ...fixture.session.agent.state.model };
++			expect(fixture.session.cacheWarmingStatus?.nextWarmAt).toBeGreaterThan(Date.now());
++			fixture.session.agent.state.messages = fixture.session.agent.state.messages.slice(1);
++			expect(fixture.session.cacheWarmingStatus?.reason).toBe("conversation context changed");
++		} finally {
++			fixture.dispose();
++		}
++	});
++
++	it.each([
++		[
++			"system prompt",
++			(session: Awaited<ReturnType<typeof createCacheWarmingSession>>["session"]) => {
++				session.agent.state.systemPrompt = `${session.agent.state.systemPrompt}\nChanged.`;
++			},
++		],
++		[
++			"active tool set",
++			(session: Awaited<ReturnType<typeof createCacheWarmingSession>>["session"]) => {
++				session.agent.state.tools = session.agent.state.tools.slice(1);
++			},
++		],
++		[
++			"tool description",
++			(session: Awaited<ReturnType<typeof createCacheWarmingSession>>["session"]) => {
++				const [first, ...rest] = session.agent.state.tools;
++				session.agent.state.tools = [{ ...first, description: `${first.description} Changed.` }, ...rest];
++			},
++		],
++		[
++			"active tools through the session",
++			(session: Awaited<ReturnType<typeof createCacheWarmingSession>>["session"]) => {
++				session.setActiveToolsByName(session.getActiveToolNames().slice(1));
++			},
++		],
++	])("stops cache warming when the %s changes", async (_name, change) => {
++		const fixture = await createCacheWarmingSession();
++		try {
++			await fixture.session.prompt("test");
++			expect(fixture.session.agent.state.tools.length).toBeGreaterThan(1);
++			expect(fixture.session.cacheWarmingStatus?.nextWarmAt).toBeGreaterThan(Date.now());
++
++			change(fixture.session);
++			expect(fixture.session.cacheWarmingStatus).toMatchObject({
++				state: "inactive",
++				reason: "conversation context changed",
++			});
++		} finally {
++			fixture.dispose();
++		}
++	});
++
++	it("keeps cache warming when the system prompt and tools are unchanged by value", async () => {
++		const fixture = await createCacheWarmingSession();
++		try {
++			await fixture.session.prompt("test");
++			const { agent } = fixture.session;
++			agent.state.systemPrompt = `${agent.state.systemPrompt}`;
++			agent.state.tools = agent.state.tools.map((tool) => ({ ...tool }));
++			expect(fixture.session.cacheWarmingStatus?.nextWarmAt).toBeGreaterThan(Date.now());
++		} finally {
++			fixture.dispose();
++		}
++	});
++
++	it("waits for the next request instead of restoring cache warming", async () => {
++		const fixture = await createCacheWarmingSession((manager, model) => {
++			manager.appendModelChange(model.provider, model.id);
++			manager.appendThinkingLevelChange("off");
++			manager.appendMessage({ role: "user", content: "test", timestamp: Date.now() - 60_000 });
++			const assistant = { ...createDoneMessage(model.api, 100_000), timestamp: Date.now() - 59_000 };
++			manager.appendMessage(assistant);
++			manager.appendUsage("cache_warm", model.provider, model.id, assistant.usage);
++		});
++		try {
++			expect(fixture.providerCalls()).toBe(0);
++			expect(fixture.session.cacheWarmingStatus).toEqual({
++				state: "inactive",
++				reason: "waiting for first request",
++			});
++		} finally {
++			fixture.dispose();
++		}
++	});
++
+ 	it("forwards httpIdleTimeoutMs as timeoutMs for OpenAI Codex", async () => {
+ 		const options = await captureStreamOptions("openai-codex-responses", { httpIdleTimeoutMs: 1234 });
+ 
+diff -ruN -x .git a/packages/coding-agent/test/settings-manager.test.ts b/packages/coding-agent/test/settings-manager.test.ts
+--- a/packages/coding-agent/test/settings-manager.test.ts	2026-12-12 15:48:53.758258775 +0000
++++ b/packages/coding-agent/test/settings-manager.test.ts	2026-12-12 15:49:42.571487774 +0000
+@@ -377,6 +377,30 @@
+ 		});
+ 	});
+ 
++	describe("cacheWarming", () => {
++		it("defaults to streaming and ignores project settings", () => {
++			expect(SettingsManager.create(projectDir, agentDir).getCacheWarmingMode()).toBe("streaming");
++
++			writeFileSync(join(projectDir, ".pi", "settings.json"), JSON.stringify({ cacheWarming: "idle" }));
++			expect(SettingsManager.create(projectDir, agentDir).getCacheWarmingMode()).toBe("streaming");
++
++			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ cacheWarming: "idle" }));
++			expect(SettingsManager.create(projectDir, agentDir).getCacheWarmingMode()).toBe("idle");
++
++			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ cacheWarming: "bogus" }));
++			expect(SettingsManager.create(projectDir, agentDir).getCacheWarmingMode()).toBe("streaming");
++		});
++
++		it("persists the mode globally", async () => {
++			const manager = SettingsManager.create(projectDir, agentDir);
++			manager.setCacheWarmingMode("off");
++			await manager.flush();
++
++			expect(SettingsManager.create(projectDir, agentDir).getCacheWarmingMode()).toBe("off");
++			expect(JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8"))).toEqual({ cacheWarming: "off" });
++		});
++	});
++
+ 	describe("externalEditor", () => {
+ 		const originalVisual = process.env.VISUAL;
+ 		const originalEditor = process.env.EDITOR;
