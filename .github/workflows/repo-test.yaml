@@ -1,5 +1,6 @@
 # kics-scan disable=555ab8f9-2001-455e-a077-f2d0f41e2fb9
 # cspell:ignore mktemp coverprofile covermode dependabot donutbrowser megalipase
+# cspell:ignore shopt nullglob
 ---
 name: repo test
 on:
@@ -22,7 +23,8 @@ jobs:
       github.event.pull_request.user.login != 'dependabot[bot]')
     permissions:
       contents: read
-    timeout-minutes: 33
+    # The pi npm build gets the timeout of its target in sources/pi/build.yaml.
+    timeout-minutes: 61
     runs-on: ubuntu-24.04
     # jscpd:ignore-end
     steps:
@@ -52,8 +54,23 @@ jobs:
           bash _shared/tests/batches-test.sh xray-core 5
           bash _shared/tests/batches-test.sh duplicacy 4
           bash _shared/tests/batches-test.sh rclone 9
+      - name: build pi npm tarball
+        env:
+          GRAVES_SOURCE: pi
+          GRAVES_TARGET: npm
+          GRAVES_MODE: draft
+        run: |
+          go -C golang run ./cmd/graves fetch
+          go -C golang run ./cmd/graves build
       - name: pi-dev tests
-        run: harness/pi-dev/tests/run-tests.sh
+        run: |
+          shopt -s nullglob
+          tarballs=(.graves/out/pi-*.tgz)
+          if [[ ${#tarballs[@]} -ne 1 ]]; then
+            echo "expected one pi tarball in .graves/out, found ${#tarballs[@]}" >&2
+            exit 1
+          fi
+          PI_TARBALL="${tarballs[0]}" harness/pi-dev/tests/run-tests.sh
       - name: split planner script tests
         run: bash harness/pi-dev/skills/spawn-split-plan2/tests/scripts.sh --podman
   linters:

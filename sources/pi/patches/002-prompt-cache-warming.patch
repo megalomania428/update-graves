@@ -1,6 +1,6 @@
 diff -ruN -x .git a/packages/ai/src/types.ts b/packages/ai/src/types.ts
---- a/packages/ai/src/types.ts	2026-12-12 15:48:53.490252033 +0000
-+++ b/packages/ai/src/types.ts	2026-12-12 17:17:31.163922010 +0000
+--- a/packages/ai/src/types.ts	2026-12-13 09:43:41.072970329 +0000
++++ b/packages/ai/src/types.ts	2026-12-13 09:43:42.489003211 +0000
 @@ -107,6 +107,13 @@
  // Base options all providers share
  export type CacheRetention = "none" | "short" | "long";
@@ -25,8 +25,8 @@ diff -ruN -x .git a/packages/ai/src/types.ts b/packages/ai/src/types.ts
  	maxTokens: number;
  	/** Default sampling parameters for this model. See {@link StreamOptions.samplingParams}; per-request keys override these. */
 diff -ruN -x .git a/packages/ai/test/cache-retention.test.ts b/packages/ai/test/cache-retention.test.ts
---- a/packages/ai/test/cache-retention.test.ts	2026-12-12 15:48:53.502252335 +0000
-+++ b/packages/ai/test/cache-retention.test.ts	2026-12-12 15:49:42.539486967 +0000
+--- a/packages/ai/test/cache-retention.test.ts	2026-12-13 09:43:41.084970608 +0000
++++ b/packages/ai/test/cache-retention.test.ts	2026-12-13 09:43:42.489003211 +0000
 @@ -240,6 +240,13 @@
  	});
  
@@ -42,8 +42,8 @@ diff -ruN -x .git a/packages/ai/test/cache-retention.test.ts b/packages/ai/test/
  			"should not set prompt_cache_retention when PI_CACHE_RETENTION is not set",
  			async () => {
 diff -ruN -x .git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
---- a/packages/coding-agent/src/core/agent-session.ts	2026-12-12 15:48:53.618255253 +0000
-+++ b/packages/coding-agent/src/core/agent-session.ts	2026-12-12 15:49:52.359734433 +0000
+--- a/packages/coding-agent/src/core/agent-session.ts	2026-12-13 09:43:41.208973487 +0000
++++ b/packages/coding-agent/src/core/agent-session.ts	2026-12-13 13:59:47.456850278 +0000
 @@ -53,6 +53,7 @@
  import { normalizeToolResultImages } from "../utils/tool-result-images.ts";
  import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.ts";
@@ -89,7 +89,20 @@ diff -ruN -x .git a/packages/coding-agent/src/core/agent-session.ts b/packages/c
  		this._extensionRunnerRef = config.extensionRunnerRef;
  		this._initialActiveToolNames = config.initialActiveToolNames;
  		this._allowedToolNames = config.allowedToolNames ? new Set(config.allowedToolNames) : undefined;
-@@ -627,6 +635,7 @@
+@@ -573,7 +581,11 @@
+ 				...previousSnapshot,
+ 				context: {
+ 					...nextContext,
+-					systemPrompt: this._systemPromptOverride ?? this._baseSystemPrompt,
++					// Every request of a run sends the prompt of its first request. A run started without
++					// before_agent_start (sendCustomMessage with triggerTurn) keeps the prompt the previous
++					// run left in the state; during a run every writer keeps the state equal to the run
++					// override or the base prompt.
++					systemPrompt: this.agent.state.systemPrompt,
+ 					tools: this.agent.state.tools.slice(),
+ 				},
+ 				model: this.agent.state.model,
+@@ -627,6 +639,7 @@
  	}
  
  	private async _emitAgentSettled(): Promise<void> {
@@ -97,18 +110,19 @@ diff -ruN -x .git a/packages/coding-agent/src/core/agent-session.ts b/packages/c
  		this._isAgentRunActive = false;
  		try {
  			await this._extensionRunner.emit({ type: "agent_settled" });
-@@ -894,6 +903,10 @@
- 		);
- 		this._disconnectFromAgent();
- 		this._eventListeners = [];
+@@ -889,6 +902,11 @@
+ 			// Dispose must succeed even if an abort hook throws.
+ 		}
+ 
++		// Stop warming while extensions can still observe the stop transition.
 +		if (this._cacheWarmer) {
 +			this._cacheWarmer.onWarmed = undefined;
 +			this._cacheWarmer.cancel();
 +		}
- 		cleanupSessionResources(this.sessionId);
- 	}
- 
-@@ -906,6 +919,17 @@
+ 		this._extensionRunner.invalidate(
+ 			"This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
+ 		);
+@@ -906,6 +924,17 @@
  		return this.agent.state;
  	}
  
@@ -126,7 +140,52 @@ diff -ruN -x .git a/packages/coding-agent/src/core/agent-session.ts b/packages/c
  	/** Current model (may be undefined if not yet selected) */
  	get model(): Model<any> | undefined {
  		return this.agent.state.model;
-@@ -3337,7 +3361,9 @@
+@@ -1102,9 +1131,15 @@
+ 	// Prompting
+ 	// =========================================================================
+ 
+-	private async _runAgentPrompt(messages: AgentMessage | AgentMessage[]): Promise<void> {
++	private async _runAgentPrompt(
++		messages: AgentMessage | AgentMessage[],
++		options?: { pinStatePrompt?: boolean },
++	): Promise<void> {
+ 		this._isAgentRunActive = true;
+ 		try {
++			// A run without before_agent_start keeps the prompt in the state for its whole length, so a
++			// later setActiveTools or reload cannot switch it to the base prompt between requests.
++			if (options?.pinStatePrompt) this._systemPromptOverride = this.agent.state.systemPrompt;
+ 			await this.agent.prompt(messages);
+ 			while (await this._handlePostAgentRun()) {
+ 				await this.agent.continue();
+@@ -1501,7 +1536,7 @@
+ 				this.agent.steer(appMessage);
+ 			}
+ 		} else if (options?.triggerTurn) {
+-			await this._runAgentPrompt(appMessage);
++			await this._runAgentPrompt(appMessage, { pinStatePrompt: true });
+ 		} else if (this.isStreaming) {
+ 			// Appending now would put the message between an assistant tool call and its
+ 			// result, which providers that validate message order reject on replay. Defer
+@@ -2489,7 +2524,8 @@
+ 
+ 		this._resourceLoader.extendResources(extensionPaths);
+ 		this._baseSystemPrompt = this._rebuildSystemPrompt(this.getActiveToolNames());
+-		this.agent.state.systemPrompt = this._baseSystemPrompt;
++		// A reload during a run keeps the run's extension prompt.
++		this.agent.state.systemPrompt = this._systemPromptOverride ?? this._baseSystemPrompt;
+ 	}
+ 
+ 	private buildExtensionResourcePaths(entries: Array<{ path: string; extensionPath: string }>): Array<{
+@@ -2829,6 +2865,8 @@
+ 			flagValues: previousFlagValues,
+ 			includeAllExtensionTools: true,
+ 		});
++		// The new runner is the delivery target for a stop caused by a changed cacheWarming mode.
++		this._cacheWarmer?.onModeChanged();
+ 
+ 		const hasBindings =
+ 			this._extensionUIContext ||
+@@ -3337,7 +3375,9 @@
  		const usageTotals = createUsageTotals();
  
  		for (const entry of this.sessionManager.getEntries()) {
@@ -138,8 +197,8 @@ diff -ruN -x .git a/packages/coding-agent/src/core/agent-session.ts b/packages/c
  			}
  			if (entry.type !== "message") continue;
 diff -ruN -x .git a/packages/coding-agent/src/core/cache-stats.ts b/packages/coding-agent/src/core/cache-stats.ts
---- a/packages/coding-agent/src/core/cache-stats.ts	2026-12-12 15:48:53.618255253 +0000
-+++ b/packages/coding-agent/src/core/cache-stats.ts	2026-12-12 15:49:42.543487069 +0000
+--- a/packages/coding-agent/src/core/cache-stats.ts	2026-12-13 09:43:41.208973487 +0000
++++ b/packages/coding-agent/src/core/cache-stats.ts	2026-12-13 09:43:42.493003304 +0000
 @@ -117,7 +117,17 @@
  			prev = undefined;
  			continue;
@@ -161,10 +220,11 @@ diff -ruN -x .git a/packages/coding-agent/src/core/cache-stats.ts b/packages/cod
  				totals.missedTokens += miss.missedTokens;
 diff -ruN -x .git a/packages/coding-agent/src/core/cache-warmer.ts b/packages/coding-agent/src/core/cache-warmer.ts
 --- a/packages/coding-agent/src/core/cache-warmer.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/packages/coding-agent/src/core/cache-warmer.ts	2026-12-12 17:57:33.299203798 +0000
-@@ -0,0 +1,528 @@
++++ b/packages/coding-agent/src/core/cache-warmer.ts	2026-12-13 14:50:32.559306386 +0000
+@@ -0,0 +1,743 @@
 +import {
 +	type Api,
++	type AssistantMessage,
 +	type Context,
 +	calculateCost,
 +	type Model,
@@ -175,25 +235,26 @@ diff -ruN -x .git a/packages/coding-agent/src/core/cache-warmer.ts b/packages/co
 +import { getProviderEnvValue } from "@earendil-works/pi-ai/utils/provider-env";
 +import type { ModelRuntime } from "./model-runtime.ts";
 +import type { SessionEntry, SessionManager, UsageEntry } from "./session-manager.ts";
-+import type { CacheWarmingMode } from "./settings-manager.ts";
-+
-+/** Streaming warming never continues past this long after the real request that started it. */
-+const MAX_WARMING_AGE_MS = 60 * 60_000;
-+/** Idle warming uses a shorter horizon because continuation estimates become less reliable with age. */
-+const MAX_IDLE_WARMING_AGE_MS = 30 * 60_000;
-+/** A refresh is sent only when it is expected to save at least this many dollars. */
-+const CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS = 0.05;
-+/**
-+ * Chance that a real request arrives before the cache entry expires while the
-+ * agent sits idle. Measured from our own usage; per-session estimates were not
-+ * better than this constant.
-+ */
-+const IDLE_CONTINUATION_PROBABILITY = 0.15;
++import {
++	type CacheWarmingMode,
++	type CacheWarmingSettings,
++	DEFAULT_CACHE_WARMING_SETTINGS,
++} from "./settings-manager.ts";
 +
 +/** Pause before the first retry of a failed refresh; it doubles per failure and stops after `CACHE_WARMING_MAX_RETRIES`. */
 +const CACHE_WARMING_RETRY_DELAY_MS = 5_000;
 +/** Short cap: the margin before expiry grows with the TTL (180 s at 3600 s), so a deadline alone would allow dozens of requests. */
 +const CACHE_WARMING_MAX_RETRIES = 4;
++/** Provider error text can quote the request messages, so events and logs carry only its first characters. */
++const CACHE_WARMING_MAX_ERROR_LENGTH = 200;
++
++/** Cuts text to the first `CACHE_WARMING_MAX_ERROR_LENGTH` characters without splitting a surrogate pair. */
++function truncateErrorText(text: string): string {
++	if (text.length <= CACHE_WARMING_MAX_ERROR_LENGTH) return text;
++	const last = text.charCodeAt(CACHE_WARMING_MAX_ERROR_LENGTH - 1);
++	const splitsPair = last >= 0xd800 && last <= 0xdbff;
++	return text.slice(0, splitsPair ? CACHE_WARMING_MAX_ERROR_LENGTH - 1 : CACHE_WARMING_MAX_ERROR_LENGTH);
++}
 +
 +/** Refresh at 90% of the TTL while preserving at least ten seconds of margin. */
 +export function getCacheWarmingDelayMs(ttlMs: number): number | undefined {
@@ -296,12 +357,19 @@ diff -ruN -x .git a/packages/coding-agent/src/core/cache-warmer.ts b/packages/co
 +	return calculateCost(model, usage).total;
 +}
 +
++/** Stop reason of the age limit of a phase, with the configured minutes. */
++function safetyLimitReason(phase: "streaming" | "idle", minutes: number): string {
++	return phase === "idle" ? `${minutes}-minute idle safety limit reached` : `${minutes}-minute safety limit reached`;
++}
++
 +export type CacheWarmingAction = "warm" | "stop";
 +
 +/** Inputs and outcome of one warm-or-stop decision, as shown by `/session`. */
 +export interface CacheWarmingDecision {
 +	/** "streaming" while the agent run that sent the request is still active. */
 +	phase: "streaming" | "idle";
++	/** Prompt size of the last real request on the branch, in tokens. */
++	promptTokens: number;
 +	/** Price of this refresh: a cache read of the prompt plus one output token. */
 +	warmCost: number;
 +	/** Extra price of the next real request if the cache entry is lost. */
@@ -310,20 +378,77 @@ diff -ruN -x .git a/packages/coding-agent/src/core/cache-warmer.ts b/packages/co
 +	continuationProbability: number;
 +	/** `continuationProbability * missCost - warmCost`. */
 +	expectedSavings: number;
++	/** Minimum `expectedSavings` for "warm", from the `cacheWarmingMinSavings` setting. */
++	threshold: number;
 +	/** False when the prompt size or the model's prices are unknown. */
 +	economicsAvailable: boolean;
-+	/** Pi's decision: "warm" when `expectedSavings` is at least $0.05. */
++	/** Pi's decision: "warm" when `expectedSavings` is at least `threshold`. */
 +	action: CacheWarmingAction;
 +}
 +
 +/**
 + * Fired before each refresh with pi's decision filled in. Everything else an
-+ * extension might want (model, idle state, context size) is on the context.
++ * extension might want (idle state, session entries) is on the context.
 + */
 +export interface CacheWarmingDecisionEvent
-+	extends Pick<CacheWarmingDecision, "warmCost" | "missCost" | "continuationProbability" | "action"> {
++	extends Pick<
++		CacheWarmingDecision,
++		| "phase"
++		| "promptTokens"
++		| "warmCost"
++		| "missCost"
++		| "continuationProbability"
++		| "expectedSavings"
++		| "threshold"
++		| "action"
++	> {
 +	type: "cache_warming_decision";
++	/** Provider of the warmed request. */
++	provider: string;
++	/** Model id of the warmed request. */
++	model: string;
 +}
++
++/** One state change of cache warming. Never carries prompt, message or response text. */
++export type CacheWarmingTransition =
++	/** Warming started for a real request; `replaced` when it replaced an active run. */
++	| { transition: "start"; ttlMs: number; delayMs: number; nextWarmAt: number; replaced: boolean }
++	/** The agent run settled and warming continues in the idle phase. */
++	| { transition: "idle" }
++	/** A refresh request is sent. */
++	| { transition: "send"; extensionOverride: boolean }
++	/** The provider answered a refresh; `errorMessage` is its error text, if any, cut to the first 200 characters. */
++	| {
++			transition: "result";
++			stopReason: AssistantMessage["stopReason"];
++			input: number;
++			output: number;
++			cacheRead: number;
++			cacheWrite: number;
++			cost: number;
++			errorMessage?: string;
++	  }
++	/** The refresh request threw; `error` is the error text cut to the first 200 characters. */
++	| { transition: "error"; error: string }
++	/** The refresh after a successful one is scheduled. */
++	| { transition: "schedule"; delayMs: number; nextWarmAt: number }
++	/** A failed refresh is retried; `attempt` counts failures since the last cache write. */
++	| { transition: "retry"; attempt: number; delayMs: number; nextWarmAt: number }
++	/** Warming stopped until the next real request. */
++	| { transition: "stop"; reason: string };
++
++/**
++ * Fired on each state change of cache warming. Handlers run detached: they
++ * neither delay nor change warming.
++ */
++export type CacheWarmingTransitionEvent = CacheWarmingTransition & {
++	type: "cache_warming_transition";
++	phase: "streaming" | "idle";
++	/** Provider of the warmed request. */
++	provider: string;
++	/** Model id of the warmed request. */
++	model: string;
++};
 +
 +export interface CacheWarmingDecisionEventResult {
 +	/** Override whether this refresh is sent. "stop" ends warming until the next real request. */
@@ -367,13 +492,17 @@ diff -ruN -x .git a/packages/coding-agent/src/core/cache-warmer.ts b/packages/co
 +	nextWarmAt: number;
 +	/** Set while a refresh that an extension forced is in flight. */
 +	extensionOverride: boolean;
++	/** True from the moment a refresh request is issued until its answer is handled. */
++	inFlight: boolean;
++	/** Stop requested while the refresh was in flight; applied after its result or error is reported. */
++	pendingStop?: string;
 +	timer?: ReturnType<typeof setTimeout>;
 +}
 +
 +/**
 + * Keeps one prompt cache entry alive by re-sending its request with a
 + * one-token output cap before the entry expires. `start` replaces any
-+ * previous run; warm requests never extend the fixed safety windows.
++ * previous run; warm requests never extend the configured safety windows.
 + */
 +export class CacheWarmer {
 +	private run?: ActiveRun;
@@ -383,19 +512,25 @@ diff -ruN -x .git a/packages/coding-agent/src/core/cache-warmer.ts b/packages/co
 +	private readonly getMode: () => CacheWarmingMode;
 +	/** Lets extensions override `event.action`; failures fall back to pi's decision. */
 +	private readonly decide: (event: CacheWarmingDecisionEvent) => Promise<CacheWarmingAction>;
++	/** Limits and economics, read at each schedule and decision like the mode. */
++	private readonly getSettings: () => CacheWarmingSettings;
 +	/** Called with the persisted usage entry after each successful refresh. */
 +	onWarmed?: (entry: UsageEntry) => void;
++	/** Called on each state change, including the stop by `cancel`; its failures are ignored. */
++	onTransition?: (event: CacheWarmingTransitionEvent) => void;
 +
 +	constructor(
 +		models: Pick<ModelRuntime, "streamSimple">,
 +		sessionManager: Pick<SessionManager, "appendUsage" | "getBranch">,
 +		getMode: () => CacheWarmingMode,
 +		decide: (event: CacheWarmingDecisionEvent) => Promise<CacheWarmingAction> = async (event) => event.action,
++		getSettings: () => CacheWarmingSettings = () => DEFAULT_CACHE_WARMING_SETTINGS,
 +	) {
 +		this.models = models;
 +		this.sessionManager = sessionManager;
 +		this.getMode = getMode;
 +		this.decide = decide;
++		this.getSettings = getSettings;
 +		this.inactive = { state: "inactive", reason: "waiting for first request" };
 +	}
 +
@@ -403,6 +538,7 @@ diff -ruN -x .git a/packages/coding-agent/src/core/cache-warmer.ts b/packages/co
 +		if (this.getMode() === "off") return { state: "inactive", reason: "cache warming disabled" };
 +		const run = this.run;
 +		if (!run) return this.inactive;
++		if (run.pendingStop) return { state: "inactive", reason: run.pendingStop };
 +		if (!run.isCurrent()) return { state: "inactive", reason: "conversation context changed" };
 +		const decision = this.evaluate(run);
 +		const refreshing = run.timer === undefined;
@@ -419,14 +555,16 @@ diff -ruN -x .git a/packages/coding-agent/src/core/cache-warmer.ts b/packages/co
 +
 +	/** Keep the prompt cache entry written by `request` warm while `isCurrent` holds. */
 +	start(request: CacheWarmRequest, isCurrent: () => boolean): void {
++		const replaced = this.run !== undefined;
 +		this.clearRun();
++		const subject = { model: request.model, phase: "streaming" as const };
 +		const mode = this.getMode();
 +		if (mode === "off") {
-+			this.stop("cache warming disabled");
++			this.stop("cache warming disabled", undefined, subject);
 +			return;
 +		}
 +		if (!isReplayable(request.model, request.options)) {
-+			this.stop("request cannot be replayed safely");
++			this.stop("request cannot be replayed safely", undefined, subject);
 +			return;
 +		}
 +		const ttlMs = getPromptCacheTtlMs(request.model, request.options);
@@ -435,15 +573,17 @@ diff -ruN -x .git a/packages/coding-agent/src/core/cache-warmer.ts b/packages/co
 +				request.options.cacheRetention === "none"
 +					? "request disabled prompt caching"
 +					: "cache lifetime unavailable",
++				undefined,
++				subject,
 +			);
 +			return;
 +		}
 +		const delayMs = getCacheWarmingDelayMs(ttlMs);
 +		if (delayMs === undefined) {
-+			this.stop("cache lifetime unavailable");
++			this.stop("cache lifetime unavailable", undefined, subject);
 +			return;
 +		}
-+		this.run = {
++		const run: ActiveRun = {
 +			...request,
 +			isCurrent,
 +			ttlMs,
@@ -455,34 +595,42 @@ diff -ruN -x .git a/packages/coding-agent/src/core/cache-warmer.ts b/packages/co
 +			phase: "streaming",
 +			nextWarmAt: 0,
 +			extensionOverride: false,
++			inFlight: false,
 +		};
-+		this.schedule(this.run);
++		this.run = run;
++		if (this.schedule(run) === undefined) return;
++		this.notify(run, { transition: "start", ttlMs, delayMs, nextWarmAt: run.nextWarmAt, replaced });
 +	}
 +
 +	onAgentSettled(): void {
 +		const run = this.run;
-+		if (!run) return;
++		if (!run || run.pendingStop) return;
 +		if (this.getMode() === "streaming") {
-+			this.stop("agent run settled");
++			this.requestStop(run, "agent run settled");
 +			return;
 +		}
-+		run.phase = "idle";
-+		const deadline = run.startedAt + MAX_IDLE_WARMING_AGE_MS;
-+		if (run.nextWarmAt > deadline || Date.now() >= deadline) {
-+			this.stop("30-minute idle safety limit reached");
++		if (run.phase !== "idle") {
++			run.phase = "idle";
++			this.notify(run, { transition: "idle" });
 +		}
++		const reason = this.safetyLimitStopReason(run, true);
++		if (reason) this.requestStop(run, reason);
 +	}
 +
 +	/** Reconcile an active run after the persisted warming mode changes. */
 +	onModeChanged(): void {
 +		const run = this.run;
-+		if (!run) return;
++		if (!run || run.pendingStop) return;
 +		const reason = this.getModeStopReason(run);
-+		if (reason) this.stop(reason);
++		if (reason) this.requestStop(run, reason);
 +	}
 +
++	/** Ends warming when the session is disposed; the status keeps the upstream reason `inactive`. */
 +	cancel(): void {
-+		this.stop("inactive");
++		const run = this.run;
++		this.clearRun();
++		this.inactive = { state: "inactive", reason: "inactive" };
++		if (run) this.notify(run, { transition: "stop", reason: "session disposed" });
 +	}
 +
 +	private clearRun(): void {
@@ -493,20 +641,56 @@ diff -ruN -x .git a/packages/coding-agent/src/core/cache-warmer.ts b/packages/co
 +		run.controller.abort();
 +	}
 +
-+	private stop(reason: string, stopped?: Pick<CacheWarmingStatus, "decision" | "extensionOverride">): void {
-+		this.clearRun();
-+		this.inactive = { state: "inactive", reason, ...stopped };
++	/**
++	 * Stops warming, except that a refresh already in flight is not cancelled: the stop waits
++	 * for its answer so the paid request's result or error is reported first. Nothing more is
++	 * sent meanwhile, and the status is already inactive with this reason.
++	 */
++	private requestStop(run: ActiveRun, reason: string): void {
++		if (!run.inFlight) {
++			this.stop(reason);
++			return;
++		}
++		run.pendingStop = reason;
 +	}
 +
-+	/** `cacheWritten` is false after a failed refresh, which leaves the cache entry's age unchanged. */
-+	private schedule(run: ActiveRun, cacheWritten = true): void {
++	/** `subject` names the request for the transition event; without an active run or `subject` nothing is reported. */
++	private stop(
++		reason: string,
++		stopped?: Pick<CacheWarmingStatus, "decision" | "extensionOverride">,
++		subject: Pick<ActiveRun, "model" | "phase"> | undefined = this.run,
++	): void {
++		this.clearRun();
++		this.inactive = { state: "inactive", reason, ...stopped };
++		if (subject) this.notify(subject, { transition: "stop", reason });
++	}
++
++	private notify(subject: Pick<ActiveRun, "model" | "phase">, transition: CacheWarmingTransition): void {
++		try {
++			this.onTransition?.({
++				type: "cache_warming_transition",
++				phase: subject.phase,
++				provider: subject.model.provider,
++				model: subject.model.id,
++				...transition,
++			});
++		} catch {
++			// Observers must not affect warming.
++		}
++	}
++
++	/**
++	 * Arms the next refresh and returns its delay, or undefined when warming stopped instead.
++	 * `cacheWritten` is false after a failed refresh, which leaves the cache entry's age unchanged.
++	 */
++	private schedule(run: ActiveRun, cacheWritten = true): number | undefined {
 +		run.extensionOverride = false;
 +		if (!cacheWritten && run.failedRefreshes >= CACHE_WARMING_MAX_RETRIES) {
 +			this.stop("refresh failed repeatedly");
-+			return;
++			return undefined;
 +		}
-+		const retryDelayMs = CACHE_WARMING_RETRY_DELAY_MS * 2 ** run.failedRefreshes;
-+		run.nextWarmAt = Date.now() + (cacheWritten ? run.delayMs : retryDelayMs);
++		const delayMs = cacheWritten ? run.delayMs : CACHE_WARMING_RETRY_DELAY_MS * 2 ** run.failedRefreshes;
++		run.nextWarmAt = Date.now() + delayMs;
 +		if (cacheWritten) {
 +			run.failedRefreshes = 0;
 +			// A timer can run late after sleep or event-loop blockage. Keep half of
@@ -515,23 +699,51 @@ diff -ruN -x .git a/packages/coding-agent/src/core/cache-warmer.ts b/packages/co
 +			run.refreshDeadlineAt = run.nextWarmAt + Math.floor((run.ttlMs - run.delayMs) / 2);
 +		} else if (run.nextWarmAt > run.refreshDeadlineAt) {
 +			this.stop("refresh failed and the cache entry would expire before a retry");
-+			return;
++			return undefined;
 +		} else {
 +			run.failedRefreshes++;
 +		}
-+		const deadline = run.startedAt + (run.phase === "idle" ? MAX_IDLE_WARMING_AGE_MS : MAX_WARMING_AGE_MS);
-+		if (run.nextWarmAt > deadline || Date.now() >= deadline) {
-+			this.stop(run.phase === "idle" ? "30-minute idle safety limit reached" : "one-hour safety limit reached");
-+			return;
++		const reason = this.safetyLimitStopReason(run, true);
++		if (reason) {
++			this.stop(reason);
++			return undefined;
 +		}
 +		run.timer = setTimeout(() => void this.refresh(run), Math.max(0, run.nextWarmAt - Date.now()));
 +		run.timer.unref?.();
++		return delayMs;
++	}
++
++	/**
++	 * The safety limit of the run's phase from the current settings. While streaming, the limit
++	 * only applies at send time: a planned send beyond it does not stop warming, because the run
++	 * may end first and the idle limit then governs. In the idle phase, before a timer is armed
++	 * the planned time must fall within the limit and the limit must not have passed; before a
++	 * send, also a late timer or a limit lowered by /reload since then stops the run.
++	 */
++	private safetyLimitStopReason(run: ActiveRun, beforeArming: boolean): string | undefined {
++		const settings = this.getSettings();
++		const minutes = run.phase === "idle" ? settings.idleMinutes : settings.streamingMinutes;
++		const deadline = run.startedAt + minutes * 60_000;
++		const now = Date.now();
++		if (run.phase === "streaming") {
++			return !beforeArming && now > deadline ? safetyLimitReason(run.phase, minutes) : undefined;
++		}
++		if (run.nextWarmAt > deadline || (beforeArming ? now >= deadline : now > deadline)) {
++			return safetyLimitReason(run.phase, minutes);
++		}
++		return undefined;
 +	}
 +
 +	private async refresh(run: ActiveRun): Promise<void> {
 +		run.timer = undefined;
 +		if (!this.validateRun(run)) return;
 +		if (this.refreshDeadlineMissed(run)) return;
++		// A limit lowered by /reload after this refresh was scheduled applies before the decision.
++		const limitReason = this.safetyLimitStopReason(run, false);
++		if (limitReason) {
++			this.stop(limitReason);
++			return;
++		}
 +		let decision: CacheWarmingDecision;
 +		let action: CacheWarmingAction;
 +		// The phase only ever moves from streaming to idle, so this asks at most twice.
@@ -541,9 +753,15 @@ diff -ruN -x .git a/packages/coding-agent/src/core/cache-warmer.ts b/packages/co
 +			try {
 +				action = await this.decide({
 +					type: "cache_warming_decision",
++					phase: decision.phase,
++					promptTokens: decision.promptTokens,
 +					warmCost: decision.warmCost,
 +					missCost: decision.missCost,
 +					continuationProbability: decision.continuationProbability,
++					expectedSavings: decision.expectedSavings,
++					threshold: decision.threshold,
++					provider: run.model.provider,
++					model: run.model.id,
 +					action,
 +				});
 +			} catch {
@@ -566,32 +784,85 @@ diff -ruN -x .git a/packages/coding-agent/src/core/cache-warmer.ts b/packages/co
 +		}
 +
 +		run.extensionOverride = extensionOverride;
-+		let cacheWritten = false;
-+		try {
-+			const message = await this.models
-+				.streamSimple(run.model, run.context, {
-+					...run.options,
-+					maxTokens: 1,
-+					maxRetries: 0,
-+					signal: run.controller.signal,
-+				})
-+				.result();
-+			if (!this.validateRun(run)) return;
-+			if (message.stopReason !== "error" && message.stopReason !== "aborted") {
-+				cacheWritten = true;
-+				const entry = this.sessionManager.appendUsage(
-+					"cache_warm",
-+					message.provider,
-+					message.responseModel ?? message.model,
-+					message.usage,
-+					extensionOverride ? "extension override" : undefined,
-+				);
-+				this.onWarmed?.(entry);
-+			}
-+		} catch {
-+			// Cache warming is best-effort and must not affect the active agent run.
++		// Checked right before the request: the limit may have been lowered while the extensions were deciding.
++		const sendLimitReason = this.safetyLimitStopReason(run, false);
++		if (sendLimitReason) {
++			this.stop(sendLimitReason);
++			return;
 +		}
-+		if (this.run === run) this.schedule(run, cacheWritten);
++		let cacheWritten = false;
++		run.inFlight = true;
++		try {
++			const pending = this.models.streamSimple(run.model, run.context, {
++				...run.options,
++				maxTokens: 1,
++				maxRetries: 0,
++				signal: run.controller.signal,
++			});
++			// Reported once the request is issued, so a slow observer cannot delay it past the limit.
++			this.notify(run, { transition: "send", extensionOverride });
++			const message = await pending.result();
++			// A cancelled or replaced run already reported its stop; otherwise the paid request's result
++			// precedes a stop for a context or mode change that happened while it was in flight.
++			run.inFlight = false;
++			if (this.run !== run) return;
++			const usage = message.usage;
++			this.notify(run, {
++				transition: "result",
++				stopReason: message.stopReason,
++				input: usage.input,
++				output: usage.output,
++				cacheRead: usage.cacheRead,
++				cacheWrite: usage.cacheWrite,
++				cost: usage.cost.total,
++				...(message.errorMessage === undefined ? {} : { errorMessage: truncateErrorText(message.errorMessage) }),
++			});
++			const answered = message.stopReason !== "error" && message.stopReason !== "aborted";
++			if (run.pendingStop) {
++				// The paid answer is recorded unless the conversation changed while it was in flight.
++				if (answered && run.isCurrent()) this.recordWarm(message, extensionOverride);
++				this.stop(run.pendingStop);
++				return;
++			}
++			if (!this.validateRun(run)) return;
++			if (answered) {
++				cacheWritten = true;
++				this.recordWarm(message, extensionOverride);
++			}
++		} catch (error) {
++			// Cache warming is best-effort and must not affect the active agent run.
++			run.inFlight = false;
++			if (this.run === run) {
++				this.notify(run, {
++					transition: "error",
++					error: truncateErrorText(error instanceof Error ? error.message : String(error)),
++				});
++			}
++		}
++		if (this.run !== run) return;
++		if (run.pendingStop) {
++			this.stop(run.pendingStop);
++			return;
++		}
++		const delayMs = this.schedule(run, cacheWritten);
++		if (delayMs === undefined) return;
++		this.notify(
++			run,
++			cacheWritten
++				? { transition: "schedule", delayMs, nextWarmAt: run.nextWarmAt }
++				: { transition: "retry", attempt: run.failedRefreshes, delayMs, nextWarmAt: run.nextWarmAt },
++		);
++	}
++
++	private recordWarm(message: AssistantMessage, extensionOverride: boolean): void {
++		const entry = this.sessionManager.appendUsage(
++			"cache_warm",
++			message.provider,
++			message.responseModel ?? message.model,
++			message.usage,
++			extensionOverride ? "extension override" : undefined,
++		);
++		this.onWarmed?.(entry);
 +	}
 +
 +	private refreshDeadlineMissed(run: ActiveRun): boolean {
@@ -617,6 +888,7 @@ diff -ruN -x .git a/packages/coding-agent/src/core/cache-warmer.ts b/packages/co
 +
 +	private evaluate(run: ActiveRun): CacheWarmingDecision {
 +		const model = run.model;
++		const { idleProbability, minSavings } = this.getSettings();
 +		const promptTokens = lastPromptTokens(this.sessionManager.getBranch());
 +		const cacheHitCost = price(model, { cacheRead: promptTokens });
 +		const cacheMissCost = price(
@@ -625,17 +897,19 @@ diff -ruN -x .git a/packages/coding-agent/src/core/cache-warmer.ts b/packages/co
 +		);
 +		const warmCost = price(model, { cacheRead: promptTokens, output: 1 });
 +		const missCost = Math.max(0, cacheMissCost - cacheHitCost);
-+		const continuationProbability = run.phase === "idle" ? IDLE_CONTINUATION_PROBABILITY : 1;
++		const continuationProbability = run.phase === "idle" ? idleProbability : 1;
 +		const economicsAvailable = promptTokens > 0 && (cacheHitCost > 0 || cacheMissCost > 0);
 +		const expectedSavings = continuationProbability * missCost - warmCost;
 +		return {
 +			phase: run.phase,
++			promptTokens,
 +			warmCost,
 +			missCost,
 +			continuationProbability,
 +			expectedSavings,
++			threshold: minSavings,
 +			economicsAvailable,
-+			action: expectedSavings >= CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS ? "warm" : "stop",
++			action: expectedSavings >= minSavings ? "warm" : "stop",
 +		};
 +	}
 +}
@@ -652,7 +926,7 @@ diff -ruN -x .git a/packages/coding-agent/src/core/cache-warmer.ts b/packages/co
 +			? `${probability}% continuation probability while agent is running`
 +			: `${probability}% continuation probability`;
 +	const comparison = decision.action === "warm" ? ">=" : "<";
-+	return `${probabilityText}, expected savings ${formatDollars(decision.expectedSavings)} ${comparison} $${CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS.toFixed(3)}`;
++	return `${probabilityText}, expected savings ${formatDollars(decision.expectedSavings)} ${comparison} ${formatDollars(decision.threshold)}`;
 +}
 +
 +function formatCacheWarmingDecisionTime(nextWarmAt: number | undefined, now: number): string {
@@ -692,20 +966,21 @@ diff -ruN -x .git a/packages/coding-agent/src/core/cache-warmer.ts b/packages/co
 +	return `Cache warmed${noteText}: $${cost}`;
 +}
 diff -ruN -x .git a/packages/coding-agent/src/core/extensions/index.ts b/packages/coding-agent/src/core/extensions/index.ts
---- a/packages/coding-agent/src/core/extensions/index.ts	2026-12-12 15:48:53.626255455 +0000
-+++ b/packages/coding-agent/src/core/extensions/index.ts	2026-12-12 15:49:42.547487169 +0000
-@@ -40,6 +40,8 @@
+--- a/packages/coding-agent/src/core/extensions/index.ts	2026-12-13 09:43:41.216973673 +0000
++++ b/packages/coding-agent/src/core/extensions/index.ts	2026-12-13 11:09:16.530375342 +0000
+@@ -40,6 +40,9 @@
  	BeforeProviderRequestEvent,
  	BeforeProviderRequestEventResult,
  	BuildSystemPromptOptions,
 +	CacheWarmingDecisionEvent,
 +	CacheWarmingDecisionEventResult,
++	CacheWarmingTransitionEvent,
  	// Context
  	CompactOptions,
  	// Events - Agent
 diff -ruN -x .git a/packages/coding-agent/src/core/extensions/runner.ts b/packages/coding-agent/src/core/extensions/runner.ts
---- a/packages/coding-agent/src/core/extensions/runner.ts	2026-12-12 15:48:53.626255455 +0000
-+++ b/packages/coding-agent/src/core/extensions/runner.ts	2026-12-12 15:50:17.396365652 +0000
+--- a/packages/coding-agent/src/core/extensions/runner.ts	2026-12-13 09:43:41.216973673 +0000
++++ b/packages/coding-agent/src/core/extensions/runner.ts	2026-12-13 11:09:16.518375073 +0000
 @@ -6,6 +6,7 @@
  import type { ImageContent, Model, Provider, ProviderHeaders } from "@earendil-works/pi-ai";
  import type { KeyId } from "@earendil-works/pi-tui";
@@ -714,27 +989,59 @@ diff -ruN -x .git a/packages/coding-agent/src/core/extensions/runner.ts b/packag
  import type { ResourceDiagnostic } from "../diagnostics.ts";
  import type { KeybindingsConfig } from "../keybindings.ts";
  import type { ModelRegistry } from "../model-registry.ts";
-@@ -17,6 +18,8 @@
+@@ -17,6 +18,9 @@
  	BeforeAgentStartEventResult,
  	BeforeProviderHeadersEvent,
  	BeforeProviderRequestEvent,
 +	CacheWarmingDecisionEvent,
 +	CacheWarmingDecisionEventResult,
++	CacheWarmingTransitionEvent,
  	CompactOptions,
  	ContextEvent,
  	ContextEventResult,
-@@ -130,6 +133,7 @@
+@@ -130,6 +134,8 @@
  	| ToolResultEvent
  	| UserBashEvent
  	| ContextEvent
 +	| CacheWarmingDecisionEvent
++	| CacheWarmingTransitionEvent
  	| BeforeProviderRequestEvent
  	| BeforeProviderHeadersEvent
  	| BeforeAgentStartEvent
-@@ -882,6 +886,33 @@
+@@ -882,6 +888,63 @@
  		return result as RunnerEmitResult<TEvent>;
  	}
  
++	/**
++	 * Calls every handler at once without awaiting any of them, so the synchronous part of each
++	 * handler runs with a valid context even when the session is disposed right after the event,
++	 * and none delays warming. A handler that reads the context after an await may find it stale.
++	 */
++	emitCacheWarmingTransition(event: CacheWarmingTransitionEvent): void {
++		const ctx = this.createContext();
++		for (const ext of this.extensions) {
++			for (const handler of ext.handlers.get(event.type) ?? []) {
++				const report = (err: unknown) => {
++					try {
++						this.emitError({
++							extensionPath: ext.path,
++							event: event.type,
++							error: err instanceof Error ? err.message : String(err),
++							stack: err instanceof Error ? err.stack : undefined,
++						});
++					} catch {
++						// A failing error listener must not keep the event from later handlers.
++					}
++				};
++				try {
++					void Promise.resolve(handler(event, ctx)).catch(report);
++				} catch (err) {
++					report(err);
++				}
++			}
++		}
++	}
++
 +	/** Returns the event's own action unless a handler overrides it; the last override wins. */
 +	async emitCacheWarmingDecision(event: CacheWarmingDecisionEvent): Promise<CacheWarmingAction> {
 +		const ctx = this.createContext();
@@ -766,45 +1073,55 @@ diff -ruN -x .git a/packages/coding-agent/src/core/extensions/runner.ts b/packag
  		const ctx = this.createContext();
  		let currentMessage = event.message;
 diff -ruN -x .git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
---- a/packages/coding-agent/src/core/extensions/types.ts	2026-12-12 15:48:53.626255455 +0000
-+++ b/packages/coding-agent/src/core/extensions/types.ts	2026-12-12 17:17:31.163922010 +0000
-@@ -47,6 +47,7 @@
+--- a/packages/coding-agent/src/core/extensions/types.ts	2026-12-13 09:43:41.216973673 +0000
++++ b/packages/coding-agent/src/core/extensions/types.ts	2026-12-13 11:09:06.286145906 +0000
+@@ -47,6 +47,11 @@
  import type { Static, TSchema } from "typebox";
  import type { Theme } from "../../modes/interactive/theme/theme.ts";
  import type { BashResult } from "../bash-executor.ts";
-+import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../cache-warmer.ts";
++import type {
++	CacheWarmingDecisionEvent,
++	CacheWarmingDecisionEventResult,
++	CacheWarmingTransitionEvent,
++} from "../cache-warmer.ts";
  import type { CompactionPreparation, CompactionResult } from "../compaction/index.ts";
  import type { EventBus } from "../event-bus.ts";
  import type { ExecOptions, ExecResult } from "../exec.ts";
-@@ -1088,6 +1089,7 @@
+@@ -1088,6 +1093,8 @@
  	| ResourcesDiscoverEvent
  	| SessionEvent
  	| ContextEvent
 +	| CacheWarmingDecisionEvent
++	| CacheWarmingTransitionEvent
  	| BeforeProviderRequestEvent
  	| BeforeProviderHeadersEvent
  	| AfterProviderResponseEvent
-@@ -1122,6 +1124,8 @@
+@@ -1122,6 +1129,12 @@
  
  export type BeforeProviderRequestEventResult = unknown;
  
-+export type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../cache-warmer.ts";
++export type {
++	CacheWarmingDecisionEvent,
++	CacheWarmingDecisionEventResult,
++	CacheWarmingTransitionEvent,
++} from "../cache-warmer.ts";
 +
  export interface ToolCallEventResult {
  	/** Block tool execution. To modify arguments, mutate `event.input` in place instead. */
  	block?: boolean;
-@@ -1274,6 +1278,10 @@
+@@ -1274,6 +1287,11 @@
  	on(event: "session_tree", handler: ExtensionHandler<SessionTreeEvent>): void;
  	on(event: "context", handler: ExtensionHandler<ContextEvent, ContextEventResult>): void;
  	on(
 +		event: "cache_warming_decision",
 +		handler: ExtensionHandler<CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult>,
 +	): void;
++	on(event: "cache_warming_transition", handler: ExtensionHandler<CacheWarmingTransitionEvent>): void;
 +	on(
  		event: "before_provider_request",
  		handler: ExtensionHandler<BeforeProviderRequestEvent, BeforeProviderRequestEventResult>,
  	): void;
-@@ -1574,6 +1582,8 @@
+@@ -1574,6 +1592,8 @@
  	input: ("text" | "image")[];
  	/** Per-million-token cost rates and optional request-wide input pricing tiers. */
  	cost: Model<Api>["cost"];
@@ -814,8 +1131,8 @@ diff -ruN -x .git a/packages/coding-agent/src/core/extensions/types.ts b/package
  	contextWindow: number;
  	/** Maximum output tokens. */
 diff -ruN -x .git a/packages/coding-agent/src/core/index.ts b/packages/coding-agent/src/core/index.ts
---- a/packages/coding-agent/src/core/index.ts	2026-12-12 15:48:53.626255455 +0000
-+++ b/packages/coding-agent/src/core/index.ts	2026-12-12 15:49:42.551487270 +0000
+--- a/packages/coding-agent/src/core/index.ts	2026-12-13 09:43:41.216973673 +0000
++++ b/packages/coding-agent/src/core/index.ts	2026-12-13 11:09:16.518375073 +0000
 @@ -26,6 +26,7 @@
  	createAgentSessionServices,
  } from "./agent-session-services.ts";
@@ -824,18 +1141,19 @@ diff -ruN -x .git a/packages/coding-agent/src/core/index.ts b/packages/coding-ag
  export type { CompactionResult } from "./compaction/index.ts";
  export { createEventBus, type EventBus, type EventBusController } from "./event-bus.ts";
  export { areExperimentalFeaturesEnabled } from "./experimental.ts";
-@@ -39,6 +40,8 @@
+@@ -39,6 +40,9 @@
  	type BeforeAgentStartEvent,
  	type BeforeAgentStartEventResult,
  	type BuildSystemPromptOptions,
 +	type CacheWarmingDecisionEvent,
 +	type CacheWarmingDecisionEventResult,
++	type CacheWarmingTransitionEvent,
  	type ContextEvent,
  	defineTool,
  	discoverAndLoadExtensions,
 diff -ruN -x .git a/packages/coding-agent/src/core/model-config.ts b/packages/coding-agent/src/core/model-config.ts
---- a/packages/coding-agent/src/core/model-config.ts	2026-12-12 15:48:53.626255455 +0000
-+++ b/packages/coding-agent/src/core/model-config.ts	2026-12-12 15:50:17.408365954 +0000
+--- a/packages/coding-agent/src/core/model-config.ts	2026-12-13 09:43:41.216973673 +0000
++++ b/packages/coding-agent/src/core/model-config.ts	2026-12-13 09:43:42.497003397 +0000
 @@ -158,6 +158,10 @@
  	...ModelCostRatesSchema,
  	tiers: Type.Optional(Type.Array(ModelCostTierSchema)),
@@ -864,8 +1182,8 @@ diff -ruN -x .git a/packages/coding-agent/src/core/model-config.ts b/packages/co
  	maxTokens: Type.Optional(Type.Number()),
  	samplingParams: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
 diff -ruN -x .git a/packages/coding-agent/src/core/provider-composer.ts b/packages/coding-agent/src/core/provider-composer.ts
---- a/packages/coding-agent/src/core/provider-composer.ts	2026-12-12 15:48:53.630255555 +0000
-+++ b/packages/coding-agent/src/core/provider-composer.ts	2026-12-12 15:49:42.551487270 +0000
+--- a/packages/coding-agent/src/core/provider-composer.ts	2026-12-13 09:43:41.220973766 +0000
++++ b/packages/coding-agent/src/core/provider-composer.ts	2026-12-13 09:43:42.497003397 +0000
 @@ -61,6 +61,7 @@
  		thinkingLevelMap?: Model<Api>["thinkingLevelMap"];
  		input: ("text" | "image")[];
@@ -891,8 +1209,8 @@ diff -ruN -x .git a/packages/coding-agent/src/core/provider-composer.ts b/packag
  		maxTokens: definition.maxTokens ?? 16384,
  		samplingParams: definition.samplingParams,
 diff -ruN -x .git a/packages/coding-agent/src/core/sdk.ts b/packages/coding-agent/src/core/sdk.ts
---- a/packages/coding-agent/src/core/sdk.ts	2026-12-12 15:48:53.634255656 +0000
-+++ b/packages/coding-agent/src/core/sdk.ts	2026-12-12 17:16:48.526815919 +0000
+--- a/packages/coding-agent/src/core/sdk.ts	2026-12-13 09:43:41.224973859 +0000
++++ b/packages/coding-agent/src/core/sdk.ts	2026-12-13 11:09:06.286145906 +0000
 @@ -1,10 +1,12 @@
  import { join } from "node:path";
  import { Agent, type AgentMessage, setDefaultStreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
@@ -906,7 +1224,7 @@ diff -ruN -x .git a/packages/coding-agent/src/core/sdk.ts b/packages/coding-agen
  import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
  import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
  import { convertToLlm } from "./messages.ts";
-@@ -302,6 +304,72 @@
+@@ -302,6 +304,76 @@
  	};
  
  	const extensionRunnerRef: { current?: ExtensionRunner } = {};
@@ -915,7 +1233,11 @@ diff -ruN -x .git a/packages/coding-agent/src/core/sdk.ts b/packages/coding-agen
 +		sessionManager,
 +		() => settingsManager.getCacheWarmingMode(),
 +		async (event) => extensionRunnerRef.current?.emitCacheWarmingDecision(event) ?? event.action,
++		() => settingsManager.getCacheWarmingSettings(),
 +	);
++	// Transition handlers run detached, so they never delay or change warming; the
++	// runner passes their errors to the extension error listeners.
++	cacheWarmer.onTransition = (event) => extensionRunnerRef.current?.emitCacheWarmingTransition(event);
 +	const buildRequestOptions = (
 +		requestModel: Model<any>,
 +		options: ModelsSimpleStreamOptions = {},
@@ -979,7 +1301,7 @@ diff -ruN -x .git a/packages/coding-agent/src/core/sdk.ts b/packages/coding-agen
  
  	agent = new Agent({
  		initialState: {
-@@ -312,52 +380,19 @@
+@@ -312,52 +384,19 @@
  		},
  		convertToLlm: convertToLlmWithBlockImages,
  		streamFn: async (model, context, options) => {
@@ -1043,7 +1365,7 @@ diff -ruN -x .git a/packages/coding-agent/src/core/sdk.ts b/packages/coding-agen
  		sessionId: sessionManager.getSessionId(),
  		transformContext: async (messages) => {
  			const runner = extensionRunnerRef.current;
-@@ -394,12 +429,14 @@
+@@ -394,12 +433,14 @@
  		resourceLoader,
  		customTools: options.customTools,
  		modelRuntime,
@@ -1059,8 +1381,8 @@ diff -ruN -x .git a/packages/coding-agent/src/core/sdk.ts b/packages/coding-agen
  
  	return {
 diff -ruN -x .git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
---- a/packages/coding-agent/src/core/session-manager.ts	2026-12-12 15:48:53.634255656 +0000
-+++ b/packages/coding-agent/src/core/session-manager.ts	2026-12-12 15:49:42.551487270 +0000
+--- a/packages/coding-agent/src/core/session-manager.ts	2026-12-13 09:43:41.224973859 +0000
++++ b/packages/coding-agent/src/core/session-manager.ts	2026-12-13 09:43:42.497003397 +0000
 @@ -66,6 +66,17 @@
  	modelId: string;
  }
@@ -1112,9 +1434,9 @@ diff -ruN -x .git a/packages/coding-agent/src/core/session-manager.ts b/packages
  	appendCompaction<T = unknown>(
  		summary: string,
 diff -ruN -x .git a/packages/coding-agent/src/core/settings-manager.ts b/packages/coding-agent/src/core/settings-manager.ts
---- a/packages/coding-agent/src/core/settings-manager.ts	2026-12-12 15:48:53.634255656 +0000
-+++ b/packages/coding-agent/src/core/settings-manager.ts	2026-12-12 15:49:42.555487371 +0000
-@@ -61,6 +61,10 @@
+--- a/packages/coding-agent/src/core/settings-manager.ts	2026-12-13 09:43:41.224973859 +0000
++++ b/packages/coding-agent/src/core/settings-manager.ts	2026-12-13 11:09:06.286145906 +0000
+@@ -61,6 +61,33 @@
  
  export type MermaidRenderingMode = "off" | "final" | "streaming";
  
@@ -1122,18 +1444,45 @@ diff -ruN -x .git a/packages/coding-agent/src/core/settings-manager.ts b/package
 +export const CACHE_WARMING_MODES = ["off", "streaming", "idle"] as const;
 +export type CacheWarmingMode = (typeof CACHE_WARMING_MODES)[number];
 +
++/** Cache-warming limits and economics; global only because each refresh costs money. */
++export interface CacheWarmingSettings {
++	/** Idle warming stops this many minutes after the last real request. */
++	idleMinutes: number;
++	/** Warming during an agent run stops this many minutes after the last real request. */
++	streamingMinutes: number;
++	/** Chance that a real request arrives before the cache entry expires while the session is idle. */
++	idleProbability: number;
++	/** A refresh is sent only when it is expected to save at least this many dollars. */
++	minSavings: number;
++}
++
++/**
++ * Defaults of the warmer. The idle probability was measured from our own usage;
++ * per-session estimates were not better than this constant.
++ */
++export const DEFAULT_CACHE_WARMING_SETTINGS: Readonly<CacheWarmingSettings> = {
++	idleMinutes: 30,
++	streamingMinutes: 60,
++	idleProbability: 0.15,
++	minSavings: 0.05,
++};
++
  export interface MarkdownSettings {
  	codeBlockIndent?: string; // default: "  "
  	mermaid?: MermaidRenderingMode; // default: "streaming"
-@@ -138,6 +142,7 @@
+@@ -138,6 +165,11 @@
  	sessionDir?: string; // Custom session storage directory (same format as --session-dir CLI flag)
  	httpProxy?: string; // Proxy URL applied as HTTP_PROXY and HTTPS_PROXY for Pi-managed HTTP clients
  	httpIdleTimeoutMs?: number; // HTTP header/body idle timeout in milliseconds; 0 disables it
 +	cacheWarming?: CacheWarmingMode; // default: "streaming"; global only because each refresh costs money
++	cacheWarmingIdleMinutes?: number; // default: 30; global only, like cacheWarming
++	cacheWarmingStreamingMinutes?: number; // default: 60; global only, like cacheWarming
++	cacheWarmingIdleProbability?: number; // default: 0.15, at most 1; global only, like cacheWarming
++	cacheWarmingMinSavings?: number; // default: 0.05 dollars; global only, like cacheWarming
  	websocketConnectTimeoutMs?: number; // WebSocket connect/open handshake timeout in milliseconds; 0 disables it
  	tuiMode?: TuiMode; // default: "regular"
  	fullscreenExitOutput?: FullscreenExitOutput; // default: "transcript"; no effect in regular TUI mode
-@@ -900,6 +905,18 @@
+@@ -900,6 +932,35 @@
  		this.save();
  	}
  
@@ -1141,6 +1490,23 @@ diff -ruN -x .git a/packages/coding-agent/src/core/settings-manager.ts b/package
 +	getCacheWarmingMode(): CacheWarmingMode {
 +		const mode = this.globalSettings.cacheWarming;
 +		return mode !== undefined && CACHE_WARMING_MODES.includes(mode) ? mode : "streaming";
++	}
++
++	/**
++	 * Read from global settings only, like the mode. A missing, non-numeric, non-finite,
++	 * zero or negative value, or a probability above 1, falls back to the default.
++	 */
++	getCacheWarmingSettings(): CacheWarmingSettings {
++		const settings = this.globalSettings;
++		const defaults = DEFAULT_CACHE_WARMING_SETTINGS;
++		const positive = (value: unknown, fallback: number, max = Number.POSITIVE_INFINITY): number =>
++			typeof value === "number" && Number.isFinite(value) && value > 0 && value <= max ? value : fallback;
++		return {
++			idleMinutes: positive(settings.cacheWarmingIdleMinutes, defaults.idleMinutes),
++			streamingMinutes: positive(settings.cacheWarmingStreamingMinutes, defaults.streamingMinutes),
++			idleProbability: positive(settings.cacheWarmingIdleProbability, defaults.idleProbability, 1),
++			minSavings: positive(settings.cacheWarmingMinSavings, defaults.minSavings),
++		};
 +	}
 +
 +	setCacheWarmingMode(mode: CacheWarmingMode): void {
@@ -1153,8 +1519,8 @@ diff -ruN -x .git a/packages/coding-agent/src/core/settings-manager.ts b/package
  		return {
  			timeoutMs: this.settings.retry?.provider?.timeoutMs,
 diff -ruN -x .git a/packages/coding-agent/src/core/usage-totals.ts b/packages/coding-agent/src/core/usage-totals.ts
---- a/packages/coding-agent/src/core/usage-totals.ts	2026-12-12 15:48:53.642255857 +0000
-+++ b/packages/coding-agent/src/core/usage-totals.ts	2026-12-12 15:49:42.555487371 +0000
+--- a/packages/coding-agent/src/core/usage-totals.ts	2026-12-13 09:43:41.232974044 +0000
++++ b/packages/coding-agent/src/core/usage-totals.ts	2026-12-13 09:43:42.497003397 +0000
 @@ -33,7 +33,7 @@
  	tokens: number;
  }
@@ -1175,8 +1541,8 @@ diff -ruN -x .git a/packages/coding-agent/src/core/usage-totals.ts b/packages/co
  			key = "Tools/summaries";
  			usage = entry.message.usage;
 diff -ruN -x .git a/packages/coding-agent/src/index.ts b/packages/coding-agent/src/index.ts
---- a/packages/coding-agent/src/index.ts	2026-12-12 15:48:53.654256159 +0000
-+++ b/packages/coding-agent/src/index.ts	2026-12-12 15:50:17.384365349 +0000
+--- a/packages/coding-agent/src/index.ts	2026-12-13 09:43:41.244974323 +0000
++++ b/packages/coding-agent/src/index.ts	2026-12-13 11:09:16.534375432 +0000
 @@ -24,6 +24,7 @@
  	type SessionStats,
  } from "./core/agent-session.ts";
@@ -1185,26 +1551,28 @@ diff -ruN -x .git a/packages/coding-agent/src/index.ts b/packages/coding-agent/s
  // Compaction
  export {
  	type BranchPreparation,
-@@ -65,6 +66,8 @@
+@@ -65,6 +66,9 @@
  	BeforeProviderRequestEvent,
  	BeforeProviderRequestEventResult,
  	BuildSystemPromptOptions,
 +	CacheWarmingDecisionEvent,
 +	CacheWarmingDecisionEventResult,
++	CacheWarmingTransitionEvent,
  	CompactOptions,
  	ContextEvent,
  	ContextUsage,
-@@ -256,6 +259,7 @@
+@@ -256,6 +260,8 @@
  	type ThinkingLevelChangeEntry,
  } from "./core/session-manager.ts";
  export {
 +	type CacheWarmingMode,
++	type CacheWarmingSettings,
  	type CompactionSettings,
  	type DefaultProjectTrust,
  	type FullscreenExitOutput,
 diff -ruN -x .git a/packages/coding-agent/src/modes/interactive/components/footer.ts b/packages/coding-agent/src/modes/interactive/components/footer.ts
---- a/packages/coding-agent/src/modes/interactive/components/footer.ts	2026-12-12 15:48:53.666256461 +0000
-+++ b/packages/coding-agent/src/modes/interactive/components/footer.ts	2026-12-12 15:49:42.555487371 +0000
+--- a/packages/coding-agent/src/modes/interactive/components/footer.ts	2026-12-13 09:43:41.256974602 +0000
++++ b/packages/coding-agent/src/modes/interactive/components/footer.ts	2026-12-13 09:43:42.501003490 +0000
 @@ -89,7 +89,9 @@
  		let latestCacheHitRate: number | undefined;
  
@@ -1217,8 +1585,8 @@ diff -ruN -x .git a/packages/coding-agent/src/modes/interactive/components/foote
  
  				const latestPromptTokens =
 diff -ruN -x .git a/packages/coding-agent/src/modes/interactive/components/settings-selector.ts b/packages/coding-agent/src/modes/interactive/components/settings-selector.ts
---- a/packages/coding-agent/src/modes/interactive/components/settings-selector.ts	2026-12-12 15:48:53.670256561 +0000
-+++ b/packages/coding-agent/src/modes/interactive/components/settings-selector.ts	2026-12-12 15:49:42.555487371 +0000
+--- a/packages/coding-agent/src/modes/interactive/components/settings-selector.ts	2026-12-13 09:43:41.260974695 +0000
++++ b/packages/coding-agent/src/modes/interactive/components/settings-selector.ts	2026-12-13 09:43:42.501003490 +0000
 @@ -12,12 +12,14 @@
  	Text,
  } from "@earendil-works/pi-tui";
@@ -1282,8 +1650,8 @@ diff -ruN -x .git a/packages/coding-agent/src/modes/interactive/components/setti
  						callbacks.onHideThinkingBlockChange(newValue === "true");
  						break;
 diff -ruN -x .git a/packages/coding-agent/src/modes/interactive/components/tree-selector.ts b/packages/coding-agent/src/modes/interactive/components/tree-selector.ts
---- a/packages/coding-agent/src/modes/interactive/components/tree-selector.ts	2026-12-12 15:48:53.670256561 +0000
-+++ b/packages/coding-agent/src/modes/interactive/components/tree-selector.ts	2026-12-12 15:49:42.559487472 +0000
+--- a/packages/coding-agent/src/modes/interactive/components/tree-selector.ts	2026-12-13 09:43:41.264974787 +0000
++++ b/packages/coding-agent/src/modes/interactive/components/tree-selector.ts	2026-12-13 09:43:42.501003490 +0000
 @@ -338,6 +338,7 @@
  
  		this.filteredNodes = this.flatNodes.filter((flatNode) => {
@@ -1293,8 +1661,8 @@ diff -ruN -x .git a/packages/coding-agent/src/modes/interactive/components/tree-
  
  			// Skip assistant messages with only tool calls (no text) unless error/aborted
 diff -ruN -x .git a/packages/coding-agent/src/modes/interactive/interactive-mode.ts b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
---- a/packages/coding-agent/src/modes/interactive/interactive-mode.ts	2026-12-12 15:48:53.674256662 +0000
-+++ b/packages/coding-agent/src/modes/interactive/interactive-mode.ts	2026-12-12 15:50:00.979951714 +0000
+--- a/packages/coding-agent/src/modes/interactive/interactive-mode.ts	2026-12-13 09:43:41.268974880 +0000
++++ b/packages/coding-agent/src/modes/interactive/interactive-mode.ts	2026-12-13 09:43:42.501003490 +0000
 @@ -64,6 +64,7 @@
  	computeCacheWaste,
  	detectCacheMiss,
@@ -1447,8 +1815,8 @@ diff -ruN -x .git a/packages/coding-agent/src/modes/interactive/interactive-mode
  			info += `\n${theme.bold("Cost")}\n`;
  			info += `${theme.fg("dim", "Total:")} $${stats.cost.toFixed(3)}`;
 diff -ruN -x .git a/packages/coding-agent/test/agent-session-stats.test.ts b/packages/coding-agent/test/agent-session-stats.test.ts
---- a/packages/coding-agent/test/agent-session-stats.test.ts	2026-12-12 15:48:53.690257065 +0000
-+++ b/packages/coding-agent/test/agent-session-stats.test.ts	2026-12-12 15:49:42.563487572 +0000
+--- a/packages/coding-agent/test/agent-session-stats.test.ts	2026-12-13 09:43:41.280975159 +0000
++++ b/packages/coding-agent/test/agent-session-stats.test.ts	2026-12-13 09:43:42.505003582 +0000
 @@ -208,6 +208,39 @@
  		}
  	});
@@ -1490,8 +1858,8 @@ diff -ruN -x .git a/packages/coding-agent/test/agent-session-stats.test.ts b/pac
  		const { session, sessionManager } = await createSession();
  
 diff -ruN -x .git a/packages/coding-agent/test/cache-stats.test.ts b/packages/coding-agent/test/cache-stats.test.ts
---- a/packages/coding-agent/test/cache-stats.test.ts	2026-12-12 15:48:53.694257166 +0000
-+++ b/packages/coding-agent/test/cache-stats.test.ts	2026-12-12 15:49:42.567487673 +0000
+--- a/packages/coding-agent/test/cache-stats.test.ts	2026-12-13 09:43:41.284975252 +0000
++++ b/packages/coding-agent/test/cache-stats.test.ts	2026-12-13 09:43:42.505003582 +0000
 @@ -46,6 +46,26 @@
  	return { type: "message", id: "x", parentId: null, timestamp: "", message } as SessionEntry;
  }
@@ -1542,8 +1910,8 @@ diff -ruN -x .git a/packages/coding-agent/test/cache-stats.test.ts b/packages/co
  			cacheRead: 105_000,
 diff -ruN -x .git a/packages/coding-agent/test/cache-warmer.test.ts b/packages/coding-agent/test/cache-warmer.test.ts
 --- a/packages/coding-agent/test/cache-warmer.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/packages/coding-agent/test/cache-warmer.test.ts	2026-12-12 17:57:23.594971023 +0000
-@@ -0,0 +1,569 @@
++++ b/packages/coding-agent/test/cache-warmer.test.ts	2026-12-13 14:52:48.130359599 +0000
+@@ -0,0 +1,1316 @@
 +import type {
 +	Api,
 +	AssistantMessage,
@@ -1560,6 +1928,7 @@ diff -ruN -x .git a/packages/coding-agent/test/cache-warmer.test.ts b/packages/c
 +	type CacheWarmingAction,
 +	type CacheWarmingDecision,
 +	type CacheWarmingDecisionEvent,
++	type CacheWarmingTransitionEvent,
 +	type CacheWarmRequest,
 +	formatCacheWarmingStatus,
 +	formatCacheWarmingUsage,
@@ -1572,7 +1941,11 @@ diff -ruN -x .git a/packages/coding-agent/test/cache-warmer.test.ts b/packages/c
 +import { ExtensionRunner } from "../src/core/extensions/runner.ts";
 +import type { ExtensionFactory } from "../src/core/extensions/types.ts";
 +import { type SessionEntry, SessionManager, type UsageEntry } from "../src/core/session-manager.ts";
-+import type { CacheWarmingMode } from "../src/core/settings-manager.ts";
++import {
++	type CacheWarmingMode,
++	type CacheWarmingSettings,
++	DEFAULT_CACHE_WARMING_SETTINGS,
++} from "../src/core/settings-manager.ts";
 +import { createInMemoryModelRegistry } from "./model-runtime-test-utils.ts";
 +
 +const adaptiveModel: Model<Api> = {
@@ -1633,14 +2006,17 @@ diff -ruN -x .git a/packages/coding-agent/test/cache-warmer.test.ts b/packages/c
 +		decide?: (event: CacheWarmingDecisionEvent) => CacheWarmingAction | Promise<CacheWarmingAction>;
 +		mode?: CacheWarmingMode;
 +		branch?: SessionEntry[];
++		settings?: Partial<CacheWarmingSettings>;
 +	} = {},
 +) {
 +	const calls: Array<{ model: Model<Api>; options: ModelsSimpleStreamOptions | undefined }> = [];
 +	const events: CacheWarmingDecisionEvent[] = [];
++	const transitions: CacheWarmingTransitionEvent[] = [];
 +	const warmedEntries: UsageEntry[] = [];
 +	const usageManager = SessionManager.inMemory();
 +	const appendUsage = vi.fn(usageManager.appendUsage.bind(usageManager));
-+	const state = { mode: options.mode ?? "idle", branch: options.branch ?? branchWithPrompt(100_000) };
++	const settings: CacheWarmingSettings = { ...DEFAULT_CACHE_WARMING_SETTINGS, ...options.settings };
++	const state = { mode: options.mode ?? "idle", branch: options.branch ?? branchWithPrompt(100_000), settings };
 +	const warmer = new CacheWarmer(
 +		{
 +			streamSimple: (model, _context, streamOptions) => {
@@ -1656,9 +2032,11 @@ diff -ruN -x .git a/packages/coding-agent/test/cache-warmer.test.ts b/packages/c
 +			events.push(event);
 +			return options.decide?.(event) ?? event.action;
 +		},
++		() => state.settings,
 +	);
 +	warmer.onWarmed = (entry) => warmedEntries.push(entry);
-+	return { warmer, calls, events, warmedEntries, appendUsage, state };
++	warmer.onTransition = (event) => transitions.push(event);
++	return { warmer, calls, events, transitions, warmedEntries, appendUsage, state };
 +}
 +
 +function request(model: Model<Api> = adaptiveModel, options: ModelsSimpleStreamOptions = {}): CacheWarmRequest {
@@ -1706,9 +2084,15 @@ diff -ruN -x .git a/packages/coding-agent/test/cache-warmer.test.ts b/packages/c
 +		expect(calls[0].options?.signal).not.toBe(signal);
 +		expect(events[0]).toMatchObject({
 +			type: "cache_warming_decision",
++			phase: "streaming",
++			promptTokens: 100_000,
 +			continuationProbability: 1,
++			threshold: 0.05,
++			provider: adaptiveModel.provider,
++			model: adaptiveModel.id,
 +			action: "warm",
 +		});
++		expect(events[0].expectedSavings).toBeCloseTo(0.524975);
 +		expect(events[0].missCost).toBeCloseTo(0.575);
 +		expect(events[0].warmCost).toBeCloseTo(0.050025);
 +		expect(appendUsage).toHaveBeenCalledWith(
@@ -2054,13 +2438,685 @@ diff -ruN -x .git a/packages/coding-agent/test/cache-warmer.test.ts b/packages/c
 +		expect(warmer.status.reason).toBe("agent run settled");
 +	});
 +
++	it("reports each warming transition without request text", async () => {
++		vi.useFakeTimers();
++		vi.setSystemTime(0);
++		let stillCurrent = true;
++		let sent = 0;
++		const outcomes = ["length", "error"] as const;
++		const { warmer, events, transitions } = fakeRuntime({
++			// At 15% the expected savings are $0.036, so a lower threshold keeps the idle run warm.
++			settings: { minSavings: 0.01 },
++			result: async (model) => {
++				const stopReason = outcomes[sent++];
++				return stopReason === "error"
++					? { ...response(model, stopReason), errorMessage: "overloaded" }
++					: response(model, stopReason);
++			},
++		});
++		warmer.start(
++			{ model: adaptiveModel, context: { systemPrompt: "secret prompt", messages: [] }, options: {} },
++			() => stillCurrent,
++		);
++		warmer.onAgentSettled();
++		await vi.advanceTimersByTimeAsync(270_000);
++		await vi.advanceTimersByTimeAsync(270_000);
++		stillCurrent = false;
++		await vi.advanceTimersByTimeAsync(5_000);
++
++		expect(transitions.map((event) => event.transition)).toEqual([
++			"start",
++			"idle",
++			"send",
++			"result",
++			"schedule",
++			"send",
++			"result",
++			"retry",
++			"stop",
++		]);
++		const common = {
++			type: "cache_warming_transition",
++			provider: adaptiveModel.provider,
++			model: adaptiveModel.id,
++		};
++		expect(transitions[0]).toEqual({
++			...common,
++			transition: "start",
++			phase: "streaming",
++			ttlMs: 300_000,
++			delayMs: 270_000,
++			nextWarmAt: 270_000,
++			replaced: false,
++		});
++		expect(transitions[1]).toEqual({ ...common, transition: "idle", phase: "idle" });
++		expect(transitions[2]).toEqual({ ...common, transition: "send", phase: "idle", extensionOverride: false });
++		expect(transitions[3]).toEqual({
++			...common,
++			transition: "result",
++			phase: "idle",
++			stopReason: "length",
++			input: 0,
++			output: 1,
++			cacheRead: 100,
++			cacheWrite: 0,
++			cost: 0.01,
++		});
++		expect(transitions[4]).toEqual({
++			...common,
++			transition: "schedule",
++			phase: "idle",
++			delayMs: 270_000,
++			nextWarmAt: 540_000,
++		});
++		expect(transitions[6]).toMatchObject({ transition: "result", stopReason: "error", errorMessage: "overloaded" });
++		expect(transitions[7]).toEqual({
++			...common,
++			transition: "retry",
++			phase: "idle",
++			attempt: 1,
++			delayMs: 5_000,
++			nextWarmAt: 545_000,
++		});
++		// The context changed before the third decision, so no extension is asked again.
++		expect(transitions[8]).toEqual({
++			...common,
++			transition: "stop",
++			phase: "idle",
++			reason: "conversation context changed",
++		});
++		expect(events).toHaveLength(2);
++		expect(JSON.stringify([events, transitions])).not.toContain("secret");
++	});
++
++	it("cuts provider error text in events to the first 200 characters", async () => {
++		vi.useFakeTimers();
++		vi.setSystemTime(0);
++		const quote = "QUOTED-MESSAGE";
++		const head = "e".repeat(200);
++		const texts = {
++			long: `${head}${quote}`,
++			exact: head,
++			short: "overloaded",
++			pair: `${"e".repeat(199)}\u{1F600}${quote}`,
++		};
++		for (const [kind, text] of Object.entries(texts)) {
++			const expected = kind === "pair" ? "e".repeat(199) : kind === "long" ? head : text;
++			const answered = fakeRuntime({
++				result: async (model) => ({ ...response(model, "error"), errorMessage: text }),
++			});
++			answered.warmer.start(request(), current);
++			await vi.advanceTimersByTimeAsync(270_000);
++			const result = answered.transitions.find((event) => event.transition === "result");
++			expect(result).toMatchObject({ errorMessage: expected });
++			expect(JSON.stringify(answered.transitions)).not.toContain(quote);
++			answered.warmer.cancel();
++
++			const thrown = fakeRuntime({
++				result: async () => {
++					throw new Error(text);
++				},
++			});
++			thrown.warmer.start(request(), current);
++			await vi.advanceTimersByTimeAsync(270_000);
++			const failure = thrown.transitions.find((event) => event.transition === "error");
++			expect(failure).toMatchObject({ error: expected });
++			expect(JSON.stringify(thrown.transitions)).not.toContain(quote);
++			thrown.warmer.cancel();
++			expect(expected.length).toBeLessThanOrEqual(200);
++			expect(expected).not.toMatch(/[\ud800-\udbff]$/);
++		}
++		const thrownString = fakeRuntime({
++			result: async () => {
++				throw texts.long;
++			},
++		});
++		thrownString.warmer.start(request(), current);
++		await vi.advanceTimersByTimeAsync(270_000);
++		expect(thrownString.transitions.find((event) => event.transition === "error")).toMatchObject({ error: head });
++		thrownString.warmer.cancel();
++	});
++
++	it("reports replaced runs, rejected requests and thrown refreshes, and ignores failing observers", async () => {
++		vi.useFakeTimers();
++		vi.setSystemTime(0);
++		const thrown = fakeRuntime({
++			result: async () => {
++				throw new Error("429 rate limited");
++			},
++		});
++		thrown.warmer.start(request(), current);
++		thrown.warmer.start(request(), current);
++		await vi.advanceTimersByTimeAsync(270_000);
++		expect(thrown.transitions.map((event) => event.transition)).toEqual(["start", "start", "send", "error", "retry"]);
++		expect(thrown.transitions[0]).toMatchObject({ replaced: false });
++		expect(thrown.transitions[1]).toMatchObject({ replaced: true });
++		expect(thrown.transitions[3]).toMatchObject({ phase: "streaming", error: "429 rate limited" });
++		expect(thrown.transitions[4]).toMatchObject({ attempt: 1, delayMs: 5_000, nextWarmAt: 275_000 });
++		// Disposing the session reports the stop; the status keeps the upstream reason.
++		thrown.warmer.cancel();
++		expect(thrown.transitions).toHaveLength(6);
++		expect(thrown.transitions[5]).toMatchObject({ transition: "stop", reason: "session disposed" });
++		expect(thrown.warmer.status).toEqual({ state: "inactive", reason: "inactive" });
++		thrown.warmer.cancel();
++		expect(thrown.transitions).toHaveLength(6);
++
++		// Disposing during a refresh in flight reports one stop and nothing after the request settles.
++		for (const settle of ["resolve", "reject"] as const) {
++			let finish: (() => void) | undefined;
++			const inFlight = fakeRuntime({
++				result: (model) =>
++					new Promise<AssistantMessage>((resolve, reject) => {
++						finish = () => (settle === "resolve" ? resolve(response(model)) : reject(new Error("aborted")));
++					}),
++			});
++			inFlight.warmer.start(request(), current);
++			await vi.advanceTimersByTimeAsync(270_000);
++			expect(inFlight.warmer.status).toMatchObject({ state: "refreshing" });
++			inFlight.warmer.cancel();
++			finish?.();
++			await vi.advanceTimersByTimeAsync(300_000);
++			expect(inFlight.transitions.map((event) => event.transition)).toEqual(["start", "send", "stop"]);
++			expect(inFlight.transitions[2]).toMatchObject({ reason: "session disposed" });
++			expect(inFlight.warmedEntries).toHaveLength(0);
++		}
++
++		const disabled = fakeRuntime({ mode: "off" });
++		disabled.warmer.start(request(), current);
++		expect(disabled.transitions).toEqual([
++			{
++				type: "cache_warming_transition",
++				transition: "stop",
++				phase: "streaming",
++				provider: adaptiveModel.provider,
++				model: adaptiveModel.id,
++				reason: "cache warming disabled",
++			},
++		]);
++
++		const observed = fakeRuntime();
++		observed.warmer.onTransition = () => {
++			throw new Error("observer failure");
++		};
++		observed.warmer.start(request(), current);
++		await vi.advanceTimersByTimeAsync(270_000);
++		expect(observed.calls).toHaveLength(1);
++		expect(observed.warmer.status).toMatchObject({ state: "scheduled" });
++		observed.warmer.cancel();
++	});
++
++	it("reports the result of a request answered after the warming state changed in flight", async () => {
++		vi.useFakeTimers();
++		vi.setSystemTime(0);
++		type Change = (state: { stillCurrent: boolean }, rt: ReturnType<typeof fakeRuntime>) => void;
++		const changes: Array<{ name: string; reason: string; settled?: boolean; change: Change }> = [
++			{
++				name: "context",
++				reason: "conversation context changed",
++				change: (state) => {
++					state.stillCurrent = false;
++				},
++			},
++			{
++				name: "mode off",
++				reason: "cache warming disabled",
++				change: (_state, rt) => {
++					rt.state.mode = "off";
++				},
++			},
++			{
++				name: "mode streaming in the idle phase",
++				reason: "agent run settled",
++				settled: true,
++				change: (_state, rt) => {
++					rt.state.mode = "streaming";
++				},
++			},
++		];
++		for (const { reason, settled, change } of changes) {
++			for (const stopReason of ["length", "error"] as const) {
++				let finish: (() => void) | undefined;
++				const state = { stillCurrent: true };
++				const rt = fakeRuntime({
++					settings: { minSavings: 0.01 },
++					result: (model) =>
++						new Promise<AssistantMessage>((resolve) => {
++							finish = () =>
++								resolve(
++									stopReason === "error"
++										? { ...response(model, stopReason), errorMessage: "overloaded" }
++										: response(model, stopReason),
++								);
++						}),
++				});
++				rt.warmer.start(request(), () => state.stillCurrent);
++				if (settled) rt.warmer.onAgentSettled();
++				await vi.advanceTimersByTimeAsync(270_000);
++				expect(rt.warmer.status).toMatchObject({ state: "refreshing" });
++				change(state, rt);
++				finish?.();
++				await vi.advanceTimersByTimeAsync(600_000);
++				const label = `${reason} / ${stopReason}`;
++				const names = rt.transitions.map((event) => event.transition);
++				const resultIndex = names.indexOf("result");
++				expect(names[0], label).toBe("start");
++				expect(resultIndex, label).toBeGreaterThan(names.indexOf("send"));
++				expect(names.indexOf("stop"), label).toBe(resultIndex + 1);
++				expect(rt.transitions[resultIndex], label).toMatchObject({
++					transition: "result",
++					stopReason,
++					cacheRead: 100,
++					cost: 0.01,
++					...(stopReason === "error" ? { errorMessage: "overloaded" } : {}),
++				});
++				expect(rt.transitions[resultIndex + 1], label).toMatchObject({ transition: "stop", reason });
++				expect(names, label).not.toContain("schedule");
++				expect(names, label).not.toContain("retry");
++				expect(names[names.length - 1], label).toBe("stop");
++				expect(rt.calls, label).toHaveLength(1);
++				expect(rt.appendUsage, label).not.toHaveBeenCalled();
++				expect(rt.warmedEntries, label).toHaveLength(0);
++				expect(rt.warmer.status, label).toMatchObject({ state: "inactive", reason });
++			}
++		}
++	});
++
++	it("reports the answer of a request in flight before a stop requested through the warmer", async () => {
++		vi.useFakeTimers();
++		vi.setSystemTime(0);
++		type Case = {
++			name: string;
++			reason: string;
++			mode: CacheWarmingMode;
++			settings?: Partial<CacheWarmingSettings>;
++			settleBeforeSend?: boolean;
++			stop: (rt: ReturnType<typeof fakeRuntime>) => void;
++		};
++		const cases: Case[] = [
++			{
++				name: "mode off",
++				reason: "cache warming disabled",
++				mode: "idle",
++				stop: (rt) => {
++					rt.state.mode = "off";
++					rt.warmer.onModeChanged();
++				},
++			},
++			{
++				name: "mode streaming in the idle phase",
++				reason: "agent run settled",
++				mode: "idle",
++				settleBeforeSend: true,
++				settings: { minSavings: 0.01 },
++				stop: (rt) => {
++					rt.state.mode = "streaming";
++					rt.warmer.onModeChanged();
++				},
++			},
++			{
++				name: "agent settled in streaming mode",
++				reason: "agent run settled",
++				mode: "streaming",
++				stop: (rt) => rt.warmer.onAgentSettled(),
++			},
++			{
++				name: "idle safety limit at settle",
++				reason: "4-minute idle safety limit reached",
++				mode: "idle",
++				settings: { idleMinutes: 4 },
++				stop: (rt) => rt.warmer.onAgentSettled(),
++			},
++		];
++		for (const { name, reason, mode, settings, settleBeforeSend, stop } of cases) {
++			for (const outcome of ["length", "error", "thrown"] as const) {
++				const label = `${name} / ${outcome}`;
++				let finish: (() => void) | undefined;
++				const order: string[] = [];
++				const rt = fakeRuntime({
++					mode,
++					settings,
++					result: (model) =>
++						new Promise<AssistantMessage>((resolve, reject) => {
++							finish = () => {
++								if (outcome === "thrown") reject(new Error("429 rate limited"));
++								else if (outcome === "error")
++									resolve({ ...response(model, "error"), errorMessage: "overloaded" });
++								else resolve(response(model));
++							};
++						}),
++				});
++				const observeTransition = rt.warmer.onTransition;
++				rt.warmer.onTransition = (event) => {
++					order.push(event.transition);
++					observeTransition?.(event);
++				};
++				const observeWarmed = rt.warmer.onWarmed;
++				rt.warmer.onWarmed = (entry) => {
++					order.push("warmed");
++					observeWarmed?.(entry);
++				};
++				rt.warmer.start(request(), current);
++				if (settleBeforeSend) rt.warmer.onAgentSettled();
++				await vi.advanceTimersByTimeAsync(270_000);
++				expect(rt.warmer.status, label).toMatchObject({ state: "refreshing" });
++				stop(rt);
++				// The paid request keeps running; the stop waits for its answer.
++				expect(rt.calls[0].options?.signal?.aborted, label).toBe(false);
++				expect(
++					rt.transitions.map((event) => event.transition),
++					label,
++				).not.toContain("stop");
++				expect(rt.warmer.status, label).toMatchObject({ state: "inactive", reason });
++				finish?.();
++				await vi.advanceTimersByTimeAsync(600_000);
++				const names = rt.transitions.map((event) => event.transition);
++				const answerIndex = names.indexOf(outcome === "thrown" ? "error" : "result");
++				expect(answerIndex, label).toBeGreaterThan(names.indexOf("send"));
++				expect(names.indexOf("stop"), label).toBe(answerIndex + 1);
++				expect(rt.transitions[answerIndex], label).toMatchObject(
++					outcome === "thrown"
++						? { transition: "error", error: "429 rate limited" }
++						: {
++								transition: "result",
++								stopReason: outcome,
++								cacheRead: 100,
++								cost: 0.01,
++								...(outcome === "error" ? { errorMessage: "overloaded" } : {}),
++							},
++				);
++				expect(rt.transitions[answerIndex + 1], label).toMatchObject({ transition: "stop", reason });
++				expect(names, label).not.toContain("schedule");
++				expect(names, label).not.toContain("retry");
++				expect(names[names.length - 1], label).toBe("stop");
++				expect(
++					names.filter((n) => n === "stop"),
++					label,
++				).toHaveLength(1);
++				expect(rt.calls, label).toHaveLength(1);
++				// A successful answer was paid for and is recorded before the stop; an error is not.
++				const recorded = outcome === "length" ? 1 : 0;
++				expect(rt.appendUsage, label).toHaveBeenCalledTimes(recorded);
++				expect(rt.warmedEntries, label).toHaveLength(recorded);
++				if (recorded) {
++					expect(rt.warmedEntries[0], label).toMatchObject({ type: "usage", kind: "cache_warm" });
++					expect(order.slice(-3), label).toEqual(["result", "warmed", "stop"]);
++				} else {
++					expect(order, label).not.toContain("warmed");
++				}
++				expect(rt.warmer.status, label).toMatchObject({ state: "inactive", reason });
++			}
++		}
++	});
++
++	it("does not record the answer of a deferred stop when the conversation changed in flight", async () => {
++		vi.useFakeTimers();
++		vi.setSystemTime(0);
++		let stillCurrent = true;
++		let finish: (() => void) | undefined;
++		const rt = fakeRuntime({
++			result: (model) =>
++				new Promise<AssistantMessage>((resolve) => {
++					finish = () => resolve(response(model));
++				}),
++		});
++		rt.warmer.start(request(), () => stillCurrent);
++		await vi.advanceTimersByTimeAsync(270_000);
++		rt.state.mode = "off";
++		rt.warmer.onModeChanged();
++		stillCurrent = false;
++		finish?.();
++		await vi.advanceTimersByTimeAsync(600_000);
++		const names = rt.transitions.map((event) => event.transition);
++		expect(names).toEqual(["start", "send", "result", "stop"]);
++		expect(rt.transitions[3]).toMatchObject({ reason: "cache warming disabled" });
++		expect(rt.appendUsage).not.toHaveBeenCalled();
++		expect(rt.warmedEntries).toHaveLength(0);
++	});
++
++	it("still cancels a request in flight when the session is disposed after a deferred stop", async () => {
++		vi.useFakeTimers();
++		vi.setSystemTime(0);
++		let finish: (() => void) | undefined;
++		const rt = fakeRuntime({
++			result: (model) =>
++				new Promise<AssistantMessage>((resolve) => {
++					finish = () => resolve(response(model));
++				}),
++		});
++		rt.warmer.start(request(), current);
++		await vi.advanceTimersByTimeAsync(270_000);
++		rt.state.mode = "off";
++		rt.warmer.onModeChanged();
++		rt.warmer.cancel();
++		finish?.();
++		await vi.advanceTimersByTimeAsync(600_000);
++		expect(rt.transitions.map((event) => event.transition)).toEqual(["start", "send", "stop"]);
++		expect(rt.transitions[2]).toMatchObject({ reason: "session disposed" });
++		expect(rt.calls[0].options?.signal?.aborted).toBe(true);
++	});
++
++	it("reports a thrown request before the stop for a context change in flight", async () => {
++		vi.useFakeTimers();
++		vi.setSystemTime(0);
++		let stillCurrent = true;
++		let fail: (() => void) | undefined;
++		const rt = fakeRuntime({
++			result: () =>
++				new Promise<AssistantMessage>((_resolve, reject) => {
++					fail = () => reject(new Error("429 rate limited"));
++				}),
++		});
++		rt.warmer.start(request(), () => stillCurrent);
++		await vi.advanceTimersByTimeAsync(270_000);
++		stillCurrent = false;
++		fail?.();
++		await vi.advanceTimersByTimeAsync(600_000);
++		const names = rt.transitions.map((event) => event.transition);
++		expect(names.indexOf("error")).toBeGreaterThan(names.indexOf("send"));
++		expect(names.indexOf("stop")).toBeGreaterThan(names.indexOf("error"));
++		expect(rt.transitions[names.indexOf("error")]).toMatchObject({ error: "429 rate limited" });
++		expect(rt.transitions[names.indexOf("stop")]).toMatchObject({ reason: "conversation context changed" });
++		expect(names[names.length - 1]).toBe("stop");
++		expect(names.filter((name) => name === "send")).toHaveLength(1);
++		expect(rt.warmedEntries).toHaveLength(0);
++	});
++
++	it("does not report the result of a request whose warming was replaced in flight", async () => {
++		vi.useFakeTimers();
++		vi.setSystemTime(0);
++		const finishers: Array<() => void> = [];
++		const rt = fakeRuntime({
++			result: (model) =>
++				new Promise<AssistantMessage>((resolve) => {
++					finishers.push(() => resolve(response(model)));
++				}),
++		});
++		rt.warmer.start(request(), current);
++		await vi.advanceTimersByTimeAsync(270_000);
++		rt.warmer.start(request(), current);
++		finishers[0]?.();
++		await vi.advanceTimersByTimeAsync(1);
++		expect(rt.transitions.map((event) => event.transition)).toEqual(["start", "send", "start"]);
++		expect(rt.warmedEntries).toHaveLength(0);
++		rt.warmer.cancel();
++	});
++
++	it("reads the limits and economics from the settings at each schedule and decision", async () => {
++		vi.useFakeTimers();
++		vi.setSystemTime(0);
++		const tuned = fakeRuntime({ settings: { idleProbability: 0.5, minSavings: 0.2 } });
++		tuned.warmer.start(request(), current);
++		tuned.warmer.onAgentSettled();
++		await vi.advanceTimersByTimeAsync(270_000);
++		// 0.5 * 0.575 - 0.050025 = 0.237475 reaches 0.2.
++		expect(tuned.events[0]).toMatchObject({
++			phase: "idle",
++			continuationProbability: 0.5,
++			threshold: 0.2,
++			action: "warm",
++		});
++		expect(tuned.calls).toHaveLength(1);
++		tuned.state.settings.minSavings = 0.3;
++		await vi.advanceTimersByTimeAsync(270_000);
++		expect(tuned.calls).toHaveLength(1);
++		expect(tuned.warmer.status).toMatchObject({
++			reason: "expected savings below threshold",
++			decision: { threshold: 0.3 },
++		});
++		expect(formatCacheWarmingStatus(tuned.warmer.status)).toBe(
++			"Stopped (50% continuation probability, expected savings $0.237 < $0.300 -> stop)",
++		);
++
++		const idleLimit = fakeRuntime({ settings: { idleMinutes: 4 } });
++		idleLimit.warmer.start(request(), current);
++		idleLimit.warmer.onAgentSettled();
++		expect(idleLimit.warmer.status.reason).toBe("4-minute idle safety limit reached");
++
++		const streamingLimit = fakeRuntime({ settings: { streamingMinutes: 4.5 } });
++		streamingLimit.warmer.start(request(), current);
++		await vi.advanceTimersByTimeAsync(270_000);
++		expect(streamingLimit.calls).toHaveLength(1);
++		// The limit stops a send planned past it only when that send comes due.
++		expect(streamingLimit.warmer.status.state).toBe("scheduled");
++		await vi.advanceTimersByTimeAsync(270_000);
++		expect(streamingLimit.calls).toHaveLength(1);
++		expect(streamingLimit.warmer.status.reason).toBe("4.5-minute safety limit reached");
++
++		// A limit changed during the run applies at the next schedule.
++		const changed = fakeRuntime({ settings: { minSavings: 0.01 } });
++		changed.warmer.start(request(), current);
++		changed.warmer.onAgentSettled();
++		changed.state.settings.idleMinutes = 6;
++		await vi.advanceTimersByTimeAsync(270_000);
++		expect(changed.calls).toHaveLength(1);
++		expect(changed.warmer.status.reason).toBe("6-minute idle safety limit reached");
++
++		// A limit lowered after the refresh was scheduled stops the run before the send.
++		const lowered = fakeRuntime();
++		lowered.warmer.start(request(), current);
++		lowered.state.settings.streamingMinutes = 4;
++		await vi.advanceTimersByTimeAsync(270_000);
++		expect(lowered.calls).toHaveLength(0);
++		expect(lowered.events).toHaveLength(0);
++		expect(lowered.warmer.status.reason).toBe("4-minute safety limit reached");
++		expect(lowered.transitions.at(-1)).toMatchObject({ transition: "stop", reason: "4-minute safety limit reached" });
++
++		// A limit lowered while an extension decides stops the run before the send.
++		let decidingSettings: CacheWarmingSettings | undefined;
++		const deciding = fakeRuntime({
++			decide: (event) => {
++				if (decidingSettings) decidingSettings.streamingMinutes = 4;
++				return event.action;
++			},
++		});
++		decidingSettings = deciding.state.settings;
++		deciding.warmer.start(request(), current);
++		await vi.advanceTimersByTimeAsync(270_000);
++		expect(deciding.events).toHaveLength(1);
++		expect(deciding.calls).toHaveLength(0);
++		expect(deciding.warmer.status.reason).toBe("4-minute safety limit reached");
++
++		// A timer that fires late, still before the refresh deadline, sends nothing past the limit.
++		const late = fakeRuntime({ settings: { streamingMinutes: 4.6 } });
++		late.warmer.start(request(), current);
++		vi.setSystemTime(Date.now() + 10_000);
++		await vi.advanceTimersByTimeAsync(270_000);
++		expect(late.calls).toHaveLength(0);
++		expect(late.warmer.status.reason).toBe("4.6-minute safety limit reached");
++
++		const defaults = fakeRuntime();
++		defaults.warmer.start(request(), current);
++		vi.setSystemTime(Date.now() + 30 * 60_000);
++		defaults.warmer.onAgentSettled();
++		expect(defaults.warmer.status.reason).toBe("30-minute idle safety limit reached");
++	});
++
++	describe("streaming limit shorter than the refresh interval", () => {
++		it("keeps warming a run that ends before the planned send", async () => {
++			vi.useFakeTimers();
++			vi.setSystemTime(0);
++			const rt = fakeRuntime({ settings: { streamingMinutes: 4, minSavings: 0.01 } });
++			rt.warmer.start(request(), current);
++			expect(rt.warmer.status.state).toBe("scheduled");
++			expect(rt.transitions.map((event) => event.transition)).toEqual(["start"]);
++			await vi.advanceTimersByTimeAsync(100_000);
++			rt.warmer.onAgentSettled();
++			await vi.advanceTimersByTimeAsync(170_000);
++			expect(rt.calls).toHaveLength(1);
++			expect(rt.events[0]).toMatchObject({ phase: "idle" });
++			expect(rt.warmer.status.state).toBe("scheduled");
++			expect(rt.transitions.map((event) => event.transition)).toEqual([
++				"start",
++				"idle",
++				"send",
++				"result",
++				"schedule",
++			]);
++			rt.warmer.cancel();
++		});
++
++		it("stops at the send when the run still continues past its limit", async () => {
++			vi.useFakeTimers();
++			vi.setSystemTime(0);
++			const rt = fakeRuntime({ settings: { streamingMinutes: 4 } });
++			rt.warmer.start(request(), current);
++			expect(rt.warmer.status.state).toBe("scheduled");
++			await vi.advanceTimersByTimeAsync(269_000);
++			expect(rt.warmer.status.state).toBe("scheduled");
++			await vi.advanceTimersByTimeAsync(1_000);
++			expect(rt.calls).toHaveLength(0);
++			expect(rt.events).toHaveLength(0);
++			expect(rt.warmer.status).toMatchObject({ state: "inactive", reason: "4-minute safety limit reached" });
++			expect(rt.transitions.map((event) => event.transition)).toEqual(["start", "stop"]);
++			expect(rt.transitions[1]).toMatchObject({ reason: "4-minute safety limit reached" });
++		});
++
++		it("lets a long run that ends between planning and send continue in the idle limit", async () => {
++			vi.useFakeTimers();
++			vi.setSystemTime(0);
++			const rt = fakeRuntime({ settings: { streamingMinutes: 4.5, minSavings: 0.01 } });
++			const stopped = fakeRuntime({ settings: { streamingMinutes: 4.5, minSavings: 0.01 } });
++			rt.warmer.start(request(), current);
++			stopped.warmer.start(request(), current);
++			// The first refresh at 270 s is within the limit; the next one at 540 s is planned past it.
++			await vi.advanceTimersByTimeAsync(270_000);
++			expect(rt.calls).toHaveLength(1);
++			expect(rt.warmer.status.state).toBe("scheduled");
++			await vi.advanceTimersByTimeAsync(130_000);
++			rt.warmer.onAgentSettled();
++			await vi.advanceTimersByTimeAsync(140_000);
++			expect(rt.calls).toHaveLength(2);
++			expect(rt.warmer.status.state).toBe("scheduled");
++			// The same run that does not end stops at the planned send, with the limit in minutes.
++			await vi.advanceTimersByTimeAsync(270_000);
++			expect(stopped.calls).toHaveLength(1);
++			expect(stopped.warmer.status).toMatchObject({ state: "inactive", reason: "4.5-minute safety limit reached" });
++			rt.warmer.cancel();
++		});
++
++		it("applies the idle limit to a refresh after the run ended", async () => {
++			vi.useFakeTimers();
++			vi.setSystemTime(0);
++			const rt = fakeRuntime({ settings: { streamingMinutes: 4, idleMinutes: 5, minSavings: 0.01 } });
++			rt.warmer.start(request(), current);
++			rt.warmer.onAgentSettled();
++			await vi.advanceTimersByTimeAsync(270_000);
++			expect(rt.calls).toHaveLength(1);
++			await vi.advanceTimersByTimeAsync(270_000);
++			expect(rt.calls).toHaveLength(1);
++			expect(rt.warmer.status).toMatchObject({ state: "inactive", reason: "5-minute idle safety limit reached" });
++		});
++	});
++
 +	it("formats status and usage entries", () => {
 +		const decision: CacheWarmingDecision = {
 +			phase: "idle",
++			promptTokens: 20_000,
 +			warmCost: 0.013,
 +			missCost: 0.621,
 +			continuationProbability: 0.6,
 +			expectedSavings: 0.36,
++			threshold: 0.05,
 +			economicsAvailable: true,
 +			action: "warm",
 +		};
@@ -2104,18 +3160,77 @@ diff -ruN -x .git a/packages/coding-agent/test/cache-warmer.test.ts b/packages/c
 +		const runner = new ExtensionRunner(extensions, runtime, process.cwd(), SessionManager.inMemory(), modelRegistry);
 +		const event: CacheWarmingDecisionEvent = {
 +			type: "cache_warming_decision",
++			phase: "idle",
++			promptTokens: 100_000,
 +			warmCost: 0.05,
 +			missCost: 0.5,
 +			continuationProbability: 0.15,
++			expectedSavings: 0.025,
++			threshold: 0.05,
++			provider: "anthropic",
++			model: "claude-opus-4-6",
 +			action: "warm",
 +		};
 +
 +		expect(await runner.emitCacheWarmingDecision(event)).toBe("stop");
 +	});
++
++	it("calls every transition handler at once and reports their errors", async () => {
++		const runtime = createExtensionRuntime();
++		const eventBus = createEventBus();
++		const seen: string[] = [];
++		const factories: ExtensionFactory[] = [
++			(pi) => {
++				pi.on("cache_warming_transition", async () => {
++					await Promise.resolve();
++					throw new Error("async observer failure");
++				});
++			},
++			(pi) => {
++				pi.on("cache_warming_transition", () => {
++					throw new Error("observer failure");
++				});
++			},
++			(pi) => {
++				pi.on("cache_warming_transition", (event) => {
++					seen.push(event.transition);
++				});
++			},
++		];
++		const extensions = [];
++		for (const factory of factories) {
++			extensions.push(await loadExtensionFromFactory(factory, process.cwd(), eventBus, runtime));
++		}
++		const modelRegistry = await createInMemoryModelRegistry(AuthStorage.inMemory());
++		const runner = new ExtensionRunner(extensions, runtime, process.cwd(), SessionManager.inMemory(), modelRegistry);
++		const errors: string[] = [];
++		runner.onError((error) => errors.push(`${error.event}: ${error.error}`));
++		runner.onError(() => {
++			throw new Error("listener failure");
++		});
++
++		runner.emitCacheWarmingTransition({
++			type: "cache_warming_transition",
++			transition: "stop",
++			phase: "idle",
++			provider: "anthropic",
++			model: "claude-opus-4-6",
++			reason: "session disposed",
++		});
++
++		// Every handler ran before the call returned, although the first one has not settled yet.
++		expect(seen).toEqual(["stop"]);
++		expect(errors).toEqual(["cache_warming_transition: observer failure"]);
++		for (let i = 0; i < 5; i++) await Promise.resolve();
++		expect(errors).toEqual([
++			"cache_warming_transition: observer failure",
++			"cache_warming_transition: async observer failure",
++		]);
++	});
 +});
 diff -ruN -x .git a/packages/coding-agent/test/model-registry.test.ts b/packages/coding-agent/test/model-registry.test.ts
---- a/packages/coding-agent/test/model-registry.test.ts	2026-12-12 15:48:53.742258373 +0000
-+++ b/packages/coding-agent/test/model-registry.test.ts	2026-12-12 15:50:17.428366458 +0000
+--- a/packages/coding-agent/test/model-registry.test.ts	2026-12-13 09:43:41.332976367 +0000
++++ b/packages/coding-agent/test/model-registry.test.ts	2026-12-13 09:43:42.509003675 +0000
 @@ -747,6 +747,34 @@
  			expect(opus?.samplingParams).toBeUndefined();
  		});
@@ -2152,9 +3267,23 @@ diff -ruN -x .git a/packages/coding-agent/test/model-registry.test.ts b/packages
  			writeRawModelsJson({
  				openrouter: {
 diff -ruN -x .git a/packages/coding-agent/test/sdk-stream-options.test.ts b/packages/coding-agent/test/sdk-stream-options.test.ts
---- a/packages/coding-agent/test/sdk-stream-options.test.ts	2026-12-12 15:48:53.754258675 +0000
-+++ b/packages/coding-agent/test/sdk-stream-options.test.ts	2026-12-12 17:18:25.289323103 +0000
-@@ -51,9 +51,8 @@
+--- a/packages/coding-agent/test/sdk-stream-options.test.ts	2026-12-13 09:43:41.340976553 +0000
++++ b/packages/coding-agent/test/sdk-stream-options.test.ts	2026-12-13 14:04:54.106786264 +0000
+@@ -4,11 +4,12 @@
+ import {
+ 	type Api,
+ 	type AssistantMessage,
++	type Context,
+ 	createAssistantMessageEventStream,
+ 	type Model,
+ 	type SimpleStreamOptions,
+ } from "@earendil-works/pi-ai";
+-import { afterEach, beforeEach, describe, expect, it } from "vitest";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import { AuthStorage } from "../src/core/auth-storage.ts";
+ import { createAgentSession } from "../src/core/sdk.ts";
+ import { SessionManager } from "../src/core/session-manager.ts";
+@@ -51,9 +52,8 @@
  		};
  	}
  
@@ -2166,7 +3295,7 @@ diff -ruN -x .git a/packages/coding-agent/test/sdk-stream-options.test.ts b/pack
  			role: "assistant",
  			content: [{ type: "text", text: "ok" }],
  			api,
-@@ -62,15 +61,19 @@
+@@ -62,18 +62,41 @@
  			usage: {
  				input: 0,
  				output: 0,
@@ -2189,11 +3318,56 @@ diff -ruN -x .git a/packages/coding-agent/test/sdk-stream-options.test.ts b/pack
  		return stream;
  	}
  
-@@ -123,6 +126,136 @@
++	function createToolCallMessage(api: Api, promptTokens = 0): AssistantMessage {
++		return {
++			...createDoneMessage(api, promptTokens),
++			content: [{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "note.txt" } }],
++			stopReason: "toolUse",
++		};
++	}
++
++	// Returns a run prompt from before_agent_start, as harness extensions do, and
++	// optionally discovers a prompt template so a resource reload has work to do.
++	function runOverrideExtension(promptPath?: string): string {
++		return [
++			"export default function (pi) {",
++			'\tpi.on("before_agent_start", (event) => ({ systemPrompt: event.systemPrompt + " run override" }));',
++			promptPath ? `\tpi.on("resources_discover", () => ({ promptPaths: [${JSON.stringify(promptPath)}] }));` : "",
++			"}",
++		].join("\n");
++	}
++
+ 	async function captureStreamOptions(
+ 		api: Api,
+ 		settings: Partial<Settings>,
+@@ -123,6 +146,450 @@
  		}
  	}
  
-+	async function createCacheWarmingSession(populate?: (manager: SessionManager, model: Model<Api>) => void) {
++	interface CacheWarmingFixtureOptions {
++		/** Source of an extension file loaded from the agent directory. */
++		extensionSource?: string;
++		/** Answers session requests; refreshes, sent with a one-token cap, always get a plain answer. */
++		respond?: (context: Context) => AssistantMessage | Promise<AssistantMessage>;
++		/** Answers refreshes instead of the plain answer. */
++		respondWarm?: (context: Context) => AssistantMessage | Promise<AssistantMessage>;
++		/** Settings written to the global settings file; the session then reads them from it. */
++		fileSettings?: Partial<Settings>;
++	}
++
++	function writeSettingsFile(settings: Partial<Settings>): void {
++		writeFileSync(join(agentDir, "settings.json"), JSON.stringify(settings));
++	}
++
++	async function createCacheWarmingSession(
++		populate?: (manager: SessionManager, model: Model<Api>) => void,
++		fixtureOptions: CacheWarmingFixtureOptions = {},
++	) {
++		if (fixtureOptions.extensionSource) {
++			const extensionsDir = join(agentDir, "extensions");
++			mkdirSync(extensionsDir, { recursive: true });
++			writeFileSync(join(extensionsDir, "cache-warming.ts"), fixtureOptions.extensionSource);
++		}
 +		const model: Model<Api> = {
 +			...createModel("anthropic-messages"),
 +			cost: { input: 10, output: 50, cacheRead: 0.25, cacheWrite: 12.5 },
@@ -2203,26 +3377,43 @@ diff -ruN -x .git a/packages/coding-agent/test/sdk-stream-options.test.ts b/pack
 +		await authStorage.modify(model.provider, async () => ({ type: "api_key", key: "test-api-key" }));
 +		const modelRegistry = await createModelRegistry(authStorage, join(agentDir, "models.json"));
 +		let providerCalls = 0;
++		const requests: Array<{ systemPrompt: string | undefined; maxTokens: number | undefined }> = [];
 +		modelRegistry.registerProvider(model.provider, {
 +			api: model.api,
-+			streamSimple: () => {
++			streamSimple: (_model, context, providerOptions) => {
 +				providerCalls++;
-+				return createDoneStream(model.api, 100_000);
++				requests.push({ systemPrompt: context.systemPrompt, maxTokens: providerOptions?.maxTokens });
++				const isWarm = providerOptions?.maxTokens === 1;
++				const respond = isWarm ? fixtureOptions.respondWarm : fixtureOptions.respond;
++				if (!respond) return createDoneStream(model.api, 100_000);
++				const stream = createAssistantMessageEventStream();
++				void Promise.resolve()
++					.then(() => respond(context))
++					.then(
++						(message) => stream.end(message),
++						(error) =>
++							stream.end({ ...createDoneMessage(model.api), stopReason: "error", errorMessage: String(error) }),
++					);
++				return stream;
 +			},
 +		});
 +		const sessionManager = SessionManager.inMemory(cwd);
 +		populate?.(sessionManager, model);
++		if (fixtureOptions.fileSettings) writeSettingsFile(fixtureOptions.fileSettings);
 +		const { session } = await createAgentSession({
 +			cwd,
 +			agentDir,
 +			model,
 +			modelRuntime: getModelRuntime(modelRegistry),
-+			settingsManager: SettingsManager.inMemory({ cacheWarming: "idle" }),
++			settingsManager: fixtureOptions.fileSettings
++				? SettingsManager.create(cwd, agentDir)
++				: SettingsManager.inMemory({ cacheWarming: "idle" }),
 +			sessionManager,
 +		});
 +		return {
 +			session,
 +			providerCalls: () => providerCalls,
++			requests: () => requests.slice(),
 +			dispose: () => {
 +				session.dispose();
 +				modelRegistry.unregisterProvider(model.provider);
@@ -2323,13 +3514,287 @@ diff -ruN -x .git a/packages/coding-agent/test/sdk-stream-options.test.ts b/pack
 +		}
 +	});
 +
++	it("keeps the extension prompt in every request of a run started without before_agent_start", async () => {
++		writeFileSync(join(cwd, "note.txt"), "note");
++		const responses = [
++			createDoneMessage("anthropic-messages", 100_000),
++			createToolCallMessage("anthropic-messages", 100_000),
++			createDoneMessage("anthropic-messages", 100_000),
++		];
++		const fixture = await createCacheWarmingSession(undefined, {
++			extensionSource: runOverrideExtension(),
++			respond: () => {
++				const next = responses.shift();
++				if (!next) throw new Error("unexpected session request");
++				return next;
++			},
++		});
++		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
++		try {
++			await fixture.session.prompt("start");
++			expect(fixture.requests()).toHaveLength(1);
++			expect(fixture.requests()[0].systemPrompt).toContain("run override");
++
++			// pi-web delivers subsession completions and ask_user answers this way.
++			await fixture.session.sendCustomMessage(
++				{ customType: "test.wake", content: "wake", display: true },
++				{ triggerTurn: true },
++			);
++			expect(fixture.requests()).toHaveLength(3);
++			const [, first, second] = fixture.requests();
++			expect(first.systemPrompt).toContain("run override");
++			expect(second.systemPrompt).toBe(first.systemPrompt);
++			expect(fixture.session.cacheWarmingStatus?.state).toBe("scheduled");
++
++			await vi.advanceTimersByTimeAsync(270_000);
++			expect(fixture.requests()[3]).toEqual({ systemPrompt: second.systemPrompt, maxTokens: 1 });
++			expect(fixture.session.cacheWarmingStatus?.state).toBe("scheduled");
++		} finally {
++			vi.useRealTimers();
++			fixture.dispose();
++		}
++	});
++
++	it("keeps the run prompt when extension resources are reloaded during the run", async () => {
++		writeFileSync(join(cwd, "note.txt"), "note");
++		const promptPath = join(cwd, "extra-prompt.md");
++		writeFileSync(promptPath, "Extra prompt template");
++		let reloadResources: (() => Promise<void>) | undefined;
++		const responses = [
++			createToolCallMessage("anthropic-messages", 100_000),
++			createDoneMessage("anthropic-messages", 100_000),
++		];
++		const fixture = await createCacheWarmingSession(undefined, {
++			extensionSource: runOverrideExtension(promptPath),
++			respond: async () => {
++				const next = responses.shift();
++				if (!next) throw new Error("unexpected session request");
++				// Between the first and the second request of the run, as a reload in RPC mode can be.
++				if (next.stopReason === "toolUse") await reloadResources?.();
++				return next;
++			},
++		});
++		const internals = fixture.session as unknown as {
++			extendResourcesFromExtensions(reason: "reload"): Promise<void>;
++		};
++		reloadResources = () => internals.extendResourcesFromExtensions("reload");
++		try {
++			await fixture.session.prompt("start");
++			expect(fixture.requests()).toHaveLength(2);
++			const [first, second] = fixture.requests();
++			expect(first.systemPrompt).toContain("run override");
++			expect(second.systemPrompt).toBe(first.systemPrompt);
++			expect(fixture.session.cacheWarmingStatus?.state).toBe("scheduled");
++		} finally {
++			fixture.dispose();
++		}
++	});
++
++	it("keeps one prompt when tools change or resources reload in a run started without before_agent_start", async () => {
++		writeFileSync(join(cwd, "note.txt"), "note");
++		const promptPath = join(cwd, "extra-prompt.md");
++		writeFileSync(promptPath, "Extra prompt template");
++		const responses = [
++			createDoneMessage("anthropic-messages", 100_000),
++			createToolCallMessage("anthropic-messages", 100_000),
++			createToolCallMessage("anthropic-messages", 100_000),
++			createToolCallMessage("anthropic-messages", 100_000),
++			createDoneMessage("anthropic-messages", 100_000),
++		];
++		const midRun: Array<() => void | Promise<void>> = [];
++		const fixture = await createCacheWarmingSession(undefined, {
++			extensionSource: runOverrideExtension(promptPath),
++			respond: async () => {
++				const next = responses.shift();
++				if (!next) throw new Error("unexpected session request");
++				await midRun.shift()?.();
++				return next;
++			},
++		});
++		const internals = fixture.session as unknown as {
++			_systemPromptOverride?: string;
++			_baseSystemPrompt: string;
++			extendResourcesFromExtensions(reason: "reload"): Promise<void>;
++		};
++		const { session } = fixture;
++		const stateMatchesOverrideOrBase: boolean[] = [];
++		const afterChange = () => {
++			stateMatchesOverrideOrBase.push(
++				session.agent.state.systemPrompt === (internals._systemPromptOverride ?? internals._baseSystemPrompt),
++			);
++		};
++		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
++		try {
++			await session.prompt("start");
++			const runPrompt = fixture.requests()[0].systemPrompt;
++			expect(runPrompt).toContain("run override");
++			midRun.push(
++				// Same list, a new list, then a resource reload, each between two requests of the run.
++				() => {
++					session.setActiveToolsByName(session.getActiveToolNames());
++					afterChange();
++				},
++				() => {
++					session.setActiveToolsByName(["read"]);
++					afterChange();
++				},
++				async () => {
++					await internals.extendResourcesFromExtensions("reload");
++					afterChange();
++				},
++			);
++			await session.sendCustomMessage(
++				{ customType: "test.wake", content: "wake", display: true },
++				{ triggerTurn: true },
++			);
++			const prompts = fixture.requests().map((request) => request.systemPrompt);
++			expect(prompts).toHaveLength(5);
++			expect(prompts.slice(1)).toEqual(prompts.slice(1).map(() => runPrompt));
++			expect(stateMatchesOverrideOrBase).toEqual([true, true, true]);
++			expect(internals._systemPromptOverride).toBeUndefined();
++			expect(session.cacheWarmingStatus?.state).toBe("scheduled");
++
++			await vi.advanceTimersByTimeAsync(270_000);
++			expect(fixture.requests()[5]).toEqual({ systemPrompt: runPrompt, maxTokens: 1 });
++			expect(session.cacheWarmingStatus?.state).toBe("scheduled");
++		} finally {
++			vi.useRealTimers();
++			fixture.dispose();
++		}
++	});
++
++	describe("reload with a changed cacheWarming mode", () => {
++		const observer = [
++			"export default function (pi) {",
++			'\tpi.on("cache_warming_transition", (event) => {',
++			'\t\tglobalThis.cacheWarmingModeTransitions.push(event.transition + (event.reason ? ":" + event.reason : ""));',
++			"\t});",
++			"}",
++		].join("\n");
++		const host = globalThis as { cacheWarmingModeTransitions?: string[] };
++		let seen: string[];
++
++		beforeEach(() => {
++			seen = [];
++			host.cacheWarmingModeTransitions = seen;
++		});
++
++		afterEach(() => {
++			delete host.cacheWarmingModeTransitions;
++			vi.useRealTimers();
++		});
++
++		it.each([
++			{ mode: "off", reason: "cache warming disabled" },
++			{ mode: "streaming", reason: "agent run settled" },
++		] as const)("stops scheduled warming at once when the mode becomes $mode", async ({ mode, reason }) => {
++			const fixture = await createCacheWarmingSession(undefined, {
++				extensionSource: observer,
++				fileSettings: { cacheWarming: "idle" },
++			});
++			try {
++				await fixture.session.prompt("test");
++				expect(fixture.session.cacheWarmingStatus?.state).toBe("scheduled");
++				expect(seen).toEqual(["start", "idle"]);
++				writeSettingsFile({ cacheWarming: mode });
++				await fixture.session.reload();
++				expect(fixture.session.cacheWarmingStatus).toEqual({ state: "inactive", reason });
++				expect(seen).toEqual(["start", "idle", `stop:${reason}`]);
++				expect(fixture.providerCalls()).toBe(1);
++			} finally {
++				fixture.dispose();
++			}
++		});
++
++		it("keeps warming when the reload does not change the mode", async () => {
++			const fixture = await createCacheWarmingSession(undefined, {
++				extensionSource: observer,
++				fileSettings: { cacheWarming: "idle" },
++			});
++			try {
++				await fixture.session.prompt("test");
++				await fixture.session.reload();
++				expect(fixture.session.cacheWarmingStatus?.state).toBe("scheduled");
++				expect(seen).toEqual(["start", "idle"]);
++			} finally {
++				fixture.dispose();
++			}
++		});
++
++		it("reports the answer of a refresh in flight before the stop of a reload that ends idle warming", async () => {
++			let answer: (() => void) | undefined;
++			const fixture = await createCacheWarmingSession(undefined, {
++				extensionSource: observer,
++				fileSettings: { cacheWarming: "idle" },
++				respondWarm: () =>
++					new Promise<AssistantMessage>((resolve) => {
++						answer = () => resolve(createDoneMessage("anthropic-messages", 100_000));
++					}),
++			});
++			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
++			try {
++				await fixture.session.prompt("test");
++				await vi.advanceTimersByTimeAsync(270_000);
++				expect(fixture.session.cacheWarmingStatus?.state).toBe("refreshing");
++				writeSettingsFile({ cacheWarming: "streaming" });
++				vi.useRealTimers();
++				await fixture.session.reload();
++				expect(fixture.session.cacheWarmingStatus).toEqual({ state: "inactive", reason: "agent run settled" });
++				expect(seen).toEqual(["start", "idle", "send"]);
++				answer?.();
++				await vi.waitFor(() => expect(seen).toHaveLength(5));
++				expect(seen).toEqual(["start", "idle", "send", "result", "stop:agent run settled"]);
++			} finally {
++				fixture.dispose();
++			}
++		});
++	});
++
++	it("reports warming transitions to extensions and keeps warming when their handlers fail", async () => {
++		const seen: string[] = [];
++		const host = globalThis as { cacheWarmingTransitions?: string[] };
++		host.cacheWarmingTransitions = seen;
++		const fixture = await createCacheWarmingSession(undefined, {
++			extensionSource: [
++				"export default function (pi) {",
++				'\tpi.on("cache_warming_transition", (event) => {',
++				"\t\tglobalThis.cacheWarmingTransitions.push(event.transition);",
++				'\t\tthrow new Error("observer failure");',
++				"\t});",
++				"}",
++			].join("\n"),
++		});
++		const errors: string[] = [];
++		fixture.session.extensionRunner.onError((error) => errors.push(`${error.event}: ${error.error}`));
++		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
++		let disposed = false;
++		try {
++			await fixture.session.prompt("test");
++			expect(seen).toEqual(["start", "idle"]);
++			await vi.advanceTimersByTimeAsync(270_000);
++			expect(seen).toEqual(["start", "idle", "send", "result", "schedule"]);
++			expect(fixture.providerCalls()).toBe(2);
++			expect(fixture.session.cacheWarmingStatus?.state).toBe("scheduled");
++			expect(errors).toEqual(seen.map(() => "cache_warming_transition: observer failure"));
++			fixture.dispose();
++			disposed = true;
++			// The stop reaches extensions while their context is still valid.
++			expect(seen.at(-1)).toBe("stop");
++			expect(errors.at(-1)).toBe("cache_warming_transition: observer failure");
++		} finally {
++			vi.useRealTimers();
++			if (!disposed) fixture.dispose();
++			delete host.cacheWarmingTransitions;
++		}
++	});
++
  	it("forwards httpIdleTimeoutMs as timeoutMs for OpenAI Codex", async () => {
  		const options = await captureStreamOptions("openai-codex-responses", { httpIdleTimeoutMs: 1234 });
  
 diff -ruN -x .git a/packages/coding-agent/test/settings-manager.test.ts b/packages/coding-agent/test/settings-manager.test.ts
---- a/packages/coding-agent/test/settings-manager.test.ts	2026-12-12 15:48:53.758258775 +0000
-+++ b/packages/coding-agent/test/settings-manager.test.ts	2026-12-12 15:49:42.571487774 +0000
-@@ -377,6 +377,30 @@
+--- a/packages/coding-agent/test/settings-manager.test.ts	2026-12-13 09:43:41.344976645 +0000
++++ b/packages/coding-agent/test/settings-manager.test.ts	2026-12-13 11:09:26.138590715 +0000
+@@ -377,6 +377,77 @@
  		});
  	});
  
@@ -2354,6 +3819,53 @@ diff -ruN -x .git a/packages/coding-agent/test/settings-manager.test.ts b/packag
 +
 +			expect(SettingsManager.create(projectDir, agentDir).getCacheWarmingMode()).toBe("off");
 +			expect(JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8"))).toEqual({ cacheWarming: "off" });
++		});
++
++		it("reads limits and economics from global settings with defaults for invalid values", () => {
++			const defaults = { idleMinutes: 30, streamingMinutes: 60, idleProbability: 0.15, minSavings: 0.05 };
++			expect(SettingsManager.create(projectDir, agentDir).getCacheWarmingSettings()).toEqual(defaults);
++
++			writeFileSync(join(projectDir, ".pi", "settings.json"), JSON.stringify({ cacheWarmingIdleMinutes: 5 }));
++			expect(SettingsManager.create(projectDir, agentDir).getCacheWarmingSettings()).toEqual(defaults);
++
++			writeFileSync(
++				join(agentDir, "settings.json"),
++				JSON.stringify({
++					cacheWarmingIdleMinutes: 60,
++					cacheWarmingStreamingMinutes: 1.5,
++					cacheWarmingIdleProbability: 1,
++					cacheWarmingMinSavings: 0.2,
++				}),
++			);
++			expect(SettingsManager.create(projectDir, agentDir).getCacheWarmingSettings()).toEqual({
++				idleMinutes: 60,
++				streamingMinutes: 1.5,
++				idleProbability: 1,
++				minSavings: 0.2,
++			});
++
++			for (const invalid of ["45", 0, -1, null, true]) {
++				writeFileSync(
++					join(agentDir, "settings.json"),
++					JSON.stringify({
++						cacheWarmingIdleMinutes: invalid,
++						cacheWarmingStreamingMinutes: invalid,
++						cacheWarmingIdleProbability: invalid,
++						cacheWarmingMinSavings: invalid,
++					}),
++				);
++				expect(SettingsManager.create(projectDir, agentDir).getCacheWarmingSettings()).toEqual(defaults);
++			}
++			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ cacheWarmingIdleProbability: 1.5 }));
++			expect(SettingsManager.create(projectDir, agentDir).getCacheWarmingSettings().idleProbability).toBe(0.15);
++		});
++
++		it("applies an edited settings file after reload", async () => {
++			const manager = SettingsManager.create(projectDir, agentDir);
++			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ cacheWarmingIdleMinutes: 45 }));
++			expect(manager.getCacheWarmingSettings().idleMinutes).toBe(30);
++			await manager.reload();
++			expect(manager.getCacheWarmingSettings().idleMinutes).toBe(45);
 +		});
 +	});
 +

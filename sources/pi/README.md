@@ -3,9 +3,9 @@
 <!-- cspell:ignore codex earendil EINTEGRITY esbuild shrinkwrap usepackage vitest zai -->
 <!-- markdownlint-disable MD013 -->
 
-Source build of the [pi](https://github.com/earendil-works/pi) coding agent `@earendil-works/pi-coding-agent`, distributed as an npm tarball in [GitHub Releases](https://github.com/megalomania428/update-graves/releases). The upstream ref and the patch number live in `build.yaml`: `ref: v0.85.1` with `patch: 2` and `patch_width: 3` gives the tag `pi-v0.85.1p002` and the asset `pi-0_85_1-p002.tgz`.
+Source build of the [pi](https://github.com/earendil-works/pi) coding agent `@earendil-works/pi-coding-agent`, distributed as an npm tarball in [GitHub Releases](https://github.com/megalomania428/update-graves/releases). The upstream ref and the patch number live in `build.yaml`: `ref: v0.85.1` with `patch: 3` and `patch_width: 3` gives the tag `pi-v0.85.1p003` and the asset `pi-0_85_1-p003.tgz`.
 
-Pull requests and manual builds publish `pi-0_85_1-p002_dev_<run>_<attempt>.tgz` to the shared `v999` draft.
+Pull requests and manual builds publish `pi-0_85_1-p003_dev_<run>_<attempt>.tgz` to the shared `v999` draft.
 
 The tarball bundles every runtime dependency through `bundleDependencies`. `@earendil-works/pi-ai`, `pi-agent-core`, `pi-tui`, `chord` and `pi-telemetry` are built from the same source tree, external packages keep the versions pinned by the upstream `npm-shrinkwrap.json`.
 
@@ -14,7 +14,7 @@ npm ignores that shrinkwrap when it installs a tarball by URL, so the bundle is 
 Installation: `npm add <asset .tgz URL>` in a directory such as `~/.local/pi-dev`, next to `@earendil-works/pi-ai` and `@raven428/pi-web`. It replaces the registry package and serves both pi-web and the `pi` command. For example:
 
 ```bash
-cd ~/.local/pi-dev && npm add 'https://github.com/megalomania428/update-graves/releases/download/pi-v0.85.1p002/pi-0_85_1-p002.tgz'
+cd ~/.local/pi-dev && npm add 'https://github.com/megalomania428/update-graves/releases/download/pi-v0.85.1p003/pi-0_85_1-p003.tgz'
 ```
 
 Updates use only `npm add <new asset URL>` over the installed package: npm replaces it in place. Do not run `npm remove @earendil-works/pi-coding-agent` while `@raven428/pi-web` is installed: npm either keeps this build as a peer without a `package.json` entry, or installs the registry `@earendil-works/pi-coding-agent@1.8.0` with a separate `pi-ai@1.8.0`. Only `npm add <asset URL>` makes this build a direct dependency again.
@@ -35,14 +35,35 @@ Limitations:
   - the frame encoder `assistant-message-frame.ts` still re-parses while catching up
   - also upstream `4b994d5e5`: an invalid `\u` escape such as `\usepackage` stays literal text instead of dropping its field and every argument after it
 - `002-prompt-cache-warming` – backport of upstream `c596d09d9`: prompt cache warming, which refreshes the cache entry of the last request shortly before it expires
-  - A refresh repeats the request with a one-token output cap when the expected savings minus the refresh cost reach $0.05
+  - A refresh repeats the request with a one-token output cap when the expected savings minus the refresh cost reach `cacheWarmingMinSavings`
   - An extension can override that decision through the `cache_warming_decision` event
+    - The event also carries the phase, the expected savings, the threshold, the prompt size in tokens, the provider and the model
+  - The `cache_warming_transition` event reports each change of the warming state to extensions
+    - Start or replacement of warming with the cache lifetime, the delay and the time of the next refresh, and the switch to the idle phase
+    - A sent refresh, its result with token counts, cost, `stopReason` and provider error text (first 200 characters), or the error a refresh threw (first 200 characters)
+    - The next refresh, a retry with its number and pause, and a stop with its reason, also when the conversation changed before a decision
+    - The result or error of a sent refresh is reported before the stop caused by a change of the conversation or the warming mode while it was in flight, unless the session was disposed or the warming replaced
+    - A stop requested while a refresh is in flight does not cancel the request
+      - Such stops come from a mode change or `/reload`, the end of an agent run in `streaming` mode and a safety limit at the end of a run
+      - The status is `inactive` with the stop reason at once and nothing more is sent
+      - The stop is reported after the answer; a successful answer is stored as a `usage` entry first, unless the conversation changed meanwhile
+    - Handlers neither delay nor change warming; their errors go to the extension error listener, as for the other events
+    - Neither event carries prompt, message or response text
+    - Disposing a session with active warming reports a stop with the reason `session disposed`
   - also upstream `3390bd936`: a timer that fires late, for example after sleep, sends no refresh
   - also upstream `a013448fb`: consecutive `Cache warmed` notices merge into one line with the total cost
   - The global `settings.json` key `cacheWarming`, also in `/settings`, selects the mode
     - `off` disables warming
-    - `streaming`, the default, refreshes only while an agent run lasts, for up to 60 minutes after the request
-    - `idle` also refreshes a waiting session for up to 30 minutes
+    - `streaming`, the default, refreshes only while an agent run lasts, for up to `cacheWarmingStreamingMinutes` after the request
+      - The limit stops warming only when a refresh is due and the run still lasts past it; a refresh planned past the limit does not stop warming while the run may end first, and then the idle limit applies
+    - `idle` also refreshes a waiting session for up to `cacheWarmingIdleMinutes` after the request
+  - Global `settings.json` keys without `/settings` items set the limits and economics
+    - `cacheWarmingStreamingMinutes`, 60 by default, and `cacheWarmingIdleMinutes`, 30 by default, count from the last real request
+    - `cacheWarmingIdleProbability`, 0.15 by default, is the chance of another request while the session is idle, up to 1
+    - `cacheWarmingMinSavings`, 0.05 by default, is the minimum expected savings of a refresh in dollars
+    - A missing, non-numeric, non-finite, zero or negative value, or a probability above 1, falls back to the default
+    - Warming reads them at each schedule and decision; an edited file reaches an open session after `/reload`, which also stops warming at once when the new `cacheWarming` mode requires it
+    - Stop reasons and `/session` show the values in use, for example `60-minute idle safety limit reached`
   - `/session` shows the status; each refresh is stored as a session entry of type `usage` and counted in the totals
   - `showCacheMissNotices: true` shows the `Cache warmed` notices
   - The cache lifetime comes from the `promptCache` of the model for the retention tier of the request: `short`, or `long` with `PI_CACHE_RETENTION=long`
@@ -76,3 +97,10 @@ Limitations:
     - Warming stops when the system prompt or the tool definitions change, not only the model or the messages
     - A failed refresh is retried after 5 s, 10 s, 20 s and 40 s, then warming stops; retries never pass the deadline counted from the last cache write
     - A decision taken before an extension handler finishes is taken again when the agent settled meanwhile
+    - Every request of an agent run uses the system prompt of its first request
+      - Upstream gives the second and later requests the extension prompt of the current run or the base prompt
+      - A run without `before_agent_start`, such as one started by `sendCustomMessage` with `triggerTurn`, kept the previous run's extension prompt only in its first request, and warming stopped after it
+      - Such a run keeps the prompt in the state at its start as the run prompt until it ends, also through `setActiveTools` and a resource reload
+    - Extension resources reloaded during a run keep the run's extension prompt instead of the base prompt
+    - The four limit and economics settings, the `cache_warming_transition` event and the extra fields of `cache_warming_decision`
+    - The streaming limit stop reason names its minutes, `60-minute safety limit reached`, instead of `one-hour safety limit reached`
