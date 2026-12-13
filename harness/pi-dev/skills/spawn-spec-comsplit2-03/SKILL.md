@@ -17,6 +17,7 @@ disable-model-invocation: true
 `SKILL_DIR` – каталог файла из атрибута `location` блока `<skill …>`; пути `references/…` и `scripts/…` ниже относительны ему. Здесь – только карта чтения и роли, все правила лежат в файлах `references/`. Такой файл читать целиком инструментом чтения при наступлении условия и не раньше, чтение записывать в журнал; действия без прочитанного нужного файла не выполнять:
 
 - начало работы, до любых действий → `references/run-dir.md`, `references/assignments.md`, `references/autonomy.md`, `references/context.md` и `references/scripts.md`: они действуют на всех этапах;
+- перед каждым `spawn_subsession` → проверить, что блок «Ожидание долгих запусков» из `references/assignments.md` дословно стоит в начале файла задания и в `prompt` любой роли, включая повторы, замены модели и консультации;
 - вход в этап 1 → `references/stage-1.md`;
 - вход в этап 2 → `references/stage-2.md`, `references/review-cycle.md` и `references/tests.md`;
 - вход в этап 3, в том числе выполнение спеки исправлений после финального ревью → `references/stage-3.md` и `references/tests.md`;
