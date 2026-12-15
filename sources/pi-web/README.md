@@ -3,14 +3,14 @@
 <!-- markdownlint-disable MD013 -->
 <!-- cspell:ignore setpriv reuid regid enum jmfederico patchset subkey subsession toolArgs toolContent subsessions cwds virtualkeyboardpolicy Σtotal unrepaired rebind selftest ENOENT filecmp fsync pathlib -->
 
-Patched build of [pi-web](https://github.com/jmfederico/pi-web), distributed as the `@raven428/pi-web` npm tarball in [GitHub Releases](https://github.com/megalomania428/update-graves/releases). The upstream ref and the patch number live in `build.yaml`: `ref: v1.202609.0` with `patch: 18` and `patch_width: 3` sets the package version to `1.202609.0-p018`. Pull requests and manual builds use `1.202609.0-p018.dev.<run>.<attempt>` and the shared `v999` draft.
+Patched build of [pi-web](https://github.com/jmfederico/pi-web), distributed as the `@raven428/pi-web` npm tarball in [GitHub Releases](https://github.com/megalomania428/update-graves/releases). The upstream ref and the patch number live in `build.yaml`: `ref: v1.202609.0` with `patch: 19` and `patch_width: 3` sets the package version to `1.202609.0-p019`. Pull requests and manual builds use `1.202609.0-p019.dev.<run>.<attempt>` and the shared `v999` draft.
 
 `pi2lc` has its own semver in `pi2lc/package.json`, starting at `0.1.0` and independent of the pi-web version: every change under `pi2lc/` raises it, and its release asset is `pi2lc-<version>.tgz`. Pull requests and manual builds use `<version>-dev.<run>.<attempt>`.
 
 Installation: `npm i -g <asset .tgz URL>`. For example:
 
 ```bash
-npm i -g 'https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p018/pi-web-1_202609_0-p018.tgz'
+npm i -g 'https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p019/pi-web-1_202609_0-p019.tgz'
 ```
 
 The package requires Node.js >=22.19.0 and is not a standalone executable. Native dependencies such as `node-pty` can require build tools on the installation machine.
@@ -183,6 +183,13 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
   - a session listed in both trees, as an interrupted move leaves it, is listed and opened once, from `archived-children/` when any of its records names a parent in `parentSessionPath` and from `archived-projects/` otherwise, while restore, rename and delete refuse it with a hint to run `pi-web-archive --repair`; archiving a session that the summary of the other tree already lists fails the same way, and a session opened from its archive file in either tree counts as archived already
   - archiving a session with its descendants stays one operation over both trees: a failure on any step undoes it in both
   - `pi-web-archive` prints the data directory as its first line, lists both trees in `--repair`, `--reverse` and `--opencode` and stops on a root, project, year or month directory of either it cannot list, where the normal mode lists neither tree and, when the flat file is gone, looks for a file it has already placed in the project directories of the record in both trees; the normal mode, `--repair` and `--opencode` put a file into the tree its header or its opencode parent names, except that the normal mode leaves a file an interrupted run has placed in the day of either tree where it lies when the flat file is gone or identical to it, while a different flat file is a problem and its record stays in the index, and a flat file without an index record goes to the tree where an earlier run left its copy in the day slot or its record in the summary of its month, else to the tree of its header; `--opencode` gives a file without a record in its own day of either tree a record in that tree; the command also removes an `archived-children/` it has created and left empty; `docs/config.md` names both trees for a move of the data directory
+- `020-cache-warming-sessions` – show and stop the prompt cache warming of idle sessions, and keep an open `ask_user` answerable after its runtime closes:
+  - a built-in hidden extension `pi-web-cache-warming` listens to the `cache_warming_transition` events of pi with cache warming (the `pi` recipe from `p003`) and publishes the session status on each of them, also the last one of a runtime being closed; it has no tools, commands or prompt hooks and never reports its own failures as session errors; with upstream pi it never fires and nothing warms
+  - the session status gets `cacheWarming` while pi keeps the prompt cache of an idle session warm: the state, the time of the next refresh, the prompt size in tokens, the cost of the refreshes since the last real request and of every refresh in the session file, abandoned branches included; a session PI WEB counts as working – an agent run, a shell command, compaction, a queued or just accepted prompt – does not count and shows the flame again when the work ends
+  - `GET /sessions/cache-warming` lists the warming sessions of the machine with their name, model, project and workspace; the Actions palette command **Cache warming** shows them with the prompt size, the time to the next refresh and both costs, a click on a row opens the session, also in another project or one another tab has just created, and the flame button of the row stops warming
+  - a flame marks a warming session in the session list, a collapsed row that hides one and a project that has one, through the machine status flag `core:warming`, which lights no activity dot of projects and machines
+  - the stop button by the prompt of an idle warming session shows the flame and stops warming, while running work keeps the old stop; stopping goes through `POST /sessions/:id/cache-warming/stop`, which closes the session runtime only while it idles and warms with no prompt, queue, shell command, compaction or tree operation going on, so work another browser started meanwhile keeps running, and keeps its unread runtime notifications through the next open of the session until they are read or dismissed; pi warms again only after the next real request, not when a browser reopens the runtime
+  - when a runtime opens – after a stop, a session daemon restart, **Reload Session from Disk** or a switch of the runtime to another session – PI WEB reopens the last successful `ask_user` of the current branch under its original id, unless a later `pi-web.ask.answers` message names it or a later user message voided it, so a form a browser still shows stays answerable; a branch without one closes the ask the runtime left behind; with `askUser` off and for an archived session, which opens read-only, nothing is reopened
 
 ## Session archive conversion
 
@@ -217,7 +224,7 @@ The deviations are split by step: `deviations/<step>-<name>.json` holds the agre
 Installation: `npm i -g <asset .tgz URL>`. For example:
 
 ```bash
-npm i -g 'https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p018/pi2lc-0.1.1.tgz'
+npm i -g 'https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p019/pi2lc-0.1.1.tgz'
 ```
 
 Commands:

@@ -1,0 +1,3578 @@
+diff -ruN -x .git a/src/client/src/api/clients.ts b/src/client/src/api/clients.ts
+--- a/src/client/src/api/clients.ts	2026-12-14 10:44:10.838885812 +0000
++++ b/src/client/src/api/clients.ts	2026-12-14 12:41:54.310129699 +0000
+@@ -8,6 +8,8 @@
+   parseAccepted,
+   parseArchived,
+   parseAuthProvidersResponse,
++  parseCacheWarmingSessionList,
++  parseCacheWarmingStopResponse,
+   parseClosed,
+   parseCommandResult,
+   parseDeleteWorkspaceFileResponse,
+@@ -222,6 +224,7 @@
+ export const sessionsApi = {
+   sessions: (cwd: string, machineId = "local") => request(`${machinePrefix(machineId)}/sessions?cwd=${encodeURIComponent(cwd)}`, arrayOf(parseSessionInfo)),
+   unreadCatalog: (machineId = "local") => request(`${machinePrefix(machineId)}/sessions/unread`, parseSessionUnreadCatalogSnapshot, { cache: "no-store" }),
++  cacheWarming: (machineId = "local") => request(`${machinePrefix(machineId)}/sessions/cache-warming`, parseCacheWarmingSessionList, { cache: "no-store" }),
+   acknowledgeUnread: (session: SessionRef, catalogId: string, throughCompletionOrder: number, machineId = "local") => {
+     const body: SessionUnreadAcknowledgeRequest = { cwd: session.cwd, catalogId, throughCompletionOrder };
+     return request(sessionPath(session, "unread/acknowledge", machineId), parseSessionUnreadCatalogSnapshot, { method: "POST", body: JSON.stringify(body) });
+@@ -265,6 +268,7 @@
+   forkTree: (session: SessionRef, fork: SessionTreeForkRequest, machineId = "local") => requestSessionTreeFork(session, fork, machineId),
+   abort: (session: SessionRef, machineId = "local") => request(sessionPath(session, "abort", machineId), parseAborted, { method: "POST", body: sessionBody(session) }),
+   stop: (session: SessionRef, machineId = "local") => request(sessionPath(session, "stop", machineId), parseStopped, { method: "POST", body: sessionBody(session) }),
++  stopCacheWarming: (session: SessionRef, machineId = "local") => request(sessionPath(session, "cache-warming/stop", machineId), parseCacheWarmingStopResponse, { method: "POST", body: sessionBody(session) }),
+   archive: (session: SessionRef, machineId = "local") => request(sessionPath(session, "archive", machineId), parseArchived, { method: "POST", body: sessionBody(session) }),
+   archiveWithDescendants: (session: SessionRef, machineId = "local") => request(sessionPath(session, "archive-tree", machineId), parseArchived, { method: "POST", body: sessionBody(session) }),
+   restore: (session: SessionRef, machineId = "local") => request(sessionPath(session, "restore", machineId), parseRestored, { method: "POST", body: sessionBody(session) }),
+diff -ruN -x .git a/src/client/src/api/federatedRouteContract.test.ts b/src/client/src/api/federatedRouteContract.test.ts
+--- a/src/client/src/api/federatedRouteContract.test.ts	2026-12-14 10:44:09.982865241 +0000
++++ b/src/client/src/api/federatedRouteContract.test.ts	2026-12-14 12:41:54.394131631 +0000
+@@ -170,6 +170,7 @@
+       ignoreParseFailure(filesApi.files("README", { kind: "tracked", mode: "file", projectId: "p 1", workspaceId: "w 1", machineId })),
+       ignoreParseFailure(sessionsApi.sessions("/repo", machineId)),
+       ignoreParseFailure(sessionsApi.unreadCatalog(machineId)),
++      ignoreParseFailure(sessionsApi.cacheWarming(machineId)),
+       ignoreParseFailure(sessionsApi.acknowledgeUnread(session, "catalog-a", 7, machineId)),
+       ignoreParseFailure(sessionsApi.startSession("/repo", machineId)),
+       ignoreParseFailure(sessionsApi.cleanupPreview({ archiveIdleDays: 14 }, machineId)),
+@@ -204,6 +205,7 @@
+       ignoreParseFailure(sessionsApi.forkTree(session, { entryId: "entry-1", expectedLeafId: "leaf-1" }, machineId)),
+       ignoreParseFailure(sessionsApi.abort(session, machineId)),
+       ignoreParseFailure(sessionsApi.stop(session, machineId)),
++      ignoreParseFailure(sessionsApi.stopCacheWarming(session, machineId)),
+       ignoreParseFailure(sessionsApi.archive(session, machineId)),
+       ignoreParseFailure(sessionsApi.archiveWithDescendants(session, machineId)),
+       ignoreParseFailure(sessionsApi.restore(session, machineId)),
+diff -ruN -x .git a/src/client/src/api/parsers.ts b/src/client/src/api/parsers.ts
+--- a/src/client/src/api/parsers.ts	2026-12-14 10:44:10.866886485 +0000
++++ b/src/client/src/api/parsers.ts	2026-12-14 12:41:54.306129607 +0000
+@@ -3,6 +3,7 @@
+ import type { JsonValue, PiPackageInfo, PiPackageInstallableSuggestion, PiPackageMutationAction, PiPackageMutationResponse, PiPackageScope, PiPackagesResponse, SessionActivity, SessionStartupProgressEvent, SessionTreeForkResult, SessionTreeNavigateResult, SessionTreeNode, SessionTreeNodeKind, SessionTreeSnapshot, WorkspaceProviderDiagnostic, WorkspaceProviderDiagnosticCode, WorkspaceProviderResolution, WorkspaceProviderResolutionStatus, WorkspaceProviderTier } from "../../../shared/apiTypes";
+ 
+ import type { ToolInputOperation, ToolInputPathSegment } from "../../../shared/apiTypes";
++import type { CacheWarmingSessionInfo, CacheWarmingSessionList, CacheWarmingStopResponse, SessionCacheWarming } from "../../../shared/apiTypes";
+ import { parseKnownPiWebCapabilities } from "../../../shared/capabilities";
+ import { parseDeprecatedAgentInputs } from "../../../shared/piWebStatusParsing";
+ import { PI_WEB_PLUGIN_RECOVERY_COMMANDS, pluginDisableRecoveryCommand } from "../../../shared/pluginRecoveryCommands";
+@@ -566,6 +567,7 @@
+     ...optionalWarnings(record["warnings"]),
+     ...optionalPendingAsk(record["pendingAsk"]),
+     ...optionalPendingDialogs(record["pendingDialogs"]),
++    ...optionalCacheWarming(record["cacheWarming"]),
+   };
+ }
+ 
+@@ -635,6 +637,48 @@
+   };
+ }
+ 
++function parseSessionCacheWarming(value: unknown): SessionCacheWarming {
++  const record = requireRecord(value);
++  const state = record["state"];
++  if (state !== "scheduled" && state !== "refreshing") throw new Error("Invalid cache warming state");
++  return {
++    state,
++    ...optionalField("nextWarmAt", optionalString(record, "nextWarmAt")),
++    promptTokens: requireNumber(record, "promptTokens"),
++    seriesCost: requireNumber(record, "seriesCost"),
++    totalCost: requireNumber(record, "totalCost"),
++  };
++}
++
++function optionalCacheWarming(value: unknown): Pick<SessionStatus, "cacheWarming"> | object {
++  if (value === undefined) return {};
++  return { cacheWarming: parseSessionCacheWarming(value) };
++}
++
++function parseCacheWarmingSessionInfo(value: unknown): CacheWarmingSessionInfo {
++  const record = requireRecord(value);
++  return {
++    sessionId: requireNonEmptyString(record, "sessionId"),
++    cwd: requireString(record, "cwd"),
++    ...optionalField("name", optionalString(record, "name")),
++    ...optionalModel(record["model"]),
++    ...optionalField("projectId", optionalString(record, "projectId")),
++    ...optionalField("workspaceId", optionalString(record, "workspaceId")),
++    warming: parseSessionCacheWarming(record["warming"]),
++  };
++}
++
++export function parseCacheWarmingSessionList(value: unknown): CacheWarmingSessionList {
++  const record = requireRecord(value);
++  return { sessions: arrayOf(parseCacheWarmingSessionInfo)(record["sessions"]) };
++}
++
++export function parseCacheWarmingStopResponse(value: unknown): CacheWarmingStopResponse {
++  const stopped = requireRecord(value)["stopped"];
++  if (typeof stopped !== "boolean") throw new Error("Expected cache warming stop response");
++  return { stopped };
++}
++
+ export function parseSessionUnreadEvent(value: unknown): SessionUnreadEvent {
+   const record = requireRecord(value);
+   if (record["type"] !== "sessions.unread") throw new Error("Invalid session unread event type");
+diff -ruN -x .git a/src/client/src/appState.ts b/src/client/src/appState.ts
+--- a/src/client/src/appState.ts	2026-12-14 10:44:10.806885043 +0000
++++ b/src/client/src/appState.ts	2026-12-14 12:41:54.310129699 +0000
+@@ -1,6 +1,7 @@
+ import type { AuthProviderOption, CommandOption, CommandResult, ExtensionDialogAnswer, ExtensionDialogCloseReason, FileContentResponse, FileTreeEntry, Machine, MachineHealth, MachineRuntime, OAuthFlowState, PendingAskUser, PendingExtensionDialog, PiWebStatusResponse, Project, QueuedSessionMessage, SessionActivity, SessionInfo, SessionModelCatalogEntry, SessionStatus, SessionTreeSnapshot, TerminalCommandRun, Workspace } from "./api";
+ import type { ChatLine } from "./components/shared";
+ import type { MachineStatusSnapshot } from "../../shared/machineStatus";
++import type { SessionCacheWarming } from "../../shared/apiTypes";
+ import type { QualifiedContributionId } from "./plugins/ids";
+ import type { SelectedSessionNotificationInbox } from "./sessionNotifications";
+ import type { BrowserErrorMap } from "./browserErrors";
+@@ -59,6 +60,12 @@
+   availableThinkingLevels: readonly string[];
+   sessionStatuses: Record<string, SessionStatus>;
+   sessionActivities: Record<string, SessionActivity>;
++  /**
++   * Sessions of the selected machine whose idle runtime keeps its prompt cache
++   * warm, by session id: the warming list fills it on every connect of the
++   * realtime socket and each status the daemon publishes updates it.
++   */
++  cacheWarmingSessions: Record<string, SessionCacheWarming>;
+   /** Authoritative projection plus browser-local optimistic overlays for the selected inbox. */
+   selectedNotificationInbox: SelectedSessionNotificationInbox | undefined;
+   workspacesByProjectId: Record<string, Workspace[]>;
+@@ -180,6 +187,7 @@
+     availableThinkingLevels: [],
+     sessionStatuses: {},
+     sessionActivities: {},
++    cacheWarmingSessions: {},
+     selectedNotificationInbox: undefined,
+     workspacesByProjectId: {},
+     workspaceDeletionRuns: {},
+diff -ruN -x .git a/src/client/src/components/CacheWarmingDialog.test.ts b/src/client/src/components/CacheWarmingDialog.test.ts
+--- a/src/client/src/components/CacheWarmingDialog.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/client/src/components/CacheWarmingDialog.test.ts	2026-12-14 18:08:34.061807329 +0000
+@@ -0,0 +1,477 @@
++// @vitest-environment happy-dom
++
++import { afterEach, describe, expect, it, vi } from "vitest";
++import type { CacheWarmingSessionInfo, SessionCacheWarming } from "../../../shared/apiTypes";
++import { CacheWarmingDialog } from "./CacheWarmingDialog";
++
++afterEach(() => {
++  document.body.replaceChildren();
++});
++
++describe("cache-warming-dialog list refetch", () => {
++  it("asks for the list once for a warming session the list lacks, however often the dialog updates", async () => {
++    const { dialog, onRefresh } = await mountDialog();
++
++    await setLive(dialog, { x: warming() });
++    await setLive(dialog, { x: warming(), y: warming() });
++    await setLive(dialog, { x: warming(1), y: warming(1) });
++
++    expect(onRefresh).toHaveBeenCalledTimes(2);
++  });
++
++  it("asks again when a session that left warming before the reply warms again", async () => {
++    const { dialog, onRefresh } = await mountDialog();
++
++    await setLive(dialog, { x: warming() });
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++    await setLive(dialog, {});
++    await setLive(dialog, { x: warming() });
++
++    expect(onRefresh).toHaveBeenCalledTimes(2);
++  });
++
++  it("asks again for every new warming period of a session the list never returns", async () => {
++    const { dialog, onRefresh } = await mountDialog();
++
++    for (let period = 1; period <= 3; period += 1) {
++      await setLive(dialog, { x: warming() });
++      await setLive(dialog, { x: warming(period) });
++      expect(onRefresh).toHaveBeenCalledTimes(period);
++      await setLive(dialog, {});
++    }
++  });
++
++  it("evaluates a session that stopped and warmed again during the load once the load ends", async () => {
++    const { dialog, onRefresh } = await mountDialog();
++
++    await setLive(dialog, { x: warming() });
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++    dialog.loading = true;
++    await dialog.updateComplete;
++    await setLive(dialog, {});
++    await setLive(dialog, { x: warming() });
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++    dialog.entries = [];
++    dialog.loading = false;
++    await dialog.updateComplete;
++
++    expect(onRefresh).toHaveBeenCalledTimes(2);
++  });
++
++  it("does not ask again for a session that keeps warming through the load without a row", async () => {
++    const { dialog, onRefresh } = await mountDialog();
++
++    await setLive(dialog, { x: warming() });
++    dialog.loading = true;
++    await dialog.updateComplete;
++    await setLive(dialog, { x: warming(1) });
++    dialog.entries = [];
++    dialog.loading = false;
++    await dialog.updateComplete;
++
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++  });
++
++  it("evaluates a session that starts warming during the load after it", async () => {
++    const { dialog, onRefresh } = await mountDialog();
++
++    dialog.loading = true;
++    await dialog.updateComplete;
++    await setLive(dialog, { x: warming() });
++    expect(onRefresh).not.toHaveBeenCalled();
++    dialog.entries = [entry("x")];
++    dialog.loading = false;
++    await dialog.updateComplete;
++    expect(onRefresh).not.toHaveBeenCalled();
++    expect(rowNames(dialog)).toEqual(["x"]);
++
++    await setLive(dialog, { x: warming(), y: warming() });
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++  });
++
++  it("shows the row of a session that warms again once the list returns it", async () => {
++    const { dialog, onRefresh } = await mountDialog();
++
++    await setLive(dialog, { x: warming() });
++    dialog.entries = [entry("x")];
++    await dialog.updateComplete;
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++    expect(rowNames(dialog)).toEqual(["x"]);
++    await setLive(dialog, {});
++    expect(rowNames(dialog)).toEqual([]);
++    dialog.entries = [];
++    await setLive(dialog, { x: warming() });
++    expect(onRefresh).toHaveBeenCalledTimes(2);
++    dialog.entries = [entry("x")];
++    await dialog.updateComplete;
++
++    expect(rowNames(dialog)).toEqual(["x"]);
++  });
++
++  it("does not ask for a warming session the list already has while it keeps warming", async () => {
++    const { dialog, onRefresh } = await mountDialog();
++    dialog.entries = [entry("x")];
++
++    await setLive(dialog, { x: warming() });
++    await setLive(dialog, { x: warming(1) });
++    await setLive(dialog, { x: warming(2), y: warming() });
++
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++    expect(rowNames(dialog)).toEqual(["x"]);
++  });
++});
++
++describe("cache-warming-dialog row of a session that warms again", () => {
++  it("shows the data of the new period once, not those of the listed past one, with one request", async () => {
++    const { dialog, onRefresh } = await mountDialog();
++    dialog.entries = [entry("x", "Old model")];
++    await setLive(dialog, { x: warming() });
++    expect(rowMeta(dialog)).toContain("Old model");
++
++    await setLive(dialog, {});
++    await setLive(dialog, { x: warming() });
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++    expect(rowNames(dialog)).toEqual([]);
++    await setLive(dialog, { x: warming(1) });
++    await setLive(dialog, { x: warming(2) });
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++
++    await startLoad(dialog);
++    await finishLoad(dialog, [entry("x", "New model", "Renamed")]);
++
++    expect(rowNames(dialog)).toEqual(["Renamed"]);
++    expect(rowMeta(dialog)).toContain("New model");
++    expect(rowMeta(dialog)).not.toContain("Old model");
++    await setLive(dialog, { x: warming(3) });
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++  });
++
++  it("asks once for each new period and drops the old data each time", async () => {
++    const { dialog, onRefresh } = await mountDialog();
++    dialog.entries = [entry("x", "Model 0")];
++    await setLive(dialog, { x: warming() });
++
++    for (let period = 1; period <= 3; period += 1) {
++      await setLive(dialog, {});
++      await setLive(dialog, { x: warming() });
++      expect(onRefresh).toHaveBeenCalledTimes(period);
++      expect(rowNames(dialog)).toEqual([]);
++      await finishLoad(dialog, [entry("x", `Model ${String(period)}`)]);
++      expect(rowMeta(dialog)).toContain(`Model ${String(period)}`);
++    }
++  });
++
++  it("keeps the rows of other sessions while one of them warms again", async () => {
++    const { dialog } = await mountDialog();
++    dialog.entries = [entry("x"), entry("y")];
++    await setLive(dialog, { x: warming(), y: warming() });
++
++    await setLive(dialog, { y: warming() });
++    await setLive(dialog, { x: warming(), y: warming(1) });
++
++    expect(rowNames(dialog)).toEqual(["y"]);
++  });
++
++  it("asks again after a failed request for a session that warmed again", async () => {
++    const { dialog, onRefresh } = await mountDialog();
++    dialog.entries = [entry("x")];
++    await setLive(dialog, { x: warming() });
++    await setLive(dialog, {});
++    await setLive(dialog, { x: warming() });
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++    await startLoad(dialog);
++    await failLoad(dialog);
++    await setLive(dialog, { x: warming(1) });
++
++    expect(onRefresh).toHaveBeenCalledTimes(2);
++  });
++});
++
++describe("cache-warming-dialog row of a session that warms again while a list is in flight", () => {
++  it("does not show the past model from a list requested before the new period, and asks once more", async () => {
++    const { dialog, onRefresh } = await mountDialog();
++    dialog.entries = [entry("x", "Model A")];
++    await setLive(dialog, { x: warming() });
++    await startLoad(dialog);
++
++    await setLive(dialog, {});
++    await setLive(dialog, { x: warming() });
++    await finishLoad(dialog, [entry("x", "Model A")]);
++
++    expect(rowNames(dialog)).toEqual([]);
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++    await startLoad(dialog);
++    await finishLoad(dialog, [entry("x", "Model B", "Renamed")]);
++    expect(rowNames(dialog)).toEqual(["Renamed"]);
++    expect(rowMeta(dialog)).toContain("Model B");
++    expect(rowMeta(dialog)).not.toContain("Model A");
++    await setLive(dialog, { x: warming(1) });
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++  });
++
++  it("does not show the past model from a list that answers between the departure and the return", async () => {
++    const { dialog, onRefresh } = await mountDialog();
++    dialog.entries = [entry("x", "Model A")];
++    await setLive(dialog, { x: warming() });
++    await startLoad(dialog);
++
++    await setLive(dialog, {});
++    await finishLoad(dialog, [entry("x", "Model A")]);
++    expect(onRefresh).not.toHaveBeenCalled();
++    await setLive(dialog, { x: warming() });
++
++    expect(rowNames(dialog)).toEqual([]);
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++    await startLoad(dialog);
++    await finishLoad(dialog, [entry("x", "Model B")]);
++    expect(rowMeta(dialog)).toContain("Model B");
++    expect(rowMeta(dialog)).not.toContain("Model A");
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++  });
++
++  it("shows the new model from a list requested after the return, though another list answered first", async () => {
++    const { dialog, onRefresh } = await mountDialog();
++    dialog.entries = [entry("x", "Model A")];
++    await setLive(dialog, { x: warming() });
++    await startLoad(dialog);
++    await setLive(dialog, {});
++    await setLive(dialog, { x: warming() });
++    await finishLoad(dialog, [entry("x", "Model A")]);
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++
++    await startLoad(dialog);
++    await setLive(dialog, { x: warming(1) });
++    await finishLoad(dialog, [entry("x", "Model B")]);
++
++    expect(rowMeta(dialog)).toContain("Model B");
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++  });
++
++  it("keeps the rows of the other sessions the stale list describes correctly", async () => {
++    const { dialog, onRefresh } = await mountDialog();
++    dialog.entries = [entry("x", "Model A"), entry("y", "Model Y")];
++    await setLive(dialog, { x: warming(), y: warming() });
++    await startLoad(dialog);
++
++    await setLive(dialog, { y: warming(1) });
++    await setLive(dialog, { x: warming(), y: warming(2) });
++    await finishLoad(dialog, [entry("x", "Model A"), entry("y", "Model Y")]);
++
++    expect(rowNames(dialog)).toEqual(["y"]);
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++  });
++
++  it("asks for a session that warms again during the opening load, not for one that stays", async () => {
++    const dialog = new CacheWarmingDialog();
++    const onRefresh = vi.fn<() => void>();
++    dialog.onRefresh = onRefresh;
++    dialog.loading = true;
++    dialog.live = { x: warming(), y: warming() };
++    document.body.append(dialog);
++    await dialog.updateComplete;
++
++    await setLive(dialog, { y: warming() });
++    await setLive(dialog, { x: warming(), y: warming() });
++    await finishLoad(dialog, [entry("x", "Model A"), entry("y")]);
++
++    expect(rowNames(dialog)).toEqual(["y"]);
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++  });
++});
++
++describe("cache-warming-dialog opening load", () => {
++  async function mountOpening(live: Record<string, SessionCacheWarming>) {
++    const dialog = new CacheWarmingDialog();
++    const onRefresh = vi.fn<() => void>();
++    dialog.onRefresh = onRefresh;
++    dialog.loading = true;
++    dialog.live = live;
++    document.body.append(dialog);
++    await dialog.updateComplete;
++    return { dialog, onRefresh };
++  }
++
++  it("does not ask again at once when the opening load fails with warming sessions already live", async () => {
++    const { dialog, onRefresh } = await mountOpening({ x: warming() });
++
++    await failLoad(dialog);
++    await dialog.updateComplete;
++
++    expect(onRefresh).not.toHaveBeenCalled();
++    expect(errorText(dialog)).toContain("Failed to load");
++  });
++
++  it("asks at the next change of live after the opening load failed", async () => {
++    const { dialog, onRefresh } = await mountOpening({ x: warming() });
++    await failLoad(dialog);
++
++    await setLive(dialog, { x: warming(1) });
++
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++  });
++
++  it("asks once for a live session the successful opening load did not list", async () => {
++    const { dialog, onRefresh } = await mountOpening({ x: warming() });
++
++    await finishLoad(dialog, []);
++    await setLive(dialog, { x: warming(1) });
++
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++  });
++
++  it("asks for nothing when the successful opening load lists the live session", async () => {
++    const { dialog, onRefresh } = await mountOpening({ x: warming() });
++
++    await finishLoad(dialog, [entry("x")]);
++
++    expect(onRefresh).not.toHaveBeenCalled();
++    expect(rowNames(dialog)).toEqual(["x"]);
++  });
++
++  it("still asks once after the live map changed during the opening load that then fails", async () => {
++    const { dialog, onRefresh } = await mountOpening({ x: warming() });
++    await setLive(dialog, { x: warming(1) });
++
++    await failLoad(dialog);
++
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++  });
++});
++
++describe("cache-warming-dialog list refetch after a failed request", () => {
++  it("asks again at the next status of a session whose request failed, and shows its row", async () => {
++    const { dialog, onRefresh } = await mountDialog();
++
++    await setLive(dialog, { x: warming() });
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++    await startLoad(dialog);
++    await failLoad(dialog);
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++    expect(errorText(dialog)).toContain("Failed to load");
++    await setLive(dialog, { x: warming(1) });
++    expect(onRefresh).toHaveBeenCalledTimes(2);
++    await startLoad(dialog);
++    await finishLoad(dialog, [entry("x")]);
++
++    expect(rowNames(dialog)).toEqual(["x"]);
++    expect(errorText(dialog)).toBe("");
++    expect(onRefresh).toHaveBeenCalledTimes(2);
++  });
++
++  it("asks at most once per change of live while every request fails", async () => {
++    const { dialog, onRefresh } = await mountDialog();
++
++    await setLive(dialog, { x: warming() });
++    for (let change = 1; change <= 4; change += 1) {
++      expect(onRefresh).toHaveBeenCalledTimes(change);
++      await startLoad(dialog);
++      await failLoad(dialog);
++      await dialog.updateComplete;
++      expect(onRefresh).toHaveBeenCalledTimes(change);
++      await setLive(dialog, { x: warming(change) });
++    }
++    expect(onRefresh).toHaveBeenCalledTimes(5);
++  });
++
++  it("asks once more after a failed request when live changed during it", async () => {
++    const { dialog, onRefresh } = await mountDialog();
++
++    await setLive(dialog, { x: warming() });
++    await startLoad(dialog);
++    await setLive(dialog, { x: warming(1) });
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++    await failLoad(dialog);
++
++    expect(onRefresh).toHaveBeenCalledTimes(2);
++  });
++
++  it("asks again for sessions of a failed request that is the opening load once live changes", async () => {
++    const { dialog, onRefresh } = await mountDialog();
++    dialog.loading = true;
++    await dialog.updateComplete;
++    await failLoad(dialog);
++    expect(onRefresh).not.toHaveBeenCalled();
++
++    await setLive(dialog, { x: warming() });
++
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++  });
++
++  it("does not ask again for the sessions of a request that succeeded without their rows", async () => {
++    const { dialog, onRefresh } = await mountDialog();
++
++    await setLive(dialog, { x: warming() });
++    await startLoad(dialog);
++    await finishLoad(dialog, []);
++    await setLive(dialog, { x: warming(1) });
++
++    expect(onRefresh).toHaveBeenCalledTimes(1);
++  });
++
++  it("asks only for the sessions of the failed request, not for ones the list returned", async () => {
++    const { dialog, onRefresh } = await mountDialog();
++
++    await setLive(dialog, { x: warming() });
++    await startLoad(dialog);
++    await finishLoad(dialog, [entry("x")]);
++    await setLive(dialog, { x: warming(1), y: warming() });
++    expect(onRefresh).toHaveBeenCalledTimes(2);
++    await startLoad(dialog);
++    await failLoad(dialog);
++    await setLive(dialog, { x: warming(2), y: warming(1) });
++
++    expect(onRefresh).toHaveBeenCalledTimes(3);
++  });
++});
++
++async function mountDialog(): Promise<{ dialog: CacheWarmingDialog; onRefresh: ReturnType<typeof vi.fn<() => void>> }> {
++  const dialog = new CacheWarmingDialog();
++  const onRefresh = vi.fn<() => void>();
++  dialog.onRefresh = onRefresh;
++  document.body.append(dialog);
++  await dialog.updateComplete;
++  return { dialog, onRefresh };
++}
++
++async function setLive(dialog: CacheWarmingDialog, live: Record<string, SessionCacheWarming>): Promise<void> {
++  dialog.live = live;
++  await dialog.updateComplete;
++}
++
++async function startLoad(dialog: CacheWarmingDialog): Promise<void> {
++  dialog.loading = true;
++  await dialog.updateComplete;
++}
++
++async function finishLoad(dialog: CacheWarmingDialog, entries: CacheWarmingSessionInfo[]): Promise<void> {
++  dialog.entries = entries;
++  dialog.error = "";
++  dialog.loading = false;
++  await dialog.updateComplete;
++}
++
++async function failLoad(dialog: CacheWarmingDialog): Promise<void> {
++  dialog.error = "Failed to load cache warming: 503";
++  dialog.loading = false;
++  await dialog.updateComplete;
++}
++
++function errorText(dialog: CacheWarmingDialog): string {
++  return dialog.shadowRoot?.querySelector(".dialog-error")?.textContent.trim() ?? "";
++}
++
++function warming(seriesCost = 0): SessionCacheWarming {
++  return { state: "scheduled", nextWarmAt: "2026-12-14T10:00:00.000Z", promptTokens: 1000, seriesCost, totalCost: seriesCost };
++}
++
++function entry(sessionId: string, modelName = "Model", name = sessionId): CacheWarmingSessionInfo {
++  return { sessionId, cwd: "/work", name, model: { provider: "anthropic", id: "model", name: modelName }, warming: warming() };
++}
++
++function rowMeta(dialog: CacheWarmingDialog): string {
++  return [...(dialog.shadowRoot?.querySelectorAll(".row .meta") ?? [])].map((meta) => meta.textContent.trim()).join("\n");
++}
++
++function rowNames(dialog: CacheWarmingDialog): string[] {
++  return [...(dialog.shadowRoot?.querySelectorAll(".row .name") ?? [])].map((name) => name.textContent.trim());
++}
+diff -ruN -x .git a/src/client/src/components/CacheWarmingDialog.ts b/src/client/src/components/CacheWarmingDialog.ts
+--- a/src/client/src/components/CacheWarmingDialog.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/client/src/components/CacheWarmingDialog.ts	2026-12-14 18:15:28.388621886 +0000
+@@ -0,0 +1,197 @@
++import { LitElement, css, html, type PropertyValues, type TemplateResult } from "lit";
++import { customElement, property, state } from "lit/decorators.js";
++import type { Project } from "../api";
++import type { CacheWarmingSessionInfo, SessionCacheWarming } from "../../../shared/apiTypes";
++import { formatCost, formatTokenCount } from "../utils/format";
++import { renderFlameIcon } from "./promptEditorIcons";
++import "./ModalSurface";
++
++/**
++ * Sessions of the selected machine whose idle runtime keeps its prompt cache
++ * warm, opened from the Actions palette.
++ *
++ * Rows are the listed sessions the live warming map still holds, shown with
++ * its fresher numbers, so a session whose warming stops leaves the list
++ * without a refetch. A warming session the list has not seen asks for one
++ * refetch through `onRefresh`, once per warming period of the session: a
++ * session that stops warming and warms again is asked for anew, and has no
++ * row until a list requested after its new period began answers, as its listed
++ * model and name may have changed. A refetch that fails leaves no session
++ * marked as asked for, and the failure itself asks for nothing: the next change
++ * of `live` asks again.
++ */
++@customElement("cache-warming-dialog")
++export class CacheWarmingDialog extends LitElement {
++  @property({ attribute: false }) entries: CacheWarmingSessionInfo[] = [];
++  @property({ attribute: false }) live: Record<string, SessionCacheWarming> = {};
++  @property({ attribute: false }) projects: Project[] = [];
++  @property({ attribute: false }) stopping: ReadonlySet<string> = new Set();
++  @property({ type: Boolean }) loading = false;
++  @property({ type: String }) error = "";
++  @property({ attribute: false }) onOpenSession?: (entry: CacheWarmingSessionInfo) => void;
++  @property({ attribute: false }) onStop?: (entry: CacheWarmingSessionInfo) => void;
++  @property({ attribute: false }) onRefresh?: () => void;
++  @property({ attribute: false }) onClose?: () => void;
++
++  /** Drives the countdown to the next refresh. */
++  @state() private now = Date.now();
++  private ticker: ReturnType<typeof setInterval> | undefined;
++  private readonly refetchedSessionIds = new Set<string>();
++  /** Sessions the refetch in flight was made for. */
++  private readonly askedSessionIds = new Set<string>();
++  /** Sessions that left `live` since the list described them; their listed data belongs to a past warming period. */
++  private readonly departedSessionIds = new Set<string>();
++  /** How many warming periods of each session this dialog has seen start. */
++  private readonly periods = new Map<string, number>();
++  /** The periods of the sessions live when the latest list request of this dialog was sent. */
++  private requestPeriods = new Map<string, number>();
++  private liveChangedWhileLoading = false;
++  private updatedOnce = false;
++
++  override connectedCallback(): void {
++    super.connectedCallback();
++    this.ticker = setInterval(() => { this.now = Date.now(); }, 1000);
++  }
++
++  override disconnectedCallback(): void {
++    if (this.ticker !== undefined) clearInterval(this.ticker);
++    this.ticker = undefined;
++    super.disconnectedCallback();
++  }
++
++  protected override willUpdate(changed: PropertyValues<this>): void {
++    if (changed.has("live")) {
++      const before = changed.get("live") ?? {};
++      for (const sessionId of Object.keys(before)) {
++        if (!(sessionId in this.live)) this.departedSessionIds.add(sessionId);
++      }
++      for (const sessionId of Object.keys(this.live)) {
++        if (!(sessionId in before)) this.periods.set(sessionId, (this.periods.get(sessionId) ?? 0) + 1);
++      }
++    }
++    if (changed.has("entries")) {
++      // Only a list requested after the session's current period began describes that period.
++      for (const entry of this.entries) {
++        const current = this.periods.get(entry.sessionId);
++        if (entry.sessionId in this.live && this.requestPeriods.get(entry.sessionId) === current) this.departedSessionIds.delete(entry.sessionId);
++      }
++    }
++  }
++
++  protected override updated(changed: PropertyValues<this>): void {
++    const firstUpdate = !this.updatedOnce;
++    this.updatedOnce = true;
++    if (changed.has("live")) {
++      for (const sessionId of this.refetchedSessionIds) {
++        if (!(sessionId in this.live)) this.refetchedSessionIds.delete(sessionId);
++      }
++    }
++    // The live map the window opens with is not a change made during its first load.
++    if (changed.has("live") && this.loading && !firstUpdate) this.liveChangedWhileLoading = true;
++    if (this.loading) return;
++    const loadEnded = changed.get("loading") === true;
++    let evaluate = changed.has("live") || changed.has("entries") || changed.has("loading");
++    if (loadEnded) {
++      if (this.error !== "") {
++        for (const sessionId of this.askedSessionIds) this.refetchedSessionIds.delete(sessionId);
++        evaluate = changed.has("live") || this.liveChangedWhileLoading;
++      }
++      this.askedSessionIds.clear();
++      this.liveChangedWhileLoading = false;
++    }
++    if (!evaluate) return;
++    const listed = new Set(this.entries.map((entry) => entry.sessionId));
++    const unseen = Object.keys(this.live).filter((sessionId) => (!listed.has(sessionId) || this.departedSessionIds.has(sessionId)) && !this.refetchedSessionIds.has(sessionId));
++    if (unseen.length === 0) return;
++    for (const sessionId of unseen) {
++      this.refetchedSessionIds.add(sessionId);
++      this.askedSessionIds.add(sessionId);
++    }
++    this.startRequest();
++    this.onRefresh?.();
++  }
++
++  /** Remember the warming period of every live session the list request about to be sent can describe. */
++  private startRequest(): void {
++    this.requestPeriods = new Map(Object.keys(this.live).map((sessionId) => [sessionId, this.periods.get(sessionId) ?? 0]));
++  }
++
++  override render(): TemplateResult {
++    const rows = this.entries.flatMap((entry) => {
++      const warming = this.live[entry.sessionId];
++      return warming === undefined || this.departedSessionIds.has(entry.sessionId) ? [] : [{ entry, warming }];
++    });
++    return html`
++      <modal-surface .onClose=${() => { this.onClose?.(); }} .label=${"Cache warming"}>
++        <header>
++          <div>
++            <span class="eyebrow">Sessions</span>
++            <h1>Cache warming</h1>
++          </div>
++          <button class="close-button" title="Close cache warming" aria-label="Close cache warming" @click=${() => { this.onClose?.(); }}>×</button>
++        </header>
++        <div class="body">
++          ${this.error === "" ? null : html`<div class="dialog-error" role="alert">${this.error}</div>`}
++          ${rows.length > 0
++            ? html`<ul class="rows">${rows.map(({ entry, warming }) => this.renderRow(entry, warming))}</ul>`
++            : html`<p class="empty">${this.loading ? "Loading…" : "No session is warming its prompt cache."}</p>`}
++        </div>
++      </modal-surface>
++    `;
++  }
++
++  private renderRow(entry: CacheWarmingSessionInfo, warming: SessionCacheWarming): TemplateResult {
++    const name = entry.name ?? entry.sessionId;
++    const project = this.projects.find((candidate) => candidate.id === entry.projectId)?.name ?? entry.cwd;
++    const model = entry.model?.name ?? entry.model?.id ?? "unknown model";
++    return html`
++      <li class="row">
++        <button class="open" title=${`Open ${name}`} @click=${() => { this.onOpenSession?.(entry); }}>
++          <span class="name">${name}</span>
++          <span class="meta">${project} · ${model}</span>
++          <span class="meta">${formatTokenCount(warming.promptTokens)} prompt tokens · ${nextRefreshText(warming, this.now)}</span>
++          <span class="meta">Spent ${formatCost(warming.seriesCost)} since the last request, ${formatCost(warming.totalCost)} in total</span>
++        </button>
++        <button class="stop" title="Stop cache warming" aria-label=${`Stop cache warming of ${name}`} ?disabled=${this.stopping.has(entry.sessionId)} @click=${() => { this.onStop?.(entry); }}>${renderFlameIcon("stop-icon")}</button>
++      </li>
++    `;
++  }
++
++  static override styles = css`
++    :host { position: fixed; inset: 0; z-index: 30; color: var(--pi-text); font: 14px system-ui, sans-serif; }
++    modal-surface { --modal-surface-backdrop-padding: max(20px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) max(20px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left)); --modal-surface-width: min(640px, 100%); --modal-surface-max-height: min(720px, 100%); --modal-surface-radius: 14px; }
++    header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; border-bottom: 1px solid var(--pi-border); }
++    .body { flex: 1 1 auto; min-height: 0; overflow: auto; display: grid; align-content: start; gap: 12px; padding: 16px; }
++    .eyebrow { display: block; color: var(--pi-muted); font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
++    h1, p { margin: 0; }
++    h1 { font-size: 20px; line-height: 1.2; }
++    .empty { color: var(--pi-muted); }
++    .dialog-error { border: 1px solid var(--pi-danger); border-radius: 10px; padding: 10px 12px; background: color-mix(in srgb, var(--pi-danger) 10%, var(--pi-bg)); color: var(--pi-danger); }
++    .rows { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
++    .row { display: flex; align-items: stretch; gap: 8px; }
++    button { border: 1px solid var(--pi-border); border-radius: 8px; background: var(--pi-surface); color: var(--pi-text); padding: 7px 9px; font: inherit; cursor: pointer; }
++    button:disabled { opacity: .5; cursor: not-allowed; }
++    .open { flex: 1 1 auto; min-width: 0; display: grid; gap: 2px; text-align: left; }
++    .open:hover, .open:focus-visible { border-color: var(--pi-accent); background: var(--pi-surface-hover); }
++    .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
++    .meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--pi-muted); font-size: 12px; }
++    .stop { flex: 0 0 auto; display: grid; place-items: center; width: 40px; padding: 0; color: var(--pi-warning); }
++    .stop:not(:disabled):hover { background: var(--pi-warning-surface); }
++    .stop-icon { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
++    .close-button { width: 34px; height: 34px; display: grid; place-items: center; border: 0; background: transparent; color: var(--pi-muted); padding: 0; font-size: 24px; }
++    .close-button:hover, .close-button:focus { color: var(--pi-text); background: var(--pi-surface-hover); }
++
++    @media (max-width: 680px) {
++      modal-surface { --modal-surface-backdrop-padding: 0; --modal-surface-place-items: stretch; --modal-surface-width: 100%; --modal-surface-max-height: none; --modal-surface-border: 0; --modal-surface-radius: 0; }
++    }
++  `;
++}
++
++function nextRefreshText(warming: SessionCacheWarming, now: number): string {
++  if (warming.state === "refreshing") return "refreshing now";
++  const delta = warming.nextWarmAt === undefined ? Number.NaN : Date.parse(warming.nextWarmAt) - now;
++  if (!Number.isFinite(delta)) return "next refresh pending";
++  const seconds = Math.max(0, Math.round(delta / 1000));
++  const minutes = Math.floor(seconds / 60);
++  return `next refresh in ${minutes > 0 ? `${String(minutes)}m ` : ""}${String(seconds % 60)}s`;
++}
+diff -ruN -x .git a/src/client/src/components/PiWebApp.cacheWarming.test.ts b/src/client/src/components/PiWebApp.cacheWarming.test.ts
+--- a/src/client/src/components/PiWebApp.cacheWarming.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/client/src/components/PiWebApp.cacheWarming.test.ts	2026-12-14 16:58:08.874057510 +0000
+@@ -0,0 +1,103 @@
++import { afterEach, describe, expect, it, vi } from "vitest";
++import type { Project, SessionInfo } from "../api";
++import type { CacheWarmingSessionInfo } from "../../../shared/apiTypes";
++import { initialAppState, type AppState } from "../appState";
++import { SessionController } from "../controllers/sessionController";
++import { PiWebApp } from "./PiWebApp";
++
++const WORKSPACE = { id: "workspace-1", projectId: "project-1", path: "/repo", label: "repo", isMain: true, effectiveConfig: {} };
++const PROJECT: Project = { id: "project-1", name: "repo", path: "/repo", createdAt: "2026-01-01T00:00:00.000Z" };
++const CLONE: SessionInfo = {
++  id: "clone-1",
++  path: "/tmp/clone-1.jsonl",
++  cwd: "/repo",
++  created: "2026-01-01T00:00:00.000Z",
++  modified: "2026-01-01T00:00:00.000Z",
++  messageCount: 2,
++  firstMessage: "Initial prompt",
++};
++const ENTRY: CacheWarmingSessionInfo = {
++  sessionId: CLONE.id,
++  cwd: "/repo",
++  name: "clone",
++  projectId: PROJECT.id,
++  workspaceId: WORKSPACE.id,
++  warming: { state: "scheduled", promptTokens: 1000, seriesCost: 0, totalCost: 0 },
++};
++
++afterEach(() => {
++  vi.restoreAllMocks();
++  vi.unstubAllGlobals();
++});
++
++describe("PiWebApp opening a session from the cache-warming list", () => {
++  it("lists the workspace sessions again for a session this tab does not know yet, then opens it", async () => {
++    const { app, controller, errors } = createApp({ sessions: [] });
++    const refresh = vi.spyOn(controller, "refreshCurrentWorkspaceSessions").mockImplementation(() => {
++      setState(app, { sessions: [CLONE] });
++      return Promise.resolve();
++    });
++    const select = vi.spyOn(controller, "selectSession").mockImplementation((session) => {
++      setState(app, { selectedSession: session });
++      return Promise.resolve();
++    });
++
++    await openSession(app, ENTRY);
++
++    expect(refresh).toHaveBeenCalledTimes(1);
++    expect(select).toHaveBeenCalledWith(CLONE);
++    expect(errors).toEqual([]);
++  });
++
++  it("does not list the sessions again for one the tab already has", async () => {
++    const { app, controller, errors } = createApp({ sessions: [CLONE] });
++    const refresh = vi.spyOn(controller, "refreshCurrentWorkspaceSessions").mockResolvedValue(undefined);
++    const select = vi.spyOn(controller, "selectSession").mockImplementation((session) => {
++      setState(app, { selectedSession: session });
++      return Promise.resolve();
++    });
++
++    await openSession(app, ENTRY);
++
++    expect(refresh).not.toHaveBeenCalled();
++    expect(select).toHaveBeenCalledWith(CLONE);
++    expect(errors).toEqual([]);
++  });
++
++  it("reports the error for a session the workspace really lacks", async () => {
++    const { app, controller, errors } = createApp({ sessions: [] });
++    const refresh = vi.spyOn(controller, "refreshCurrentWorkspaceSessions").mockResolvedValue(undefined);
++    const select = vi.spyOn(controller, "selectSession").mockResolvedValue(undefined);
++
++    await openSession(app, ENTRY);
++
++    expect(refresh).toHaveBeenCalledTimes(1);
++    expect(select).not.toHaveBeenCalled();
++    expect(errors).toEqual([expect.stringContaining("not listed in its workspace")]);
++  });
++});
++
++function createApp(patch: Partial<AppState>): { app: PiWebApp; controller: SessionController; errors: string[] } {
++  const storage = { getItem: () => null, setItem: () => undefined, removeItem: () => undefined };
++  vi.stubGlobal("window", { location: { search: "" }, localStorage: storage });
++  const app = new PiWebApp();
++  setState(app, { ...initialAppState(), projects: [PROJECT], workspaces: [WORKSPACE], selectedProject: PROJECT, selectedWorkspace: WORKSPACE, ...patch });
++  const controller: unknown = Reflect.get(app, "sessions");
++  if (!(controller instanceof SessionController)) throw new Error("PiWebApp SessionController was unavailable");
++  const errors: string[] = [];
++  Reflect.set(app, "browserErrors", { report: (_scope: unknown, message: string) => { errors.push(message); } });
++  Reflect.set(app, "selectNavigationItem", (_section: unknown, _target: unknown, action: () => Promise<void>) => action());
++  return { app, controller, errors };
++}
++
++function setState(app: PiWebApp, patch: Partial<AppState>): void {
++  const current: unknown = Reflect.get(app, "state");
++  if (!Reflect.set(app, "state", { ...(typeof current === "object" ? current : {}), ...patch })) throw new Error("Could not set PiWebApp state");
++}
++
++async function openSession(app: PiWebApp, entry: CacheWarmingSessionInfo): Promise<void> {
++  const method: unknown = Reflect.get(app, "openCacheWarmingSession");
++  if (typeof method !== "function") throw new Error("PiWebApp.openCacheWarmingSession was unavailable");
++  const opened: unknown = Reflect.apply(method, app, [entry]);
++  await opened;
++}
+diff -ruN -x .git a/src/client/src/components/PiWebApp.ts b/src/client/src/components/PiWebApp.ts
+--- a/src/client/src/components/PiWebApp.ts	2026-12-14 10:44:10.838885812 +0000
++++ b/src/client/src/components/PiWebApp.ts	2026-12-14 16:54:45.201882903 +0000
+@@ -33,7 +33,7 @@
+ import { initialSessionWarningVisibilityState, reconcileSessionWarningVisibility, toggleSessionWarnings } from "../sessionWarningVisibility";
+ import { RealtimeSocket, type BrowserRealtimeEvent } from "../sessionSocket";
+ import { ServerNoticesController, visibleServerNotices } from "../serverNotices";
+-import type { ServerNotice } from "../../../shared/apiTypes";
++import type { CacheWarmingSessionInfo, ServerNotice } from "../../../shared/apiTypes";
+ import type { PluginMachine, PluginPromptEditor, QualifiedContributionId, QualifiedThemeContribution, QualifiedThemePairContribution, QualifiedWorkspacePanelContribution, PluginRuntimeContext, TerminalCommandRunsInternalRuntime, WorkspaceFiles, WorkspaceHost, WorkspaceLabelContext, WorkspaceLabelItem, WorkspacePanelContext, WorkspacePluginBinding } from "../plugins/types";
+ import { CLASSIC_THEME_ID, DEFAULT_THEME_PREFERENCE, applyPiWebTheme, findThemePairForTheme, readStoredThemePreference, resolveThemePreference, writeStoredThemePreference, type ThemePreference, type ThemePreferenceResolution } from "../theme";
+ import { corePlugin } from "../plugins/core";
+@@ -57,6 +57,7 @@
+ import "./ProjectList";
+ import { unreadSessionCount } from "./SessionList";
+ import "./SessionCleanupDialog";
++import "./CacheWarmingDialog";
+ import "./SessionTreeNavigator";
+ import "./ChatView";
+ import type { ChatView } from "./ChatView";
+@@ -109,6 +110,14 @@
+   error?: string | undefined;
+ }
+ 
++interface CacheWarmingDialogState {
++  entries: CacheWarmingSessionInfo[];
++  loading: boolean;
++  error: string;
++  /** Sessions whose stop request is in flight. */
++  stopping: ReadonlySet<string>;
++}
++
+ @customElement("pi-web-app")
+ export class PiWebApp extends LitElement {
+   @state() private state: AppState = initialAppState();
+@@ -255,6 +264,7 @@
+   @state() private activeThemeId: QualifiedContributionId = CLASSIC_THEME_ID;
+   @state() private isRefreshingApp = false;
+   @state() private sessionCleanupDialog: SessionCleanupDialogState | undefined;
++  @state() private cacheWarmingDialog: CacheWarmingDialogState | undefined;
+   @state() private renameSessionTarget: SessionInfo | undefined;
+   @state() private settingsSection: SettingsSection | undefined = readSettingsSection();
+   @state() private shortcutConfig: PiWebShortcutConfig = {};
+@@ -1010,6 +1020,8 @@
+       () => {
+         void this.sessionUnread.refresh(machineId);
+         void this.serverNotices.refresh(machineId);
++        // Rows of warming sessions no status reached yet; live statuses keep the rest current.
++        void this.sessions.refreshCacheWarming(machineId).catch(() => { /* the next connect retries */ });
+         const workspace = this.state.selectedWorkspace;
+         if (workspace !== undefined) void this.refreshActiveTerminals(workspace);
+       },
+@@ -1111,6 +1123,7 @@
+     this.connectRealtime();
+     this.activeTerminalIds.clear();
+     this.sessionCleanupDialog = undefined;
++    this.cacheWarmingDialog = undefined;
+     this.setState({ piWebStatus: undefined });
+     void this.loadPluginsForSelectedMachine();
+   }
+@@ -1248,6 +1261,98 @@
+     this.sessionCleanupDialog = undefined;
+   }
+ 
++  private openCacheWarmingDialog(): void {
++    this.cacheWarmingDialog = { entries: [], loading: true, error: "", stopping: new Set() };
++    void this.loadCacheWarmingDialog();
++  }
++
++  private closeCacheWarmingDialog(): void {
++    this.cacheWarmingDialog = undefined;
++  }
++
++  /** The dialog as it is now: reads after an await must not keep the narrowing from before it. */
++  private currentCacheWarmingDialog(): CacheWarmingDialogState | undefined {
++    return this.cacheWarmingDialog;
++  }
++
++  private async loadCacheWarmingDialog(): Promise<void> {
++    const machineId = selectedMachineId(this.state);
++    if (this.cacheWarmingDialog === undefined) return;
++    this.cacheWarmingDialog = { ...this.cacheWarmingDialog, loading: true };
++    try {
++      const entries = await this.sessions.refreshCacheWarming(machineId);
++      const current = this.currentCacheWarmingDialog();
++      if (current === undefined || selectedMachineId(this.state) !== machineId) return;
++      this.cacheWarmingDialog = { ...current, entries, loading: false, error: "" };
++    } catch (error) {
++      const current = this.currentCacheWarmingDialog();
++      if (current === undefined || selectedMachineId(this.state) !== machineId) return;
++      this.cacheWarmingDialog = { ...current, loading: false, error: `Failed to load cache warming: ${errorMessage(error)}` };
++    }
++  }
++
++  private async stopCacheWarmingFromDialog(entry: CacheWarmingSessionInfo): Promise<void> {
++    const dialog = this.cacheWarmingDialog;
++    if (dialog === undefined) return;
++    const machineId = selectedMachineId(this.state);
++    this.cacheWarmingDialog = { ...dialog, error: "", stopping: new Set([...dialog.stopping, entry.sessionId]) };
++    try {
++      await this.sessions.stopCacheWarming({ id: entry.sessionId, cwd: entry.cwd }, machineId);
++    } catch (error) {
++      const current = this.currentCacheWarmingDialog();
++      if (current !== undefined && selectedMachineId(this.state) === machineId) {
++        this.cacheWarmingDialog = { ...current, error: `Failed to stop cache warming: ${errorMessage(error)}` };
++      }
++    } finally {
++      const current = this.currentCacheWarmingDialog();
++      if (current !== undefined) {
++        const stopping = new Set(current.stopping);
++        stopping.delete(entry.sessionId);
++        this.cacheWarmingDialog = { ...current, stopping };
++      }
++    }
++  }
++
++  /**
++   * Open a warming session from the list: its project and workspace come from
++   * the daemon's attribution, since a session of another project is not in the
++   * loaded session list.
++   */
++  private async openCacheWarmingSession(entry: CacheWarmingSessionInfo): Promise<void> {
++    const project = entry.projectId === undefined ? undefined : this.state.projects.find((candidate) => candidate.id === entry.projectId);
++    const workspaceId = entry.workspaceId;
++    if (project === undefined || workspaceId === undefined) {
++      const dialog = this.cacheWarmingDialog;
++      if (dialog !== undefined) this.cacheWarmingDialog = { ...dialog, error: `${entry.name ?? entry.sessionId} is not in a project open on this machine.` };
++      return;
++    }
++    this.closeCacheWarmingDialog();
++    await this.selectNavigationItem("sessions", "chat", async () => {
++      if (this.state.selectedProject?.id !== project.id) await this.workspaces.selectProject(project, { sessionId: entry.sessionId });
++      if (this.state.selectedProject?.id !== project.id) return;
++      if (this.state.selectedWorkspace?.id !== workspaceId) {
++        const workspace = this.state.workspaces.find((candidate) => candidate.id === workspaceId);
++        if (workspace !== undefined) await this.workspaces.selectWorkspace(workspace, { sessionId: entry.sessionId });
++        return;
++      }
++      if (this.state.selectedSession?.id === entry.sessionId) return;
++      const listed = () => this.state.sessions.find((candidate) => candidate.id === entry.sessionId);
++      // A session another tab created is in the daemon's list before this tab's.
++      if (listed() === undefined) await this.sessions.refreshCurrentWorkspaceSessions(selectedMachineId(this.state));
++      const session = listed();
++      if (session !== undefined) await this.sessions.selectSession(session);
++    });
++    if (this.state.selectedProject?.id === project.id && this.state.selectedSession?.id !== entry.sessionId) {
++      this.browserErrors.report(machineBrowserErrorScope(selectedMachineId(this.state)), `Could not open ${entry.name ?? entry.sessionId}: it is not listed in its workspace.`);
++    }
++  }
++
++  private renderCacheWarmingDialog() {
++    const dialog = this.cacheWarmingDialog;
++    if (dialog === undefined) return null;
++    return html`<cache-warming-dialog .entries=${dialog.entries} .live=${this.state.cacheWarmingSessions} .projects=${this.state.projects} .stopping=${dialog.stopping} .loading=${dialog.loading} .error=${dialog.error} .onOpenSession=${(entry: CacheWarmingSessionInfo) => { void this.openCacheWarmingSession(entry); }} .onStop=${(entry: CacheWarmingSessionInfo) => { void this.stopCacheWarmingFromDialog(entry); }} .onRefresh=${() => { void this.loadCacheWarmingDialog(); }} .onClose=${() => { this.closeCacheWarmingDialog(); }}></cache-warming-dialog>`;
++  }
++
+   private async submitSessionRename(name: string): Promise<void> {
+     const session = this.renameSessionTarget;
+     if (session === undefined) return;
+@@ -1302,6 +1407,7 @@
+         .selectedWorkspace=${this.state.selectedWorkspace}
+         .sessions=${this.state.sessions}
+         .sessionStatuses=${this.state.sessionStatuses}
++        .cacheWarmingSessions=${this.state.cacheWarmingSessions}
+         .sessionActivities=${this.state.sessionActivities}
+         .sendingPrompts=${this.state.sendingPrompts}
+         .unreadSessionIds=${this.unreadSessionIds}
+@@ -1617,6 +1723,13 @@
+         group: "Sessions",
+         run: () => { this.openSessionCleanupDialog(); },
+       },
++      {
++        id: "app.sessions.cache-warming",
++        title: "Cache warming",
++        description: "List the sessions on the selected machine that keep their prompt cache warm, open them or stop warming",
++        group: "Sessions",
++        run: () => { this.openCacheWarmingDialog(); },
++      },
+     ];
+   }
+ 
+@@ -2165,6 +2278,10 @@
+     void this.sessions.stopActiveWork();
+   };
+ 
++  private readonly handleStopCacheWarming = (): void => {
++    void this.sessions.stopSelectedCacheWarming();
++  };
++
+   private readonly handleClearServerQueue = (): void => {
+     void this.sessions.clearServerQueue();
+   };
+@@ -2361,7 +2478,7 @@
+           <div class="mobile-navigation-panel">${this.appShell.isMobileNavigationLayout ? this.renderNavigationPanel() : null}</div>
+           ${state.selectedSession ? html`
+             ${this.renderChatView(state, state.selectedSession)}
+-            <prompt-editor .shortcuts=${this.shortcutConfig} .defaultStreamingBehavior=${this.defaultStreamingBehavior} .sessionId=${state.selectedSession.id} .cwd=${state.selectedWorkspace?.path} .machineId=${selectedMachineId(state)} .projectId=${state.selectedWorkspace?.projectId} .workspaceId=${state.selectedWorkspace?.id} .attachmentsFolder=${workspaceEffectiveAttachmentsFolder(state.selectedWorkspace?.effectiveConfig, this.workspaceAttachmentsDefaultFolder)} .disabled=${state.selectedSession.archived === true} .canSteer=${state.status?.isStreaming === true} .isCompacting=${state.status?.isCompacting === true} .canStop=${state.status?.isStreaming === true || state.status?.isBashRunning === true || state.status?.isCompacting === true || (state.status?.pendingMessageCount ?? 0) > 0} .status=${state.status} .availableThinkingLevels=${state.availableThinkingLevels} .sending=${state.sendingPrompts[state.selectedSession.id] === true} .onSend=${this.handleSendPrompt} .onStop=${this.handleStopActiveWork} .onSelectModel=${this.handleSelectModel} .onSelectThinking=${this.handleSelectThinking}></prompt-editor>
++            <prompt-editor .shortcuts=${this.shortcutConfig} .defaultStreamingBehavior=${this.defaultStreamingBehavior} .sessionId=${state.selectedSession.id} .cwd=${state.selectedWorkspace?.path} .machineId=${selectedMachineId(state)} .projectId=${state.selectedWorkspace?.projectId} .workspaceId=${state.selectedWorkspace?.id} .attachmentsFolder=${workspaceEffectiveAttachmentsFolder(state.selectedWorkspace?.effectiveConfig, this.workspaceAttachmentsDefaultFolder)} .disabled=${state.selectedSession.archived === true} .canSteer=${state.status?.isStreaming === true} .isCompacting=${state.status?.isCompacting === true} .canStop=${state.status?.isStreaming === true || state.status?.isBashRunning === true || state.status?.isCompacting === true || (state.status?.pendingMessageCount ?? 0) > 0} .status=${state.status} .availableThinkingLevels=${state.availableThinkingLevels} .sending=${state.sendingPrompts[state.selectedSession.id] === true} .onSend=${this.handleSendPrompt} .onStop=${this.handleStopActiveWork} .canStopCacheWarming=${state.cacheWarmingSessions[state.selectedSession.id] !== undefined} .onStopCacheWarming=${this.handleStopCacheWarming} .onSelectModel=${this.handleSelectModel} .onSelectThinking=${this.handleSelectThinking}></prompt-editor>
+             ${this.renderStatusBar(state)}
+             ${state.commandDialog !== undefined ? html`<command-picker .title=${state.commandDialog.title} .options=${state.commandDialog.options} .onPick=${(value: string) => this.sessions.respondToCommand(state.commandDialog?.requestId ?? "", value)} .onCancel=${() => { this.sessions.cancelCommand(); }}></command-picker>` : null}
+             ${state.modelDialog !== undefined ? html`<model-picker title=${state.modelDialog.title} .options=${state.modelDialog.options} .catalog=${state.modelDialog.catalog} .selectedValue=${state.modelDialog.selectedValue} .onPick=${(value: string) => { void this.pickModel(value); }} .onToggleEnabled=${this.handleToggleModelEnabled} .onSetScope=${this.handleSetModelScope} .onCancel=${() => { this.setState({ modelDialog: undefined }); }}></model-picker>` : null}
+@@ -2377,6 +2494,7 @@
+         ${this.renameSessionTarget !== undefined ? html`<session-rename-dialog .session=${this.renameSessionTarget} .onSubmit=${(name: string) => this.submitSessionRename(name)} .onCancel=${() => { this.renameSessionTarget = undefined; }}></session-rename-dialog>` : null}
+         ${state.machineDialogOpen ? html`<machine-dialog .error=${state.error} .onSubmit=${(input: MachineDialogSubmit) => this.submitMachineDialog(input)} .onCancel=${() => { this.setState({ machineDialogOpen: false }); }}></machine-dialog>` : null}
+         ${this.sessionCleanupDialog !== undefined ? html`<session-cleanup-dialog .preview=${this.sessionCleanupDialog.preview} .previewRequest=${this.sessionCleanupDialog.previewRequest} .result=${this.sessionCleanupDialog.result} .loading=${this.sessionCleanupDialog.loading === true} .running=${this.sessionCleanupDialog.running === true} .error=${this.sessionCleanupDialog.error ?? ""} .onPreview=${(request: SessionCleanupRequest) => { void this.previewSessionCleanup(request); }} .onRun=${(request: SessionCleanupRequest) => { void this.runSessionCleanup(request); }} .onClose=${() => { this.closeSessionCleanupDialog(); }}></session-cleanup-dialog>` : null}
++        ${this.renderCacheWarmingDialog()}
+         ${state.themeDialog !== undefined ? html`<command-picker title=${state.themeDialog.title} .options=${state.themeDialog.options} .selectedValue=${state.themeDialog.selectedValue} .onPick=${(value: string) => { this.pickTheme(value); }} .onCancel=${() => { this.setState({ themeDialog: undefined }); }}></command-picker>` : null}
+         ${this.settingsSection !== undefined ? html`<settings-dialog .section=${this.settingsSection} .machine=${state.selectedMachine} .machineRuntime=${this.selectedMachineRuntime()} .actions=${this.getDefaultActions()} .onNavigate=${(section: SettingsSection) => { this.navigateSettings(section); }} .onClose=${() => { this.closeSettings(); }} .onConfigSaved=${(config: PiWebConfigValues) => { this.applyClientConfig(config); }} .onRefreshMachineRuntime=${async (machineId: string) => { await this.machines.refreshMachineRuntime(machineId); }}></settings-dialog>` : null}
+       </div>
+diff -ruN -x .git a/src/client/src/components/ProjectList.ts b/src/client/src/components/ProjectList.ts
+--- a/src/client/src/components/ProjectList.ts	2026-12-14 10:44:10.750883698 +0000
++++ b/src/client/src/components/ProjectList.ts	2026-12-14 12:41:54.330130159 +0000
+@@ -7,7 +7,7 @@
+ import { writeClipboardText } from "../clipboard";
+ import type { WorkspaceLabelItem } from "../plugins/types";
+ import { actionMenuPanelStyle } from "./actionMenu";
+-import { hasStatusUnread, renderActionActivityIndicator, statusActivityKind } from "./activityBadge";
++import { hasStatusCacheWarming, hasStatusUnread, renderActionActivityIndicator, renderCacheWarmingIndicator, statusActivityKind } from "./activityBadge";
+ import type { KeyboardNavigableSection } from "./navigationFocus";
+ import { activateSelectableRow, focusSelectedOrFirstSelectableRow, handleSelectableRowKeyboard } from "./selectableRow";
+ import { listStyles } from "./shared";
+@@ -88,7 +88,7 @@
+                 @keydown=${(event: KeyboardEvent) => { this.handleProjectKeydown(event, project); }}
+               >
+                 <div class="action-main">
+-                  <span class="workspace-primary"><span class="workspace-primary-label">${project.name}</span></span><small>${project.path}</small>
++                  <span class="workspace-primary"><span class="workspace-primary-label">${project.name}</span>${this.renderCacheWarming(project)}</span><small>${project.path}</small>
+                   ${this.renderActivity(project)}
+                 </div>
+                 ${this.renderProjectMenu(project)}
+@@ -129,6 +129,11 @@
+     return renderActionActivityIndicator(kind, kind === "terminal" ? "Project terminal active" : "Project active", unreadLabel);
+   }
+ 
++  /** Flame after the name while an idle session of the project keeps its prompt cache warm. */
++  private renderCacheWarming(project: Project) {
++    return hasStatusCacheWarming(this.statusSnapshot?.projects[project.id]) ? renderCacheWarmingIndicator() : null;
++  }
++
+   private renderProjectMenu(project: Project): TemplateResult {
+     const open = this.openMenuProjectId === project.id;
+     const menuId = projectMenuId(project.id);
+diff -ruN -x .git a/src/client/src/components/PromptEditor.ts b/src/client/src/components/PromptEditor.ts
+--- a/src/client/src/components/PromptEditor.ts	2026-12-14 10:44:10.706882641 +0000
++++ b/src/client/src/components/PromptEditor.ts	2026-12-14 12:41:54.334130251 +0000
+@@ -18,7 +18,7 @@
+ import { composerSendShortcut, matchesComposerSend } from "../composerShortcuts";
+ import type { ShortcutPreferenceConfig } from "../keyboardShortcuts";
+ import { promptEditorStyles, type CompletionItem } from "./shared";
+-import { renderAttachIcon, renderSendIcon, renderQueueIcon, renderSteerIcon, renderStopIcon, renderThinkingGauge } from "./promptEditorIcons";
++import { renderAttachIcon, renderFlameIcon, renderSendIcon, renderQueueIcon, renderSteerIcon, renderStopIcon, renderThinkingGauge } from "./promptEditorIcons";
+ import { thinkingGauge, thinkingLevelLabel } from "../../../shared/thinkingLevels";
+ import "./AutocompleteMenu";
+ 
+@@ -41,10 +41,13 @@
+   @property({ type: Boolean }) canSteer = false;
+   @property({ type: Boolean }) isCompacting = false;
+   @property({ type: Boolean }) canStop = false;
++  /** The idle session keeps its prompt cache warm: without running work, the stop button stops warming. */
++  @property({ type: Boolean }) canStopCacheWarming = false;
+   @property({ attribute: false }) status?: SessionStatus;
+   @property({ type: Boolean }) sending = false;
+   @property({ attribute: false }) onSend?: (text: string, streamingBehavior?: "steer" | "followUp", attachments?: PromptAttachment[], delivery?: PromptAttachmentDelivery, folder?: string) => void | Promise<void>;
+   @property({ attribute: false }) onStop?: () => void;
++  @property({ attribute: false }) onStopCacheWarming?: () => void;
+   @property({ attribute: false }) onSelectModel?: () => void;
+   @property({ attribute: false }) onSelectThinking?: () => void;
+   @property({ attribute: false }) availableThinkingLevels: readonly string[] = [];
+@@ -89,6 +92,17 @@
+     this.selectedIndex = 0;
+   }
+ 
++  /**
++   * Running work keeps the stop button as it was. An idle session whose prompt
++   * cache is warming turns it into the warming stop, which closes the runtime.
++   */
++  private renderStopButton() {
++    if (!this.canStop && this.canStopCacheWarming) {
++      return html`<button class="icon-button stop-button cache-warming" ?disabled=${this.disabled} title="Stop cache warming: close the idle session runtime" aria-label="Stop cache warming" @click=${() => this.onStopCacheWarming?.()}>${renderFlameIcon()}</button>`;
++    }
++    return html`<button class="icon-button stop-button" ?disabled=${this.disabled || !this.canStop} title=${this.canStop ? "Stop current work and clear queued messages" : "Nothing running"} aria-label="Stop current work" @click=${() => this.onStop?.()}>${renderStopIcon()}</button>`;
++  }
++
+   protected override shouldUpdate(changed: PropertyValues<this>): boolean {
+     // Status updates churn once per token during streaming and hand us a fresh
+     // object reference each time. When nothing else changed, only re-render if a
+@@ -135,7 +149,7 @@
+           ${this.renderCompactStatus()}
+           <button class="icon-button send-button" ?disabled=${busy} title=${queuesInput ? "Queue until the current activity finishes" : "Send message"} aria-label=${queuesInput ? "Queue message" : "Send message"} @click=${() => { this.send("followUp"); }}>${queuesInput ? renderQueueIcon() : renderSendIcon()}</button>
+           ${this.canSteer && !this.isCompacting ? html`<button class="icon-button steer-button" ?disabled=${busy} title="Steer the current response before the next model call" aria-label="Steer current response" @click=${() => { this.send("steer"); }}>${renderSteerIcon()}</button>` : null}
+-          <button class="icon-button stop-button" ?disabled=${this.disabled || !this.canStop} title=${this.canStop ? "Stop current work and clear queued messages" : "Nothing running"} aria-label="Stop current work" @click=${() => this.onStop?.()}>${renderStopIcon()}</button>
++          ${this.renderStopButton()}
+         </div>
+       </footer>
+     `;
+diff -ruN -x .git a/src/client/src/components/SessionList.ts b/src/client/src/components/SessionList.ts
+--- a/src/client/src/components/SessionList.ts	2026-12-14 10:44:10.842885908 +0000
++++ b/src/client/src/components/SessionList.ts	2026-12-14 12:41:54.326130067 +0000
+@@ -6,9 +6,10 @@
+ import { isArchivableSessionInfo, isTransientNewSessionInfo } from "../sessionPersistence";
+ import { normalizeSessionPath } from "../sessionPaths";
+ import { isSessionActive } from "../../../shared/activity";
++import type { SessionCacheWarming } from "../../../shared/apiTypes";
+ import { PANEL_COLLAPSE_STORAGE_KEY, SESSION_TREE_EXCEPTIONS_LIMIT, readStoredPanelCollapse, writeStoredPanelCollapse } from "../appShell/panelCollapseController";
+ import { actionMenuPanelStyle } from "./actionMenu";
+-import { renderActionActivityIndicator, renderActivityIndicator, type ActivityIndicatorKind } from "./activityBadge";
++import { renderActionActivityIndicator, renderActivityIndicator, renderCacheWarmingIndicator, type ActivityIndicatorKind } from "./activityBadge";
+ import type { KeyboardNavigableSection } from "./navigationFocus";
+ import { activateSelectableRow, focusSelectedOrFirstSelectableRow, handleSelectableRowKeyboard } from "./selectableRow";
+ import { listStyles, scrollBoundaryShadow } from "./shared";
+@@ -46,6 +47,8 @@
+ export class SessionList extends LitElement implements KeyboardNavigableSection {
+   @property({ attribute: false }) sessions: SessionInfo[] = [];
+   @property({ attribute: false }) statuses: Record<string, SessionStatus> = {};
++  /** Sessions whose idle runtime keeps its prompt cache warm; their rows show the flame. */
++  @property({ attribute: false }) cacheWarming: Record<string, SessionCacheWarming> = {};
+   @property({ attribute: false }) activities: Record<string, SessionActivity> = {};
+   @property({ attribute: false }) sending: Record<string, true> = {};
+   @property({ attribute: false }) unreadSessionIds: ReadonlySet<string> = new Set();
+@@ -368,7 +371,7 @@
+       >
+         <div class="action-main ${selectionActive ? "selecting" : ""}">
+           ${showsCheckbox ? html`<input class="session-checkbox" type="checkbox" aria-label=${`Select ${sessionLabel(session)}`} .checked=${bulkSelected} @click=${(event: MouseEvent) => { event.stopPropagation(); }} @change=${() => { this.toggleSelected(session.id); }}>` : null}
+-          <span class="action-name-line"><span class="action-name" dir="auto">${this.renderRowMarker(row)}${sessionLabel(session)}</span>${this.renderRowBadges(row)}${this.renderTreeToggle(tree)}</span><small>${this.renderSessionMetaPrefix(session, status, activity)}${String(session.messageCount)} messages</small>
++          <span class="action-name-line"><span class="action-name" dir="auto">${this.renderRowMarker(row)}${sessionLabel(session)}</span>${this.renderRowBadges(row)}${this.renderCacheWarming(session.id)}${this.renderTreeToggle(tree)}</span><small>${this.renderSessionMetaPrefix(session, status, activity)}${String(session.messageCount)} messages</small>
+           ${this.renderActivity(indicatorKind, unread)}
+         </div>
+         <div class="action-menu">
+@@ -422,6 +425,11 @@
+     return html`<span class="row-badges"><span class="badge">depth ${row.depth}</span></span>`;
+   }
+ 
++  /** Flame after the badges while the session keeps its prompt cache warm. */
++  private renderCacheWarming(sessionId: string) {
++    return this.cacheWarming[sessionId] === undefined ? null : renderCacheWarmingIndicator();
++  }
++
+   /**
+    * Subtree toggle of a row with children in its section, after the badges. It
+    * is a real button, so row keys skip it and Tab, Enter and Space reach it.
+@@ -439,7 +447,8 @@
+     const kinds = rows.map(({ session }) => sessionRowActivityKind(session, this.statuses[session.id], this.activities[session.id], this.sending[session.id] === true));
+     const kind = kinds.includes("sending") ? "sending" : kinds.includes("session") ? "session" : undefined;
+     const unread = rows.some(({ session }) => sessionRowUnread(session, this.unreadSessionIds));
+-    return renderActivityIndicator(kind, kind === "sending" ? "Hidden session sending a message" : "Hidden session active", unread ? "Unread activity in hidden sessions" : undefined);
++    const warming = rows.some(({ session }) => this.cacheWarming[session.id] !== undefined);
++    return html`${renderActivityIndicator(kind, kind === "sending" ? "Hidden session sending a message" : "Hidden session active", unread ? "Unread activity in hidden sessions" : undefined)}${warming ? renderCacheWarmingIndicator() : null}`;
+   }
+ 
+   private handleSessionKeydown(event: KeyboardEvent, session: SessionInfo, scope: SessionSelectionScope): void {
+@@ -720,7 +729,7 @@
+     .row-badges .badge { margin-left: 0; white-space: nowrap; }
+     .tree-toggle { flex: 0 0 auto; display: inline-flex; align-items: center; padding: 0 5px; border: 1px solid var(--pi-border); border-radius: 999px; background: transparent; color: var(--pi-muted); font-size: 11px; line-height: 16px; white-space: nowrap; cursor: pointer; }
+     .tree-toggle:hover, .tree-toggle:focus-visible { color: var(--pi-text); }
+-    .tree-toggle > .activity-indicator, .tree-toggle > .unread-ring { margin: 0 0 0 4px; }
++    .tree-toggle > .activity-indicator, .tree-toggle > .unread-ring, .tree-toggle > .cache-warming-indicator { margin: 0 0 0 4px; }
+     /* Same glyph as a normal child marker, dimmed: the row is a child whose parent is not displayed here. */
+     .orphan-marker { color: var(--pi-dim); opacity: .65; }
+     .selection-toolbar { position: sticky; top: 0; z-index: 4; }
+diff -ruN -x .git a/src/client/src/components/activityBadge.ts b/src/client/src/components/activityBadge.ts
+--- a/src/client/src/components/activityBadge.ts	2026-12-14 10:44:10.022866203 +0000
++++ b/src/client/src/components/activityBadge.ts	2026-12-14 12:41:54.318129883 +0000
+@@ -1,5 +1,6 @@
+ import { html, type TemplateResult } from "lit";
+ import { CORE_STATUS_FLAGS, type StatusFlags } from "../../../shared/machineStatus";
++import { renderFlameIcon } from "./promptEditorIcons";
+ 
+ /**
+  * Work signals a row can show. At most one kind renders at a time; call sites
+@@ -33,17 +34,28 @@
+  *
+  * sessiond rolls the tree up, so a node can carry a flag id this build does
+  * not know; such a flag must still light the row rather than blank it, hence
+- * the generic session mark. Unread is an attention flag, not work, so it never
+- * claims the mark here — call sites pass it to the renderers as a label.
++ * the generic session mark. Unread is an attention flag and cache warming the
++ * state of an idle session, not work, so neither claims the mark here — call
++ * sites render them on their own.
+  */
+ export function statusActivityKind(flags: StatusFlags | undefined): ActivityIndicatorKind | undefined {
+   if (flags === undefined) return undefined;
+   if (flags[CORE_STATUS_FLAGS.working] === true) return "session";
+   if (flags[CORE_STATUS_FLAGS.terminal] === true) return "terminal";
+-  const hasOtherFlag = Object.entries(flags).some(([flagId, isSet]) => isSet && flagId !== CORE_STATUS_FLAGS.unread);
++  const hasOtherFlag = Object.entries(flags).some(([flagId, isSet]) => isSet && flagId !== CORE_STATUS_FLAGS.unread && flagId !== CORE_STATUS_FLAGS.cacheWarming);
+   return hasOtherFlag ? "session" : undefined;
+ }
+ 
++/** Whether an idle session below a status node keeps its prompt cache warm. */
++export function hasStatusCacheWarming(flags: StatusFlags | undefined): boolean {
++  return flags?.[CORE_STATUS_FLAGS.cacheWarming] === true;
++}
++
++/** Flame mark of a row whose session, or a session below it, keeps its prompt cache warm. */
++export function renderCacheWarmingIndicator(label = "Cache warming…"): TemplateResult {
++  return html`<span class="cache-warming-indicator" role="img" aria-label=${label} title=${label}>${renderFlameIcon("cache-warming-icon")}</span>`;
++}
++
+ /** Whether a status node carries unread work below it. */
+ export function hasStatusUnread(flags: StatusFlags | undefined): boolean {
+   return flags?.[CORE_STATUS_FLAGS.unread] === true;
+diff -ruN -x .git a/src/client/src/components/appShell/AppNavigationPanel.ts b/src/client/src/components/appShell/AppNavigationPanel.ts
+--- a/src/client/src/components/appShell/AppNavigationPanel.ts	2026-12-14 10:44:10.842885908 +0000
++++ b/src/client/src/components/appShell/AppNavigationPanel.ts	2026-12-14 12:41:54.330130159 +0000
+@@ -2,6 +2,7 @@
+ import { customElement, property, query, state } from "lit/decorators.js";
+ import type { Machine, MachineHealth, Project, SessionActivity, SessionInfo, SessionStatus, Workspace } from "../../api";
+ import type { MachineStatusSnapshot } from "../../../../shared/machineStatus";
++import type { SessionCacheWarming } from "../../../../shared/apiTypes";
+ import type { WorkspaceLabelItem } from "../../plugins/types";
+ import { selectedMachineId } from "../../controllers/types";
+ import type { NavigationSection } from "../../appShell/navigationState";
+@@ -31,6 +32,7 @@
+   @property({ attribute: false }) selectedSession?: SessionInfo;
+   @property({ attribute: false }) sessionActivities: Record<string, SessionActivity> = {};
+   @property({ attribute: false }) sessionStatuses: Record<string, SessionStatus> = {};
++  @property({ attribute: false }) cacheWarmingSessions: Record<string, SessionCacheWarming> = {};
+   @property({ attribute: false }) sendingPrompts: Record<string, true> = {};
+   @property({ attribute: false }) unreadSessionIds: ReadonlySet<string> = new Set();
+   @property({ attribute: false }) workspaceLabelItems: (workspace: Workspace) => WorkspaceLabelItem[] = () => [];
+@@ -171,6 +173,7 @@
+         style=${this.splitSectionStyle("sessions")}
+         .sessions=${this.sessions}
+         .statuses=${this.sessionStatuses}
++        .cacheWarming=${this.cacheWarmingSessions}
+         .activities=${this.sessionActivities}
+         .sending=${this.sendingPrompts}
+         .unreadSessionIds=${this.unreadSessionIds}
+diff -ruN -x .git a/src/client/src/components/promptEditorIcons.ts b/src/client/src/components/promptEditorIcons.ts
+--- a/src/client/src/components/promptEditorIcons.ts	2026-12-14 10:44:10.026866298 +0000
++++ b/src/client/src/components/promptEditorIcons.ts	2026-12-14 12:41:54.318129883 +0000
+@@ -46,6 +46,15 @@
+   `;
+ }
+ 
++/** Flame of prompt cache warming: the stop button of an idle warming session and the warming marks of list rows. */
++export function renderFlameIcon(className = "prompt-action-icon"): TemplateResult {
++  return svg`
++    <svg class=${className} viewBox="0 0 24 24" aria-hidden="true" focusable="false">
++      <path d="M12 3c.6 3.2 5 5.6 5 10.2a5 5 0 0 1-10 0c0-2.6 1.4-4.3 2.6-5.4.2 1.9 1 3 2.2 3.5-.6-2.9-.4-5.6.2-8.3Z"></path>
++    </svg>
++  `;
++}
++
+ /**
+  * A gauge whose bar count comes from the available thinking levels (the non-"off"
+  * levels) and whose fill reflects the current level's rank. Bars are laid out to
+diff -ruN -x .git a/src/client/src/components/shared.ts b/src/client/src/components/shared.ts
+--- a/src/client/src/components/shared.ts	2026-12-14 10:44:10.890887062 +0000
++++ b/src/client/src/components/shared.ts	2026-12-14 12:41:54.322129975 +0000
+@@ -327,6 +327,9 @@
+   .unread-ring { flex: 0 0 auto; box-sizing: border-box; display: inline-grid; place-items: center; width: 9px; height: 9px; margin-right: 6px; border: 1.5px solid var(--pi-accent); border-radius: 50%; vertical-align: 1px; }
+   .unread-ring .activity-indicator { width: 5px; height: 5px; margin: 0; vertical-align: 0; }
+   .action-activity .unread-ring { margin: 0; vertical-align: 0; }
++  /* Prompt cache warming of an idle session: a static warm flame, not a work signal. */
++  .cache-warming-indicator { flex: 0 0 auto; align-self: center; display: inline-grid; place-items: center; width: 14px; height: 14px; color: var(--pi-warning); }
++  .cache-warming-icon { width: 12px; height: 12px; fill: color-mix(in srgb, currentColor 30%, transparent); stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+   .action-menu { position: relative; align-self: stretch; }
+   .action-menu-toggle { display: grid; place-items: center; height: 100%; min-width: 32px; padding: 0; color: var(--pi-muted); border-left: 0; border-top-left-radius: 0; border-bottom-left-radius: 0; }
+   .action-menu-toggle:hover { color: var(--pi-text); background: var(--pi-surface-hover); }
+@@ -599,6 +602,7 @@
+   .icon-button .prompt-action-icon-filled { fill: currentColor; stroke: none; }
+   .send-button:not(:disabled) { color: var(--pi-accent, var(--pi-text)); }
+   .stop-button:not(:disabled) { color: var(--pi-danger); }
++  .stop-button.cache-warming:not(:disabled) { color: var(--pi-warning); }
+   .select-thinking .prompt-thinking-gauge .gauge-bar { fill: currentColor; stroke: none; opacity: .28; }
+   .select-thinking .prompt-thinking-gauge .gauge-bar-active { opacity: 1; }
+   .editor-attach { position: absolute; right: 8px; bottom: 8px; z-index: 2; width: 30px; height: 30px; }
+diff -ruN -x .git a/src/client/src/controllers/machineController.ts b/src/client/src/controllers/machineController.ts
+--- a/src/client/src/controllers/machineController.ts	2026-12-14 10:44:10.038866587 +0000
++++ b/src/client/src/controllers/machineController.ts	2026-12-14 12:41:54.310129699 +0000
+@@ -53,6 +53,7 @@
+       activity: undefined,
+       sessionStatuses: {},
+       sessionActivities: {},
++      cacheWarmingSessions: {},
+       sendingPrompts: {},
+       workspacesByProjectId: {},
+       workspaceDeletionRuns: {},
+diff -ruN -x .git a/src/client/src/controllers/sessionController.cacheWarming.test.ts b/src/client/src/controllers/sessionController.cacheWarming.test.ts
+--- a/src/client/src/controllers/sessionController.cacheWarming.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/client/src/controllers/sessionController.cacheWarming.test.ts	2026-12-14 16:58:08.874057510 +0000
+@@ -0,0 +1,135 @@
++import { describe, expect, it } from "vitest";
++import type { SessionCacheWarming } from "../../../shared/apiTypes";
++import { initialAppState } from "../appState";
++import { SessionController } from "./sessionController";
++import { defaultApi, deferred, EmitSocket, emptyPage, oldSession, replacementSession, status, workspace, type AppState } from "./sessionController.testSupport";
++
++const WARMING: SessionCacheWarming = { state: "scheduled", nextWarmAt: "2026-12-14T10:00:00.000Z", promptTokens: 1000, seriesCost: 0, totalCost: 0 };
++
++function createController(initial: Partial<AppState>, apiPatch: Partial<typeof defaultApi> = {}) {
++  let state: AppState = { ...initialAppState(), selectedWorkspace: workspace, selectedSession: oldSession, sessions: [oldSession, replacementSession], ...initial };
++  const api: typeof defaultApi = {
++    ...defaultApi,
++    messages: () => Promise.resolve(emptyPage),
++    status: (session) => Promise.resolve(status(typeof session === "string" ? session : session.id)),
++    streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
++    ...apiPatch,
++  };
++  const controller = new SessionController(
++    () => state,
++    (patch) => { state = { ...state, ...patch }; },
++    () => undefined,
++    undefined,
++    { api, socket: new EmitSocket() },
++  );
++  return { controller, getState: () => state };
++}
++
++describe("SessionController cache warming and the selected session", () => {
++  it("keeps the flame change of another session from a status frame the selection change drops", async () => {
++    const { controller, getState } = createController({ cacheWarmingSessions: { other: WARMING, kept: WARMING } });
++    controller.applyGlobalEvent({ type: "status.update", status: status("other") });
++    controller.applyGlobalEvent({ type: "status.update", status: { ...status("started"), cacheWarming: WARMING } });
++
++    await controller.selectSession(replacementSession, { updateUrl: false });
++
++    expect(Object.keys(getState().cacheWarmingSessions).sort()).toEqual(["kept", "started"]);
++  });
++
++  it("keeps the flame change of the previously selected session too", () => {
++    const { controller, getState } = createController({ cacheWarmingSessions: { [oldSession.id]: WARMING } });
++    controller.applyGlobalEvent({ type: "status.update", status: status(oldSession.id) });
++
++    controller.clearActiveSession();
++
++    expect(getState().cacheWarmingSessions).toEqual({});
++  });
++
++  it("does not let a cache-warming list in flight overwrite a status the selection change kept", async () => {
++    const list = deferred<{ sessions: [] }>();
++    const { controller, getState } = createController({ cacheWarmingSessions: { other: WARMING } }, { cacheWarming: () => list.promise });
++    const refreshing = controller.refreshCacheWarming("local");
++    controller.applyGlobalEvent({ type: "status.update", status: status("other") });
++    await controller.selectSession(replacementSession, { updateUrl: false });
++    list.resolve({ sessions: [] });
++    await refreshing;
++
++    expect(getState().cacheWarmingSessions).toEqual({});
++  });
++});
++
++describe("SessionController.stopCacheWarming", () => {
++  it("removes the flame of a session once the daemon stopped its warming", async () => {
++    const { controller, getState } = createController(
++      { cacheWarmingSessions: { x: WARMING, y: WARMING } },
++      { stopCacheWarming: () => Promise.resolve({ stopped: true }) },
++    );
++
++    await controller.stopCacheWarming({ id: "x", cwd: "/repo" }, "local");
++
++    expect(Object.keys(getState().cacheWarmingSessions)).toEqual(["y"]);
++  });
++
++  it("keeps the flame when the daemon did not stop the warming", async () => {
++    const { controller, getState } = createController(
++      { cacheWarmingSessions: { x: WARMING } },
++      { stopCacheWarming: () => Promise.resolve({ stopped: false }) },
++    );
++
++    await controller.stopCacheWarming({ id: "x", cwd: "/repo" }, "local");
++
++    expect(Object.keys(getState().cacheWarmingSessions)).toEqual(["x"]);
++  });
++
++  it("keeps the warming a status frame brought after the request was sent when the late answer says stopped", async () => {
++    const answer = deferred<{ stopped: boolean }>();
++    const { controller, getState } = createController({ cacheWarmingSessions: { x: WARMING } }, { stopCacheWarming: () => answer.promise });
++    const stopping = controller.stopCacheWarming({ id: "x", cwd: "/repo" }, "local");
++
++    controller.applyGlobalEvent({ type: "status.update", status: status("x") });
++    controller.applyGlobalEvent({ type: "status.update", status: { ...status("x"), cacheWarming: { ...WARMING, seriesCost: 1 } } });
++    controller.flushPendingUpdates();
++    answer.resolve({ stopped: true });
++    await stopping;
++
++    expect(getState().cacheWarmingSessions["x"]).toMatchObject({ seriesCost: 1 });
++  });
++
++  it("keeps the warming of a status frame that selection dropped before the late answer", async () => {
++    const answer = deferred<{ stopped: boolean }>();
++    const { controller, getState } = createController({ cacheWarmingSessions: {} }, { stopCacheWarming: () => answer.promise });
++    const stopping = controller.stopCacheWarming({ id: "x", cwd: "/repo" }, "local");
++
++    controller.applyGlobalEvent({ type: "status.update", status: { ...status("x"), cacheWarming: WARMING } });
++    await controller.selectSession(replacementSession, { updateUrl: false });
++    answer.resolve({ stopped: true });
++    await stopping;
++
++    expect(Object.keys(getState().cacheWarmingSessions)).toEqual(["x"]);
++  });
++
++  it("still removes the flame when only the status of another session landed meanwhile", async () => {
++    const answer = deferred<{ stopped: boolean }>();
++    const { controller, getState } = createController({ cacheWarmingSessions: { x: WARMING } }, { stopCacheWarming: () => answer.promise });
++    const stopping = controller.stopCacheWarming({ id: "x", cwd: "/repo" }, "local");
++
++    controller.applyGlobalEvent({ type: "status.update", status: { ...status("y"), cacheWarming: WARMING } });
++    controller.flushPendingUpdates();
++    answer.resolve({ stopped: true });
++    await stopping;
++
++    expect(Object.keys(getState().cacheWarmingSessions)).toEqual(["y"]);
++  });
++
++  it("removes the flame when the status that landed before the request was sent still shows the warming", async () => {
++    const answer = deferred<{ stopped: boolean }>();
++    const { controller, getState } = createController({ cacheWarmingSessions: {} }, { stopCacheWarming: () => answer.promise });
++    controller.applyGlobalEvent({ type: "status.update", status: { ...status("x"), cacheWarming: WARMING } });
++    controller.flushPendingUpdates();
++    const stopping = controller.stopCacheWarming({ id: "x", cwd: "/repo" }, "local");
++    answer.resolve({ stopped: true });
++    await stopping;
++
++    expect(getState().cacheWarmingSessions).toEqual({});
++  });
++});
+diff -ruN -x .git a/src/client/src/controllers/sessionController.ts b/src/client/src/controllers/sessionController.ts
+--- a/src/client/src/controllers/sessionController.ts	2026-12-14 10:44:10.874886678 +0000
++++ b/src/client/src/controllers/sessionController.ts	2026-12-14 16:53:46.536708288 +0000
+@@ -14,7 +14,7 @@
+ import { SessionSocket, type GlobalSessionEvent, type SessionUiEvent } from "../sessionSocket";
+ import { isArchivableSessionInfo, isTransientNewSessionInfo } from "../sessionPersistence";
+ import { isSessionActive } from "../../../shared/activity";
+-import type { PromptAttachmentDelivery, SessionNotificationInboxEvent, SessionStartupProgressEvent } from "../../../shared/apiTypes";
++import type { CacheWarmingSessionInfo, PromptAttachmentDelivery, SessionCacheWarming, SessionNotificationInboxEvent, SessionStartupProgressEvent } from "../../../shared/apiTypes";
+ import { InMemorySessionSelectionMemory, markSessionArchived, markSessionsArchived, selectPreferredSession, selectionAfterArchivingSession, selectionAfterArchivingSessions, shouldDeselectAfterArchivedCollapse, type SessionSelectionMemory } from "./sessionSelection";
+ import { selectedMachineId, type GetState, type SetState, type UpdateUrl } from "./types";
+ import { TrailingRefreshCoordinator } from "./trailingRefreshCoordinator";
+@@ -165,6 +165,11 @@
+   private readonly pendingSessionStarts = new Map<string, PendingSessionStart>();
+   private readonly suppressedCreatedSessions = new Map<string, SuppressedCreatedSession>();
+   private readonly selectedSessionRefreshes = new TrailingRefreshCoordinator<string>();
++  /** Ids of the sessions whose status landed while a cache-warming list was in flight, one set per request. */
++  private readonly cacheWarmingObservers = new Set<Set<string>>();
++  /** Order of the status frames per session, to tell a frame that landed after a stop request was sent. */
++  private readonly statusFrameOrder = new Map<string, number>();
++  private statusFrameCount = 0;
+ 
+   constructor(
+     private readonly getState: GetState,
+@@ -1166,6 +1171,64 @@
+   }
+ 
+   /**
++   * Load which sessions of the machine keep their prompt cache warm, for rows
++   * no status has reached since the page loaded or the socket reconnected. A
++   * status that lands while the list is in flight is newer than the list and
++   * keeps its own warming state.
++   */
++  async refreshCacheWarming(machineId = selectedMachineId(this.getState())): Promise<CacheWarmingSessionInfo[]> {
++    const observed = new Set<string>();
++    this.cacheWarmingObservers.add(observed);
++    try {
++      const { sessions } = await this.api.cacheWarming(machineId);
++      if (selectedMachineId(this.getState()) !== machineId) return sessions;
++      const current = this.getState().cacheWarmingSessions;
++      const next: Record<string, SessionCacheWarming> = {};
++      for (const entry of sessions) {
++        if (!observed.has(entry.sessionId)) next[entry.sessionId] = entry.warming;
++      }
++      for (const sessionId of observed) {
++        const warming = current[sessionId];
++        if (warming !== undefined) next[sessionId] = warming;
++      }
++      this.setState({ cacheWarmingSessions: next });
++      return sessions;
++    } finally {
++      this.cacheWarmingObservers.delete(observed);
++    }
++  }
++
++  /**
++   * Stop a session's prompt cache warming by closing its idle runtime; pi warms
++   * again only after the next real request. The daemon leaves a session that
++   * started work meanwhile running and says so; otherwise the flame goes out
++   * at once: a closed runtime cannot warm, and the status its disposal
++   * publishes agrees.
++   */
++  async stopCacheWarming(session: SessionRef, machineId = selectedMachineId(this.getState())): Promise<void> {
++    const sentAfter = this.statusFrameCount;
++    const { stopped } = await this.api.stopCacheWarming(session, machineId);
++    if (!stopped || selectedMachineId(this.getState()) !== machineId) return;
++    // A status that landed after the request left is newer than its answer.
++    if ((this.statusFrameOrder.get(session.id) ?? 0) > sentAfter) return;
++    const warming = this.getState().cacheWarmingSessions;
++    if (session.id in warming) this.setState({ cacheWarmingSessions: omitKey(warming, session.id) });
++  }
++
++  /** The prompt stop button of an idle warming session: stop warming of the selected session. */
++  async stopSelectedCacheWarming() {
++    const session = this.getState().selectedSession;
++    if (!session) return;
++    const machineId = selectedMachineId(this.getState());
++    const errorOwner = this.captureSessionErrorOwner(session);
++    try {
++      await this.stopCacheWarming(session, machineId);
++    } catch (error) {
++      this.reportSessionError(session, machineId, error, errorOwner);
++    }
++  }
++
++  /**
+    * Refresh the selected session's transcript, status, and in-flight partial.
+    * `options.silent` marks a best-effort background trigger (the poll timer):
+    * a failure is logged instead of churning the global error state every tick.
+@@ -1618,12 +1681,19 @@
+     });
+   }
+ 
++  private noteStatusFrame(sessionId: string): void {
++    this.statusFrameOrder.set(sessionId, ++this.statusFrameCount);
++    for (const observed of this.cacheWarmingObservers) observed.add(sessionId);
++  }
++
+   private applyStatus(status: SessionStatus) {
+     const state = this.getState();
+     const isSelected = state.selectedSession?.id === status.sessionId;
+     const clearsStaleActivity = state.sessionActivities[status.sessionId]?.phase === "active" && !isSessionActive(status);
++    this.noteStatusFrame(status.sessionId);
+     this.setState({
+       sessionStatuses: { ...state.sessionStatuses, [status.sessionId]: status },
++      cacheWarmingSessions: withSessionCacheWarming(state.cacheWarmingSessions, status.sessionId, status.cacheWarming),
+       ...sessionMessageCountPatch(state, status.sessionId, status.messageCount),
+       ...(clearsStaleActivity ? { sessionActivities: omitSessionActivity(state.sessionActivities, status.sessionId) } : {}),
+       status: isSelected ? status : state.status,
+@@ -2027,7 +2097,19 @@
+     if (typeof document !== "undefined") document.removeEventListener("visibilitychange", this.onVisibilityChange);
+   }
+ 
++  /** Warming has no other source for the sessions of other rows, so a dropped status must not take its flame change along. */
++  private keepPendingCacheWarming(): void {
++    if (this.disposed || this.pendingStatusBySession.size === 0) return;
++    let warming = this.getState().cacheWarmingSessions;
++    for (const status of this.pendingStatusBySession.values()) {
++      this.noteStatusFrame(status.sessionId);
++      warming = withSessionCacheWarming(warming, status.sessionId, status.cacheWarming);
++    }
++    if (warming !== this.getState().cacheWarmingSessions) this.setState({ cacheWarmingSessions: warming });
++  }
++
+   private clearPendingUpdates(): void {
++    this.keepPendingCacheWarming();
+     this.pendingTranscriptEvents = [];
+     this.pendingStatusBySession.clear();
+     this.pendingActivityBySession.clear();
+@@ -2085,6 +2167,12 @@
+   return Object.fromEntries(Object.entries(record).filter(([id]) => id !== key));
+ }
+ 
++/** The warming map with one session's state applied; unchanged when a session that was not warming still is not. */
++function withSessionCacheWarming(sessions: Record<string, SessionCacheWarming>, sessionId: string, warming: SessionCacheWarming | undefined): Record<string, SessionCacheWarming> {
++  if (warming !== undefined) return { ...sessions, [sessionId]: warming };
++  return sessionId in sessions ? omitKey(sessions, sessionId) : sessions;
++}
++
+ function omitKeys<T>(record: Record<string, T>, keys: readonly string[]): Record<string, T> {
+   if (keys.length === 0) return record;
+   const removed = new Set(keys);
+diff -ruN -x .git a/src/server/activity/workspaceActivityService.ts b/src/server/activity/workspaceActivityService.ts
+--- a/src/server/activity/workspaceActivityService.ts	2026-12-14 10:44:10.078867548 +0000
++++ b/src/server/activity/workspaceActivityService.ts	2026-12-14 12:41:54.298129423 +0000
+@@ -1,11 +1,13 @@
+ import { isSessionActive } from "../../shared/activity.js";
+ import type { SessionActivity, SessionStatus, TerminalInfo } from "../../shared/apiTypes.js";
+ 
+-/** One working directory that currently has session or terminal activity. */
++/** One working directory that currently has session or terminal activity, or a session warming its prompt cache. */
+ export interface ActiveWorkspaceActivity {
+   cwd: string;
+   hasSessionActivity: boolean;
+   hasTerminalActivity: boolean;
++  /** Set, to true, only while an idle session of the cwd keeps its prompt cache warm. */
++  hasCacheWarming?: boolean;
+ }
+ 
+ interface SessionRecord {
+@@ -20,7 +22,8 @@
+ 
+ /**
+  * In-memory record of which working directories currently have session or
+- * terminal activity.
++ * terminal activity. An idle session stays recorded while its status reports
++ * prompt cache warming, so its project can show the flame.
+  *
+  * It publishes nothing itself: attribution and roll-up belong to the machine
+  * status projection, which this service notifies whenever the record changes.
+@@ -88,7 +91,7 @@
+ 
+   private pruneIdleSession(sessionId: string): void {
+     const record = this.sessions.get(sessionId);
+-    if (record !== undefined && !isSessionActive(record.status, record.activity)) this.sessions.delete(sessionId);
++    if (record !== undefined && !isRetainedSession(record)) this.sessions.delete(sessionId);
+   }
+ 
+   private notifyChangedCwds(previousCwd: string | undefined, cwd: string): void {
+@@ -109,17 +112,25 @@
+   private activeCwds(): string[] {
+     const cwds = new Set<string>();
+     for (const record of this.sessions.values()) {
+-      if (isSessionActive(record.status, record.activity)) cwds.add(record.cwd);
++      if (isRetainedSession(record)) cwds.add(record.cwd);
+     }
+     for (const record of this.terminals.values()) cwds.add(record.cwd);
+     return [...cwds].sort((a, b) => a.localeCompare(b));
+   }
+ 
+   private summaryForCwd(cwd: string): ActiveWorkspaceActivity {
++    const sessions = [...this.sessions.values()].filter((record) => record.cwd === cwd);
++    const hasCacheWarming = sessions.some((record) => record.status?.cacheWarming !== undefined);
+     return {
+       cwd,
+-      hasSessionActivity: [...this.sessions.values()].some((record) => record.cwd === cwd && isSessionActive(record.status, record.activity)),
++      hasSessionActivity: sessions.some((record) => isSessionActive(record.status, record.activity)),
+       hasTerminalActivity: [...this.terminals.values()].some((terminal) => terminal.cwd === cwd),
++      ...(hasCacheWarming ? { hasCacheWarming } : {}),
+     };
+   }
+ }
++
++/** A session stays recorded while it works or, idle, keeps its prompt cache warm. */
++function isRetainedSession(record: SessionRecord): boolean {
++  return isSessionActive(record.status, record.activity) || record.status?.cacheWarming !== undefined;
++}
+diff -ruN -x .git a/src/server/sessiond/sessionServiceDependencies.test.ts b/src/server/sessiond/sessionServiceDependencies.test.ts
+--- a/src/server/sessiond/sessionServiceDependencies.test.ts	2026-12-14 10:44:10.714882832 +0000
++++ b/src/server/sessiond/sessionServiceDependencies.test.ts	2026-12-14 12:41:54.394131631 +0000
+@@ -20,6 +20,7 @@
+     modelRuntime: testModelRuntime,
+     sessionManager: sessionGateway([]),
+     workspaceActivity: new WorkspaceActivityService(),
++    workspaceAttribution: { attribute: () => Promise.resolve(new Map<string, { projectId: string; workspaceId: string }>()) },
+     logger: { info() { /* no-op */ } },
+     notificationStore: new SessionNotificationStore(),
+     unreadStore: new SessionUnreadStore(),
+diff -ruN -x .git a/src/server/sessiond/sessionServiceDependencies.ts b/src/server/sessiond/sessionServiceDependencies.ts
+--- a/src/server/sessiond/sessionServiceDependencies.ts	2026-12-14 10:44:10.714882832 +0000
++++ b/src/server/sessiond/sessionServiceDependencies.ts	2026-12-14 12:41:54.302129515 +0000
+@@ -14,6 +14,8 @@
+   sessionManager: PiSessionServiceDependencies["sessionManager"];
+   modelRuntime: PiSessionServiceDependencies["modelRuntime"];
+   workspaceActivity: NonNullable<PiSessionServiceDependencies["workspaceActivity"]>;
++  /** The status projection's cwd attribution, shared so the cache-warming list can link projects. */
++  workspaceAttribution: NonNullable<PiSessionServiceDependencies["workspaceAttribution"]>;
+   logger: NonNullable<PiSessionServiceDependencies["logger"]>;
+   notificationStore: NonNullable<PiSessionServiceDependencies["notificationStore"]>;
+   unreadStore: NonNullable<PiSessionServiceDependencies["unreadStore"]>;
+@@ -53,6 +55,7 @@
+     agentDir: input.agentDir,
+     archiveStore: input.archiveStore,
+     workspaceActivity: input.workspaceActivity,
++    workspaceAttribution: input.workspaceAttribution,
+     logger: input.logger,
+     ...(input.spawnTargets === undefined ? {} : { spawnTargets: input.spawnTargets }),
+     // spawn_session and tracked subsessions share the project-scope resolver but
+diff -ruN -x .git a/src/server/sessiond.ts b/src/server/sessiond.ts
+--- a/src/server/sessiond.ts	2026-12-14 10:44:10.846886004 +0000
++++ b/src/server/sessiond.ts	2026-12-14 12:41:54.302129515 +0000
+@@ -274,6 +274,7 @@
+       agentDir: activeAgentProfile.dir,
+       archiveStore: new SessionArchiveStore(defaultSessionArchiveRootDir(daemonEnvironment)),
+       workspaceActivity,
++      workspaceAttribution: statusAttribution,
+       logger: app.log,
+       ...(spawnTargets === undefined ? {} : { spawnTargets }),
+       spawnSessionsEnabled: config.spawnSessions,
+diff -ruN -x .git a/src/server/sessions/cacheWarming.test.ts b/src/server/sessions/cacheWarming.test.ts
+--- a/src/server/sessions/cacheWarming.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessions/cacheWarming.test.ts	2026-12-14 12:41:54.134125650 +0000
+@@ -0,0 +1,108 @@
++import { mkdir, mkdtemp, rm } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
++import { afterEach, beforeEach, describe, expect, it } from "vitest";
++import { sessionCacheWarming, withCacheWarmingExtension, type PiCacheWarmingStatus } from "./cacheWarming.js";
++
++const NEXT_WARM_AT = "2026-12-14T10:00:00.000Z";
++const realReply = { type: "message", message: { role: "assistant", content: [] } };
++const realRequestUsage = { type: "usage", kind: "request", usage: { cost: { total: 8 } } };
++
++function warmUsage(total: number) {
++  return { type: "usage", kind: "cache_warm", provider: "anthropic", model: "claude-opus-5-5", usage: { cost: { total } } };
++}
++
++function idleStatus(state: "scheduled" | "refreshing"): PiCacheWarmingStatus {
++  return { state, nextWarmAt: Date.parse(NEXT_WARM_AT), decision: { phase: "idle", promptTokens: 200_000 } };
++}
++
++function warmingSession(status: PiCacheWarmingStatus | undefined, branch: unknown[], entries?: unknown[]) {
++  return {
++    ...(status === undefined ? {} : { cacheWarmingStatus: status }),
++    sessionManager: { getBranch: () => branch, ...(entries === undefined ? {} : { getEntries: () => entries }) },
++  };
++}
++
++describe("sessionCacheWarming", () => {
++  it("reports an idle warming session with the cost of the current series and of the whole file", () => {
++    const branch = [warmUsage(0.5), realReply, warmUsage(0.25), warmUsage(0.125)];
++
++    expect(sessionCacheWarming(warmingSession(idleStatus("scheduled"), branch, [warmUsage(1), ...branch]))).toEqual({
++      state: "scheduled",
++      nextWarmAt: NEXT_WARM_AT,
++      promptTokens: 200_000,
++      seriesCost: 0.375,
++      totalCost: 1.875,
++    });
++  });
++
++  it("counts only cache_warm usage and sums the branch when pi lists no file entries", () => {
++    expect(sessionCacheWarming(warmingSession(idleStatus("refreshing"), [realReply, realRequestUsage, warmUsage(0.25)]))).toEqual({
++      state: "refreshing",
++      nextWarmAt: NEXT_WARM_AT,
++      promptTokens: 200_000,
++      seriesCost: 0.25,
++      totalCost: 0.25,
++    });
++  });
++
++  it("does not count a session that is not warming while idle", () => {
++    const streaming: PiCacheWarmingStatus = { state: "scheduled", nextWarmAt: 1, decision: { phase: "streaming", promptTokens: 10 } };
++    const failing = {
++      get cacheWarmingStatus(): PiCacheWarmingStatus {
++        throw new Error("status failed");
++      },
++      sessionManager: { getBranch: () => [] },
++    };
++
++    expect(sessionCacheWarming(warmingSession(undefined, [warmUsage(1)]))).toBeUndefined();
++    expect(sessionCacheWarming(warmingSession({ state: "inactive" }, [warmUsage(1)]))).toBeUndefined();
++    expect(sessionCacheWarming(warmingSession(streaming, [warmUsage(1)]))).toBeUndefined();
++    expect(sessionCacheWarming(failing)).toBeUndefined();
++  });
++});
++
++describe("withCacheWarmingExtension", () => {
++  let root = "";
++
++  beforeEach(async () => {
++    root = await mkdtemp(join(tmpdir(), "pi-web-cache-warming-"));
++    await mkdir(join(root, "agent"));
++    await mkdir(join(root, "workspace"));
++  });
++
++  afterEach(async () => {
++    await rm(root, { recursive: true, force: true });
++  });
++
++  it("keeps the options as they are without a listener", () => {
++    const options = { noContextFiles: true };
++
++    expect(withCacheWarmingExtension(options, undefined)).toBe(options);
++    expect(withCacheWarmingExtension(undefined, undefined)).toBeUndefined();
++  });
++
++  it("loads into pi a hidden observer that only names the session of each transition and never throws", async () => {
++    const seen: string[] = [];
++    const options = withCacheWarmingExtension({ noContextFiles: true }, (sessionId) => {
++      seen.push(sessionId);
++      if (sessionId === "failing") throw new Error("listener failed");
++    });
++    const loader = new DefaultResourceLoader({ cwd: join(root, "workspace"), agentDir: join(root, "agent"), noExtensions: true, ...options });
++    await loader.reload();
++    const { extensions, errors } = loader.getExtensions();
++    const observer = extensions.find((extension) => extension.path === "<inline:pi-web-cache-warming>");
++    const handler = observer?.handlers.get("cache_warming_transition")?.[0];
++    const context = (sessionId: string) => ({ sessionManager: { getSessionId: () => sessionId } });
++
++    expect(errors).toEqual([]);
++    expect(observer?.hidden).toBe(true);
++    expect([...(observer?.handlers.keys() ?? [])]).toEqual(["cache_warming_transition"]);
++    expect(observer?.tools.size).toBe(0);
++    expect(observer?.commands.size).toBe(0);
++    await handler?.({ type: "cache_warming_transition", transition: "stop", reason: "session disposed" }, context("session-1"));
++    await handler?.({ type: "cache_warming_transition", transition: "idle" }, context("failing"));
++    expect(seen).toEqual(["session-1", "failing"]);
++  });
++});
+diff -ruN -x .git a/src/server/sessions/cacheWarming.ts b/src/server/sessions/cacheWarming.ts
+--- a/src/server/sessions/cacheWarming.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessions/cacheWarming.ts	2026-12-14 19:19:59.562065750 +0000
+@@ -0,0 +1,158 @@
++import type { CreateAgentSessionServicesOptions, ExtensionAPI, InlineExtension } from "@earendil-works/pi-coding-agent";
++import type { SessionCacheWarming } from "../../shared/apiTypes.js";
++
++/**
++ * The part of pi's `AgentSession.cacheWarmingStatus` PI WEB reads. Only pi
++ * with cache warming (the `pi` recipe from `p003`) has it; upstream pi neither
++ * declares nor reports it, so its sessions never count as warming.
++ */
++export interface PiCacheWarmingStatus {
++  state: "inactive" | "scheduled" | "refreshing";
++  /** Epoch milliseconds of the next refresh. */
++  nextWarmAt?: number;
++  decision?: { phase: "streaming" | "idle"; promptTokens: number };
++}
++
++type ResourceLoaderOptions = NonNullable<CreateAgentSessionServicesOptions["resourceLoaderOptions"]>;
++
++/** What the warming numbers are read from: the session branch and, when pi lists it, the whole file. */
++interface CacheWarmingEntrySource {
++  getBranch(): readonly unknown[];
++  getEntries?(): readonly unknown[];
++}
++
++/**
++ * The slice of the extension API the warming observer subscribes through.
++ * Upstream pi types do not name `cache_warming_transition`; at run time a pi
++ * without the event keeps the handler and never calls it.
++ */
++interface CacheWarmingEventSource {
++  on(event: "cache_warming_transition", handler: (event: unknown, ctx: CacheWarmingEventContext) => void): void;
++}
++
++interface CacheWarmingEventContext {
++  sessionManager: { getSessionId(): string };
++}
++
++/** Inline extension name; pi lists it as `<inline:pi-web-cache-warming>`. */
++const CACHE_WARMING_EXTENSION_NAME = "pi-web-cache-warming";
++
++/**
++ * Resource-loader options that also load PI WEB's warming observer: a hidden
++ * inline extension with no tools, commands or prompt hooks that tells
++ * `onTransition` which session changed its warming state. pi calls the
++ * handler without awaiting it and would report its failure as a session
++ * error, so the handler never throws. Without `onTransition` the options are
++ * returned as they are.
++ */
++export function withCacheWarmingExtension(
++  options: ResourceLoaderOptions | undefined,
++  onTransition: ((sessionId: string) => void) | undefined,
++): ResourceLoaderOptions | undefined {
++  if (onTransition === undefined) return options;
++  const extension: InlineExtension = {
++    name: CACHE_WARMING_EXTENSION_NAME,
++    hidden: true,
++    factory: (pi: ExtensionAPI) => {
++      const source: unknown = pi;
++      if (!isCacheWarmingEventSource(source)) return;
++      source.on("cache_warming_transition", (_event, ctx) => {
++        try {
++          onTransition(ctx.sessionManager.getSessionId());
++        } catch {
++          // Warming must never surface as a session error; the next
++          // transition publishes the status again.
++        }
++      });
++    },
++  };
++  return { ...options, extensionFactories: [...(options?.extensionFactories ?? []), extension] };
++}
++
++/**
++ * A session's warming as PI WEB reports it, or `undefined` when it does not
++ * count: pi must keep the cache warm (`scheduled` or `refreshing`) after the
++ * agent run settled (`idle` phase). `seriesCost` sums the refreshes recorded
++ * after the last assistant message of the branch, the current series;
++ * `totalCost` sums every refresh of the session file, abandoned branches
++ * included.
++ */
++export function sessionCacheWarming(session: {
++  readonly cacheWarmingStatus?: PiCacheWarmingStatus;
++  readonly sessionManager: CacheWarmingEntrySource;
++}): SessionCacheWarming | undefined {
++  let status: PiCacheWarmingStatus | undefined;
++  try {
++    status = session.cacheWarmingStatus;
++  } catch {
++    // pi computes the status on every read; a failure there must not break
++    // the session status that embeds it.
++    return undefined;
++  }
++  if (status === undefined || status.state === "inactive" || status.decision?.phase !== "idle") return undefined;
++  const branch = session.sessionManager.getBranch();
++  const nextWarmAt = status.nextWarmAt === undefined ? undefined : isoTime(status.nextWarmAt);
++  const promptTokens = status.decision.promptTokens;
++  return {
++    state: status.state,
++    ...(nextWarmAt === undefined ? {} : { nextWarmAt }),
++    promptTokens: Number.isFinite(promptTokens) ? promptTokens : 0,
++    seriesCost: warmCost(currentSeries(branch)),
++    totalCost: warmCost(session.sessionManager.getEntries?.() ?? branch),
++  };
++}
++
++/**
++ * The model pi refreshes the cache of: pi repeats the last real request of
++ * the branch, so it is the provider and id of the last assistant message, not
++ * the model selected for the next prompt.
++ */
++export function warmedRequestModel(branch: readonly unknown[]): { provider: string; id: string } | undefined {
++  for (let index = branch.length - 1; index >= 0; index -= 1) {
++    const entry = branch[index];
++    if (!isRecord(entry) || entry["type"] !== "message") continue;
++    const message = entry["message"];
++    if (!isRecord(message) || message["role"] !== "assistant") continue;
++    const provider = message["provider"];
++    const id = message["model"];
++    return typeof provider === "string" && typeof id === "string" ? { provider, id } : undefined;
++  }
++  return undefined;
++}
++
++function isCacheWarmingEventSource(value: unknown): value is CacheWarmingEventSource {
++  return typeof value === "object" && value !== null && "on" in value && typeof value.on === "function";
++}
++
++function isoTime(epochMs: number): string | undefined {
++  const time = new Date(epochMs);
++  return Number.isNaN(time.getTime()) ? undefined : time.toISOString();
++}
++
++/** Entries after the last assistant message of the branch, where the refreshes of its request lie. */
++function currentSeries(branch: readonly unknown[]): readonly unknown[] {
++  for (let index = branch.length - 1; index >= 0; index -= 1) {
++    const entry = branch[index];
++    if (!isRecord(entry) || entry["type"] !== "message") continue;
++    const message = entry["message"];
++    if (isRecord(message) && message["role"] === "assistant") return branch.slice(index + 1);
++  }
++  return branch;
++}
++
++/** Sum of `usage.cost.total` of the `cache_warm` usage entries. */
++function warmCost(entries: readonly unknown[]): number {
++  let total = 0;
++  for (const entry of entries) {
++    if (!isRecord(entry) || entry["type"] !== "usage" || entry["kind"] !== "cache_warm") continue;
++    const usage = entry["usage"];
++    const cost = isRecord(usage) ? usage["cost"] : undefined;
++    const value = isRecord(cost) ? cost["total"] : undefined;
++    if (typeof value === "number" && Number.isFinite(value)) total += value;
++  }
++  return total;
++}
++
++function isRecord(value: unknown): value is Record<string, unknown> {
++  return typeof value === "object" && value !== null && !Array.isArray(value);
++}
+diff -ruN -x .git a/src/server/sessions/pendingAskRecovery.ts b/src/server/sessions/pendingAskRecovery.ts
+--- a/src/server/sessions/pendingAskRecovery.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessions/pendingAskRecovery.ts	2026-12-14 12:41:54.134125650 +0000
+@@ -0,0 +1,80 @@
++import { ASK_USER_ANSWERS_CUSTOM_TYPE, type AskUserQuestion, type AskUserQuestionOption, type PendingAskUser } from "../../shared/apiTypes.js";
++
++/**
++ * The `ask_user` question set a session branch leaves open, read from the
++ * entries of the session file: the latest successful `ask_user` result,
++ * unless a later `pi-web.ask.answers` message names its id or a later user
++ * message voided it. Assistant messages and other custom messages leave it
++ * open, as they leave the live ask open. A later successful result replaces
++ * an earlier one even when its details cannot be read, as the live ask was
++ * superseded then.
++ *
++ * Only the shape is checked here; `PendingAskStore.restore` validates the
++ * limits of what it reopens.
++ */
++export function openAskFromBranch(branch: readonly unknown[]): PendingAskUser | undefined {
++  let open: PendingAskUser | undefined;
++  for (const entry of branch) {
++    if (!isRecord(entry)) continue;
++    if (entry["type"] === "custom_message") {
++      const details = entry["details"];
++      if (open !== undefined && entry["customType"] === ASK_USER_ANSWERS_CUSTOM_TYPE && isRecord(details) && details["askId"] === open.askId) open = undefined;
++      continue;
++    }
++    const message = entry["type"] === "message" ? entry["message"] : undefined;
++    if (!isRecord(message)) continue;
++    if (message["role"] === "user") {
++      open = undefined;
++    } else if (message["role"] === "toolResult" && message["toolName"] === "ask_user" && message["isError"] !== true) {
++      const details = message["details"];
++      open = isRecord(details) ? parsePendingAsk(details["ask"]) : undefined;
++    }
++  }
++  return open;
++}
++
++function parsePendingAsk(value: unknown): PendingAskUser | undefined {
++  if (!isRecord(value)) return undefined;
++  const askId = value["askId"];
++  const askedAt = value["askedAt"];
++  const questions = value["questions"];
++  if (typeof askId !== "string" || typeof askedAt !== "string" || !Array.isArray(questions)) return undefined;
++  const parsed = questions.map(parseQuestion);
++  if (!parsed.every((question): question is AskUserQuestion => question !== undefined)) return undefined;
++  return { askId, askedAt, questions: parsed };
++}
++
++function parseQuestion(value: unknown): AskUserQuestion | undefined {
++  if (!isRecord(value)) return undefined;
++  const id = value["id"];
++  const question = value["question"];
++  const detail = value["detail"];
++  const options = value["options"];
++  const multiple = value["multiple"];
++  if (typeof id !== "string" || typeof question !== "string" || !Array.isArray(options)) return undefined;
++  if (!(detail === undefined || typeof detail === "string")) return undefined;
++  if (!(multiple === undefined || typeof multiple === "boolean")) return undefined;
++  const parsedOptions = options.map(parseOption);
++  if (!parsedOptions.every((option): option is AskUserQuestionOption => option !== undefined)) return undefined;
++  return {
++    id,
++    question,
++    ...(detail === undefined ? {} : { detail }),
++    options: parsedOptions,
++    ...(multiple === true ? { multiple: true } : {}),
++  };
++}
++
++function parseOption(value: unknown): AskUserQuestionOption | undefined {
++  if (!isRecord(value)) return undefined;
++  const optionValue = value["value"];
++  const label = value["label"];
++  const detail = value["detail"];
++  if (typeof optionValue !== "string" || typeof label !== "string") return undefined;
++  if (!(detail === undefined || typeof detail === "string")) return undefined;
++  return { value: optionValue, label, ...(detail === undefined ? {} : { detail }) };
++}
++
++function isRecord(value: unknown): value is Record<string, unknown> {
++  return typeof value === "object" && value !== null && !Array.isArray(value);
++}
+diff -ruN -x .git a/src/server/sessions/pendingAskStore.ts b/src/server/sessions/pendingAskStore.ts
+--- a/src/server/sessions/pendingAskStore.ts	2026-12-14 10:44:10.110868317 +0000
++++ b/src/server/sessions/pendingAskStore.ts	2026-12-14 12:41:54.142125834 +0000
+@@ -67,8 +67,9 @@
+  * the returned asks and outcomes; the store never emits anything itself.
+  *
+  * State is deliberately daemon-lifetime and in-memory. An open ask is meaningful
+- * only while the session runtime that posted it exists, and browsers rehydrate it
+- * from `SessionStatus` rather than from disk.
++ * only while a runtime of its session exists: a runtime that opens reopens the
++ * ask its session file leaves unanswered through {@link restore}, and browsers
++ * rehydrate it from `SessionStatus`.
+  */
+ export class PendingAskStore {
+   private readonly now: () => Date;
+@@ -136,6 +137,23 @@
+     return this.close(requireSessionId(sessionId), "cancelled", this.timestamp(), new Map());
+   }
+ 
++  /**
++   * Reopen an ask that a closed runtime left unanswered in its session file,
++   * under its original id and time, so a form a browser still shows stays
++   * answerable. Replaces whatever the session had open without an outcome:
++   * once a runtime opens, its session file decides which ask is open.
++   */
++  restore(sessionId: string, ask: PendingAskUser): PendingAskUser {
++    const id = requireSessionId(sessionId);
++    const restored: PendingAskUser = {
++      askId: requireId(ask.askId, "askId"),
++      askedAt: requireText(ask.askedAt, "askedAt"),
++      questions: validateQuestions(ask.questions),
++    };
++    this.openBySessionId.set(id, restored);
++    return cloneAsk(restored);
++  }
++
+   /** Drop the open ask of a session that is going away, without reporting an outcome. */
+   forgetSession(sessionId: string): void {
+     this.openBySessionId.delete(requireSessionId(sessionId));
+diff -ruN -x .git a/src/server/sessions/piSessionService.askUser.test.ts b/src/server/sessions/piSessionService.askUser.test.ts
+--- a/src/server/sessions/piSessionService.askUser.test.ts	2026-12-14 10:44:10.114868414 +0000
++++ b/src/server/sessions/piSessionService.askUser.test.ts	2026-12-14 12:41:54.398131723 +0000
+@@ -1,8 +1,8 @@
+ import { describe, expect, it, vi } from "vitest";
+ import { ASK_USER_ANSWERS_CUSTOM_TYPE } from "../../shared/apiTypes.js";
+-import { createPiWebCustomToolDefinitions, PiSessionService } from "./piSessionService.js";
++import { createPiWebCustomToolDefinitions, PiSessionService, type PiAgentSession } from "./piSessionService.js";
+ import { PendingAskStore, PendingAskValidationError } from "./pendingAskStore.js";
+-import { CapturingSessionEventHub, emptyArchiveStore, fakeRuntime, runtimeCreator, sessionGateway, sessionRecord, sessionRef, testModelRuntime } from "./piSessionService.testSupport.js";
++import { CapturingSessionEventHub, emptyArchiveStore, fakeRuntime, fakeSessionManager, runtimeCreator, sessionGateway, sessionRecord, sessionRef, testModelRuntime } from "./piSessionService.testSupport.js";
+ 
+ const TEST_AGENT_DIR = "/tmp/pi-web-test-agent";
+ const ACTIVE_SESSION_ID = "session-1";
+@@ -12,9 +12,10 @@
+ /**
+  * Service over a clocked store with sequential ask ids, so asks are named
+  * `ask-1`, `ask-2`, … and timestamps are fixed. Pass `withActiveSession` when the
+- * test needs a live runtime to deliver answers into.
++ * test needs a live runtime to deliver answers into, and `branch` for the
++ * session file entries that runtime opens with.
+  */
+-function askService(options: { withActiveSession?: boolean } = {}) {
++function askService(options: { withActiveSession?: boolean; branch?: unknown[] } = {}) {
+   const store = new PendingAskStore({
+     now: () => new Date("2026-02-01T10:00:00.000Z"),
+     createAskId: (() => {
+@@ -22,7 +23,8 @@
+       return () => { next += 1; return `ask-${next.toString()}`; };
+     })(),
+   });
+-  const fake = fakeRuntime(ACTIVE_SESSION_ID);
++  const branch = options.branch;
++  const fake = fakeRuntime(ACTIVE_SESSION_ID, branch === undefined ? {} : { sessionManager: fakeSessionManager("/workspace", { getBranch: () => [...branch] }) });
+   const events = new CapturingSessionEventHub();
+   const service = new PiSessionService(events, {
+     agentDir: TEST_AGENT_DIR,
+@@ -162,6 +164,105 @@
+     await service.dispose();
+   });
+ });
++
++describe("PiSessionService ask restore from the session file", () => {
++  const askedAt = "2026-01-31T09:00:00.000Z";
++  const askResult = (askId: string) => ({ type: "message", message: { role: "toolResult", toolName: "ask_user", isError: false, content: [], details: { ask: { askId, askedAt, questions } } } });
++  const failedAskResult = { type: "message", message: { role: "toolResult", toolName: "ask_user", isError: true, content: [] } };
++  const answers = (askId: string) => ({ type: "custom_message", customType: ASK_USER_ANSWERS_CUSTOM_TYPE, content: "", display: true, details: { askId } });
++  const userMessage = { type: "message", message: { role: "user", content: "Use Postgres" } };
++  const assistantMessage = { type: "message", message: { role: "assistant", content: [] } };
++  const otherCustomMessage = { type: "custom_message", customType: "pi-web.subsession.completed", content: "", display: true, details: {} };
++
++  it("reopens the branch's unanswered ask under its id when the runtime opens, and its answers reach the model", async () => {
++    const { service, fake } = askService({ withActiveSession: true, branch: [askResult("ask-old"), assistantMessage] });
++
++    const status = await service.status(sessionRef(ACTIVE_SESSION_ID));
++    const response = await service.submitAsk(sessionRef(ACTIVE_SESSION_ID), "ask-old", { answers: [{ id: "db", values: ["pg"] }] });
++
++    expect(status.pendingAsk).toEqual({ askId: "ask-old", askedAt, questions });
++    expect(response).toMatchObject({ result: "closed", outcome: { askId: "ask-old", reason: "submitted" } });
++    expect(fake.calls.sendCustomMessage[0]?.message.details).toMatchObject({ askId: "ask-old", reason: "submitted" });
++    await service.dispose();
++  });
++
++  it("restores the latest successful ask unless its answers or a later user message closed it", async () => {
++    const cases: { branch: unknown[]; askId: string | undefined }[] = [
++      { branch: [askResult("ask-a"), answers("ask-a")], askId: undefined },
++      { branch: [askResult("ask-a"), userMessage], askId: undefined },
++      { branch: [askResult("ask-a"), askResult("ask-b"), answers("ask-a")], askId: "ask-b" },
++      { branch: [askResult("ask-a"), failedAskResult], askId: "ask-a" },
++      { branch: [askResult("ask-a"), otherCustomMessage, assistantMessage], askId: "ask-a" },
++    ];
++    for (const { branch, askId } of cases) {
++      const { service } = askService({ withActiveSession: true, branch });
++
++      const status = await service.status(sessionRef(ACTIVE_SESSION_ID));
++
++      expect(status.pendingAsk?.askId).toBe(askId);
++      await service.dispose();
++    }
++  });
++
++  it("closes the ask of the branch the runtime leaves for a branch of the same session without one", async () => {
++    const { service, fake } = askService({ withActiveSession: true, branch: [askResult("ask-a")] });
++    let rebindSession: ((session: PiAgentSession) => Promise<void>) | undefined;
++    fake.runtime.setRebindSession = (callback) => { rebindSession = callback; };
++
++    const before = await service.status(sessionRef(ACTIVE_SESSION_ID));
++    const replacement = fakeRuntime(ACTIVE_SESSION_ID, { sessionManager: fakeSessionManager("/workspace", { getBranch: () => [userMessage, assistantMessage] }) });
++    Object.defineProperty(fake.runtime, "session", { configurable: true, value: replacement.session });
++    await rebindSession?.(replacement.session);
++    const after = await service.status(sessionRef(ACTIVE_SESSION_ID));
++
++    expect(before.pendingAsk?.askId).toBe("ask-a");
++    expect(rebindSession).toBeDefined();
++    expect(after.pendingAsk).toBeUndefined();
++    await service.dispose();
++  });
++
++  it("closes the ask of the session the runtime leaves for another one", async () => {
++    const { service, fake, store } = askService({ withActiveSession: true, branch: [askResult("ask-a")] });
++    let rebindSession: ((session: PiAgentSession) => Promise<void>) | undefined;
++    fake.runtime.setRebindSession = (callback) => { rebindSession = callback; };
++
++    const before = await service.status(sessionRef(ACTIVE_SESSION_ID));
++    const forked = fakeRuntime("forked-session", { sessionManager: fakeSessionManager("/workspace", { getBranch: () => [userMessage, assistantMessage] }) });
++    Object.defineProperty(fake.runtime, "session", { configurable: true, value: forked.session });
++    await rebindSession?.(forked.session);
++
++    expect(before.pendingAsk?.askId).toBe("ask-a");
++    expect(rebindSession).toBeDefined();
++    expect(store.pendingAsk(ACTIVE_SESSION_ID)).toBeUndefined();
++    expect(store.pendingAsk("forked-session")).toBeUndefined();
++    await service.dispose();
++  });
++
++  it("does not reopen the ask of an archived session, which opens read-only and takes no answers", async () => {
++    const fake = fakeRuntime(ACTIVE_SESSION_ID, { sessionManager: fakeSessionManager("/workspace", { getBranch: () => [askResult("ask-a")] }) });
++    const archived = { sessionId: ACTIVE_SESSION_ID, cwd: "/workspace", archivedAt: "2026-01-02T00:00:00.000Z", archivePath: "/archive/session-1.jsonl" };
++    const service = new PiSessionService(new CapturingSessionEventHub(), {
++      agentDir: TEST_AGENT_DIR,
++      modelRuntime: testModelRuntime,
++      sessionManager: sessionGateway([]),
++      archiveStore: {
++        ...emptyArchiveStore(),
++        get: (sessionId) => Promise.resolve(sessionId === ACTIVE_SESSION_ID ? archived : undefined),
++        isArchived: () => Promise.resolve(true),
++      },
++      createAgentRuntime: runtimeCreator(fake.runtime),
++      pendingAskStore: new PendingAskStore(),
++      askUserEnabled: true,
++      heartbeatIntervalMs: 60_000,
++    });
++
++    const status = await service.status(sessionRef(ACTIVE_SESSION_ID));
++
++    expect(fake.calls.bindExtensions).toHaveLength(1);
++    expect(status.pendingAsk).toBeUndefined();
++    await service.dispose();
++  });
++});
+ 
+ describe("PiSessionService.submitAsk", () => {
+   it("delivers a custom answer as a follow-up message that wakes the session", async () => {
+diff -ruN -x .git a/src/server/sessions/piSessionService.cacheWarming.test.ts b/src/server/sessions/piSessionService.cacheWarming.test.ts
+--- a/src/server/sessions/piSessionService.cacheWarming.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/server/sessions/piSessionService.cacheWarming.test.ts	2026-12-14 20:04:06.700554318 +0000
+@@ -0,0 +1,592 @@
++import { describe, expect, it } from "vitest";
++import { WorkspaceActivityService } from "../activity/workspaceActivityService.js";
++import type { PiCacheWarmingStatus } from "./cacheWarming.js";
++import { PiSessionService, type PiAgentSession } from "./piSessionService.js";
++import { SessionNotificationStore } from "./sessionNotificationStore.js";
++import { CapturingSessionEventHub, fakeRuntime, fakeSessionManager, runtimeCreator, sessionGateway, sessionRecord, sessionRef, TEST_MODEL_ID, TEST_MODEL_PROVIDER, testModel, testModelRuntime } from "./piSessionService.testSupport.js";
++
++const TEST_AGENT_DIR = "/tmp/pi-web-test-agent";
++const SESSION_ID = "warming-session";
++const WARMING: PiCacheWarmingStatus = { state: "scheduled", nextWarmAt: Date.parse("2026-12-14T10:00:00.000Z"), decision: { phase: "idle", promptTokens: 200_000 } };
++const INACTIVE: PiCacheWarmingStatus = { state: "inactive" };
++const STREAMING: PiCacheWarmingStatus = { ...WARMING, decision: { phase: "streaming", promptTokens: 10 } };
++
++/**
++ * Service over one runtime of `SESSION_ID` whose pi warming status the test
++ * sets through `setWarming`, as pi computes it on every read.
++ */
++function warmingService(patch: Parameters<typeof fakeRuntime>[1] = {}, options: { heartbeatIntervalMs?: number; workspaceActivity?: WorkspaceActivityService } = {}) {
++  const hub = new CapturingSessionEventHub();
++  const fake = fakeRuntime(SESSION_ID, patch);
++  let warming = WARMING;
++  Object.defineProperty(fake.session, "cacheWarmingStatus", { configurable: true, get: () => warming });
++  const service = new PiSessionService(hub, {
++    agentDir: TEST_AGENT_DIR,
++    modelRuntime: testModelRuntime,
++    notificationStore: new SessionNotificationStore({ daemonInstanceId: "daemon-cache-warming-test", now: () => new Date("2026-12-14T09:00:00.000Z") }),
++    createAgentRuntime: runtimeCreator(fake.runtime),
++    sessionManager: sessionGateway([sessionRecord(SESSION_ID)]),
++    heartbeatIntervalMs: options.heartbeatIntervalMs ?? 60_000,
++    ...(options.workspaceActivity === undefined ? {} : { workspaceActivity: options.workspaceActivity }),
++  });
++  const setWarming = (status: PiCacheWarmingStatus) => { warming = status; };
++  return { service, fake, hub, setWarming };
++}
++
++/** The last status of a session the browsers received through the global stream. */
++function lastGlobalStatus(hub: CapturingSessionEventHub, sessionId: string) {
++  return hub.globalEvents.flatMap((event) => event.type === "status.update" && event.status.sessionId === sessionId ? [event.status] : []).at(-1);
++}
++
++describe("PiSessionService.stopCacheWarming", () => {
++  it("closes the runtime of an idle warming session and keeps its notifications for the next open", async () => {
++    const { service, fake } = warmingService();
++    await service.status(sessionRef(SESSION_ID));
++    fake.session.extensionRunner.getUIContext().notify("subsession finished", "warning");
++
++    const response = await service.stopCacheWarming(sessionRef(SESSION_ID));
++
++    expect(response).toEqual({ stopped: true });
++    expect(fake.calls.dispose).toBe(1);
++    expect(service.activeCount()).toBe(0);
++    expect(service.notificationInbox(sessionRef(SESSION_ID)).notifications.map((entry) => entry.message)).toEqual(["subsession finished"]);
++    await service.dispose();
++  });
++
++  it("keeps the notifications of the closed runtime visible after the session opens again, until they are dismissed", async () => {
++    const { service, fake } = warmingService();
++    await service.status(sessionRef(SESSION_ID));
++    fake.session.extensionRunner.getUIContext().notify("subsession finished", "warning");
++    const messages = () => service.notificationInbox(sessionRef(SESSION_ID)).notifications.map((entry) => entry.message);
++
++    expect(await service.stopCacheWarming(sessionRef(SESSION_ID))).toEqual({ stopped: true });
++    await service.status(sessionRef(SESSION_ID));
++    expect(service.activeCount()).toBe(1);
++    expect(messages()).toEqual(["subsession finished"]);
++
++    await service.status(sessionRef(SESSION_ID));
++    expect(messages()).toEqual(["subsession finished"]);
++    const inbox = service.notificationInbox(sessionRef(SESSION_ID));
++    service.dismissNotification(sessionRef(SESSION_ID), { daemonInstanceId: inbox.daemonInstanceId, notificationId: inbox.notifications[0]?.id ?? "" });
++    expect(messages()).toEqual([]);
++    await service.dispose();
++  });
++
++  it("keeps the notifications through several stops and reopens, but not past an ordinary stop", async () => {
++    const { service, fake } = warmingService();
++    await service.status(sessionRef(SESSION_ID));
++    fake.session.extensionRunner.getUIContext().notify("first", "info");
++    const messages = () => service.notificationInbox(sessionRef(SESSION_ID)).notifications.map((entry) => entry.message);
++
++    await service.stopCacheWarming(sessionRef(SESSION_ID));
++    await service.status(sessionRef(SESSION_ID));
++    await service.stopCacheWarming(sessionRef(SESSION_ID));
++    await service.status(sessionRef(SESSION_ID));
++    expect(messages()).toEqual(["first"]);
++
++    await service.stop(sessionRef(SESSION_ID));
++    await service.status(sessionRef(SESSION_ID));
++    expect(messages()).toEqual([]);
++    await service.dispose();
++  });
++
++  it("does not carry the notifications of a warming stop over an ordinary stop before the reopen", async () => {
++    const { service, fake } = warmingService();
++    await service.status(sessionRef(SESSION_ID));
++    fake.session.extensionRunner.getUIContext().notify("first", "info");
++
++    await service.stopCacheWarming(sessionRef(SESSION_ID));
++    await service.stop(sessionRef(SESSION_ID));
++    await service.status(sessionRef(SESSION_ID));
++
++    expect(service.notificationInbox(sessionRef(SESSION_ID)).notifications).toEqual([]);
++    await service.dispose();
++  });
++
++  it("leaves running a session that works, has a prompt accepted, does not warm or has no runtime", async () => {
++    const busy: Parameters<typeof fakeRuntime>[1][] = [{ isStreaming: true }, { isBashRunning: true }, { isCompacting: true }, { pendingMessageCount: 1 }];
++    for (const patch of busy) {
++      const { service, fake } = warmingService(patch);
++      await service.status(sessionRef(SESSION_ID));
++
++      expect(await service.stopCacheWarming(sessionRef(SESSION_ID))).toEqual({ stopped: false });
++      expect(fake.calls.dispose).toBe(0);
++      await service.dispose();
++    }
++    for (const status of [INACTIVE, STREAMING]) {
++      const { service, fake, setWarming } = warmingService();
++      await service.status(sessionRef(SESSION_ID));
++      setWarming(status);
++
++      expect(await service.stopCacheWarming(sessionRef(SESSION_ID))).toEqual({ stopped: false });
++      expect(fake.calls.dispose).toBe(0);
++      await service.dispose();
++    }
++    const accepted = warmingService();
++    await accepted.service.prompt(sessionRef(SESSION_ID), "hello");
++
++    expect(await accepted.service.stopCacheWarming(sessionRef(SESSION_ID))).toEqual({ stopped: false });
++    expect(accepted.fake.calls.dispose).toBe(0);
++    await accepted.service.dispose();
++    const { service, fake } = warmingService();
++
++    expect(await service.stopCacheWarming(sessionRef(SESSION_ID))).toEqual({ stopped: false });
++    expect(service.activeCount()).toBe(0);
++    expect(fake.calls.dispose).toBe(0);
++    await service.dispose();
++  });
++});
++
++describe("PiSessionService.stopCacheWarming after the agent ran", () => {
++  const openers = {
++    "a status": (service: PiSessionService) => service.status(sessionRef(SESSION_ID)),
++    "a prompt": (service: PiSessionService) => service.prompt(sessionRef(SESSION_ID), "hello"),
++  };
++
++  for (const [name, open] of Object.entries(openers)) {
++    it(`closes a warming session whose runtime ${name} opened once the run ended, though a late event marked it active`, async () => {
++      const { service, fake } = warmingService();
++      await open(service);
++      await new Promise((resolve) => setTimeout(resolve, 0));
++
++      fake.session.isStreaming = true;
++      fake.emit({ type: "agent_start" });
++      expect(await service.stopCacheWarming(sessionRef(SESSION_ID))).toEqual({ stopped: false });
++      fake.emit({ type: "agent_end", messages: [] });
++      fake.emit({ type: "queue_update", steering: [], followUp: [] });
++      fake.session.isStreaming = false;
++
++      expect(await service.stopCacheWarming(sessionRef(SESSION_ID))).toEqual({ stopped: true });
++      expect(fake.calls.dispose).toBe(1);
++      await service.dispose();
++    });
++  }
++
++  it("leaves a session running between an accepted prompt and its run, whatever the late events say", async () => {
++    const { service, fake } = warmingService();
++    await service.prompt(sessionRef(SESSION_ID), "hello");
++    fake.emit({ type: "queue_update", steering: [], followUp: [] });
++
++    expect(await service.stopCacheWarming(sessionRef(SESSION_ID))).toEqual({ stopped: false });
++    expect(fake.calls.dispose).toBe(0);
++    await service.dispose();
++  });
++
++  it("closes a warming session whose prompt settled without starting a run once a heartbeat passed", async () => {
++    const { service, fake } = warmingService({}, { heartbeatIntervalMs: 10 });
++    await service.prompt(sessionRef(SESSION_ID), "/extension-command");
++    await new Promise((resolve) => setTimeout(resolve, 100));
++
++    expect(await service.stopCacheWarming(sessionRef(SESSION_ID))).toEqual({ stopped: true });
++    expect(fake.calls.dispose).toBe(1);
++    await service.dispose();
++  });
++
++  it("closes a warming session whose prompt failed", async () => {
++    const { service, fake } = warmingService();
++    fake.session.prompt = () => Promise.reject(new Error("input hook failed"));
++    await service.prompt(sessionRef(SESSION_ID), "hello");
++    await new Promise((resolve) => setTimeout(resolve, 0));
++
++    expect(await service.stopCacheWarming(sessionRef(SESSION_ID))).toEqual({ stopped: true });
++    await service.dispose();
++  });
++});
++
++describe("PiSessionService runtime close and the workspace activity", () => {
++  const closers = {
++    "stopping warming": (service: PiSessionService) => service.stopCacheWarming(sessionRef(SESSION_ID)),
++    "stopping the session": (service: PiSessionService) => service.stop(sessionRef(SESSION_ID)),
++  };
++
++  for (const [name, close] of Object.entries(closers)) {
++    it(`keeps no record of the session after ${name}, though closing its queue publishes a status`, async () => {
++      const workspaceActivity = new WorkspaceActivityService();
++      const { service, fake } = warmingService({}, { workspaceActivity });
++      fake.session.clearQueue = () => {
++        fake.emit({ type: "queue_update", steering: [], followUp: [] });
++        return { steering: [], followUp: [] };
++      };
++      await service.status(sessionRef(SESSION_ID));
++      expect(workspaceActivity.snapshot().workspaces).toMatchObject([{ hasCacheWarming: true }]);
++
++      await close(service);
++
++      expect(workspaceActivity.snapshot()).toEqual({ workspaces: [] });
++      await service.dispose();
++    });
++  }
++});
++
++describe("PiSessionService warming of a session that works", () => {
++  it("shows no warming while pi-web counts the session as working, and shows it again after the work", async () => {
++    const { service, fake, hub } = warmingService();
++    await service.status(sessionRef(SESSION_ID));
++    expect((await service.cacheWarmingSessions()).sessions.map((entry) => entry.sessionId)).toEqual([SESSION_ID]);
++
++    fake.session.isBashRunning = true;
++    fake.emit({ type: "queue_update", steering: [], followUp: [] });
++    expect(lastGlobalStatus(hub, SESSION_ID)?.cacheWarming).toBeUndefined();
++    expect((await service.status(sessionRef(SESSION_ID))).cacheWarming).toBeUndefined();
++    expect((await service.cacheWarmingSessions()).sessions).toEqual([]);
++    expect(await service.stopCacheWarming(sessionRef(SESSION_ID))).toEqual({ stopped: false });
++
++    fake.session.isBashRunning = false;
++    fake.emit({ type: "queue_update", steering: [], followUp: [] });
++    expect(lastGlobalStatus(hub, SESSION_ID)?.cacheWarming).toMatchObject({ state: "scheduled" });
++    expect((await service.cacheWarmingSessions()).sessions.map((entry) => entry.sessionId)).toEqual([SESSION_ID]);
++    await service.dispose();
++  });
++
++  for (const [name, patch] of Object.entries({ compaction: { isCompacting: true }, "a queued message": { pendingMessageCount: 1 }, "an agent run": { isStreaming: true } })) {
++    it(`shows no warming during ${name} and lists no such session`, async () => {
++      const { service } = warmingService(patch);
++
++      expect((await service.status(sessionRef(SESSION_ID))).cacheWarming).toBeUndefined();
++      expect((await service.cacheWarmingSessions()).sessions).toEqual([]);
++      await service.dispose();
++    });
++  }
++
++  it("shows no warming between an accepted prompt and its run, then follows pi again", async () => {
++    const { service, fake, hub } = warmingService();
++    await service.prompt(sessionRef(SESSION_ID), "hello");
++
++    expect((await service.status(sessionRef(SESSION_ID))).cacheWarming).toBeUndefined();
++    expect((await service.cacheWarmingSessions()).sessions).toEqual([]);
++    fake.emit({ type: "agent_start" });
++    fake.emit({ type: "agent_end", messages: [] });
++    expect(lastGlobalStatus(hub, SESSION_ID)?.cacheWarming).toMatchObject({ state: "scheduled" });
++    expect((await service.cacheWarmingSessions()).sessions.map((entry) => entry.sessionId)).toEqual([SESSION_ID]);
++    await service.dispose();
++  });
++
++  it("puts the flame out when a session that began warming only after its work closes", async () => {
++    const { service, fake, hub, setWarming } = warmingService({ isBashRunning: true });
++    await service.status(sessionRef(SESSION_ID));
++    expect(lastGlobalStatus(hub, SESSION_ID)?.cacheWarming).toBeUndefined();
++    fake.session.isBashRunning = false;
++    fake.emit({ type: "queue_update", steering: [], followUp: [] });
++    expect(lastGlobalStatus(hub, SESSION_ID)?.cacheWarming).toBeDefined();
++
++    await service.stop(sessionRef(SESSION_ID));
++    setWarming(INACTIVE);
++    service.handleCacheWarmingTransition(SESSION_ID);
++
++    expect(lastGlobalStatus(hub, SESSION_ID)?.cacheWarming).toBeUndefined();
++    await service.dispose();
++  });
++});
++
++describe("PiSessionService flame after the end of work that hid it", () => {
++  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
++
++  /** A warming idle session whose flame the test hid by `hide` and expects back after `end`. */
++  async function hiddenFlame(patch: Parameters<typeof fakeRuntime>[1] = {}) {
++    const context = warmingService(patch);
++    await context.service.status(sessionRef(SESSION_ID));
++    expect(lastGlobalStatus(context.hub, SESSION_ID)?.cacheWarming).toBeDefined();
++    return context;
++  }
++
++  it("brings the flame back when the prompt the browser accepted fails before the agent starts", async () => {
++    const { service, fake, hub } = await hiddenFlame();
++    let reject!: (error: Error) => void;
++    fake.session.prompt = () => new Promise<void>((_resolve, rejectPrompt) => { reject = rejectPrompt; });
++    await service.prompt(sessionRef(SESSION_ID), "hello");
++    fake.emit({ type: "queue_update", steering: [], followUp: [] });
++    expect(lastGlobalStatus(hub, SESSION_ID)?.cacheWarming).toBeUndefined();
++
++    reject(new Error("input hook failed"));
++    await settle();
++
++    expect(hub.globalEvents.some((event) => event.type === "activity.update" && event.activity.phase === "error")).toBe(true);
++    expect(lastGlobalStatus(hub, SESSION_ID)?.cacheWarming).toMatchObject({ state: "scheduled" });
++    expect(hub.sessionEvents.some(({ event }) => event.type === "status.update" && event.status.cacheWarming !== undefined)).toBe(true);
++    expect((await service.cacheWarmingSessions()).sessions.map((entry) => entry.sessionId)).toEqual([SESSION_ID]);
++    await service.dispose();
++  });
++
++  it("brings the flame back when the prompt settles without an agent run, without waiting for a heartbeat", async () => {
++    const { service, fake, hub } = await hiddenFlame();
++    let resolve!: () => void;
++    fake.session.prompt = () => new Promise<void>((resolvePrompt) => { resolve = resolvePrompt; });
++    await service.prompt(sessionRef(SESSION_ID), "/extension-command");
++    fake.emit({ type: "queue_update", steering: [], followUp: [] });
++    expect(lastGlobalStatus(hub, SESSION_ID)?.cacheWarming).toBeUndefined();
++
++    resolve();
++    await settle();
++
++    expect(lastGlobalStatus(hub, SESSION_ID)?.cacheWarming).toMatchObject({ state: "scheduled" });
++    await service.dispose();
++  });
++
++  it("publishes no extra status when a prompt settles after the agent run it started", async () => {
++    const { service, fake, hub } = await hiddenFlame();
++    let resolve!: () => void;
++    fake.session.prompt = () => new Promise<void>((resolvePrompt) => { resolve = resolvePrompt; });
++    await service.prompt(sessionRef(SESSION_ID), "hello");
++    fake.emit({ type: "agent_start" });
++    fake.emit({ type: "agent_end", messages: [] });
++    const statusCount = () => hub.globalEvents.filter((event) => event.type === "status.update").length;
++    const before = statusCount();
++
++    resolve();
++    await settle();
++
++    expect(statusCount()).toBe(before);
++    await service.dispose();
++  });
++
++  it("keeps the flame hidden when the prompt fails but another accepted prompt still waits for its run", async () => {
++    const { service, fake, hub } = await hiddenFlame();
++    const rejects: ((error: Error) => void)[] = [];
++    fake.session.prompt = () => new Promise<void>((_resolve, reject) => { rejects.push(reject); });
++    await service.prompt(sessionRef(SESSION_ID), "first");
++    await service.prompt(sessionRef(SESSION_ID), "second");
++    fake.emit({ type: "queue_update", steering: [], followUp: [] });
++
++    rejects[0]?.(new Error("input hook failed"));
++    await settle();
++
++    expect(lastGlobalStatus(hub, SESSION_ID)?.cacheWarming).toBeUndefined();
++    rejects[1]?.(new Error("input hook failed"));
++    await settle();
++    expect(lastGlobalStatus(hub, SESSION_ID)?.cacheWarming).toBeDefined();
++    await service.dispose();
++  });
++
++  it("shows no flame again for a prompt that failed once the session has started working", async () => {
++    const { service, fake, hub } = await hiddenFlame();
++    fake.session.prompt = () => {
++      fake.session.isStreaming = true;
++      return Promise.reject(new Error("model failed"));
++    };
++    await service.prompt(sessionRef(SESSION_ID), "hello");
++    await settle();
++
++    expect(lastGlobalStatus(hub, SESSION_ID)?.cacheWarming).toBeUndefined();
++    await service.dispose();
++  });
++
++  for (const [name, result] of Object.entries({
++    "a finished shell command": () => Promise.resolve({ output: "", exitCode: 0, cancelled: false, truncated: false }),
++    "a failed shell command": () => Promise.reject(new Error("spawn failed")),
++  })) {
++    it(`brings the flame back after ${name}`, async () => {
++      const { service, fake, hub } = await hiddenFlame();
++      let finish!: () => void;
++      fake.session.executeBash = () => new Promise((resolve, reject) => {
++        fake.session.isBashRunning = true;
++        finish = () => {
++          fake.session.isBashRunning = false;
++          result().then(resolve, reject);
++        };
++      });
++      await service.shell(sessionRef(SESSION_ID), "!sleep 1");
++      fake.emit({ type: "queue_update", steering: [], followUp: [] });
++      expect(lastGlobalStatus(hub, SESSION_ID)?.cacheWarming).toBeUndefined();
++
++      finish();
++      await settle();
++
++      expect(lastGlobalStatus(hub, SESSION_ID)?.cacheWarming).toMatchObject({ state: "scheduled" });
++      await service.dispose();
++    });
++  }
++
++  it("brings the flame back after compaction and after the queued messages are sent", async () => {
++    const { service, fake, hub } = await hiddenFlame();
++    fake.session.isCompacting = true;
++    fake.emit({ type: "compaction_start", reason: "manual" });
++    expect(lastGlobalStatus(hub, SESSION_ID)?.cacheWarming).toBeUndefined();
++
++    fake.session.isCompacting = false;
++    fake.session.pendingMessageCount = 1;
++    fake.emit({ type: "compaction_end", reason: "manual", aborted: false, willRetry: false });
++    expect(lastGlobalStatus(hub, SESSION_ID)?.cacheWarming).toBeUndefined();
++    fake.session.pendingMessageCount = 0;
++    fake.emit({ type: "queue_update", steering: [], followUp: [] });
++
++    expect(lastGlobalStatus(hub, SESSION_ID)?.cacheWarming).toMatchObject({ state: "scheduled" });
++    await service.dispose();
++  });
++});
++
++describe("PiSessionService.handleCacheWarmingTransition", () => {
++  it("puts the flame out when a transition arrives while the closing runtime waits for session_shutdown", async () => {
++    const { service, fake, hub, setWarming } = warmingService();
++    await service.status(sessionRef(SESSION_ID));
++    service.handleCacheWarmingTransition(SESSION_ID);
++    let finishShutdown: () => void = () => undefined;
++    fake.runtime.dispose = () => new Promise<void>((resolve) => { finishShutdown = resolve; });
++
++    const closing = service.stopCacheWarming(sessionRef(SESSION_ID));
++    await new Promise((resolve) => setTimeout(resolve, 0));
++    expect(service.activeCount()).toBe(0);
++    service.handleCacheWarmingTransition(SESSION_ID);
++    expect(lastGlobalStatus(hub, SESSION_ID)?.cacheWarming).toBeDefined();
++    setWarming(INACTIVE);
++    service.handleCacheWarmingTransition(SESSION_ID);
++    finishShutdown();
++    await closing;
++
++    expect(lastGlobalStatus(hub, SESSION_ID)?.cacheWarming).toBeUndefined();
++    await service.dispose();
++  });
++
++  it("publishes warming and puts the flame out when the closed runtime reports its stop", async () => {
++    const { service, hub, setWarming } = warmingService();
++    await service.status(sessionRef(SESSION_ID));
++
++    service.handleCacheWarmingTransition(SESSION_ID);
++    const warming = lastGlobalStatus(hub, SESSION_ID);
++    await service.stop(sessionRef(SESSION_ID));
++    setWarming(INACTIVE);
++    service.handleCacheWarmingTransition(SESSION_ID);
++    const stopped = lastGlobalStatus(hub, SESSION_ID);
++
++    expect(warming?.cacheWarming).toMatchObject({ state: "scheduled", promptTokens: 200_000 });
++    expect(stopped).toBeDefined();
++    expect(stopped).not.toBe(warming);
++    expect(stopped?.cacheWarming).toBeUndefined();
++    await service.dispose();
++  });
++
++  it("puts the flame out for a session the runtime left for another one", async () => {
++    const { service, fake, hub, setWarming } = warmingService();
++    let rebindSession: ((session: PiAgentSession) => Promise<void>) | undefined;
++    fake.runtime.setRebindSession = (callback) => { rebindSession = callback; };
++    await service.status(sessionRef(SESSION_ID));
++    service.handleCacheWarmingTransition(SESSION_ID);
++
++    const replacement = fakeRuntime("forked-session");
++    Object.defineProperty(fake.runtime, "session", { configurable: true, value: replacement.session });
++    await rebindSession?.(replacement.session);
++    setWarming(INACTIVE);
++    service.handleCacheWarmingTransition(SESSION_ID);
++
++    expect(rebindSession).toBeDefined();
++    expect(lastGlobalStatus(hub, SESSION_ID)?.cacheWarming).toBeUndefined();
++    await service.dispose();
++  });
++
++  it("publishes nothing for a session that neither runs nor warmed", async () => {
++    const { service, hub } = warmingService();
++
++    service.handleCacheWarmingTransition("unknown-session");
++
++    expect(lastGlobalStatus(hub, "unknown-session")).toBeUndefined();
++    await service.dispose();
++  });
++});
++
++describe("PiSessionService model of a warming row", () => {
++  const OTHER_MODEL_ID = "claude-haiku-4-5-20251001";
++  const DATED_ID = "claude-sonnet-5-20991231";
++
++  function assistantEntry(provider: string, model: string) {
++    return { type: "message", message: { role: "assistant", provider, model } };
++  }
++
++  /** A warming session whose branch holds `branch` and whose next prompt is meant for the test model unless `selected` is null. */
++  function warmingOn(branch: unknown[], selected: PiAgentSession["model"] | null = testModel()) {
++    const sessionManager = fakeSessionManager("/workspace", { getBranch: () => branch });
++    return { ...warmingService({ sessionManager, model: selected ?? undefined }), branch };
++  }
++
++  async function rowModel(service: PiSessionService) {
++    return (await service.cacheWarmingSessions()).sessions[0]?.model;
++  }
++
++  it("shows the model of the last request, not the model selected afterwards without a prompt", async () => {
++    const other = testModelRuntime.getModel(TEST_MODEL_PROVIDER, OTHER_MODEL_ID);
++    if (other === undefined) throw new Error("other test model not found");
++    const { service, fake } = warmingOn([assistantEntry(TEST_MODEL_PROVIDER, TEST_MODEL_ID)]);
++    await service.status(sessionRef(SESSION_ID));
++    expect(await rowModel(service)).toMatchObject({ provider: TEST_MODEL_PROVIDER, id: TEST_MODEL_ID, name: testModel().name });
++
++    fake.session.model = other;
++
++    expect(await rowModel(service)).toMatchObject({ provider: TEST_MODEL_PROVIDER, id: TEST_MODEL_ID, name: testModel().name });
++    await service.dispose();
++  });
++
++  it("shows the new model once a request on it has settled and a new period warms it", async () => {
++    const other = testModelRuntime.getModel(TEST_MODEL_PROVIDER, OTHER_MODEL_ID);
++    if (other === undefined) throw new Error("other test model not found");
++    const { service, fake, branch } = warmingOn([assistantEntry(TEST_MODEL_PROVIDER, TEST_MODEL_ID)]);
++    await service.status(sessionRef(SESSION_ID));
++    fake.session.model = other;
++    branch.push(assistantEntry(TEST_MODEL_PROVIDER, OTHER_MODEL_ID));
++
++    expect(await rowModel(service)).toMatchObject({ provider: TEST_MODEL_PROVIDER, id: OTHER_MODEL_ID, name: other.name });
++    await service.dispose();
++  });
++
++  it("takes the last assistant message of the branch among other entries", async () => {
++    const { service } = warmingOn([
++      assistantEntry(TEST_MODEL_PROVIDER, OTHER_MODEL_ID),
++      assistantEntry(TEST_MODEL_PROVIDER, TEST_MODEL_ID),
++      { type: "message", message: { role: "user", content: "next" } },
++      { type: "usage", kind: "cache_warm", provider: TEST_MODEL_PROVIDER, model: OTHER_MODEL_ID },
++    ], null);
++    await service.status(sessionRef(SESSION_ID));
++
++    expect(await rowModel(service)).toMatchObject({ provider: TEST_MODEL_PROVIDER, id: TEST_MODEL_ID });
++    await service.dispose();
++  });
++
++  it("names the model of the request by provider and id when the registry does not know it", async () => {
++    const otherProvider = warmingOn([assistantEntry("gone-provider", "gone-model")]);
++    await otherProvider.service.status(sessionRef(SESSION_ID));
++    expect(await rowModel(otherProvider.service)).toEqual({ provider: "gone-provider", id: "gone-model" });
++    await otherProvider.service.dispose();
++
++    const noSelected = warmingOn([assistantEntry(TEST_MODEL_PROVIDER, DATED_ID)], null);
++    await noSelected.service.status(sessionRef(SESSION_ID));
++    expect(await rowModel(noSelected.service)).toEqual({ provider: TEST_MODEL_PROVIDER, id: DATED_ID });
++    await noSelected.service.dispose();
++  });
++
++  it("shows the selected model of the same provider for a dated id the registry does not know", async () => {
++    const { service } = warmingOn([assistantEntry(TEST_MODEL_PROVIDER, DATED_ID)]);
++    await service.status(sessionRef(SESSION_ID));
++
++    expect(await rowModel(service)).toMatchObject({ provider: TEST_MODEL_PROVIDER, id: TEST_MODEL_ID, name: testModel().name });
++    await service.dispose();
++  });
++
++  it("takes the selected model of the same provider, whichever it is, for an unknown id", async () => {
++    const other = testModelRuntime.getModel(TEST_MODEL_PROVIDER, OTHER_MODEL_ID);
++    if (other === undefined) throw new Error("other test model not found");
++    const { service } = warmingOn([assistantEntry(TEST_MODEL_PROVIDER, DATED_ID)], other);
++    await service.status(sessionRef(SESSION_ID));
++
++    expect(await rowModel(service)).toMatchObject({ provider: TEST_MODEL_PROVIDER, id: OTHER_MODEL_ID, name: other.name });
++    await service.dispose();
++  });
++
++  it("does not take the selected model of another provider for an unknown id", async () => {
++    const foreign = { ...testModel(), provider: "gone-provider", id: "gone-selected", name: "Gone selected" };
++    const { service } = warmingOn([assistantEntry(TEST_MODEL_PROVIDER, DATED_ID)], foreign);
++    await service.status(sessionRef(SESSION_ID));
++
++    expect(await rowModel(service)).toEqual({ provider: TEST_MODEL_PROVIDER, id: DATED_ID });
++    await service.dispose();
++  });
++
++  it("falls back to the selected model when the branch has no request, and to none without one", async () => {
++    const selected = warmingOn([]);
++    await selected.service.status(sessionRef(SESSION_ID));
++    expect(await rowModel(selected.service)).toMatchObject({ provider: TEST_MODEL_PROVIDER, id: TEST_MODEL_ID });
++    await selected.service.dispose();
++
++    const none = warmingOn([], null);
++    await none.service.status(sessionRef(SESSION_ID));
++    expect((await none.service.cacheWarmingSessions()).sessions[0]).toBeDefined();
++    expect(await rowModel(none.service)).toBeUndefined();
++    await none.service.dispose();
++  });
++});
+diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/sessions/piSessionService.ts
+--- a/src/server/sessions/piSessionService.ts	2026-12-14 10:44:10.914887639 +0000
++++ b/src/server/sessions/piSessionService.ts	2026-12-14 20:05:11.340741813 +0000
+@@ -51,6 +51,8 @@
+   AskUserCloseResponse,
+   AskUserOutcome,
+   AskUserSubmission,
++  CacheWarmingSessionList,
++  CacheWarmingStopResponse,
+   ExtensionDialogAnswer,
+   ExtensionDialogCloseResponse,
+   ExtensionDialogKind,
+@@ -61,6 +63,7 @@
+   SessionBulkDeleteArchivedResponse,
+   SessionBulkFailure,
+   SessionBulkMutationRef,
++  SessionCacheWarming,
+   SessionNotificationCatalogSnapshot,
+   SessionNotificationClearReason,
+   SessionNotificationDismissAllRequest,
+@@ -77,6 +80,9 @@
+ import { canonicalizeStoredCwd, cwdPathsEqual } from "../workingDirectory.js";
+ import { readSessionHeaderSummary } from "./sessionFileHeader.js";
+ import type { WorkspaceActivityService } from "../activity/workspaceActivityService.js";
++import type { CwdAttribution, WorkspaceAttribution } from "../status/workspaceAttribution.js";
++import { sessionCacheWarming, warmedRequestModel, withCacheWarmingExtension, type PiCacheWarmingStatus } from "./cacheWarming.js";
++import { openAskFromBranch } from "./pendingAskRecovery.js";
+ import { createAskUserToolDefinition, type AskUserInvocation, type AskUserToolDeps } from "./askUserTool.js";
+ import { PendingAskStore, renderAskUserAnswersText, type PendingAskCloseResult, type PendingAskOpenResult } from "./pendingAskStore.js";
+ import { PendingExtensionDialogStore, type ExtensionDialogCancelReason } from "./pendingExtensionDialogStore.js";
+@@ -220,6 +226,11 @@
+ 
+ type QueuedPromptKind = "steer" | "followUp";
+ 
++interface AcceptedPrompt {
++  /** `session.prompt` returned or failed. */
++  settled: boolean;
++}
++
+ interface QueuedPrompt {
+   kind: QueuedPromptKind;
+   text: string;
+@@ -542,6 +553,11 @@
+    * leaking the full `Agent`/`AgentSession` surface.
+    */
+   agent: { streamFunction: StreamFn };
++  /**
++   * Prompt cache warming of pi with cache warming (`p003`), computed by pi on
++   * every read. Upstream pi has no such property, and its sessions never warm.
++   */
++  readonly cacheWarmingStatus?: PiCacheWarmingStatus;
+ }
+ 
+ export interface PiSessionRuntime {
+@@ -1008,8 +1024,9 @@
+   subsessions?: SubsessionToolDeps,
+   askUser?: AskUserToolDeps,
+   appendSystemPromptSections: readonly string[] = [],
++  onCacheWarmingTransition?: (sessionId: string) => void,
+ ): PiWebCreateAgentSessionRuntimeFactory {
+-  const resourceLoaderOptions = piWebResourceLoaderOptions(appendSystemPromptSections);
++  const resourceLoaderOptions = withCacheWarmingExtension(piWebResourceLoaderOptions(appendSystemPromptSections), onCacheWarmingTransition);
+   return async ({ cwd, agentDir, sessionManager, sessionStartEvent, initialModel, initialThinkingLevel, delegationToolsEnabled }) => {
+     // PI WEB always honors pi's project-trust model. When the workspace ships
+     // trust-requiring resources, trust is resolved exactly once, mirroring the
+@@ -1105,6 +1122,12 @@
+   heartbeatIntervalMs?: number;
+   workspaceActivity?: Pick<WorkspaceActivityService, "applySessionStatus" | "applySessionActivity" | "removeSession" | "reconcileSessionActivity">;
+   /**
++   * Resolves session cwds to the projects and workspaces that own them, so the
++   * cache-warming list can open a session of another project. Omit to list
++   * warming sessions without that link.
++   */
++  workspaceAttribution?: Pick<WorkspaceAttribution, "attribute">;
++  /**
+    * Project-scope resolver shared by `spawn_session` and the tracked-subsession
+    * tools: it keeps every new session in a workspace of the spawning session's
+    * registered project. Omit to keep both capabilities disabled.
+@@ -1239,6 +1262,21 @@
+   private readonly createAgentRuntime: CreateAgentRuntime;
+   private readonly modelRuntime: ModelRuntime;
+   private readonly workspaceActivity: Pick<WorkspaceActivityService, "applySessionStatus" | "applySessionActivity" | "removeSession" | "reconcileSessionActivity"> | undefined;
++  private readonly workspaceAttribution: Pick<WorkspaceAttribution, "attribute"> | undefined;
++  private readonly askUserEnabled: boolean;
++  /**
++   * Sessions whose last cache-warming transition left them warming, by id. The
++   * transition that ends their warming can come after the session left
++   * `active` – disposal on close, or a runtime switched to another session –
++   * and still has to put the flame out in the browsers.
++   */
++  private readonly warmingSessions = new Map<string, PiAgentSession>();
++  /** Sessions whose runtime notifications survive the next open, because stopping cache warming closed the runtime without dismissing anything. */
++  private readonly retainedNotificationSessions = new Set<string>();
++  /** Prompts accepted for a session whose agent run has not started yet; the run's first event ends the wait. */
++  private readonly promptsAwaitingStart = new WeakMap<PiAgentSession, Set<AcceptedPrompt>>();
++  /** Sessions whose runtime `closeActive` took down; their late status or activity must not reach the workspace activity. */
++  private readonly closedSessions = new WeakSet<PiAgentSession>();
+   private readonly spawnTargets: SpawnTargetResolver | undefined;
+   private readonly spawnSessionsActive: boolean;
+   private readonly logger: PiSessionLogger;
+@@ -1319,9 +1357,12 @@
+       },
+       deps.askUserEnabled === true ? { open: (input) => this.openAsk(input) } : undefined,
+       deps.appendSystemPromptSections ?? [],
++      (sessionId) => { this.handleCacheWarmingTransition(sessionId); },
+     );
+     this.createAgentRuntime = deps.createAgentRuntime ?? defaultCreateAgentRuntime;
+     this.workspaceActivity = deps.workspaceActivity;
++    this.workspaceAttribution = deps.workspaceAttribution;
++    this.askUserEnabled = deps.askUserEnabled === true;
+     this.heartbeat = setInterval(() => { this.publishHeartbeats(); }, deps.heartbeatIntervalMs ?? 2000);
+     this.commandService = new SessionCommandService(
+       (sessionId) => this.getActive(this.activeSessionRef(sessionId)),
+@@ -1368,6 +1409,77 @@
+     return this.unreadStore.durableCatalogSnapshot();
+   }
+ 
++  /**
++   * Sessions of this machine whose idle runtime keeps its prompt cache warm,
++   * with the project and workspace that own their cwd when the daemon knows
++   * them, so a browser can open a session of another project.
++   */
++  async cacheWarmingSessions(): Promise<CacheWarmingSessionList> {
++    const warming: { session: PiAgentSession; status: SessionCacheWarming }[] = [];
++    for (const active of new Set(this.active.values())) {
++      const status = this.shownCacheWarming(active.runtime.session);
++      if (status !== undefined) warming.push({ session: active.runtime.session, status });
++    }
++    const attributions: ReadonlyMap<string, CwdAttribution> = warming.length === 0 || this.workspaceAttribution === undefined
++      ? new Map<string, CwdAttribution>()
++      : await this.workspaceAttribution.attribute(warming.map(({ session }) => session.sessionManager.getCwd()));
++    return {
++      sessions: warming.map(({ session, status }) => {
++        const cwd = session.sessionManager.getCwd();
++        const attribution = attributions.get(cwd);
++        const model = this.cacheWarmingModel(session);
++        return {
++          sessionId: session.sessionId,
++          cwd,
++          ...(session.sessionName === undefined ? {} : { name: session.sessionName }),
++          ...(model === undefined ? {} : { model }),
++          ...(attribution === undefined ? {} : { projectId: attribution.projectId, workspaceId: attribution.workspaceId }),
++          warming: status,
++        };
++      }),
++    };
++  }
++
++  /** The model of the warming, not of the next prompt. An id the registry lacks (a dated one for an alias) takes the selected model of its provider: pi warms only while it matches. */
++  private cacheWarmingModel(session: PiAgentSession): ClientSessionModel | undefined {
++    const requested = warmedRequestModel(session.sessionManager.getBranch());
++    if (requested === undefined) return session.model === undefined ? undefined : modelToClientModel(session.model);
++    const registered = session.modelRuntime.getModel(requested.provider, requested.id);
++    if (registered !== undefined) return modelToClientModel(registered);
++    return session.model?.provider === requested.provider ? modelToClientModel(session.model) : requested;
++  }
++
++  /**
++   * Stop a session's prompt cache warming by closing its runtime, but only
++   * while it idles and warms: work another browser started meanwhile keeps
++   * running. Unlike {@link stop}, the runtime notifications stay for the next
++   * open of the session, since stopping warming dismisses nothing.
++   */
++  async stopCacheWarming(ref: PiSessionRef): Promise<CacheWarmingStopResponse> {
++    const active = this.activeForRef(ref);
++    if (active === undefined) return { stopped: false };
++    const session = active.runtime.session;
++    // pi reports idle warming also during input hooks, a shell command, queued
++    // messages, compaction or tree operations. The activity record cannot tell:
++    // a late event leaves it active until the next heartbeat.
++    const busy = this.isWorkingForWarming(session)
++      || this.pendingSessionOpenPromises(session.sessionId).length > 0;
++    if (busy || sessionCacheWarming(session) === undefined) return { stopped: false };
++    this.retainedNotificationSessions.add(session.sessionId);
++    await this.closeActive(session.sessionId, DEFER_RUNTIME_NOTIFICATIONS);
++    return { stopped: true };
++  }
++
++  /** Work that pi's `idle` warming phase does not cover: such a session is not shown as warming and cannot be stopped as such. */
++  private isWorkingForWarming(session: PiAgentSession): boolean {
++    return this.hasActiveWork(session) || (this.promptsAwaitingStart.get(session)?.size ?? 0) > 0;
++  }
++
++  /** The warming browsers see: none while PI WEB counts the session as working. */
++  private shownCacheWarming(session: PiAgentSession): SessionCacheWarming | undefined {
++    return this.isWorkingForWarming(session) ? undefined : sessionCacheWarming(session);
++  }
++
+   async acknowledgeUnread(sessionId: string, request: SessionUnreadAcknowledgeRequest): Promise<SessionUnreadCatalogSnapshot> {
+     const result = this.unreadStore.acknowledge(sessionId, {
+       ...request,
+@@ -2042,6 +2154,66 @@
+     if (session !== undefined) this.publishStatus(session);
+   }
+ 
++  /**
++   * Publish a session's status on each cache-warming state change, so browsers
++   * follow warming without polling. The change that ends warming can come
++   * after the session left `active`: disposal reports `stop` once `closeActive`
++   * dropped it, and a runtime switched to another session is keyed by the new
++   * one. Such a session's final status goes from `warmingSessions` to the
++   * browsers only, since its activity record and unread state are already
++   * gone. Runs inside pi's warmer, so it never throws. Public only for the
++   * warming observer and its tests; nothing else calls it.
++   */
++  handleCacheWarmingTransition(sessionId: string): void {
++    try {
++      const live = this.active.get(sessionId)?.runtime.session;
++      const current = live?.sessionId === sessionId ? live : undefined;
++      const session = current ?? this.warmingSessions.get(sessionId);
++      if (session === undefined) return;
++      let status: ClientSessionStatus;
++      if (current === undefined) {
++        status = this.statusFromSession(session);
++        this.events.publish(sessionId, { type: "status.update", status });
++        this.events.publishGlobal({ type: "status.update", status });
++      } else {
++        status = this.publishStatus(current);
++      }
++      // A session still closing reports warming until its disposal: only the
++      // status without warming ends the tracking that puts the flame out.
++      if (status.cacheWarming !== undefined) this.warmingSessions.set(sessionId, session);
++      else this.warmingSessions.delete(sessionId);
++    } catch (error: unknown) {
++      const details = { sessionId, error: errorMessage(error) };
++      const message = "cache warming status publication failed";
++      if (this.logger.warn === undefined) this.logger.info(details, message);
++      else this.logger.warn(details, message);
++    }
++  }
++
++  /**
++   * Reopen the `ask_user` question set the session branch leaves unanswered,
++   * under its original id, so a form a browser still shows stays answerable
++   * after a closed runtime, a daemon restart or a session switch. On open, a
++   * branch without one leaves the store alone, which may hold an ask posted
++   * before the runtime; with `closesMissing`, set on a session switch, it
++   * closes the ask of the branch left behind, without an outcome. Best-effort:
++   * a question set the store rejects is logged and stays closed rather than
++   * failing the open.
++   */
++  private restorePendingAsk(session: PiAgentSession, closesMissing = false): void {
++    if (!this.askUserEnabled) return;
++    try {
++      const ask = openAskFromBranch(session.sessionManager.getBranch());
++      if (ask !== undefined) this.pendingAskStore.restore(session.sessionId, ask);
++      else if (closesMissing) this.pendingAskStore.forgetSession(session.sessionId);
++    } catch (error: unknown) {
++      const details = { sessionId: session.sessionId, error: errorMessage(error) };
++      const message = "could not restore the open ask_user question set";
++      if (this.logger.warn === undefined) this.logger.info(details, message);
++      else this.logger.warn(details, message);
++    }
++  }
++
+   /** Summaries of the tracked subsessions spawned by `parentSessionId`. */
+   async listSubsessions(parentSessionId: string, parentSessionFile?: string): Promise<SubsessionSummary[]> {
+     const parentFile = nonEmptyString(parentSessionFile);
+@@ -2680,6 +2852,8 @@
+ 
+   private submitPrompt(session: PiAgentSession, text: string, behavior: QueuedPromptKind | undefined, images: ImageContent[] = [], echoUserMessage = true): Promise<void> {
+     this.publishActivity(session, behavior === "steer" ? "steering queued" : behavior === "followUp" ? "message queued" : "prompt accepted", "active");
++    const accepted: AcceptedPrompt | undefined = behavior === undefined ? { settled: false } : undefined;
++    if (accepted !== undefined) this.promptsAwaitingStart.set(session, new Set([...this.promptsAwaitingStart.get(session) ?? [], accepted]));
+     const echoes = this.pendingPromptEchoes.get(session) ?? [];
+     const userCount = historyMessagesFromEntries(session.sessionManager.getBranch()).filter((message) => isRecord(message) && message["role"] === "user").length;
+     const echo = behavior === undefined && echoUserMessage
+@@ -2693,15 +2867,22 @@
+     }
+     const promptOptions = buildPromptOptions(behavior, images);
+     const promptPromise = this.runSessionEntryMutation(session, "send a prompt", () => session.prompt(text, promptOptions)).finally(() => {
++      if (accepted !== undefined) accepted.settled = true;
+       if (echo !== undefined) {
+         const remaining = (this.pendingPromptEchoes.get(session) ?? []).filter((pending) => pending !== echo);
+         if (remaining.length === 0) this.pendingPromptEchoes.delete(session);
+         else this.pendingPromptEchoes.set(session, remaining);
+       }
++    }).then(() => {
++      // A prompt an extension handled starts no run; once it settled nothing awaits it.
++      if (this.dropSettledPrompts(session) && this.isCurrentActiveSession(session)) this.publishStatus(session);
+     }).catch((error: unknown) => {
++      this.dropSettledPrompts(session);
+       const message = error instanceof Error ? error.message : String(error);
+       this.publishActivity(session, "error", "error", message);
+       this.events.publish(session.sessionId, { type: "session.error", message });
++      // The prompt hid the warming flame; no event follows an error before the run started.
++      if (this.isCurrentActiveSession(session)) this.publishStatus(session);
+     });
+     void promptPromise;
+     return promptPromise;
+@@ -3507,6 +3688,7 @@
+     // Promises inside the dying runtime: settle them rather than dropping them.
+     this.endSessionExtensionDialogs(sessionId);
+     this.active.delete(sessionId);
++    this.closedSessions.add(active.runtime.session);
+     this.activities.delete(sessionId);
+     this.workspaceActivity?.removeSession(sessionId, active.runtime.session.sessionManager.getCwd());
+     this.clearAuthLossWarningsForSession(sessionId);
+@@ -3799,6 +3981,8 @@
+         ? "registered"
+         : "external";
+ 
++    const retainsNotifications = options.notifications !== "disabled"
++      && this.retainedNotificationSessions.delete(runtime.session.sessionId);
+     if (notificationOwnership === "registered") {
+       const notificationIdentity = notificationIdentityForSession(runtime.session);
+       const existingCandidate = this.notificationStore.beginReplacementForSession(
+@@ -3829,6 +4013,9 @@
+         await this.recoverSubsessionTrackingForOpenedSession(runtime.session);
+       }
+       startup.report(STARTUP_PHASE_EXTENSIONS);
++      // Before the extensions bind: a `session_start` dialog already publishes
++      // the status. An archived session opens read-only and takes no answers.
++      if (options.notifications !== "disabled") this.restorePendingAsk(runtime.session);
+       await this.bindSessionExtensions(runtime.session, notificationGeneration);
+       this.bindRuntime(active);
+       const rebindSession = async (session: PiAgentSession): Promise<void> => {
+@@ -3842,6 +4029,9 @@
+           // any other step, so the old id never routes to the new session.
+           this.bindRuntime(active, session);
+           boundSession = session;
++          // The session left behind has no runtime to take answers; reopened,
++          // its file brings back whatever ask its branch still leaves open.
++          if (previousSession.sessionId !== session.sessionId) this.pendingAskStore.forgetSession(previousSession.sessionId);
+           // The runtime being replaced parked every dialog the store still
+           // holds for this session; settle those waits before the new
+           // runtime's extensions can open fresh dialogs under the same id.
+@@ -3858,6 +4048,7 @@
+           }
+           await this.prepareUnreadRuntimeRebind(previousSession, session);
+           await this.recoverSubsessionTrackingForOpenedSession(session);
++          if (options.notifications !== "disabled") this.restorePendingAsk(session, true);
+           await this.bindSessionExtensions(session, generation);
+           if (candidateGeneration !== undefined) {
+             const committed = candidateGeneration;
+@@ -3881,7 +4072,11 @@
+       runtime.setRebindSession((session) => this.trackSessionReplacement(boundSession, rebindSession(session)));
+       this.active.set(runtime.session.sessionId, active);
+       if (notificationOwnership === "replacement" && notificationGeneration !== undefined) {
+-        this.publishNotificationMutations(this.notificationStore.commitReplacement(notificationGeneration));
++        // Retained notifications are the unread ones of the runtime closed by
++        // stopping warming: keep them next to those of the new runtime.
++        this.publishNotificationMutations(retainsNotifications
++          ? this.notificationStore.abortReplacement(notificationGeneration, "candidate")
++          : this.notificationStore.commitReplacement(notificationGeneration));
+         notificationOwnership = "external";
+       }
+       this.publishStatus(runtime.session);
+@@ -3892,10 +4087,13 @@
+           this.publishNotificationMutations(this.notificationStore.clearSession(runtime.session.sessionId, "initialization-failed"));
+         } else if (notificationOwnership === "replacement") {
+           this.publishNotificationMutations(this.notificationStore.abortReplacement(notificationGeneration));
++          if (retainsNotifications) this.retainedNotificationSessions.add(runtime.session.sessionId);
+         }
+       }
+       active.unsubscribe();
+       this.forgetUnreadActivity(boundSession);
++      // An ask restored for this open has no runtime left to receive its answers.
++      this.pendingAskStore.forgetSession(boundSession.sessionId);
+       // A session_start dialog may already be parked when a later startup
+       // step fails; its waiter dies with the runtime being torn down here.
+       this.endSessionExtensionDialogs(boundSession.sessionId);
+@@ -4265,7 +4463,10 @@
+       }
+       if (eventType === "agent_end") this.abortRunScopedExtensionDialogs(session.sessionId);
+       if (eventType === "compaction_end") this.scheduleCompactionQueueDrain(session.sessionId);
+-      if (eventType === "agent_start" || eventType === "agent_end") this.scheduleCompactionQueueDrain(session.sessionId);
++      if (eventType === "agent_start" || eventType === "agent_end") {
++        this.promptsAwaitingStart.delete(session);
++        this.scheduleCompactionQueueDrain(session.sessionId);
++      }
+       // Content progress is delivered above; it does not change operational status.
+       if (eventType !== "message_update" && eventType !== "tool_execution_update" && eventType !== "bash_execution_update") {
+         this.publishStatus(session);
+@@ -4517,6 +4718,8 @@
+       // the session still reports active work transiently, so the event-driven
+       // latch may not fire. The heartbeat re-checks once the session settles.
+       this.updateSubsessionTracking(session);
++      // A prompt that settled without starting a run (an extension handled the input) awaits nothing.
++      this.dropSettledPrompts(session);
+       const activity = this.activities.get(session.sessionId);
+       if (!this.hasActiveWork(session)) {
+         if (activity?.phase === "active") this.publishStatus(session);
+@@ -4737,19 +4940,37 @@
+     const stored = detail === undefined ? { phase, label, at } : { phase, label, detail, at };
+     this.activities.set(session.sessionId, stored);
+     const activity = detail === undefined ? { sessionId: session.sessionId, phase, label, at } : { sessionId: session.sessionId, phase, label, detail, at };
+-    this.workspaceActivity?.applySessionActivity(session.sessionManager.getCwd(), activity);
++    if (!this.closedSessions.has(session)) this.workspaceActivity?.applySessionActivity(session.sessionManager.getCwd(), activity);
+     this.events.publish(session.sessionId, { type: "activity.update", activity });
+     this.events.publishGlobal({ type: "activity.update", activity });
+     this.observeUnreadActivityState(session);
+   }
+ 
+-  private publishStatus(session: PiAgentSession): void {
++  private publishStatus(session: PiAgentSession): ClientSessionStatus {
+     const status = this.statusFromSession(session);
+     this.clearStaleActiveActivity(session);
+-    this.workspaceActivity?.applySessionStatus(session.sessionManager.getCwd(), status);
++    // `closeActive` clears the queue of a runtime it is closing, which still
++    // publishes a status; recording it would bring the session's record back.
++    if (!this.closedSessions.has(session)) this.workspaceActivity?.applySessionStatus(session.sessionManager.getCwd(), status);
+     this.events.publish(session.sessionId, { type: "status.update", status });
+     this.events.publishGlobal({ type: "status.update", status });
++    if (status.cacheWarming !== undefined) this.warmingSessions.set(session.sessionId, session);
+     this.observeUnreadActivityState(session);
++    return status;
++  }
++
++  private dropSettledPrompts(session: PiAgentSession): boolean {
++    const prompts = this.promptsAwaitingStart.get(session);
++    if (prompts === undefined) return false;
++    let dropped = false;
++    for (const prompt of prompts) {
++      if (prompt.settled) {
++        prompts.delete(prompt);
++        dropped = true;
++      }
++    }
++    if (prompts.size === 0) this.promptsAwaitingStart.delete(session);
++    return dropped;
+   }
+ 
+   private clearStaleActiveActivity(session: PiAgentSession): void {
+@@ -4770,6 +4991,7 @@
+     const warnings = this.warningsForSession(session);
+     const pendingAsk = this.pendingAskStore.pendingAsk(session.sessionId);
+     const pendingDialogs = this.pendingExtensionDialogStore.pendingDialogs(session.sessionId);
++    const cacheWarming = this.shownCacheWarming(session);
+     return {
+       sessionId: session.sessionId,
+       persisted: sessionFileExists(session.sessionFile),
+@@ -4787,6 +5009,7 @@
+       ...(warnings.length === 0 ? {} : { warnings }),
+       ...(pendingAsk === undefined ? {} : { pendingAsk }),
+       ...(pendingDialogs.length === 0 ? {} : { pendingDialogs }),
++      ...(cacheWarming === undefined ? {} : { cacheWarming }),
+     };
+   }
+ 
+diff -ruN -x .git a/src/server/sessions/sessionRoutes.test.ts b/src/server/sessions/sessionRoutes.test.ts
+--- a/src/server/sessions/sessionRoutes.test.ts	2026-12-14 10:44:10.858886293 +0000
++++ b/src/server/sessions/sessionRoutes.test.ts	2026-12-14 12:41:54.390131539 +0000
+@@ -6,6 +6,7 @@
+ import type {
+   AskUserCloseResponse,
+   AskUserSubmission,
++  CacheWarmingSessionList,
+   ExtensionDialogAnswer,
+   ExtensionDialogCloseResponse,
+   MessagePage,
+@@ -1298,6 +1299,10 @@
+       : Promise.reject(this.unreadError);
+   }
+ 
++  cacheWarmingSessions(): Promise<CacheWarmingSessionList> {
++    return Promise.resolve({ sessions: [] });
++  }
++
+   acknowledgeUnread(sessionId: string, request: SessionUnreadAcknowledgeRequest): Promise<SessionUnreadCatalogSnapshot> {
+     this.acknowledgeUnreadCalls.push({ sessionId, request });
+     return this.unreadError === undefined
+@@ -1452,6 +1457,7 @@
+   }
+   abort(): never { throw unusedRouteMethod("abort"); }
+   stop(): never { throw unusedRouteMethod("stop"); }
++  stopCacheWarming(): never { throw unusedRouteMethod("stopCacheWarming"); }
+   archive(): never { throw unusedRouteMethod("archive"); }
+   archiveTree(): never { throw unusedRouteMethod("archiveTree"); }
+   restore(): never { throw unusedRouteMethod("restore"); }
+diff -ruN -x .git a/src/server/sessions/sessionRoutes.ts b/src/server/sessions/sessionRoutes.ts
+--- a/src/server/sessions/sessionRoutes.ts	2026-12-14 10:44:10.858886293 +0000
++++ b/src/server/sessions/sessionRoutes.ts	2026-12-14 12:41:54.298129423 +0000
+@@ -72,6 +72,14 @@
+     }
+   });
+ 
++  app.get(`${prefix}/sessions/cache-warming`, async (_request, reply) => {
++    try {
++      return await sessions.cacheWarmingSessions();
++    } catch (error) {
++      return reply.code(503).send({ error: errorMessage(error) });
++    }
++  });
++
+   app.post<{ Params: { sessionId: string }; Body: Record<string, unknown> | undefined }>(`${prefix}/sessions/:sessionId/unread/acknowledge`, async (request, reply) => {
+     let sessionId: string;
+     let acknowledgement: SessionUnreadAcknowledgeRequest;
+@@ -432,6 +440,14 @@
+     } catch (error) {
+       return reply.code(mutationErrorStatus(error)).send({ error: errorMessage(error) });
+     }
++  });
++
++  app.post<{ Params: { sessionId: string }; Body: { cwd?: unknown } | undefined }>(`${prefix}/sessions/:sessionId/cache-warming/stop`, async (request, reply) => {
++    try {
++      return await sessions.stopCacheWarming(sessionRefFromBody(request.params.sessionId, optionalRecord(request.body)));
++    } catch (error) {
++      return reply.code(mutationErrorStatus(error)).send({ error: errorMessage(error) });
++    }
+   });
+ 
+   app.post<{ Params: { sessionId: string }; Body: { cwd?: unknown } | undefined }>(`${prefix}/sessions/:sessionId/archive`, async (request, reply) => {
+diff -ruN -x .git a/src/server/sessions/sessionService.ts b/src/server/sessions/sessionService.ts
+--- a/src/server/sessions/sessionService.ts	2026-12-14 10:44:10.858886293 +0000
++++ b/src/server/sessions/sessionService.ts	2026-12-14 12:41:54.294129331 +0000
+@@ -1,6 +1,8 @@
+ import type {
+   AskUserCloseResponse,
+   AskUserSubmission,
++  CacheWarmingSessionList,
++  CacheWarmingStopResponse,
+   ExtensionDialogAnswer,
+   ExtensionDialogCloseResponse,
+   SavedPromptAttachment,
+@@ -58,6 +60,8 @@
+   streamSnapshot(ref: SessionRouteRef): Promise<SessionStreamSnapshot>;
+   notificationCatalog(): SessionNotificationCatalogSnapshot | Promise<SessionNotificationCatalogSnapshot>;
+   unreadCatalog(): Promise<SessionUnreadCatalogSnapshot>;
++  /** Sessions whose idle runtime keeps its prompt cache warm, for the cache-warming list. */
++  cacheWarmingSessions(): Promise<CacheWarmingSessionList>;
+   acknowledgeUnread(sessionId: string, request: SessionUnreadAcknowledgeRequest): Promise<SessionUnreadCatalogSnapshot>;
+   notificationInbox(ref: SessionRouteRef): SessionNotificationInboxSnapshot | Promise<SessionNotificationInboxSnapshot>;
+   dismissNotification(ref: SessionRouteRef, request: Omit<SessionNotificationDismissRequest, "cwd">): SessionNotificationInboxSnapshot | Promise<SessionNotificationInboxSnapshot>;
+@@ -94,6 +98,8 @@
+   forkFromTree(ref: SessionRouteRef, request: ClientSessionTreeForkRequest): Promise<ClientSessionTreeForkResult>;
+   abort(ref: SessionRouteRef): Promise<void>;
+   stop(ref: SessionRouteRef): void | Promise<void>;
++  /** Close the runtime only while its idle session warms the prompt cache, keeping its notifications. */
++  stopCacheWarming(ref: SessionRouteRef): Promise<CacheWarmingStopResponse>;
+   archive(ref: SessionRouteRef): Promise<void>;
+   archiveTree(ref: SessionRouteRef): Promise<ClientArchiveSessionsResponse>;
+   restore(ref: SessionRouteRef): Promise<void>;
+diff -ruN -x .git a/src/server/status/machineStatusService.ts b/src/server/status/machineStatusService.ts
+--- a/src/server/status/machineStatusService.ts	2026-12-14 10:44:10.134868894 +0000
++++ b/src/server/status/machineStatusService.ts	2026-12-14 12:41:54.298129423 +0000
+@@ -12,6 +12,8 @@
+   cwd: string;
+   hasSessionActivity: boolean;
+   hasTerminalActivity: boolean;
++  /** An idle session of the cwd keeps its prompt cache warm. */
++  hasCacheWarming?: boolean;
+ }
+ 
+ /**
+@@ -183,6 +185,7 @@
+     for (const activity of this.dependencies.activity.snapshot().workspaces) {
+       if (activity.hasSessionActivity) setFlag(activity.cwd, CORE_STATUS_FLAGS.working);
+       if (activity.hasTerminalActivity) setFlag(activity.cwd, CORE_STATUS_FLAGS.terminal);
++      if (activity.hasCacheWarming === true) setFlag(activity.cwd, CORE_STATUS_FLAGS.cacheWarming);
+     }
+     for (const session of this.dependencies.unread.catalogSnapshot().sessions) {
+       setFlag(session.cwd, CORE_STATUS_FLAGS.unread);
+diff -ruN -x .git a/src/shared/apiTypes.ts b/src/shared/apiTypes.ts
+--- a/src/shared/apiTypes.ts	2026-12-14 10:44:10.882886869 +0000
++++ b/src/shared/apiTypes.ts	2026-12-14 12:41:54.138125742 +0000
+@@ -1176,6 +1176,51 @@
+    * restarts. Several may be open at once; the UI presents them as a queue.
+    */
+   pendingDialogs?: PendingExtensionDialog[];
++  /**
++   * Prompt cache warming of the idle session, while pi keeps its cache warm
++   * (pi with cache warming only). Absent while the agent works and when
++   * nothing is warming.
++   */
++  cacheWarming?: SessionCacheWarming;
++}
++
++/**
++ * Prompt cache warming of an idle session, as pi with cache warming reports it.
++ * A session whose agent still works does not count, even while pi keeps its
++ * cache warm between requests.
++ */
++export interface SessionCacheWarming {
++  /** "scheduled": the next refresh waits for its time; "refreshing": a refresh is in flight. */
++  state: "scheduled" | "refreshing";
++  /** ISO time of the next refresh; already past while refreshing. */
++  nextWarmAt?: string;
++  /** Prompt size the refreshes keep cached, in tokens. */
++  promptTokens: number;
++  /** Cost of the refreshes since the last real request on the branch. */
++  seriesCost: number;
++  /** Cost of every refresh recorded in the session file, abandoned branches included. */
++  totalCost: number;
++}
++
++/** One warming session of `GET /sessions/cache-warming`. */
++export interface CacheWarmingSessionInfo {
++  sessionId: string;
++  cwd: string;
++  name?: string;
++  model?: SessionModel;
++  /** Project and workspace owning `cwd`, when the session daemon knows them. */
++  projectId?: string;
++  workspaceId?: string;
++  warming: SessionCacheWarming;
++}
++
++export interface CacheWarmingSessionList {
++  sessions: CacheWarmingSessionInfo[];
++}
++
++/** Reply of `POST /sessions/:sessionId/cache-warming/stop`: false when the session was not warming, so nothing was closed. */
++export interface CacheWarmingStopResponse {
++  stopped: boolean;
+ }
+ 
+ export interface SlashCommand {
+diff -ruN -x .git a/src/shared/federatedRoutes.ts b/src/shared/federatedRoutes.ts
+--- a/src/shared/federatedRoutes.ts	2026-12-14 10:44:10.858886293 +0000
++++ b/src/shared/federatedRoutes.ts	2026-12-14 12:41:54.138125742 +0000
+@@ -90,6 +90,7 @@
+   { method: "GET", path: "/sessions" },
+   { method: "POST", path: "/sessions" },
+   { method: "GET", path: "/sessions/unread" },
++  { method: "GET", path: "/sessions/cache-warming" },
+   { method: "GET", path: "/sessions/notifications" },
+   { method: "POST", path: "/sessions/cleanup/preview" },
+   { method: "POST", path: "/sessions/cleanup" },
+@@ -127,6 +128,7 @@
+   { method: "POST", path: "/sessions/:sessionId/tree/fork", timeoutMs: SESSION_TREE_FORK_PROXY_TIMEOUT_MS },
+   { method: "POST", path: "/sessions/:sessionId/abort" },
+   { method: "POST", path: "/sessions/:sessionId/stop" },
++  { method: "POST", path: "/sessions/:sessionId/cache-warming/stop" },
+   { method: "POST", path: "/sessions/:sessionId/archive" },
+   { method: "POST", path: "/sessions/:sessionId/archive-tree" },
+   { method: "POST", path: "/sessions/:sessionId/restore" },
+diff -ruN -x .git a/src/shared/machineStatus.ts b/src/shared/machineStatus.ts
+--- a/src/shared/machineStatus.ts	2026-12-14 10:44:10.154869375 +0000
++++ b/src/shared/machineStatus.ts	2026-12-14 12:41:54.138125742 +0000
+@@ -60,6 +60,8 @@
+   terminal: "core:terminal",
+   /** An unread session completion in the subtree. */
+   unread: "core:unread",
++  /** An idle session in the subtree keeps its prompt cache warm; not work, so it lights no activity dot. */
++  cacheWarming: "core:warming",
+ } as const;
+ 
+ /**
