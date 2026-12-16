@@ -1,6 +1,6 @@
 # Update graves
 
-<!-- cspell:ignore LZMA pipefail GOTOOLCHAIN GOPATH GOPROXY duplicacy unpadded PKCS subagents xray userns -->
+<!-- cspell:ignore LZMA pipefail GOTOOLCHAIN GOPATH GOPROXY duplicacy unpadded PKCS subagents xray userns creatordate -->
 <!-- markdownlint-disable MD013 -->
 
 A declarative application builder for upstream projects with local patches. Go handles source selection, cloning, patching, build steps, packaging, GitHub Releases and optional Telegram posts. Adding an application usually requires only a new `sources/<name>/build.yaml`, documentation, patches and scripts; Go changes are needed only for new builder features, such as commit SHA pins, explicit release versions and zero-padded patch numbers.
@@ -11,8 +11,9 @@ A declarative application builder for upstream projects with local patches. Go h
 - `sources/<name>/README.md` – application and patch descriptions used for release notes.
 - `sources/<name>/patches/` and `scripts/` – application-specific implementation.
 - `_shared/` – optional shared assets each consuming recipe declares; `_shared/_all/prepare.sh` installs packages common to all builds, `_shared/helpers/batches.sh` holds the batch functions of `xray-core`, `duplicacy` and `rclone`, and `_shared/modzip/` is the Go program that writes the file-based GOPROXY of `duplicacy` and `rclone`.
-- `golang/cmd/graves/` – the `prepare`, `fetch`, `build`, `upload` and `telegram` commands.
+- `golang/cmd/graves/` – the `prepare`, `fetch`, `deps`, `build`, `upload` and `telegram` commands.
 - `.graves/` – ignored upstream clone or release asset, target downloads, published assets, release notes and the `github-actions` checkout with the release notes extensions.
+  - `deps` and `deps-work` hold the results and the work directories of the tests job dependencies.
 
 The first recipes build opencode CLI and Electron desktop for Linux/Windows x64, the patched `@raven428/pi-web` npm tarball with the `@raven428/pi2lc` LibreChat export tarball in its release, the patched `@raven428/pi-subagents` npm tarball, the `@earendil-works/pi-coding-agent` npm tarball built from source with bundled dependencies, and `duplicacy` CLI binaries with a file-based GOPROXY of its Go module.
 
@@ -54,13 +55,18 @@ release:
       chat: "@channel"
   # Unicode characters, header included; default 4096, must exceed 200.
   notes_limit: 4096
-# Optional tests job run before the targets: target fields without name, secrets and vars.
+# Optional tests job run before the targets: target fields without name, secrets and vars, plus deps.
 # A tag build does not run it.
 tests:
   patches: [patches/common]
   cache:
     paths: ["~/go/pkg/mod", "~/.cache/go-build"]
     key_files: ["scripts/**"]
+  # Optional targets of other recipes that the tests job needs, results in GRAVES_DEPS_DIR.
+  # assets are file name globs, optional for a recipe with a single target.
+  deps:
+    - { source: pi, target: npm }
+    - { source: pi-web, target: npm, assets: ["pi-web-*.tgz"] }
   steps:
     - bash scripts/build.sh test
 targets:
@@ -95,9 +101,29 @@ Target names must match `[a-z0-9][a-z0-9_-]*` and be unique. At least one target
 
 Cache keys include the application, target, upstream ref or release tag, the first 16 hex characters of SHA256 over sorted unique paths of `build.yaml` and matching `key_files`, NUL separators and contents, and the pin that fetch writes to its `sha` output: the upstream commit SHA, so a moved branch never restores stale sources, or the SHA256 of the release asset. `key_files` supports recursive `**` and flattens nested sequences in order, so an item `*alias` extends an anchored list of another target, while a list containing itself is an error; cache paths are passed as a multiline string to Actions. Fetch happens before restoring the exact cache key.
 
-The optional `tests` section describes the tests job of the recipe with the target fields `runner`, `image`, `patches`, `downloads`, `cache`, `steps` and `timeout`; `name`, `secrets` and `vars` are errors there. The job runs with `GRAVES_TARGET=tests`, so no target can be named `tests`, gets no `GRAVES_OUT_DIR` and publishes nothing. A pull request and a manual run start it before the targets, a tag does not: the tag is set after the pull request whose tests job has passed, so `prepare` gives the recipe of a tag `has_tests` false and `tests` null, as a recipe without the section has. The cache of a pull request lives in its `refs/pull/N/merge` scope, which a tag cannot read, so a target of a tag restores the cache key of the tests job only if a cache with that key is available to the tag, for example one saved on the default branch.
+The key of a tests job with `deps` also hashes the files and symbolic links of `sources/<source>/` and of the `shared` paths of every dependency, but not the shift of its upstream branch and not a re-release of its tag without a recipe change. Relative `tests.cache.paths` of such a job are literal paths that stay inside the repository and do not overlap `.graves/deps`, because the cache is restored after the dependencies are built.
 
-`timeout` limits the tests job and every build job in minutes, from 1 to 360, and defaults to 22.
+The optional `tests` section describes the tests job of the recipe with the target fields `runner`, `image`, `patches`, `downloads`, `cache`, `steps`, `timeout` and `deps`; `name`, `secrets` and `vars` are errors there. The job runs with `GRAVES_TARGET=tests`, so no target can be named `tests`, gets no `GRAVES_OUT_DIR` and publishes nothing.
+
+A pull request and a manual run start it before the targets, a tag does not: the tag is set after the pull request whose tests job has passed, so `prepare` gives the recipe of a tag `has_tests` false and `tests` null, as a recipe without the section has.
+
+The cache of a pull request lives in its `refs/pull/N/merge` scope, which a tag cannot read, so a target of a tag restores the cache key of the tests job only if a cache with that key is available to the tag, for example one saved on the default branch.
+
+The tests section can declare `deps`: targets of other recipes that the tests job needs, each with `source` (a recipe directory), `target` (not `tests`) and optional `assets` globs of file names. A dependency needs an existing recipe other than the recipe itself and an existing target, appears once, and needs `assets` when its recipe has several targets. Its `secrets` and `vars` are allowed and reach only the `build dependencies` step.
+
+For each dependency graves chooses between downloading the assets of its target from the latest release of the recipe and building the target as a draft. The latest release belongs to the newest `<source>-v*` tag by `creatordate` that is owned by the recipe and has a published release with assets, searched in `self` first and then in the `repo` destinations in the declared order; any GitHub API error except a missing release fails `fetch`.
+
+The release is downloaded when the tag commit resolves, `sources/<source>/` and its `shared` paths are unchanged from it to `HEAD`, and the release has assets that match `assets`, each with a SHA256 `digest` that the download must match. The decision and its reason are logged for every dependency.
+
+The target is built as a draft in `.graves/deps-work/<source>/<target>` when there is no tag, no published release with assets or no readable tag list, the tag commit does not resolve, the recipe or its `shared` paths changed, or no glob of `assets` matched.
+
+`fetch` fails on a GitHub API error, an asset without a `sha256` `digest` or with an unsafe name, a part of the `assets` globs that matched nothing, and a SHA256 that differs from the digest.
+
+The `happ` recipe writes its signing key into `RUNNER_TEMP`, so its script must move to the work directory before `happ` is declared as a dependency.
+
+`fetch` only reads the network: it decides, downloads, or fetches the upstream and `downloads` of a draft build. The `deps` command in the step `build dependencies` builds the prepared dependencies one after another, moves the output files that match `assets` into `GRAVES_DEPS_DIR/<source>/<target>` and removes every work directory. A recipe with secrets must not write them outside its own work directory.
+
+`timeout` limits the tests job and every build job in minutes, from 1 to 360, and defaults to 22. With `deps` the limit of the tests job is its `timeout` plus the `timeout` of every dependency target, at most 360.
 
 The tests job restores and saves its cache under the `tests` key. A target without its own `cache` in a recipe whose tests job has one only restores the key of the tests job and never saves it, so a batch of the application starts from what the tests job compiled when a cache with that key is available to the run, which on a tag means one saved outside the pull request, for example on the default branch; a target with its own `cache` restores and saves it as before.
 
@@ -117,6 +143,7 @@ Each step runs as `bash -euo pipefail -c <command>` from the absolute source dir
 - `GRAVES_UPSTREAM_DIR` – absolute `.graves/upstream`: the clone with patches or the directory of the release asset.
 - `GRAVES_UPSTREAM_ASSET` – absolute path of the downloaded `upstream.release` asset, set only for such a recipe.
 - `GRAVES_DOWNLOADS_DIR` – absolute `.graves/downloads` with the target `downloads`, recreated empty by every fetch.
+- `GRAVES_DEPS_DIR` – absolute `.graves/deps` with a `<source>/<target>` directory per dependency, set only in the tests job with `deps`; downloaded and built results lie alike.
 - `GRAVES_OUT_DIR` – absolute `.graves/out`, where steps place outputs; not set in the tests job.
 - `GRAVES_UPSTREAM_REF` – the ref from `build.yaml`, or the tag of `upstream.release`.
 - `GRAVES_MODE` – `release` or `draft`.
@@ -196,7 +223,11 @@ When a pull request changes an application's upstream ref or release asset, vers
   git tag -fm $(git branch --sho) ${TAG4REL} && git push --force origin ${TAG4REL}
   ```
 
-Internal pull requests build only applications changed under `sources/<name>/` or their declared shared assets, using `git diff --name-only origin/<base>...HEAD`. Deleted recipes are skipped. A change only to common Go/workflow code builds nothing. Manual workflow `build` accepts a `sources` input containing space- or comma-separated names and builds a draft. Branch pushes never build applications. Fork/dependabot pull requests run neither builds nor repository checks. The repository test schedule runs tests and linters, never application rebuilds.
+Internal pull requests build only applications changed under `sources/<name>/` or their declared shared assets, and applications whose `tests.deps` name a recipe changed under `sources/<source>/` or in its declared shared assets, using `git diff --name-only origin/<base>...HEAD`. Deleted recipes are skipped, but a deleted dependency still selects its dependents, and dependencies are not transitive.
+
+A `**` in `shared` crosses `/`. A change only to common Go/workflow code builds nothing.
+
+Manual workflow `build` accepts a `sources` input containing space- or comma-separated names and builds a draft. Branch pushes never build applications. Fork/dependabot pull requests run neither builds nor repository checks. The repository test schedule runs tests and linters, never application rebuilds.
 
 Draft builds share the `v999` draft of the current repository, except a recipe without `self` and with at least one `repo` destination: its draft is created and filled in the first such repository.
 
@@ -204,7 +235,11 @@ Draft builds share the `v999` draft of the current repository, except a recipe w
 
 Identical asset names are replaced, while unrelated and older assets remain until manually removed. Drafts never publish to Telegram. Each successful matrix job uploads its own artifacts; a failed job uploads nothing, other successful jobs remain published and the workflow stays red. Release notes do not add a partial-build notice.
 
-The build workflow runs `prepare`, then one call of `.github/workflows/pipeline.yaml` per selected application from a matrix, then `telegram`. A call runs the tests job of its application, when the recipe has one and the build is not one of a tag, and only after its success the matrix of the application's build jobs; without tests the builds start at once. A failed tests job skips only the builds of its own application, and secrets reach the call through `secrets: inherit`.
+The build workflow runs `prepare`, then one call of `.github/workflows/pipeline.yaml` per selected application from a matrix, then `telegram`.
+
+A call runs the tests job of its application, when the recipe has one and the build is not one of a tag: `fetch`, the step `build dependencies` (`graves deps`, which does nothing without `deps`) and the tests; only after its success the matrix of the application's build jobs; without tests the builds start at once.
+
+A failed tests job skips only the builds of its own application, and secrets reach the call through `secrets: inherit`.
 
 ## Destinations and secrets
 
@@ -219,6 +254,10 @@ Tagged release destinations are any combination of `self`, `repo` (a repository 
 - `APK_SIGNING_CERT` – repository variable with the PEM certificate of that key.
 
 Target `secrets` and `vars` reach only the `build and package` step and only for matrix entries that declare them: the workflow passes each supported name as `NAME: ${{ contains(matrix.secrets, 'NAME') && secrets.NAME || '' }}`, or with `matrix.vars` and `vars.NAME` for a variable. A new name is added to that step in the same way, without `toJSON(secrets)` or `secrets[...]`.
+
+The secrets and vars of dependency targets reach only the `build dependencies` step of the tests job through `fromJSON(inputs.tests).secrets` and `.vars`, so a new name is added to both steps. A dependency build sees only the names its target declares, and its work directory is removed before the next build. What a recipe writes into its `out` lands in `GRAVES_DEPS_DIR` and is visible to the tests.
+
+Dependencies read releases with `RELEASES_TOKEN`, which stays in the `prepare`, `fetch` and `upload` steps. Outside GitHub Actions an empty token switches to anonymous reading of public repositories with a log line; in Actions an empty token with `deps` fails `fetch`.
 
 LLM notes run `pi -p` in `ghcr.io/megalomania428/review-pi_dev:latest` with the default pi tools and the MCP gateway without warm-up. The repository root is mounted at `/workspace/repo`, the context directory at `/workspace/notes` and an empty output directory at `/workspace/out`, all writable: `--userns=keep-id` maps the runner user to the image user, and `GIT_CONFIG_*` variables mark the repository as a safe directory for Git.
 
@@ -264,4 +303,10 @@ GRAVES_DRY_RUN=1 GITHUB_EVENT_NAME=workflow_dispatch \
   GITHUB_OUTPUT=/tmp/graves-out go -C golang run ./cmd/graves prepare
 ```
 
-`GRAVES_DRY_RUN=1` prints external GitHub/Telegram writes instead of performing them and uses fallback instead of calling the LLM. It does not disable cloning, downloads or build steps. Selection outputs are appended to `GITHUB_OUTPUT`, or printed to stdout outside Actions. Fetch/build/upload read `GRAVES_SOURCE`, `GRAVES_TARGET`, `GRAVES_MODE` and `GRAVES_TAG`; draft upload also requires `GRAVES_RELEASE_ID` and `GRAVES_RELEASE_REPO`. Fetch writes `sha` to `GITHUB_OUTPUT`, reads `RELEASES_TOKEN` for downloads and an optional API endpoint from `GITHUB_API_URL`, for example of a mock server. Telegram reads `GRAVES_TAG` and files in `.graves/notes` and `.graves/out`. The repository root is resolved from the current directory with Git, including when invoked through `go -C golang run`. Missing/unknown subcommands return 2; runtime errors return 1.
+`GRAVES_DRY_RUN=1` prints external GitHub/Telegram writes instead of performing them and uses fallback instead of calling the LLM. It does not disable cloning, downloads or build steps. Selection outputs are appended to `GITHUB_OUTPUT`, or printed to stdout outside Actions.
+
+Fetch/deps/build/upload read `GRAVES_SOURCE`, `GRAVES_TARGET`, `GRAVES_MODE` and `GRAVES_TAG`; `graves deps` runs between `fetch` and `build`, and dependencies also need `GITHUB_REPOSITORY` as `owner/name`; draft upload also requires `GRAVES_RELEASE_ID` and `GRAVES_RELEASE_REPO`.
+
+Fetch writes `sha` to `GITHUB_OUTPUT`, reads `RELEASES_TOKEN` for downloads and an optional API endpoint from `GITHUB_API_URL`, for example of a mock server. Telegram reads `GRAVES_TAG` and files in `.graves/notes` and `.graves/out`.
+
+The repository root is resolved from the current directory with Git, including when invoked through `go -C golang run`. Missing/unknown subcommands return 2; runtime errors return 1.

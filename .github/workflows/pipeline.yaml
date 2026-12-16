@@ -66,6 +66,15 @@ jobs:
         env:
           RELEASES_TOKEN: ${{ secrets.BUNKER_RELEASES_TOKEN }}
         run: '"${RUNNER_TEMP}/graves" fetch'
+      - name: build dependencies
+        env:
+          APK_SIGNING_KEY:
+            ${{ contains(fromJSON(inputs.tests).secrets, 'APK_SIGNING_KEY') &&
+            secrets.APK_SIGNING_KEY || '' }}
+          APK_SIGNING_CERT:
+            ${{ contains(fromJSON(inputs.tests).vars, 'APK_SIGNING_CERT') &&
+            vars.APK_SIGNING_CERT || '' }}
+        run: '"${RUNNER_TEMP}/graves" deps'
       - name: restore cache
         if: fromJSON(inputs.tests).cache_key != ''
         id: cache

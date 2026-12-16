@@ -29,6 +29,11 @@ type Builder struct {
 	Target                *manifest.Target
 	// Pin is the upstream commit SHA or the release asset SHA256 resolved by Fetch.
 	Pin string
+	// Work replaces Root/.graves as the workspace of a dependency build.
+	Work string
+	// Unset lists variables removed from the environment of host steps, such as
+	// secrets of other dependencies.
+	Unset []string
 }
 
 // SourceDir returns the absolute recipe directory.
@@ -36,8 +41,14 @@ func (b *Builder) SourceDir() string { return filepath.Join(b.Root, "sources", b
 
 // WorkDir returns an absolute build workspace path.
 func (b *Builder) WorkDir(name string) string {
+	if b.Work != "" {
+		return filepath.Join(b.Work, name)
+	}
 	return filepath.Join(b.Root, ".graves", name)
 }
+
+// DepsDir returns the absolute directory with the dependency results of the tests job.
+func (b *Builder) DepsDir() string { return filepath.Join(b.Root, ".graves", "deps") }
 
 // Version builds the recipe version and marks drafts with the builder run.
 func Version(mode string, m *manifest.Manifest) string {
@@ -227,6 +238,9 @@ func (b *Builder) Environment() []string {
 	if b.Target.Name != manifest.TestsName {
 		env = append(env, "GRAVES_OUT_DIR="+b.WorkDir("out"))
 	}
+	if len(b.Target.Deps) > 0 && b.Target.Name == manifest.TestsName {
+		env = append(env, "GRAVES_DEPS_DIR="+b.DepsDir())
+	}
 	if r := b.Manifest.Upstream.Release; r != nil {
 		env = append(env, "GRAVES_UPSTREAM_ASSET="+filepath.Join(b.WorkDir("upstream"),
 			r.Asset))
@@ -259,6 +273,18 @@ func (b *Builder) declared() ([]string, error) {
 	return names, nil
 }
 
+// hostUnset returns the env arguments that remove variables from a host step.
+func (b *Builder) hostUnset() []string {
+	var args []string
+	if b.Target.Name == manifest.TestsName {
+		args = append(args, "-u", "GRAVES_OUT_DIR")
+	}
+	for _, name := range b.Unset {
+		args = append(args, "-u", name)
+	}
+	return args
+}
+
 // Build executes every recipe step and only then checks the produced assets.
 func (b *Builder) Build(ctx context.Context) error {
 	declared, err := b.declared()
@@ -289,9 +315,10 @@ func (b *Builder) Build(ctx context.Context) error {
 				args = append(args, "--unsetenv", "GRAVES_OUT_DIR")
 			}
 			args = append(args, b.Target.Image, "bash", "-euo", "pipefail", "-c", step)
-		} else if b.Target.Name == manifest.TestsName {
-			// Host steps inherit the environment of graves, which may set GRAVES_OUT_DIR.
-			name, args = "env", append([]string{"-u", "GRAVES_OUT_DIR", name}, args...)
+		} else if unset := b.hostUnset(); len(unset) > 0 {
+			// Host steps inherit the environment of graves, which may set GRAVES_OUT_DIR
+			// or hold the secrets of other dependencies.
+			name, args = "env", append(append(unset, name), args...)
 		}
 		err := ci.RunCommand(ctx, ci.WithCommand(name, args...),
 			ci.WithCommandDir(b.SourceDir()), ci.WithCommandEnv(b.Environment()...))

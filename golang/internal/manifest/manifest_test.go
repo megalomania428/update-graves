@@ -1,6 +1,7 @@
 package manifest
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -166,6 +167,113 @@ func TestDecode(t *testing.T) {
 		"l: u, ref: r, patch: 0}\ntargets: []"} {
 		if _, err := Decode([]byte(data), "bad.yaml"); err == nil {
 			t.Fatal("expected invalid document")
+		}
+	}
+	testsDeps := func(body string) string {
+		return strings.Replace(validYAML, "\ntargets:", "\ntests:\n  steps: [echo ok]\n"+
+			body+"targets:", 1)
+	}
+	for _, tt := range []struct{ name, data, field string }{
+		{"deps in a target", strings.Replace(validYAML, "    steps:",
+			"    deps: [{source: pi, target: npm}]\n    steps:", 1), "targets[0].deps"},
+		{"source empty", testsDeps("  deps: [{source: '', target: npm}]\n"),
+			"tests.deps[0].source"},
+		{"source slash", testsDeps("  deps: [{source: a/b, target: npm}]\n"),
+			"tests.deps[0].source"},
+		{"source backslash", testsDeps("  deps: [{source: 'a\\b', target: npm}]\n"),
+			"tests.deps[0].source"},
+		{"source newline", testsDeps("  deps: [{source: \"a\\nb\", target: npm}]\n"),
+			"tests.deps[0].source"},
+		{"source dot", testsDeps("  deps: [{source: ., target: npm}]\n"),
+			"tests.deps[0].source"},
+		{"source dotdot", testsDeps("  deps: [{source: .., target: npm}]\n"),
+			"tests.deps[0].source"},
+		{"target empty", testsDeps("  deps: [{source: pi, target: ''}]\n"),
+			"tests.deps[0].target"},
+		{"target invalid", testsDeps("  deps: [{source: pi, target: Npm!}]\n"),
+			"tests.deps[0].target"},
+		{"target tests", testsDeps("  deps: [{source: pi, target: tests}]\n"),
+			"tests.deps[0].target"},
+		{"duplicate pair", testsDeps("  deps: [{source: pi, target: npm}, " +
+			"{source: pi-web, target: npm}, {source: pi, target: npm}]\n"),
+			"tests.deps[2]: duplicate dependency"},
+		{"glob syntax", testsDeps("  deps: [{source: pi, target: npm, assets: ['[bad']}]\n"),
+			"tests.deps[0].assets[0]"},
+		{"glob empty", testsDeps("  deps: [{source: pi, target: npm, assets: ['']}]\n"),
+			"tests.deps[0].assets[0]"},
+		{"glob slash", testsDeps("  deps: [{source: pi, target: npm, assets: [a/b]}]\n"),
+			"tests.deps[0].assets[0]"},
+		{"glob backslash", testsDeps("  deps: [{source: pi, target: npm, " +
+			"assets: ['a\\\\b']}]\n"), "tests.deps[0].assets[0]"},
+		{"glob duplicate", testsDeps("  deps: [{source: pi, target: npm, " +
+			"assets: ['a*', 'a*']}]\n"), "tests.deps[0].assets[1]: duplicate glob"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Decode([]byte(tt.data), "recipe.yaml")
+			if err == nil || !strings.Contains(err.Error(), "recipe.yaml") ||
+				!strings.Contains(err.Error(), tt.field) {
+				t.Fatalf("expected %s: %v", tt.field, err)
+			}
+		})
+	}
+	cacheWithDeps := func(p string, deps bool) string {
+		path, _ := json.Marshal([]string{p})
+		body := "  cache: {paths: " + string(path) + ", key_files: ['scripts/**']}\n"
+		if deps {
+			body += "  deps: [{source: pi, target: npm}]\n"
+		}
+		return testsDeps(body)
+	}
+	for _, tt := range []struct{ path, field string }{
+		{".graves/deps", "must not overlap .graves/deps"},
+		{".graves/deps/x", "must not overlap .graves/deps"},
+		{".graves", "must not overlap .graves/deps"},
+		{"./.graves/deps", "must not overlap .graves/deps"},
+		{".", "must not overlap .graves/deps"},
+		{".graves/*", "must be a literal path with deps"},
+		{".graves/**", "must be a literal path with deps"},
+		{"*", "must be a literal path with deps"},
+		{"**/node_modules", "must be a literal path with deps"},
+		{"!x", "must be a literal path with deps"},
+		{`.graves\deps`, "must be a literal path with deps"},
+		{"out\n.graves/deps", "must be a literal path with deps"},
+		{"~/.npm\n.graves/deps", "must be a literal path with deps"},
+		{"/opt/x\r\n.graves/deps", "must be a literal path with deps"},
+		{" .graves/deps", "must be a literal path with deps"},
+		{".graves/deps ", "must be a literal path with deps"},
+		{"{.graves,out}/deps", "must be a literal path with deps"},
+		{"x?y", "must be a literal path with deps"},
+		{"", "must be a literal path with deps"},
+		{"..", "must stay inside the repository with deps"},
+		{"../x", "must stay inside the repository with deps"},
+		{"a/../..", "must stay inside the repository with deps"},
+	} {
+		t.Run("cache path "+tt.path, func(t *testing.T) {
+			_, err := Decode([]byte(cacheWithDeps(tt.path, true)), "recipe.yaml")
+			if err == nil || !strings.Contains(err.Error(), "tests.cache.paths[0]: "+tt.field) {
+				t.Fatalf("expected %s: %v", tt.field, err)
+			}
+			_, err = Decode([]byte(cacheWithDeps(tt.path, false)), "recipe.yaml")
+			if err != nil && !strings.Contains(err.Error(), "tests.cache") {
+				t.Fatalf("a path without deps: %v", err)
+			}
+		})
+	}
+	for _, valid := range []string{
+		testsDeps("  deps: [{source: pi, target: npm}]\n"),
+		testsDeps("  deps: [{source: pi, target: npm, assets: ['*.tgz', 'x-?.zip']}]\n"),
+		testsDeps("  deps: null\n"),
+		testsDeps("  deps: []\n"),
+		cacheWithDeps(".graves/upstream/x", true),
+		cacheWithDeps("~/.cache/*", true),
+		cacheWithDeps("/opt/x", true),
+		cacheWithDeps("~/.npm", true),
+		cacheWithDeps("out/cache_1-a.b", true),
+		cacheWithDeps(".graves/*", false),
+		cacheWithDeps("**/node_modules", false),
+	} {
+		if m, err := Decode([]byte(valid), "valid.yaml"); err != nil || m.Tests == nil {
+			t.Fatalf("%s: %v", valid, err)
 		}
 	}
 	m, err := Decode([]byte(validYAML), "valid.yaml")
@@ -437,5 +545,110 @@ func Test_safeRelative(t *testing.T) {
 	}
 	if !safeRelative("patches/common") {
 		t.Fatal("relative path")
+	}
+}
+
+func TestManifest_ResolveDeps(t *testing.T) {
+	const header = "upstream: {url: u, ref: v1, patch: 0}\n"
+	single := header + "targets:\n  - name: npm\n    secrets: [KEY]\n    vars: [CERT]\n" +
+		"    steps: [echo ok]\n"
+	multi := header + "targets:\n  - name: npm\n    steps: [echo ok]\n" +
+		"  - name: apk\n    vars: [OTHER]\n    steps: [echo ok]\n"
+	withTests := func(deps string) string {
+		return header + "tests:\n  steps: [echo ok]\n  deps:\n" + deps +
+			"targets:\n  - name: t1\n    steps: [echo ok]\n"
+	}
+	type args struct {
+		recipes map[string]string
+		name    string
+	}
+	tests := []struct {
+		name    string
+		args    args
+		want    []string
+		wantErr string
+	}{
+		{"no tests section", args{map[string]string{"app": single}, "app"}, nil, ""},
+		{"no deps", args{map[string]string{
+			"app": header + "tests: {steps: [echo ok]}\ntargets:\n  - name: t1\n" +
+				"    steps: [echo ok]\n"}, "app"}, nil, ""},
+		{"declared order", args{map[string]string{
+			"app": withTests("    - {source: zeta, target: npm}\n" +
+				"    - {source: alpha, target: apk, assets: ['*.apk']}\n" +
+				"    - {source: alpha, target: npm, assets: ['*.tgz']}\n"),
+			"zeta": single, "alpha": multi}, "app"},
+			[]string{"zeta/npm", "alpha/apk", "alpha/npm"}, ""},
+		{"dependency with own deps", args{map[string]string{
+			"app": withTests("    - {source: mid, target: t1}\n"),
+			"mid": withTests("    - {source: lib, target: npm}\n")},
+			"app"}, []string{"mid/t1"}, ""},
+		{"unknown source", args{map[string]string{
+			"app": withTests("    - {source: ghost, target: npm}\n")}, "app"},
+			nil, "tests.deps[0].source: unknown source ghost"},
+		{"unknown target", args{map[string]string{
+			"app": withTests("    - {source: lib, target: apk}\n"), "lib": single},
+			"app"}, nil, "tests.deps[0].target: lib has no target apk"},
+		{"itself", args{map[string]string{
+			"app": withTests("    - {source: app, target: t1}\n")}, "app"},
+			nil, "tests.deps[0].source: a recipe cannot depend on itself"},
+		{"several targets without assets", args{map[string]string{
+			"app": withTests("    - {source: lib, target: npm}\n"), "lib": multi},
+			"app"}, nil, "tests.deps[0].assets: required, lib has several targets"},
+		{"broken dependency", args{map[string]string{
+			"app": withTests("    - {source: lib, target: npm}\n"),
+			"lib": "broken: [\n"}, "app"}, nil, "tests.deps[0].source"},
+		{"secret and variable", args{map[string]string{
+			"app": withTests("    - {source: lib, target: npm}\n" +
+				"    - {source: other, target: npm}\n"),
+			"lib": single, "other": strings.Replace(single, "secrets: [KEY]\n    vars: [CERT]",
+				"vars: [KEY]", 1)}, "app"}, nil,
+			"tests.deps[1]: KEY is a secret of lib/npm and a variable of other/npm"},
+		{"variable and secret", args{map[string]string{
+			"app": withTests("    - {source: other, target: npm}\n" +
+				"    - {source: lib, target: npm}\n"),
+			"lib": single, "other": strings.Replace(single, "secrets: [KEY]\n    vars: [CERT]",
+				"vars: [KEY]", 1)}, "app"}, nil,
+			"tests.deps[1]: KEY is a secret of lib/npm and a variable of other/npm"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			for name, data := range tt.args.recipes {
+				file := filepath.Join(root, "sources", name, "build.yaml")
+				if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(file, []byte(data), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m, err := Load(filepath.Join(root, "sources", tt.args.name, "build.yaml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := m.ResolveDeps(root, tt.args.name)
+			if tt.wantErr != "" {
+				label := filepath.Join(root, "sources", tt.args.name, "build.yaml")
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) ||
+					!strings.HasPrefix(err.Error(), label+": ") {
+					t.Fatalf("ResolveDeps() error = %v, want %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ResolveDeps() error = %v", err)
+			}
+			var labels []string
+			for _, dep := range got {
+				labels = append(labels, dep.Dep.Source+"/"+dep.Dep.Target)
+				if dep.Manifest == nil || dep.Target == nil ||
+					dep.Target.Name != dep.Dep.Target {
+					t.Errorf("incomplete dependency %+v", dep)
+				}
+			}
+			if !reflect.DeepEqual(labels, tt.want) {
+				t.Errorf("ResolveDeps() = %v, want %v", labels, tt.want)
+			}
+		})
 	}
 }

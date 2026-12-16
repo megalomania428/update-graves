@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -89,6 +90,26 @@ func captureStdout(t *testing.T, fn func()) string {
 		done <- string(data)
 	}()
 	defer func() { os.Stdout = saved }()
+	fn()
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return <-done
+}
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := os.Stderr
+	os.Stderr = w
+	done := make(chan string)
+	go func() {
+		data, _ := io.ReadAll(r)
+		done <- string(data)
+	}()
+	defer func() { os.Stderr = saved }()
 	fn()
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
@@ -209,6 +230,45 @@ func Test_prepare(t *testing.T) {
 	if err := prepare(context.Background(), root, true); err == nil {
 		t.Fatal("schedule build")
 	}
+	// A deleted dependency stays out of the matrix of its dependent and of others.
+	recipe := filepath.Join(root, "sources", "pi-web", "build.yaml")
+	data, err = os.ReadFile(recipe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = []byte(strings.Replace(string(data), "tests:\n",
+		"tests:\n  deps: [{source: ghost, target: npm}]\n", 1))
+	if err := os.WriteFile(recipe, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+	t.Setenv("GRAVES_SOURCES", "pi-web opencode")
+	stderr := captureStderr(t, func() {
+		err = prepare(context.Background(), root, true)
+	})
+	if err != nil {
+		t.Fatalf("a deleted dependency blocks the draft matrix: %v", err)
+	}
+	if !strings.Contains(stderr, "prepare: pi-web: ") ||
+		!strings.Contains(stderr, "unknown source ghost") {
+		t.Errorf("a deleted dependency is not reported:\n%s", stderr)
+	}
+	values = readOutputs(t, out)
+	var drafted selector.Matrix
+	if err := json.Unmarshal([]byte(values["matrix"]), &drafted); err != nil {
+		t.Fatal(err)
+	}
+	if values["mode"] != "draft" || values["has_jobs"] != "true" ||
+		len(drafted.Include) != 2 || drafted.Include[0].Source != "opencode" ||
+		drafted.Include[1].Source != "pi-web" || !drafted.Include[1].HasTests {
+		t.Errorf("matrix of a deleted dependency: %v", values)
+	}
+	t.Setenv("GITHUB_EVENT_NAME", "push")
+	t.Setenv("GITHUB_REF_TYPE", "tag")
+	t.Setenv("GITHUB_REF_NAME", "pi-web-v1.202609.0p1")
+	if err := prepare(context.Background(), root, true); err != nil {
+		t.Fatalf("a deleted dependency blocks the release of its dependent: %v", err)
+	}
 }
 func Test_preparePullRequest(t *testing.T) {
 	root := cliFixture(t)
@@ -323,6 +383,77 @@ func Test_run(t *testing.T) {
 	t.Setenv("GITHUB_EVENT_NAME", "schedule")
 	if got := run(context.Background(), []string{"prepare"}); got != 1 {
 		t.Fatal(got)
+	}
+	// The command removes .graves/deps-work of the repository it runs in.
+	temp := t.TempDir()
+	if err := ci.RunCommand(context.Background(),
+		ci.WithCommand("git", "init", "-q"), ci.WithCommandDir(temp)); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(temp)
+	t.Setenv("GRAVES_SOURCE", "")
+	if got := run(context.Background(), []string{"deps"}); got != 1 {
+		t.Fatalf("deps is not a known subcommand: %d", got)
+	}
+	out := captureStdout(t, func() { run(context.Background(), []string{"help"}) })
+	if !strings.Contains(out, "usage: graves <prepare|fetch|deps|build|upload|telegram>") {
+		t.Fatal(out)
+	}
+	t.Run("fetch checks the token of dependencies first", func(t *testing.T) {
+		root := cliFixture(t)
+		sum := sha256.Sum256([]byte(appAsset))
+		data := "upstream:\n  release: {repo: owner/sources, tag: sources-app, " +
+			"asset: app.apk, sha256: " + hex.EncodeToString(sum[:]) + "}\n" +
+			"  version: 1.2.3\n  patch: 0\ntests:\n  steps: [echo ok]\n  deps:\n" +
+			"    - {source: pi-web, target: npm}\ntargets:\n  - name: android\n" +
+			"    steps: [echo ok]\n"
+		dir := filepath.Join(root, "sources", "user")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "build.yaml"), []byte(data),
+			0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GITHUB_ACTIONS", "true")
+		t.Setenv("RELEASES_TOKEN", "")
+		t.Setenv("GITHUB_API_URL", "http://127.0.0.1:1")
+		t.Setenv("GRAVES_SOURCE", "user")
+		t.Setenv("GRAVES_MODE", "draft")
+		t.Setenv("GRAVES_TARGET", "tests")
+		err := execute(context.Background(), root, "fetch")
+		if err == nil || !strings.Contains(err.Error(), "RELEASES_TOKEN is empty: the "+
+			"fetch step needs secrets.BUNKER_RELEASES_TOKEN") {
+			t.Fatalf("execute() error = %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(root, ".graves")); !os.IsNotExist(err) {
+			t.Fatalf("fetch started before the token check: %v", err)
+		}
+	})
+	for _, tt := range []struct{ name, source, mode, target string }{
+		{"missing manifest", "ghost", "draft", "android"},
+		{"wrong mode", "app", "weekly", "android"},
+		{"unknown target", "app", "draft", "ghost"},
+		{"no dependencies", "app", "draft", "android"},
+	} {
+		t.Run("deps "+tt.name, func(t *testing.T) {
+			root := cliFixture(t)
+			work := filepath.Join(root, ".graves", "deps-work", "pi", "npm")
+			if err := os.MkdirAll(work, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GRAVES_SOURCE", tt.source)
+			t.Setenv("GRAVES_MODE", tt.mode)
+			t.Setenv("GRAVES_TARGET", tt.target)
+			err := execute(context.Background(), root, "deps")
+			if (err == nil) != (tt.name == "no dependencies") {
+				t.Fatalf("execute() error = %v", err)
+			}
+			_, err = os.Stat(filepath.Join(root, ".graves", "deps-work"))
+			if !os.IsNotExist(err) {
+				t.Fatalf("deps-work survived: %v", err)
+			}
+		})
 	}
 }
 func TestWorkflowContract(t *testing.T) {
@@ -481,8 +612,54 @@ func TestWorkflowContract(t *testing.T) {
 		env, _ := step["env"].(map[string]any)
 		_, signKey := env["APK_SIGNING_KEY"]
 		_, signCert := env["APK_SIGNING_CERT"]
-		if signKey || signCert || step["name"] == "upload assets" {
+		if (signKey || signCert) && step["name"] != "build dependencies" ||
+			step["name"] == "upload assets" {
 			t.Fatalf("tests step %v signs or uploads", step["name"])
+		}
+	}
+	var order []string
+	var depsStep map[string]any
+	for _, step := range steps(pipeline["tests"]) {
+		name, _ := step["name"].(string)
+		order = append(order, name)
+		if name == "build dependencies" {
+			depsStep = step
+		}
+	}
+	at := slices.Index(order, "fetch upstream and downloads")
+	if at < 0 || len(order) < at+3 || order[at+1] != "build dependencies" ||
+		order[at+2] != "restore cache" || slices.Contains(order[at+2:], "build dependencies") {
+		t.Fatalf("build dependencies is not between fetch and restore cache: %v", order)
+	}
+	if depsStep["run"] != `"${RUNNER_TEMP}/graves" deps` {
+		t.Fatalf("build dependencies runs %v", depsStep["run"])
+	}
+	if _, guarded := depsStep["if"]; guarded {
+		t.Fatalf("build dependencies has a condition: %v", depsStep["if"])
+	}
+	testsJobEnv, _ := pipeline["tests"].(map[string]any)["env"].(map[string]any)
+	for name := range env {
+		if _, exposed := testsJobEnv[name]; exposed {
+			t.Errorf("env of the tests job exposes %s of build and package", name)
+		}
+	}
+	depsEnv, _ := depsStep["env"].(map[string]any)
+	if len(depsEnv) != len(env) || len(depsEnv) == 0 {
+		t.Fatalf("build dependencies env %v differs from build and package env %v",
+			depsEnv, env)
+	}
+	for name, raw := range env {
+		got, _ := depsEnv[name].(string)
+		want, _ := raw.(string)
+		for _, kind := range []string{"secrets", "vars"} {
+			if strings.Contains(want, "contains(matrix."+kind+", '"+name+"')") &&
+				!strings.Contains(got, "contains(fromJSON(inputs.tests)."+kind+", '"+name+"')") {
+				t.Errorf("%s of build dependencies is %q, build and package has %q",
+					name, got, want)
+			}
+		}
+		if strings.Contains(got, "matrix.") {
+			t.Errorf("%s of build dependencies reads the build matrix: %q", name, got)
 		}
 	}
 	for _, name := range []string{"build.yaml", "pipeline.yaml"} {

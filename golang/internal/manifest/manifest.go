@@ -3,10 +3,13 @@ package manifest
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -68,8 +71,25 @@ type Target struct {
 	Vars      []string       `yaml:"vars"`
 	Cache     *Cache         `yaml:"cache"`
 	Steps     []string       `yaml:"steps"`
+	// Deps lists targets of other recipes that the tests job needs; only the tests
+	// section may declare it.
+	Deps []Dep `yaml:"deps"`
 	// patchesKey records an explicit patches key, even with a null value.
 	patchesKey bool
+}
+
+// Dep is a target of another recipe that the tests job needs.
+type Dep struct {
+	Source string   `yaml:"source"`
+	Target string   `yaml:"target"`
+	Assets []string `yaml:"assets"`
+}
+
+// Dependency is a checked dep with the manifest and the target of its recipe.
+type Dependency struct {
+	Dep      Dep
+	Manifest *Manifest
+	Target   *Target
 }
 
 // Cache declares exact cache paths and the source files used to hash its key.
@@ -131,11 +151,15 @@ var (
 	hexRef         = regexp.MustCompile(`^[0-9a-fA-F]{7,40}$`)
 	sha256Hex      = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	envName        = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
+	literalPath    = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
 	repoPart       = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 	releaseTag     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.+-]*$`)
 	releaseVersion = regexp.MustCompile(
 		`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
 )
+
+// IsReleaseTag reports whether the name fits a release tag of a recipe.
+func IsReleaseTag(tag string) bool { return releaseTag.MatchString(tag) }
 
 // IsCommitSHA reports whether ref pins a full lowercase commit SHA.
 func IsCommitSHA(ref string) bool { return commitSHA.MatchString(ref) }
@@ -316,6 +340,9 @@ func (m *Manifest) validate(file string) error {
 		if t.Runner == "" {
 			t.Runner = "ubuntu-24.04"
 		}
+		if len(t.Deps) > 0 {
+			return bad(field+".deps", "allowed only in tests")
+		}
 		if err := m.validateTarget(t, field, bad); err != nil {
 			return err
 		}
@@ -327,6 +354,68 @@ func (m *Manifest) validate(file string) error {
 		}
 		if err := m.validateTarget(t, "tests", bad); err != nil {
 			return err
+		}
+		if err := validateDeps(t, bad); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateDeps checks the deps of the tests section that need no other recipe.
+func validateDeps(t *Target, bad func(field, why string) error) error {
+	pairs := map[[2]string]bool{}
+	for i, dep := range t.Deps {
+		field := fmt.Sprintf("tests.deps[%d]", i)
+		if dep.Source == "" || strings.ContainsAny(dep.Source, "/\\\n") ||
+			dep.Source == "." || dep.Source == ".." {
+			return bad(field+".source", "required source directory name")
+		}
+		if !targetName.MatchString(dep.Target) || dep.Target == TestsName {
+			return bad(field+".target", "invalid target name")
+		}
+		pair := [2]string{dep.Source, dep.Target}
+		if pairs[pair] {
+			return bad(field, "duplicate dependency")
+		}
+		pairs[pair] = true
+		globs := map[string]bool{}
+		for j, glob := range dep.Assets {
+			item := fmt.Sprintf("%s.assets[%d]", field, j)
+			if glob == "" || strings.ContainsAny(glob, "/\\\n") {
+				return bad(item, "required file name glob without path separators")
+			}
+			if _, err := path.Match(glob, ""); err != nil {
+				return bad(item, err.Error())
+			}
+			if globs[glob] {
+				return bad(item, "duplicate glob")
+			}
+			globs[glob] = true
+		}
+	}
+	if len(t.Deps) == 0 || t.Cache == nil {
+		return nil
+	}
+	// The cache is restored after the dependencies are built, so a path that covers
+	// .graves/deps would overwrite their results.
+	for j, p := range t.Cache.Paths {
+		item := fmt.Sprintf("tests.cache.paths[%d]", j)
+		if strings.ContainsAny(p, "\r\n") {
+			return bad(item, "must be a literal path with deps")
+		}
+		if path.IsAbs(p) || strings.HasPrefix(p, "~") {
+			continue
+		}
+		if !literalPath.MatchString(p) {
+			return bad(item, "must be a literal path with deps")
+		}
+		switch clean := path.Clean(p); {
+		case clean == ".." || strings.HasPrefix(clean, "../"):
+			return bad(item, "must stay inside the repository with deps")
+		case clean == "." || clean == ".graves" || clean == ".graves/deps" ||
+			strings.HasPrefix(clean, ".graves/deps/"):
+			return bad(item, "must not overlap .graves/deps")
 		}
 	}
 	return nil
@@ -484,4 +573,55 @@ func (m *Manifest) TargetByName(name string) (*Target, error) {
 		}
 	}
 	return nil, fmt.Errorf("unknown target %q", name)
+}
+
+// ResolveDeps checks the deps of the tests job of recipe name against the recipes
+// under root and returns them in the declared order.
+func (m *Manifest) ResolveDeps(root, name string) ([]Dependency, error) {
+	if m.Tests == nil || len(m.Tests.Deps) == 0 {
+		return nil, nil
+	}
+	file := filepath.Join(root, "sources", name, "build.yaml")
+	bad := func(field, why string) error {
+		return fmt.Errorf("%s: %s: %s", file, field, why)
+	}
+	deps := make([]Dependency, 0, len(m.Tests.Deps))
+	secrets, vars := map[string]string{}, map[string]string{}
+	for i, dep := range m.Tests.Deps {
+		field := fmt.Sprintf("tests.deps[%d]", i)
+		if dep.Source == name {
+			return nil, bad(field+".source", "a recipe cannot depend on itself")
+		}
+		other, err := Load(filepath.Join(root, "sources", dep.Source, "build.yaml"))
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, bad(field+".source", "unknown source "+dep.Source)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s: %s.source: %w", file, field, err)
+		}
+		target, err := other.TargetByName(dep.Target)
+		if err != nil {
+			return nil, bad(field+".target", dep.Source+" has no target "+dep.Target)
+		}
+		if len(dep.Assets) == 0 && len(other.Targets) > 1 {
+			return nil, bad(field+".assets", "required, "+dep.Source+" has several targets")
+		}
+		label := dep.Source + "/" + dep.Target
+		for _, secret := range target.Secrets {
+			if owner, ok := vars[secret]; ok {
+				return nil, bad(field, fmt.Sprintf(
+					"%s is a secret of %s and a variable of %s", secret, label, owner))
+			}
+			secrets[secret] = label
+		}
+		for _, variable := range target.Vars {
+			if owner, ok := secrets[variable]; ok {
+				return nil, bad(field, fmt.Sprintf(
+					"%s is a secret of %s and a variable of %s", variable, owner, label))
+			}
+			vars[variable] = label
+		}
+		deps = append(deps, Dependency{Dep: dep, Manifest: other, Target: target})
+	}
+	return deps, nil
 }

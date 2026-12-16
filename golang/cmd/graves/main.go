@@ -24,7 +24,7 @@ import (
 	"github.com/megalomania428/update-graves/golang/internal/telegram"
 )
 
-const usage = "usage: graves <prepare|fetch|build|upload|telegram>\n" +
+const usage = "usage: graves <prepare|fetch|deps|build|upload|telegram>\n" +
 	"Settings are read from GITHUB_*, GRAVES_*, LLM_* and token environment variables.\n" +
 	"GRAVES_DRY_RUN=1 disables external API writes and LLM calls.\n"
 
@@ -46,7 +46,7 @@ func run(ctx context.Context, args []string) int {
 		return 2
 	}
 	switch args[0] {
-	case "prepare", "fetch", "build", "upload", "telegram":
+	case "prepare", "fetch", "deps", "build", "upload", "telegram":
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		return 2
@@ -62,10 +62,19 @@ func run(ctx context.Context, args []string) int {
 	}
 	return 0
 }
-func execute(ctx context.Context, root, command string) error {
+func execute(ctx context.Context, root, command string) (err error) {
 	dry := os.Getenv("GRAVES_DRY_RUN") == "1"
 	if command == "prepare" {
 		return prepare(ctx, root, dry)
+	}
+	if command == "deps" {
+		// The work directories may hold secrets, so no failure leaves them behind.
+		work := filepath.Join(root, ".graves", "deps-work")
+		defer func() {
+			if rmErr := builder.RemoveWork(work); err == nil {
+				err = rmErr
+			}
+		}()
 	}
 	name, tag := os.Getenv("GRAVES_SOURCE"), os.Getenv("GRAVES_TAG")
 	if command == "telegram" {
@@ -107,10 +116,19 @@ func execute(ctx context.Context, root, command string) error {
 	b := &builder.Builder{Root: root, Name: name, Mode: mode, Tag: tag,
 		Manifest: m, Target: target}
 	if command == "fetch" {
+		if err := b.CheckDepsToken(); err != nil {
+			return err
+		}
 		if err := b.Fetch(ctx); err != nil {
 			return err
 		}
+		if err := b.FetchDeps(ctx); err != nil {
+			return err
+		}
 		return outputs([]string{"sha=" + b.Pin})
+	}
+	if command == "deps" {
+		return b.BuildDeps(ctx)
 	}
 	return b.Build(ctx)
 }
@@ -155,7 +173,7 @@ func prepare(ctx context.Context, root string, dry bool) error {
 	if err != nil {
 		return err
 	}
-	matrix, err := selector.BuildMatrix(root, selected)
+	matrix, err := selector.BuildMatrix(root, selected, mode == "release")
 	if err != nil {
 		return err
 	}

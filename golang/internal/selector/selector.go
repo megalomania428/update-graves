@@ -3,11 +3,13 @@ package selector
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -108,7 +110,11 @@ func FromList(list string, names []string) ([]string, error) {
 	return sortedNames(selected), nil
 }
 
-// FromChanges selects only source or declared shared path changes, never common code.
+// FromChanges selects a source for changes under its directory or in its shared paths,
+// and also when the changes touch a recipe its tests job depends on directly or the
+// shared paths of that recipe; dependencies are not transitive. Common code never
+// selects anything. A shared path matches by path.Match, equality, directory prefix or
+// a glob where ** crosses slashes.
 func FromChanges(root string, names, files []string) ([]string, error) {
 	selected := map[string]bool{}
 	var sharedChanges []string
@@ -118,29 +124,74 @@ func FromChanges(root string, names, files []string) ([]string, error) {
 		}
 	}
 	for _, name := range names {
-		for _, file := range files {
-			if strings.HasPrefix(file, "sources/"+name+"/") {
+		file := filepath.Join(root, "sources", name, "build.yaml")
+		for _, changed := range files {
+			if strings.HasPrefix(changed, "sources/"+name+"/") {
 				selected[name] = true
 			}
 		}
-		if selected[name] || len(sharedChanges) == 0 {
+		if !selected[name] && len(sharedChanges) > 0 {
+			shared, err := readShared(file)
+			if err != nil {
+				return nil, err
+			}
+			if sharedMatch(shared, sharedChanges) {
+				selected[name] = true
+			}
+		}
+		if selected[name] {
 			continue
 		}
-		shared, err := readShared(filepath.Join(root, "sources", name, "build.yaml"))
-		if err != nil {
-			return nil, err
-		}
-		for _, file := range sharedChanges {
-			for _, pattern := range shared {
-				match, _ := path.Match(pattern, file)
-				prefix := strings.TrimRight(pattern, "/") + "/"
-				if match || file == pattern || strings.HasPrefix(file, prefix) {
-					selected[name] = true
-				}
+		// A recipe whose deps cannot be read is not selected through them.
+		sources, _ := readDeps(file)
+		for _, source := range sources {
+			dependency, err := dependencyChanged(root, source, files, sharedChanges)
+			if err != nil {
+				return nil, err
+			}
+			if dependency {
+				selected[name] = true
+				break
 			}
 		}
 	}
 	return sortedNames(selected), nil
+}
+
+// dependencyChanged reports changes under the dependency or in its shared paths.
+func dependencyChanged(root, source string, files, sharedChanges []string) (bool,
+	error) {
+	for _, file := range files {
+		if strings.HasPrefix(file, "sources/"+source+"/") {
+			return true, nil
+		}
+	}
+	if len(sharedChanges) == 0 {
+		return false, nil
+	}
+	shared, err := readShared(filepath.Join(root, "sources", source, "build.yaml"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return sharedMatch(shared, sharedChanges), nil
+}
+
+// sharedMatch reports whether any changed shared file matches any shared pattern.
+func sharedMatch(patterns, files []string) bool {
+	for _, file := range files {
+		for _, pattern := range patterns {
+			match, _ := path.Match(pattern, file)
+			prefix := strings.TrimRight(pattern, "/") + "/"
+			if match || file == pattern || strings.HasPrefix(file, prefix) ||
+				globMatch(pattern, file) {
+				return true
+			}
+		}
+	}
+	return false
 }
 func readShared(file string) ([]string, error) {
 	data, err := os.ReadFile(file)
@@ -155,6 +206,29 @@ func readShared(file string) ([]string, error) {
 	}
 	return metadata.Shared, nil
 }
+
+// readDeps returns the sources of tests.deps without validating the recipe.
+func readDeps(file string) ([]string, error) {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", file, err)
+	}
+	var metadata struct {
+		Tests struct {
+			Deps []struct {
+				Source string `yaml:"source"`
+			} `yaml:"deps"`
+		} `yaml:"tests"`
+	}
+	if err := yaml.Unmarshal(data, &metadata); err != nil {
+		return nil, fmt.Errorf("%s: deps metadata: %w", file, err)
+	}
+	sources := make([]string, 0, len(metadata.Tests.Deps))
+	for _, dep := range metadata.Tests.Deps {
+		sources = append(sources, dep.Source)
+	}
+	return sources, nil
+}
 func sortedNames(set map[string]bool) []string {
 	names := make([]string, 0, len(set))
 	for name := range set {
@@ -165,27 +239,29 @@ func sortedNames(set map[string]bool) []string {
 }
 
 // BuildMatrix keeps source order sorted and target order as declared in each recipe.
-// A target without its own cache only restores the cache of the tests job.
-func BuildMatrix(root string, names []string) (*Matrix, error) {
+// A target without its own cache only restores the cache of the tests job. A release
+// matrix does not resolve the dependencies of tests jobs, which a tag does not run. A
+// damaged dependency of a tests job is reported to stderr and never fails the matrix,
+// because its tests job reports it with the same error when it fetches dependencies.
+func BuildMatrix(root string, names []string, release bool) (*Matrix, error) {
 	matrix := &Matrix{Include: []Pipeline{}}
 	names = append([]string(nil), names...)
 	sort.Strings(names)
 	for _, name := range names {
-		dir := filepath.Join(root, "sources", name)
-		m, err := manifest.Load(filepath.Join(dir, "build.yaml"))
+		m, err := manifest.Load(filepath.Join(root, "sources", name, "build.yaml"))
 		if err != nil {
 			return nil, err
 		}
 		p := Pipeline{Source: name, Builds: Jobs{Include: []Entry{}}}
 		var tests Entry
 		if m.Tests != nil {
-			if tests, err = entry(dir, name, m, m.Tests); err != nil {
+			if tests, err = entry(root, name, m, m.Tests, release); err != nil {
 				return nil, err
 			}
 			p.HasTests, p.Tests = true, &tests
 		}
 		for i := range m.Targets {
-			e, err := entry(dir, name, m, &m.Targets[i])
+			e, err := entry(root, name, m, &m.Targets[i], release)
 			if err != nil {
 				return nil, err
 			}
@@ -199,25 +275,182 @@ func BuildMatrix(root string, names []string) (*Matrix, error) {
 	return matrix, nil
 }
 
+// maxTimeout is the longest job GitHub-hosted runners allow, in minutes.
+const maxTimeout = 360
+
 // entry describes one job of the recipe; only a job with its own cache saves it.
-func entry(dir, name string, m *manifest.Manifest,
-	target *manifest.Target) (Entry, error) {
+func entry(root, name string, m *manifest.Manifest, target *manifest.Target,
+	release bool) (Entry, error) {
 	e := Entry{Source: name, Target: target.Name, Runner: target.Runner,
 		Timeout: target.Timeout, Secrets: target.Secrets, Vars: target.Vars}
+	if len(target.Deps) > 0 && !release {
+		addDependencies(&e, root, name, m)
+	}
 	if target.Cache == nil {
 		return e, nil
 	}
+	dir := filepath.Join(root, "sources", name)
 	// Patches and steps come from the recipe, so it is always hashed.
 	globs := append([]string{"build.yaml"}, target.Cache.KeyFiles...)
 	digest, err := CacheDigest(dir, globs)
 	if err != nil {
 		return Entry{}, err
 	}
+	if len(target.Deps) > 0 {
+		digest = dependencyDigest(root, digest, target.Deps)
+	}
 	e.CacheKey = fmt.Sprintf("graves-%s-%s-%s-%s", name, target.Name,
 		m.Upstream.PinnedRef(), digest)
 	e.CachePaths = strings.Join(target.Cache.Paths, "\n")
 	e.CacheSave = true
 	return e, nil
+}
+
+// addDependencies gives the tests job the secrets, variables and time that building
+// its dependencies needs. A dependency that cannot be resolved adds nothing and is
+// printed to stderr: the tests job fails on it by itself while other recipes go on.
+func addDependencies(e *Entry, root, name string, m *manifest.Manifest) {
+	deps, err := m.ResolveDeps(root, name)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "prepare: %s: %v\n", name, err)
+		return
+	}
+	secrets, vars := map[string]bool{}, map[string]bool{}
+	for _, dep := range deps {
+		for _, secret := range dep.Target.Secrets {
+			secrets[secret] = true
+		}
+		for _, variable := range dep.Target.Vars {
+			vars[variable] = true
+		}
+		e.Timeout += dep.Target.Timeout
+	}
+	e.Timeout = min(e.Timeout, maxTimeout)
+	if len(secrets) > 0 {
+		e.Secrets = sortedNames(secrets)
+	}
+	if len(vars) > 0 {
+		e.Vars = sortedNames(vars)
+	}
+}
+
+// dependencyDigest mixes the state of every dependency into the cache digest of the
+// tests job. A dependency whose state cannot be read only gets the state "unreadable",
+// so the matrix does not fail and the dependency error comes from the tests job.
+func dependencyDigest(root, digest string, deps []manifest.Dep) string {
+	parts := []string{digest}
+	for _, dep := range deps {
+		state, err := dependencyState(root, dep.Source)
+		if err != nil {
+			state = []string{"unreadable"}
+		}
+		parts = append(parts, dep.Source+"/"+dep.Target)
+		parts = append(parts, state...)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(parts, "\x00"))))[:16]
+}
+
+// dependencyState hashes the recipe directory and the shared files of a dependency.
+func dependencyState(root, source string) ([]string, error) {
+	dir := filepath.Join(root, "sources", source)
+	if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
+		return []string{"absent"}, nil
+	}
+	shared, err := readShared(filepath.Join(dir, "build.yaml"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	var globs []string
+	for _, pattern := range shared {
+		pattern = strings.TrimRight(pattern, "/")
+		if pattern == "_shared" {
+			pattern = ""
+		}
+		pattern = strings.TrimRight(strings.TrimPrefix(pattern, "_shared/"), "/")
+		if pattern == "" {
+			globs = append(globs, "**")
+			continue
+		}
+		globs = append(globs, pattern, pattern+"/**")
+	}
+	recipe, err := depDigest(dir, []string{"**"})
+	if err != nil {
+		return nil, err
+	}
+	files, err := depDigest(filepath.Join(root, "_shared"), globs)
+	if err != nil {
+		return nil, err
+	}
+	return []string{recipe, files}, nil
+}
+
+// matchedPath returns the slash path of file relative to dir and whether any glob
+// matches it.
+func matchedPath(dir, file string, globs []string) (string, bool, error) {
+	rel, err := filepath.Rel(dir, file)
+	if err != nil {
+		return "", false, err
+	}
+	rel = filepath.ToSlash(rel)
+	return rel, slices.ContainsFunc(globs, func(glob string) bool {
+		return globMatch(glob, rel)
+	}), nil
+}
+
+// depDigest is CacheDigest that hashes a symbolic link by its target and does not
+// require the directory to exist.
+func depDigest(dir string, globs []string) (string, error) {
+	type item struct {
+		rel  string
+		link bool
+	}
+	var files []item
+	err := filepath.WalkDir(dir, func(file string, entry fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) && file == dir {
+			return filepath.SkipAll
+		}
+		if err != nil {
+			return err
+		}
+		link := entry.Type()&fs.ModeSymlink != 0
+		if !entry.Type().IsRegular() && !link {
+			return nil
+		}
+		rel, ok, err := matchedPath(dir, file, globs)
+		if ok {
+			files = append(files, item{rel, link})
+		}
+		return err
+	})
+	if err != nil {
+		return "", fmt.Errorf("dependency files: %w", err)
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].rel < files[j].rel })
+	hash := sha256.New()
+	for _, file := range files {
+		_, _ = hash.Write([]byte(file.rel + "\x00"))
+		if file.link {
+			target, err := os.Readlink(filepath.Join(dir, file.rel))
+			if err != nil {
+				return "", fmt.Errorf("dependency link %s: %w", file.rel, err)
+			}
+			_, _ = hash.Write([]byte("link\x00" + target + "\x00"))
+			continue
+		}
+		info, err := os.Lstat(filepath.Join(dir, file.rel))
+		if err != nil {
+			return "", fmt.Errorf("dependency %s: %w", file.rel, err)
+		}
+		if info.Mode().Perm()&0o111 != 0 {
+			_, _ = hash.Write([]byte("exec\x00"))
+		}
+		data, err := os.ReadFile(filepath.Join(dir, file.rel))
+		if err != nil {
+			return "", fmt.Errorf("dependency %s: %w", file.rel, err)
+		}
+		_, _ = hash.Write(data)
+	}
+	return fmt.Sprintf("%x", hash.Sum(nil))[:16], nil
 }
 
 // CacheDigest hashes sorted, unique file paths and contents, supporting ** globs.
