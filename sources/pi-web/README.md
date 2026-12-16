@@ -3,14 +3,14 @@
 <!-- markdownlint-disable MD013 -->
 <!-- cspell:ignore setpriv reuid regid enum jmfederico patchset subkey subsession toolArgs toolContent subsessions cwds virtualkeyboardpolicy Σtotal unrepaired rebind selftest ENOENT filecmp fsync pathlib -->
 
-Patched build of [pi-web](https://github.com/jmfederico/pi-web), distributed as the `@raven428/pi-web` npm tarball in [GitHub Releases](https://github.com/megalomania428/update-graves/releases). The upstream ref and the patch number live in `build.yaml`: `ref: v1.202609.0` with `patch: 19` and `patch_width: 3` sets the package version to `1.202609.0-p019`. Pull requests and manual builds use `1.202609.0-p019.dev.<run>.<attempt>` and the shared `v999` draft.
+Patched build of [pi-web](https://github.com/jmfederico/pi-web), distributed as the `@raven428/pi-web` npm tarball in [GitHub Releases](https://github.com/megalomania428/update-graves/releases). The upstream ref and the patch number live in `build.yaml`: `ref: v1.202609.0` with `patch: 20` and `patch_width: 3` sets the package version to `1.202609.0-p020`. Pull requests and manual builds use `1.202609.0-p020.dev.<run>.<attempt>` and the shared `v999` draft.
 
 `pi2lc` has its own semver in `pi2lc/package.json`, starting at `0.1.0` and independent of the pi-web version: every change under `pi2lc/` raises it, and its release asset is `pi2lc-<version>.tgz`. Pull requests and manual builds use `<version>-dev.<run>.<attempt>`.
 
 Installation: `npm i -g <asset .tgz URL>`. For example:
 
 ```bash
-npm i -g 'https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p019/pi-web-1_202609_0-p019.tgz'
+npm i -g 'https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p020/pi-web-1_202609_0-p020.tgz'
 ```
 
 The package requires Node.js >=22.19.0 and is not a standalone executable. Native dependencies such as `node-pty` can require build tools on the installation machine.
@@ -190,6 +190,21 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
   - a flame marks a warming session in the session list, a collapsed row that hides one and a project that has one, through the machine status flag `core:warming`, which lights no activity dot of projects and machines
   - the stop button by the prompt of an idle warming session shows the flame and stops warming, while running work keeps the old stop; stopping goes through `POST /sessions/:id/cache-warming/stop`, which closes the session runtime only while it idles and warms with no prompt, queue, shell command, compaction or tree operation going on, so work another browser started meanwhile keeps running, and keeps its unread runtime notifications through the next open of the session until they are read or dismissed; pi warms again only after the next real request, not when a browser reopens the runtime
   - when a runtime opens – after a stop, a session daemon restart, **Reload Session from Disk** or a switch of the runtime to another session – PI WEB reopens the last successful `ask_user` of the current branch under its original id, unless a later `pi-web.ask.answers` message names it or a later user message voided it, so a form a browser still shows stays answerable; a branch without one closes the ask the runtime left behind; with `askUser` off and for an archived session, which opens read-only, nothing is reopened
+- `021-adopted-session-files` – accept a ready session file as a new session, optionally as a tracked child with a label and a report, and settle child notices:
+  - `POST /sessions` takes optional `sessionFile`, `tracked` and `label`; the session daemon announces them with `sessions.create.from-file` in `GET /runtime`
+  - `sessionFile` is an absolute path of a regular `.jsonl` file, not a symlink, directly in the session directory of `cwd` or next to the open session its `parentSession` header names; its header names that `cwd`, and no open, archived or other session file in those directories has its id; otherwise the answer is 400
+  - `tracked` needs `sessionFile` and `label` needs `tracked`; the label is one line without control characters, 1 to 200 characters after trimming
+  - the file opens with its own entries visible to extensions on `session_start` and is announced with `session.created`, carrying the session name of the file as `GET /sessions` lists it, so browsers nest it under the header's `parentSession` at once and show its name
+  - a tracked file needs its `parentSession` open in the daemon with the same file, cwd and a registered workspace; it becomes a tracked child as with `spawn_subsession`, delegation tools off
+  - the link in the parent keeps the label across daemon restarts; the child marker and the link are written before `session_start`, and a request that fails after that clears `parentSession` from the file so nothing stays tracked; the header is the first line that parses, as in the check that accepted the file, so blank or unparsable lines before it, with LF or CRLF line ends, neither hide it nor change other lines; a file without a final newline is completed by Pi before the first record is appended
+  - the label follows the child id in the completion notice, `list_subsessions` and `check_subsession`
+  - the latest `custom` entry `pi-web.subsession.report` (`data: { version: 1, text }`) of the child's work period, also after a branch switch, goes into the notice, cut to 2000 characters with `… (report truncated)`; an entry stamped before the period began never counts, also when the child moved to an older branch below the entry where the period began
+  - a tracked child that is stopped or archived before its first work period (on its own, in a bulk, as a tree or by a cleanup), or whose adoption fails after the link was written, ends the wait of its parent with one notice saying it was stopped before it started working; the close of its runtime is the one place that sends it, so a stop after an archive adds nothing, and nothing is sent when the parent is archived in the same operation; a reload or the end of cache warming closes the runtime without ending the child, which reports itself after it is opened again
+  - when Stop, a cleared queue, a closed runtime or a restart drops that notice before it is delivered, the parent records it once, without a new turn, so cache warming stops waiting for the child
+  - the record is made while the parent is open and idle, at each open and after each run: a link in its branch whose child is closed (or was stopped and then opened again by a status request), not being accepted and never answered gets the notice, whatever closed that child
+  - a stop that reaches a file still being accepted, also while it waits in `session_start`, fails that request and clears the link, so nothing stays tracked
+  - a stop of an id that is neither open nor being accepted is remembered for ten minutes, up to 1024 ids, and refuses a later acceptance of that id, so a request delayed before it reserved the id, such as one that waits on a slow disk, cannot open a child its caller already stopped
+  - every tracked child, `spawn_subsession` ones included, notifies its parent only after 1 s of idle, so the continuation after a compaction stays in the same work period; a child stopped, archived or closed within that second notifies at once, also when an archive that still reads the session list holds the child as the second ends, and the daemon's own stop (`dispose`) within that second sends nothing; a child whose notice is still to come counts as working in `list_subsessions`, `check_subsession`, `yield_to_subsessions` and the `Still working` line; without label and report the notice text is unchanged
 
 ## Session archive conversion
 
@@ -224,7 +239,7 @@ The deviations are split by step: `deviations/<step>-<name>.json` holds the agre
 Installation: `npm i -g <asset .tgz URL>`. For example:
 
 ```bash
-npm i -g 'https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p019/pi2lc-0.1.1.tgz'
+npm i -g 'https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p020/pi2lc-0.1.1.tgz'
 ```
 
 Commands:
