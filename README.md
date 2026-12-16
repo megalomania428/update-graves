@@ -10,7 +10,7 @@ A declarative application builder for upstream projects with local patches. Go h
 - `sources/<name>/build.yaml` – upstream ref or release asset, patch number, optional release version and patch width, optional tests job, targets with downloads, secrets, variables and time limits, and release destinations.
 - `sources/<name>/README.md` – application and patch descriptions used for release notes.
 - `sources/<name>/patches/` and `scripts/` – application-specific implementation.
-- `_shared/` – optional shared assets each consuming recipe declares; `_shared/_all/prepare.sh` installs packages common to all builds, `_shared/helpers/batches.sh` holds the batch functions of `xray-core`, `duplicacy` and `rclone`, and `_shared/modzip/` is the Go program that writes the file-based GOPROXY of `duplicacy` and `rclone`.
+- `_shared/` – optional shared assets each consuming recipe declares; `_shared/_all/prepare.sh` installs packages common to all builds, `_shared/helpers/batches.sh` holds the batch functions of `xray-core`, `duplicacy` and `rclone`, and `_shared/modzip/` is the Go program that writes the file-based GOPROXY of `duplicacy`, `rclone` and `mongo-tools`.
 - `golang/cmd/graves/` – the `prepare`, `fetch`, `deps`, `build`, `upload` and `telegram` commands.
 - `.graves/` – ignored upstream clone or release asset, target downloads, published assets, release notes and the `github-actions` checkout with the release notes extensions.
   - `deps` and `deps-work` hold the results and the work directories of the tests job dependencies.
@@ -19,7 +19,7 @@ The first recipes build opencode CLI and Electron desktop for Linux/Windows x64,
 
 The `happ` Android APK with neutralized traps is rebuilt from a private release asset and published only to the private `megalomania428/update-bunker` repository. The `donut` Tauri desktop application is built as a Windows x64 installer, a Windows x64 portable archive and a Linux x64 AppImage, cross-built in local Podman images and published only to the same private repository.
 
-Patched `xray-core` binaries for 34 platforms and patched `rclone` CLI binaries for 45 platforms with a file-based GOPROXY of its Go module are published to this repository. Heavy application builds run only in the build workflow.
+Patched `xray-core` binaries for 34 platforms and patched `rclone` CLI binaries for 45 platforms with a file-based GOPROXY of its Go module are published to this repository, and so is a file-based GOPROXY of the `mongo-tools` Go module, built without binaries. Heavy application builds run only in the build workflow.
 
 ## Recipe schema
 
@@ -178,6 +178,13 @@ When a pull request changes an application's upstream ref or release asset, vers
 
   ```bash
   git checkout master && git pull; TAG4REL='happ-v3.18.1p001'
+  git tag -fm $(git branch --sho) ${TAG4REL} && git push --force origin ${TAG4REL}
+  ```
+
+- `mongo-tools`:
+
+  ```bash
+  git checkout master && git pull; TAG4REL='mongo-tools-v100.20.1p000'
   git tag -fm $(git branch --sho) ${TAG4REL} && git push --force origin ${TAG4REL}
   ```
 

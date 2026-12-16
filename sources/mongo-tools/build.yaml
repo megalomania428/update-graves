@@ -1,0 +1,27 @@
+# cspell:ignore gomod modzip
+---
+upstream:
+  url: https://github.com/mongodb/mongo-tools.git
+  ref: 99fd6bc7140e31e0287a9b4ef7e03194d834c7f0
+  # jscpd:ignore-start
+  version: 100.20.1
+  patch: 0
+  patch_width: 3
+shared: [_shared/modzip/**]
+tests:
+  patches: &patches []
+  cache:
+    paths: ["~/go/pkg/mod", "~/.cache/go-build"]
+    key_files: ["scripts/**", "patches/**"]
+  steps:
+    - bash scripts/build.sh prepare
+    - bash scripts/build.sh test
+  timeout: 10
+# The target prepares its own clone and restores the cache of the tests job.
+targets:
+  - name: gomod
+    patches: *patches
+    steps:
+      - bash scripts/build.sh prepare
+      - bash scripts/build.sh gomod
+      # jscpd:ignore-end
