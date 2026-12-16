@@ -19,9 +19,9 @@ disable-model-invocation: true
 - начало работы, до любых действий → `references/run-dir.md`, `references/assignments.md`, `references/autonomy.md`, `references/context.md` и `references/scripts.md`: они действуют на всех этапах;
 - перед каждым `spawn_subsession` → проверить, что блок «Ожидание долгих запусков» из `references/assignments.md` дословно стоит в начале файла задания и в `prompt` любой роли, включая повторы, замены модели и консультации;
 - вход в этап 1 → `references/stage-1.md`;
-- вход в этап 2 → `references/stage-2.md`, `references/review-cycle.md` и `references/tests.md`;
-- вход в этап 3, в том числе выполнение спеки исправлений после финального ревью → `references/stage-3.md` и `references/tests.md`;
-- вход в этап 4 → `references/stage-4.md`, `references/review-cycle.md` и `references/tests.md`;
+- вход в этап 2 → `references/stage-2.md`, `references/spec-form.md`, `references/review-cycle.md` и `references/tests.md`;
+- вход в этап 3, в том числе выполнение спеки исправлений после финального ревью → `references/stage-3.md`, `references/spec-form.md` и `references/tests.md`;
+- вход в этап 4 → `references/stage-4.md`, `references/spec-form.md`, `references/review-cycle.md` и `references/tests.md`;
 - скрипты из `scripts/` запускать, а не перечитывать; их назначение и аргументы – в `references/scripts.md`.
 
 После сжатия контекста перечитать этот файл, файлы начала работы и файлы текущего этапа.
