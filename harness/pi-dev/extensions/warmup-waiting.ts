@@ -4,6 +4,15 @@ import type { ExtensionAPI, ExtensionContext, SessionEntry } from '@earendil-wor
 /** Continuation probability of an idle session that will almost surely resume. */
 export const WAITING_CONTINUATION_PROBABILITY = 0.5
 
+/** A session whose human typed nothing for longer than this many minutes is not warmed. */
+export const HUMAN_AWAY_MINUTES = 55
+
+/**
+ * Lifts the condition of `human-away` that the last turn was not started by a human. It is
+ * off by default: then a session whose last turn a human started keeps its pi decision.
+ */
+export const HUMAN_AWAY_ANY_LAST_TURN = false
+
 /** Fields of the `cache_warming_decision` event of the patched pi that this extension reads. */
 export interface DecisionEvent {
   type: 'cache_warming_decision'
@@ -25,9 +34,13 @@ interface DecisionEvents { on: (event: 'cache_warming_decision', handler: Decisi
  * - `subagents-child` – a pi-subagents child, which its parent drives;
  * - `idle-subsession` – a pi-web subsession with nothing to continue: its task is the only
  *   user message and only a human can send another;
+ * - `human-away` – no waiting child, but the human typed nothing for `HUMAN_AWAY_MINUTES`
+ *   and, unless `HUMAN_AWAY_ANY_LAST_TURN`, the last turn was started by a custom message
+ *   such as `subsession.completion`, not by a human, so nobody is likely to resume it;
  * - `none` – anything else.
  */
-export type Waiting = 'subsessions' | 'subagents-child' | 'idle-subsession' | 'none'
+export type Waiting =
+  'subsessions' | 'subagents-child' | 'idle-subsession' | 'human-away' | 'none'
 
 const SUBSESSION_LINK = 'pi-web.subsession.link'
 const SUBSESSION_MARKER = 'pi-web.subsession.spawned'
@@ -45,6 +58,12 @@ function text (value: unknown, key: string): string | undefined {
   return typeof field === 'string' && field !== '' ? field : undefined
 }
 
+/** The time of the entry in milliseconds, else `fallback`. */
+function timeOf (entry: SessionEntry, fallback: number | undefined): number | undefined {
+  const time = Date.parse(entry.timestamp)
+  return Number.isNaN(time) ? fallback : time
+}
+
 /**
  * Classifies a session from its branch, own id and file header.
  *
@@ -58,14 +77,24 @@ function text (value: unknown, key: string): string | undefined {
  * An `ask_user` question is open from its tool result until a `pi-web.ask.answers` message
  * with the same ask id; a later question supersedes an earlier one. A subsession with an open
  * question waits for a human like any idle session and is not stopped.
+ *
+ * Human input is a `user` message or a `pi-web.ask.answers` message, timed by the `timestamp`
+ * of its entry; an entry without a valid time is skipped. A turn is started by a human when
+ * the last `user` or custom message of the branch is such input. `now` is the decision time
+ * in milliseconds, and `anyLastTurn` stands for `HUMAN_AWAY_ANY_LAST_TURN`.
  */
-export function classify (branch: readonly SessionEntry[], sessionId: string, header: unknown): Waiting {
+export function classify (
+  branch: readonly SessionEntry[], sessionId: string, header: unknown, now: number,
+  anyLastTurn: boolean = HUMAN_AWAY_ANY_LAST_TURN
+): Waiting {
   const spawned = new Set<string>()
   const completed = new Set<string>()
   let ownMarker = false
   let childPolicy = false
   let users = 0
   let openAsk: string | undefined
+  let lastHumanInput: number | undefined
+  let lastTurnByHuman = false
   for (const entry of branch) {
     if (entry.type === 'custom') {
       if (entry.customType === SUBSESSION_LINK && text(entry.data, 'spawnedBySessionId') === sessionId) {
@@ -77,6 +106,8 @@ export function classify (branch: readonly SessionEntry[], sessionId: string, he
         childPolicy = true
       }
     } else if (entry.type === 'custom_message') {
+      lastTurnByHuman = entry.customType === ASK_ANSWERS
+      if (lastTurnByHuman) lastHumanInput = timeOf(entry, lastHumanInput)
       if (entry.customType === SUBSESSION_COMPLETION) {
         const child = text(entry.details, 'sessionId')
         if (child !== undefined) completed.add(child)
@@ -88,6 +119,8 @@ export function classify (branch: readonly SessionEntry[], sessionId: string, he
       const message = entry.message
       if (message.role === 'user') {
         users++
+        lastTurnByHuman = true
+        lastHumanInput = timeOf(entry, lastHumanInput)
       } else if (message.role === 'toolResult' && message.toolName === 'ask_user' &&
         !message.isError) {
         const askId = text(record(message.details)?.ask, 'askId')
@@ -103,12 +136,17 @@ export function classify (branch: readonly SessionEntry[], sessionId: string, he
     openAsk === undefined) {
     return 'idle-subsession'
   }
+  if (lastHumanInput !== undefined && now - lastHumanInput > HUMAN_AWAY_MINUTES * 60_000 &&
+    (anyLastTurn || !lastTurnByHuman)) {
+    return 'human-away'
+  }
   return 'none'
 }
 
 /**
  * The override for an idle decision. A waiting session is decided with the higher of the
  * event's probability and `WAITING_CONTINUATION_PROBABILITY`, against the event's threshold.
+ * A session of `idle-subsession` or `human-away` is stopped.
  */
 export function decide (event: DecisionEvent, waiting: Waiting): DecisionResult | undefined {
   if (event.phase !== 'idle') return undefined
@@ -117,7 +155,7 @@ export function decide (event: DecisionEvent, waiting: Waiting): DecisionResult 
     const savings = probability * event.missCost - event.warmCost
     return { action: savings >= event.threshold ? 'warm' : 'stop' }
   }
-  if (waiting === 'idle-subsession') return { action: 'stop' }
+  if (waiting === 'idle-subsession' || waiting === 'human-away') return { action: 'stop' }
   return undefined
 }
 
@@ -126,6 +164,9 @@ export default function (pi: ExtensionAPI): void {
   events.on('cache_warming_decision', (event, ctx) => {
     if (event.phase !== 'idle') return undefined
     const manager = ctx.sessionManager
-    return decide(event, classify(manager.getBranch(), manager.getSessionId(), manager.getHeader()))
+    const waiting = classify(
+      manager.getBranch(), manager.getSessionId(), manager.getHeader(), Date.now()
+    )
+    return decide(event, waiting)
   })
 }

@@ -100,4 +100,10 @@ Entrypoint `../extensions/compact-context.ts` регистрирует инст�
 
 `warmup-waiting.ts` в фазе простоя решает за ожидающие сессии. Родитель pi-web с подсессией без `subsession.completion` и ребёнок `pi-subagents` (запись `pi-subagents.web-child-policy` в ветке и `piSubagentsChild: true` в заголовке) получают вероятность продолжения не ниже 0.5 и решение по порогу из события. Подсессия pi-web с одним сообщением `user`, непустым `parentSession` и без открытого вопроса `ask_user` останавливается. Маркер и link учитываются, только если несут id текущей сессии: копии из `/fork`, `/clone` и `/tree` несут чужой.
 
+Сессия, в которой человек ничего не вводил дольше `HUMAN_AWAY_MINUTES` (55 минут), в простое останавливается: категория `human-away`. Правило проверяется после `subsessions`, `subagents-child` и `idle-subsession`, поэтому родитель с подсессией без `subsession.completion` по-прежнему греется.
+
+Вводом человека считаются сообщение `user` и `custom_message` типа `pi-web.ask.answers`. Время берётся из `timestamp` записи, записи без корректного времени пропускаются, а без ввода правило не действует. Время решения (`Date.now()` в обработчике) передаётся в `classify` параметром.
+
+Кроме порога, последний ход должен начать не человек: последним среди `user` и `custom_message` ветки должен быть `custom_message` не типа `pi-web.ask.answers`, например `subsession.completion` или продолжение `compact_context`. Константа `HUMAN_AWAY_ANY_LAST_TURN` (по умолчанию `false`) снимает это условие, тогда хватает порога.
+
 Тесты `warmup-debug.test.ts` и `warmup-waiting.test.ts` используют fake pi и ctx, loader `run-cache-warming.mjs` и `tsconfig.cache-warming.json` подхватываются `run-tests.sh`. Loader берёт runtime из `CACHE_WARMING_RUNTIME_NODE_MODULES`, по умолчанию `/home/coder/.local/pi-dev/node_modules`. Тесты импортируют типы событий из установленного тарбола, поэтому `tsc` сверяет локальные типы расширений с настоящими; с pi 0.85.1 из npm проверка типов не проходит.
