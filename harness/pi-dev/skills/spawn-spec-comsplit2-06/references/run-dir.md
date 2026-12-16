@@ -18,12 +18,10 @@
   - `criteria.md` – принятые свойства замечаний ревью с областью, по `references/review-cycle.md`;
   - `deferred.md` – исправления спеки без повторного ревью для проверки на этапе 4, по `references/stage-2.md`;
   - `spec-v<N>.md` – версии спеки;
-  - `spec-v<N>-files/` – вложения спеки: новые файлы и полные замены только для файлов `WT_DIR`, по путям относительно него, по `references/spec-form.md`; изменения вне `WT_DIR` – в тексте спеки;
-  - `spec-v<N>-edits/` – файлы правок спеки: пары «было» и «стало» только для файлов `WT_DIR`, по путям относительно него, с суффиксом `.md`;
-  - `spec-v<N>-replace.diff` – diff полных замен для ревьюеров;
+  - `spec-v<N>-files/`, `spec-v<N>-edits/` и `spec-v<N>-replace.diff` – вложения, файлы правок и diff полных замен спеки по `references/spec-form.md`;
   - `spec-v<N>-changes.diff` – изменения версии `<N>` относительно предыдущей для повторного ревью и перепроверки, по `references/stage-2.md`;
   - `fix-spec-<N>.md` – спеки исправлений;
-  - `fix-spec-<N>-files/`, `fix-spec-<N>-edits/` и `fix-spec-<N>-replace.diff` – вложения, файлы правок и diff полных замен спеки исправлений по `references/spec-form.md`;
+  - `fix-spec-<N>-files/`, `fix-spec-<N>-edits/` и `fix-spec-<N>-replace.diff` – то же для спеки исправлений;
   - `report-<роль>-<N>.md` – отчёты ролей;
   - `logs-<роль>-<N>/` – логи проверок ролей `исполнитель` и `доработчик` с тем же `<N>`, что у отчёта запуска, по `references/assignments.md`;
   - `plan-<роль>-<этап>-<N>-<модель>.md` – независимые планы ревьюеров и экспертов;
