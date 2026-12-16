@@ -4,9 +4,18 @@ upstream:
   ref: v0.69.0
   patch: 2
   patch_width: 3
+# The tests job runs every check; the npm target only builds and packs.
+tests:
+  image: ghcr.io/megalomania428/node-builder:latest
+  timeout: 22
+  # jscpd:ignore-start
+  patches: &patches [patches]
+  steps:
+    - bash scripts/build.sh test
 targets:
   - name: npm
     image: ghcr.io/megalomania428/node-builder:latest
-    patches: [patches]
+    patches: *patches
     steps:
-      - bash scripts/build.sh
+      - bash scripts/build.sh npm
+      # jscpd:ignore-end

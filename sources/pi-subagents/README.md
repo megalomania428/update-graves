@@ -1,9 +1,11 @@
 # `@raven428/pi-subagents`
 
 <!-- markdownlint-disable MD013 -->
-<!-- cspell:ignore nicobailon sessiond subagent subagents subsession subsessions worktrees herdr -->
+<!-- cspell:ignore nicobailon sessiond subagent subagents subsession subsessions worktrees herdr fanout -->
 
-Patched build of [pi-subagents](https://github.com/nicobailon/pi-subagents), distributed as the `@raven428/pi-subagents` npm tarball in [GitHub Releases](https://github.com/megalomania428/update-graves/releases). The upstream ref and the patch number live in `build.yaml`: `ref: v0.69.0` with `patch: 2` and `patch_width: 3` sets the package version to `0.69.0-p002`. Pull requests and manual builds use `0.69.0-p002.dev.<run>.<attempt>` and the shared `v999` draft. The tarball holds the compiled `dist-pkg` tree that upstream publishes.
+Patched build of [pi-subagents](https://github.com/nicobailon/pi-subagents), distributed as the `@raven428/pi-subagents` npm tarball in [GitHub Releases](https://github.com/megalomania428/update-graves/releases). The tarball holds the compiled `dist-pkg` tree that upstream publishes.
+
+The upstream ref and the patch number live in `build.yaml`: `ref: v0.69.0` with `patch: 3` and `patch_width: 3` sets the package version to `0.69.0-p002`. Pull requests and manual builds use `0.69.0-p002.dev.<run>.<attempt>` and the shared `v999` draft.
 
 Installation into the agent profile of the PI WEB session daemon, for example:
 
@@ -12,11 +14,20 @@ npm i -g 'https://github.com/megalomania428/update-graves/releases/download/pi-s
 npm root -g
 ```
 
-Then add the absolute path `<npm root -g>/@raven428/pi-subagents` to `packages` in `settings.json` of the agent profile the daemon uses (`PI_CODING_AGENT_DIR`), remove an upstream `pi-subagents` package from that profile, and restart the session daemon so its sessions load the extension. The package requires Pi 0.85.1 and, for PI WEB hosting, `@raven428/pi-web` `1.202609.0-p020` or later, running on Pi 0.85.1 of the `pi` recipe of this repository (`p003` or later, tag `pi-v0.85.1p003`), where every request of a turn keeps the prompt of its first request.
+Then add the absolute path `<npm root -g>/@raven428/pi-subagents` to `packages` in `settings.json` of the agent profile the daemon uses (`PI_CODING_AGENT_DIR`), remove an upstream `pi-subagents` package from that profile, and restart the session daemon so its sessions load the extension. The package requires Pi 0.85.1 and, for PI WEB hosting, `@raven428/pi-web` `1.202609.0-p020` or later, running on Pi 0.85.1 of the `pi` recipe of this repository (`p002` or later, tag `pi-v0.85.1p003`), where every request of a turn keeps the prompt of its first request.
 
 ## List of patches
 
-- `001-pi-web-hosted-children` – run custom agents as sessions of the `@raven428/pi-web` daemon that hosts the parent session, instead of in-process children; outside a PI WEB daemon nothing changes
+- `001-upstream-status-and-stop-fixes` – upstream fixes released after `v0.69.0` and a fix of stale cached file reads; the PI WEB patch `002` applies on top of it
+  - From upstream `cbb2c099` (#2523): the runner closes its stop inbox before the final sweep, and a stop that arrives later is refused with a retry hint instead of being lost; a paused run is stopped anyway when its runner exit is proved, otherwise it gets the same hint.
+  - Its tests come along, including `test/unit/async-interrupt-action.test.ts` and `test/unit/control-channel.test.ts`; the paused-teardown stop test of `async-execution.part-2` no longer races.
+  - From upstream `a9dfdb2e` (#2361), only the `dynamic fanout` timeout test: its cancel limit grows from 3000 to 5000 ms and its `verify` command lasts 30 s.
+  - `readStatus` and the agent discovery fingerprint trust file metadata only when the file is at least 2 s older than the moment the cache was filled; a newer file is read again.
+  - Probable cause of the `supervisor-ask-registration.test.ts:547` failure: a same-length rewrite of `status.json` within one timestamp tick came from the cache.
+  - After the fix it failed 0 times in 75 runs (15 sequential, 60 under `--cpus 4`); new tests cover such rewrites of status and agent files, including files changed less than 2 s before the cache fill.
+  - `test/unit/agent-exclude-dirs.test.ts:192` is unchanged and passes. A fresh agent or settings file now makes the sources be scanned again within 2 s of its write.
+  - By code reading, the read spy of this test does not see reads of the discovery module, so the test does not observe that second scan.
+- `002-pi-web-hosted-children` – run custom agents as sessions of the `@raven428/pi-web` daemon that hosts the parent session, instead of in-process children; outside a PI WEB daemon nothing changes
   - Detection: the parent is hosted when `PI_WEB_SESSION=1` and `<PI_WEB_DATA_DIR or ~/.pi-web>/sessiond-owner.json` names this process (pid and `/proc` start time); processes merely spawned from a PI WEB session keep the upstream behavior.
     - A process started from pi-web's `dist/server/sessiond.js` whose marker is missing, unreadable or names another process gets an error before launch instead of in-process children.
     - The daemon is reached over its own socket or fixed TCP port; `/health` must report Pi `0.85.1` and `GET /runtime` must announce `sessions.create.from-file` (pi-web `1.202609.0-p020` or later), otherwise the launch fails naming that release.
@@ -37,6 +48,12 @@ Then add the absolute path `<npm root -g>/@raven428/pi-subagents` to `packages` 
   - State: the run state of each child (asynchronous or foreground, prepared, running, settled, aborted, failed, stopped, with the stop tombstone, the outcome of the last correlated turn, the tool calls counted against the budget and output recorded without the launching run) lives in `<agent dir>/pi-subagents/web-children/<child id>.json`, separate from the session itself.
   - Tests: unit tests for the prompt split, policy and runtime serialization, session file, ledger and daemon detection; a contract test of the adapter against a scripted daemon; an opt-in test of the companion on the real Pi 0.85.1 SDK of the `pi` recipe, `p003` (`PI_SUBAGENTS_NATIVE_PI_ROOT`, see `test/integration/web-companion-native.test.ts`) and an opt-in end-to-end test through the web process of an isolated installed pi-web (`PI_SUBAGENTS_PI_WEB_ROOT`, see `test/integration/web-pi-web-e2e.test.ts`: asynchronous launch with live nesting, the completion notice with the label and the report, `yield_to_subsessions`, `compact_context` in a child, foreground launch with `async:false`, parallel workflow children, an abort from the chat of the orchestrator's running child with the result reaching the orchestrator, the orchestrator's continuation of that idle child, an abort of the orchestrator's turn interrupting its running child, command listing, `doctor`, `/run`, steer, follow-up, abort, browser reconnect to a running child, reopen, status and terminal stop), both with a deterministic provider.
 
-## Build test warning
+## Tests
 
-`scripts/build.sh` runs `npm run test:all`, including the upstream-flaky `test/unit/herdr-native-placement.test.ts:131` and `test/unit/supervisor-ask-registration.test.ts:547` (both also reproduced on clean upstream, the second one in most full runs). If one of these assertions fails, retain the log and rerun the unchanged test suite to distinguish the intermittent placement failure from a product regression; investigate other failures normally. Do not disable the test, weaken its assertions or change `build.sh` to bypass it.
+`scripts/build.sh test` is the step of the tests job of this recipe, which pull requests and manual runs start before the targets and a tag skips: `npm ci`, `npm run test:all` and `npm run typecheck`, ignoring the git configuration of the image. `scripts/build.sh npm` of the `npm` target only builds and packs; without a mode or with another one the script prints its usage and fails.
+
+`test/unit/herdr-native-placement.test.ts:131` waits 30 ms and `test/integration/deadline-checkpoint.test.ts:29` polls for 10 s, so both depend on timing. The runs were made on three trees: `v0.69.0` and `v0.69.0` with the PI WEB patch of releases `p1` and `p002`.
+
+Per tree, `herdr-native-placement` ran 75 times (15 calm and 60 under `--cpus 4`) and `deadline-checkpoint` 45 times (5 calm and 40 under `--cpus 4`). The only failure was of `herdr-native-placement` on `v0.69.0`; `deadline-checkpoint` never failed in these runs. It did fail once outside them, in an earlier run of all integration test files at the same time.
+
+If one of them fails, retain the log and rerun the unchanged tests job to tell an intermittent failure from a regression; investigate other failures normally. Do not disable these tests, weaken their assertions or change `build.sh` to bypass them.
