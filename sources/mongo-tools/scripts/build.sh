@@ -2,10 +2,11 @@
 set -euo pipefail
 # cspell:ignore goproxy modzip gomod endgroup failpoint failpoints bsonutil wcwrapper
 # cspell:ignore dumprestore mongodump mongoexport mongorestore GOFLAGS GOMODCACHE
-# cspell:ignore GONOSUMDB GOSUMDB modcacherw modcache gssapi
+# cspell:ignore GONOSUMDB GOSUMDB modcacherw modcache gssapi toollog
 MODULE='mongo-tools.invalid'
 UPSTREAM_MODULE='github.com/mongodb/mongo-tools'
 MODZIP_DIR="${GRAVES_SOURCE_DIR:?}/../../_shared/modzip"
+TOOLLOG_DIR="${GRAVES_SOURCE_DIR:?}/scripts/toollog"
 # mongodump, mongoexport and mongorestore and the packages of the module they import:
 # their unit tests need no server
 TEST_PACKAGES=(
@@ -41,13 +42,22 @@ trap step_fail EXIT
 # jscpd:ignore-end
 case "${STAGE}" in
 prepare)
-  # Nothing changes the upstream tree yet: the step shows the commit it builds
   step_begin 'upstream commit'
   git -C "${GRAVES_UPSTREAM_DIR:?}" log -1 --format='%H %cI'
   step_end
+  # The calls of the global logger move to the logger of the instance, see README.md
+  step_begin 'logger of the instance'
+  go -C "${TOOLLOG_DIR}" run . -w "${GRAVES_UPSTREAM_DIR:?}"
+  step_end
   ;;
 test)
+  step_begin 'toollog vet and tests'
+  go -C "${TOOLLOG_DIR}" vet ./...
+  go -C "${TOOLLOG_DIR}" test -count=1 ./...
+  step_end
   cd "${GRAVES_UPSTREAM_DIR:?}"
+  # Both runs of the unit tests below check the moved calls of mongodump
+  cp "${TOOLLOG_DIR}/testdata/graves_log_test.go" mongodump/graves_log_test.go
   step_begin 'go build ./...'
   go build ./...
   step_end
@@ -93,6 +103,9 @@ gomod)
     fi
   done
   step_end
+  # The test step of the same tree copied the test of the logger here: the module has
+  # no such file
+  rm -f mongodump/graves_log_test.go
   work="$(mktemp -d)"
   proxy="mongo-tools-${FILE_VERSION}-goproxy"
   step_begin 'module zip'
