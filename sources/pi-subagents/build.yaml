@@ -10,8 +10,15 @@ tests:
   timeout: 22
   # jscpd:ignore-start
   patches: &patches [patches]
+  deps:
+    - source: pi-web
+      target: npm
+      assets: ["pi-web-*.tgz"]
+    - source: pi
+      target: npm
   steps:
     - bash scripts/build.sh test
+    - bash scripts/web-e2e.sh
 targets:
   - name: npm
     image: ghcr.io/megalomania428/node-builder:latest

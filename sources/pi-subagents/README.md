@@ -50,7 +50,19 @@ Then add the absolute path `<npm root -g>/@raven428/pi-subagents` to `packages` 
 
 ## Tests
 
-`scripts/build.sh test` is the step of the tests job of this recipe, which pull requests and manual runs start before the targets and a tag skips: `npm ci`, `npm run test:all` and `npm run typecheck`, ignoring the git configuration of the image. `scripts/build.sh npm` of the `npm` target only builds and packs; without a mode or with another one the script prints its usage and fails.
+The tests job of this recipe, which pull requests and manual runs start before the targets and a tag skips, has two steps. `scripts/build.sh test` runs `npm ci`, `npm run test:all` and `npm run typecheck`, ignoring the git configuration of the image. `scripts/build.sh npm` of the `npm` target only builds and packs; without a mode or with another one the script prints its usage and fails.
+
+`scripts/web-e2e.sh` runs the opt-in tests of patch `002` on pi-web and Pi of the same commit: the `npm` targets of the `pi-web` and `pi` recipes, the `deps` of the tests job. graves downloads each from the latest release of its recipe when nothing under the recipe or its `shared` paths changed since, otherwise builds it, and a pull request that changes `pi-web` or `pi` runs this job too.
+
+The script installs both tarballs into one temporary prefix with `npm add`, as users install them, with `@earendil-works/pi-ai` pinned to the version bundled with Pi: otherwise npm takes the latest one from the registry as a peer of pi-web. It checks that pi-web resolves the Pi of the `pi` tarball and the bundled versions of the other `@earendil-works` packages that its server imports and lists the peers it does not import.
+
+Then it runs `web-pi-web-e2e.test.ts` under `== pi-web e2e ==` and the native tests, the three `web-*-native.test.ts` and `nested-async-wait.test.ts`, under `== native Pi ==`. A missing tarball, another Pi or package version, a test file of the lists that is missing, an upstream test reading `PI_SUBAGENTS_NATIVE_PI_ROOT` or `PI_SUBAGENTS_PI_WEB_ROOT` outside the lists, a failed or a skipped test fails the step with the reason.
+
+To run it by hand with Node 24, as in the `node-builder` image, run `npm ci` in the patched upstream tree, put `pi-web-*.tgz` into `<deps>/pi-web/npm` and `pi-*.tgz` into `<deps>/pi/npm`, then run from this directory:
+
+```bash
+GRAVES_UPSTREAM_DIR='<upstream>' GRAVES_DEPS_DIR='<deps>' bash scripts/web-e2e.sh
+```
 
 `test/unit/herdr-native-placement.test.ts:131` waits 30 ms and `test/integration/deadline-checkpoint.test.ts:29` polls for 10 s, so both depend on timing. The runs were made on three trees: `v0.69.0` and `v0.69.0` with the PI WEB patch of releases `p1` and `p002`.
 
