@@ -41,29 +41,15 @@ tar -tzf "${pi_tgz}" >/dev/null || fail "cannot read the tarball ${pi_tgz}"
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
-# Prints a field of the package.json of a bundled dependency of the Pi tarball, empty
-# when the tarball lacks the package.
-bundled() {
-  { tar -xOzf "${pi_tgz}" "package/node_modules/$1/package.json" 2>/dev/null || true; } |
-    node -e '
-let text = "";
-process.stdin.on("data", (chunk) => (text += chunk));
-process.stdin.on("end", () => console.log(text ? JSON.parse(text)[process.argv[1]] : ""));
-' "$2"
-}
-pi_ai_version="$(bundled @earendil-works/pi-ai version)"
-[[ -n "${pi_ai_version}" ]] || fail "no @earendil-works/pi-ai bundled in ${pi_tgz}"
 echo '== install pi-web and Pi =='
-# One prefix with the packages, as users install them: the Pi of the pi recipe
-# satisfies the peer dependency of pi-web, so npm takes no Pi from the registry. Other
-# peers npm takes from the registry at their latest versions, so pi-ai, which the
-# pi-web server imports, is pinned to the version of the Pi tarball.
+# One prefix with both packages, as users install them: the Pi of the pi recipe
+# satisfies the only peer dependency of pi-web and bundles the other packages of the
+# scope, so npm takes nothing of the scope from the registry.
 mkdir "${work}/prefix"
 (
   cd "${work}/prefix"
   npm init -y >/dev/null
-  npm add --no-audit --no-fund "${web_tgz}" "${pi_tgz}" \
-    "@earendil-works/pi-ai@${pi_ai_version}"
+  npm add --no-audit --no-fund "${web_tgz}" "${pi_tgz}"
 )
 web_root="${work}/prefix/node_modules/@raven428/pi-web"
 for file in dist/server/sessiond.js dist/server/index.js; do
@@ -107,9 +93,19 @@ for file in package.json dist/core/agent-session.js; do
     fail "pi-web runs Pi ${pi_version} of ${pi_root}, its ${file} differs from ${pi_tgz}"
 done
 echo "pi-web ${web_root} runs Pi ${pi_version} of ${pi_root} from ${pi_tgz}"
+# Pi is the only package of the scope that pi-web declares, and the Pi tarball bundles
+# the rest, so any other one at the top of the prefix is a stray copy.
+mapfile -t scoped < <(find "${work}/prefix/node_modules/@earendil-works" -mindepth 1 \
+  -maxdepth 1 | sort)
+for dir in "${scoped[@]}"; do
+  name="@earendil-works/$(basename "${dir}")"
+  [[ "${name}" != @earendil-works/pi-coding-agent ]] || continue
+  version="$(version_of "${dir}" 2>/dev/null || echo unknown)"
+  fail "npm installed ${name} ${version} at the top of ${work}/prefix next to Pi"
+done
 # Every specifier of the scope that a module of the pi-web server imports or requires,
-# with any subpath, is resolved from the directory of that module: Pi must be the one
-# checked above, other packages must match the copies bundled with Pi. The TypeScript
+# with any subpath, is checked: Pi must resolve from the directory of that module to the
+# one checked above, and any other package of the scope is an error. The TypeScript
 # parser of the upstream tree reads whole modules into syntax trees, so a specifier on
 # another line or after a comment counts, and text in a comment, a string or a regular
 # expression does not.
@@ -196,7 +192,7 @@ const walk = (dir) => {
       const isRequire = requireFunctions(source);
       for (const specifier of collect(source, isRequire, [])) {
         if (specifier.startsWith("@earendil-works/")) {
-          found.add(dir + "\t" + specifier);
+          found.add(file + "\t" + specifier);
         }
       }
     }
@@ -208,31 +204,15 @@ for (const line of [...found].sort()) {
 }
 ' "${upstream}" "${web_root}/dist/server" >"${work}/specifiers" ||
   fail "cannot scan the modules of ${web_root}/dist/server"
-imported=()
-while IFS=$'\t' read -r dir specifier; do
+while IFS=$'\t' read -r module specifier; do
   name="$(cut -d/ -f1-2 <<<"${specifier}")"
-  imported+=("${name}")
+  [[ "${name}" == @earendil-works/pi-coding-agent ]] ||
+    fail "pi-web imports ${specifier} in ${module}: Pi is its only package of the scope"
+  dir="$(dirname "${module}")"
   root="$(resolve_root "${dir}" "${specifier}" "${name}")"
-  if [[ "${name}" == @earendil-works/pi-coding-agent ]]; then
-    [[ "${root}" == "${pi_root}" ]] ||
-      fail "pi-web resolves ${specifier} from ${dir} to ${root}, not to ${pi_root}"
-    continue
-  fi
-  version="$(version_of "${root}")"
-  expected="$(bundled "${name}" version)"
-  [[ -n "${expected}" ]] || fail "pi-web resolves ${specifier} from ${dir} to \
-${name} ${version} of ${root}, ${pi_tgz} does not bundle ${name}"
-  [[ "${version}" == "${expected}" ]] || fail "pi-web resolves ${specifier} from \
-${dir} to ${name} ${version} of ${root}, ${pi_tgz} bundles ${expected}"
-  echo "pi-web resolves ${specifier} from ${dir} to ${name} ${version} of ${root}"
+  [[ "${root}" == "${pi_root}" ]] ||
+    fail "pi-web resolves ${specifier} from ${dir} to ${root}, not to ${pi_root}"
 done <"${work}/specifiers"
-# Peers that npm installed but the pi-web server does not import are only reported.
-for manifest in "${work}/prefix/node_modules/@earendil-works/"*/package.json; do
-  [[ -f "${manifest}" ]] || continue
-  name="@earendil-works/$(basename "$(dirname "${manifest}")")"
-  [[ " ${imported[*]} " != *" ${name} "* ]] || continue
-  echo "not imported by pi-web: ${name} $(version_of "$(dirname "${manifest}")")"
-done
 # node --test exits with 0 when tests skip, so the TAP summary proves that they ran.
 run_tests() {
   local title="$1" tap="${work}/$2.tap" rc=0 summary count
@@ -256,6 +236,8 @@ native_tests=(
   test/integration/web-companion-compaction-native.test.ts
   test/integration/web-request-lifecycle-native.test.ts
   test/integration/nested-async-wait.test.ts
+  test/unit/acceptance-compaction.test.ts
+  test/unit/watchdog-native-scheduling.test.ts
 )
 # node --test silently drops a missing file while another one of the list exists.
 for file in "${e2e_tests[@]}" "${native_tests[@]}"; do
@@ -263,16 +245,18 @@ for file in "${e2e_tests[@]}" "${native_tests[@]}"; do
 done
 # A test file that reads the variables of the runs below must be in the lists.
 mapfile -t gated < <(grep -rlE --include='*.test.ts' \
-  'PI_SUBAGENTS_(NATIVE_PI_ROOT|PI_WEB_ROOT)' test | sort)
+  'PI_SUBAGENTS_(NATIVE_PI_ROOT|PI_WEB_ROOT|NATIVE_SDK)' test | sort)
 for file in "${gated[@]}"; do
   [[ " ${e2e_tests[*]} ${native_tests[*]} " == *" ${file} "* ]] ||
-    fail "${file} reads PI_SUBAGENTS_NATIVE_PI_ROOT or PI_SUBAGENTS_PI_WEB_ROOT" \
-      "but is not in the test list"
+    fail "${file} reads PI_SUBAGENTS_NATIVE_PI_ROOT, PI_SUBAGENTS_PI_WEB_ROOT or" \
+      "PI_SUBAGENTS_NATIVE_SDK but is not in the test list"
 done
 PI_SUBAGENTS_PI_WEB_ROOT="${web_root}" run_tests 'pi-web e2e' e2e \
   --experimental-strip-types --import ./test/support/register-loader.mjs \
   --test "${e2e_tests[@]}"
+# The tests of the Pi SDK resolve Pi from the prefix as a working directory.
 NODE_DISABLE_COMPILE_CACHE=1 PI_SUBAGENTS_NATIVE_PI_ROOT="${pi_root}" \
+  PI_SUBAGENTS_NATIVE_SDK="${work}/prefix" \
   run_tests 'native Pi' native --experimental-strip-types \
   --import ./test/support/isolated-temp-root.mjs \
   --import ./test/support/native-peer-loader.mjs --test "${native_tests[@]}"

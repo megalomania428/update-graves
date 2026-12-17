@@ -7,11 +7,17 @@ Patched build of [pi-web](https://github.com/jmfederico/pi-web), distributed as 
 
 `pi2lc` has its own semver in `pi2lc/package.json`, starting at `0.1.0` and independent of the pi-web version: every change under `pi2lc/` raises it, and its release asset is `pi2lc-<version>.tgz`. Pull requests and manual builds use `<version>-dev.<run>.<attempt>`.
 
-Installation: `npm i -g <asset .tgz URL>`. For example:
+Installation: one `npm add` of this tarball and the tarball of the [`pi` recipe](../pi/README.md) in one directory, such as `~/.local/pi-dev`. Pi is the only peer dependency of pi-web, so `npm i -g` of pi-web alone takes the latest Pi from the registry. For example:
 
 ```bash
-npm i -g 'https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p020/pi-web-1_202609_0-p020.tgz'
+cd ~/.local/pi-dev && npm add \
+  'https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p020/pi-web-1_202609_0-p020.tgz' \
+  'https://github.com/megalomania428/update-graves/releases/download/pi-v0.85.1p004/pi-0_85_1-p004.tgz'
 ```
+
+An installation of an earlier release kept `@earendil-works/pi-ai` next to pi-web. Run the command above in its directory, then `npm remove @earendil-works/pi-ai`, and check that `ls node_modules/@earendil-works` there lists only `pi-coding-agent`: Pi carries its own copies of the other `@earendil-works` packages, including peer copies that `npm ls --depth=0` does not show.
+
+Pi is updated as its recipe says, with `npm add <asset .tgz URL>` of a new `pi` release in the same directory.
 
 The package requires Node.js >=22.19.0 and is not a standalone executable. Native dependencies such as `node-pty` can require build tools on the installation machine.
 
@@ -205,6 +211,10 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
   - a stop that reaches a file still being accepted, also while it waits in `session_start`, fails that request and clears the link, so nothing stays tracked
   - a stop of an id that is neither open nor being accepted is remembered for ten minutes, up to 1024 ids, and refuses a later acceptance of that id, so a request delayed before it reserved the id, such as one that waits on a slow disk, cannot open a child its caller already stopped
   - every tracked child, `spawn_subsession` ones included, notifies its parent only after 1 s of idle, so the continuation after a compaction stays in the same work period; a child stopped, archived or closed within that second notifies at once, also when an archive that still reads the session list holds the child as the second ends, and the daemon's own stop (`dispose`) within that second sends nothing; a child whose notice is still to come counts as working in `list_subsessions`, `check_subsession`, `yield_to_subsessions` and the `Still working` line; without label and report the notice text is unchanged
+- `022-single-pi-peer` – Pi is the only peer dependency:
+  - `@earendil-works/pi-ai` and `@earendil-works/pi-agent-core` stay only as dev dependencies for types and tests, so npm installs no copies of them next to Pi
+  - the server has its own string enum schema for `thinkingLevel` of `spawn_session` and `spawn_subsession` and its own model comparison instead of those of `pi-ai`, with the same JSON schema and result
+  - the `cacheWarmingStatus` type of a Pi session accepts `undefined`, as the getter of the `pi` recipe can return it, so the typecheck of pi-web passes on that recipe with `exactOptionalPropertyTypes`
 
 ## Session archive conversion
 
@@ -227,6 +237,10 @@ A case may give `databases`, a path mapped to the SQL the runner builds an openc
 A case may give `interrupt`, a path the compared call makes, such as `fake-pi.stdin` of the fake pi: once it is not empty and has not grown for a poll, the runner sends SIGINT to the process group of the call, as Ctrl+C of a terminal does, also when the runner itself ignores SIGINT; a call that has ended by then is an error of the case. The counters of such a call are not compared, since the script stops with a trace instead of its report.
 
 The tests job of the recipe, `scripts/build.sh test`, runs the tests and the typecheck of `pi2lc`, the upstream lint, tests and typecheck and the build of pi-web, then `selftest.py`, which checks that the runner fails the command broken in every compared part, and then the golden test on the command it has built; the npm target, `scripts/build.sh npm`, only builds and packs both packages. Under root the job runs `selftest.py` and `run.py` as nobody through `setpriv --reuid=65534 --regid=65534 --clear-groups`, since root reads a file of mode `000` and the cases with `needs_permissions` would be skipped. `run.py` stops with exit code 2 before any case when an absolute path in a selected case, such as the cwd of a project, has `.pi/settings.json` on the machine: the command reads it and its `sessionDir` would change the session directory of the case. The golden test command: `python3 -B sources/pi-web/tests/archive-golden/run.py --deviations -- node "<pi-web>/dist/server/sessionArchiveCli/index.js"`, with `selftest.py` taking the command after `--` the same way. `run.py --capture` writes only a missing `expected.json`.
+
+The tests job declares the `npm` target of the `pi` recipe in its `deps`. After `npm ci` it installs that Pi tarball over the registry Pi of the lockfile with `npm install --no-save`, which leaves `package.json` and the lockfile unchanged, and checks that the upstream tree resolves Pi to the files of the tarball, so the checks and the build run on the Pi of the recipe.
+
+Without exactly one `pi-*.tgz` in `GRAVES_DEPS_DIR/pi/npm` the tests job fails with the reason. The npm target needs no Pi tarball and builds on the dev dependencies of the lockfile.
 
 The JSONL fixtures and `schema.sql` of the vitest tests of the command in `src/server/sessionArchiveCli/fixtures/` are frozen results of the functions of the script it ports.
 

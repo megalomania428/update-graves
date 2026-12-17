@@ -191,7 +191,7 @@ When a pull request changes an application's upstream ref or release asset, vers
 - `pi`:
 
   ```bash
-  git checkout master && git pull; TAG4REL='pi-v0.85.1p003'
+  git checkout master && git pull; TAG4REL='pi-v0.85.1p004'
   git tag -fm $(git branch --sho) ${TAG4REL} && git push --force origin ${TAG4REL}
   ```
 

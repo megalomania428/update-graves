@@ -3,18 +3,18 @@
 <!-- cspell:ignore codex earendil EINTEGRITY esbuild shrinkwrap usepackage vitest zai -->
 <!-- markdownlint-disable MD013 -->
 
-Source build of the [pi](https://github.com/earendil-works/pi) coding agent `@earendil-works/pi-coding-agent`, distributed as an npm tarball in [GitHub Releases](https://github.com/megalomania428/update-graves/releases). The upstream ref and the patch number live in `build.yaml`: `ref: v0.85.1` with `patch: 3` and `patch_width: 3` gives the tag `pi-v0.85.1p003` and the asset `pi-0_85_1-p003.tgz`.
+Source build of the [pi](https://github.com/earendil-works/pi) coding agent `@earendil-works/pi-coding-agent`, distributed as an npm tarball in [GitHub Releases](https://github.com/megalomania428/update-graves/releases). The upstream ref and the patch number live in `build.yaml`: `ref: v0.85.1` with `patch: 4` and `patch_width: 3` gives the tag `pi-v0.85.1p004` and the asset `pi-0_85_1-p004.tgz`.
 
-Pull requests and manual builds publish `pi-0_85_1-p003_dev_<run>_<attempt>.tgz` to the shared `v999` draft.
+Pull requests and manual builds publish `pi-0_85_1-p004_dev_<run>_<attempt>.tgz` to the shared `v999` draft.
 
 The tarball bundles every runtime dependency through `bundleDependencies`. `@earendil-works/pi-ai`, `pi-agent-core`, `pi-tui`, `chord` and `pi-telemetry` are built from the same source tree, external packages keep the versions pinned by the upstream `npm-shrinkwrap.json`.
 
 npm ignores that shrinkwrap when it installs a tarball by URL, so the bundle is what keeps the versions. The `pi` binary is an esbuild bundle of the same `packages/ai/dist`.
 
-Installation: `npm add <asset .tgz URL>` in a directory such as `~/.local/pi-dev`, next to `@earendil-works/pi-ai` and `@raven428/pi-web`. It replaces the registry package and serves both pi-web and the `pi` command. For example:
+Installation: `npm add <asset .tgz URL>` in a directory such as `~/.local/pi-dev`, together with `@raven428/pi-web` and without a separate `@earendil-works/pi-ai`: the tarball carries its own. It replaces the registry package and serves both pi-web and the `pi` command. For example:
 
 ```bash
-cd ~/.local/pi-dev && npm add 'https://github.com/megalomania428/update-graves/releases/download/pi-v0.85.1p003/pi-0_85_1-p003.tgz'
+cd ~/.local/pi-dev && npm add 'https://github.com/megalomania428/update-graves/releases/download/pi-v0.85.1p004/pi-0_85_1-p004.tgz'
 ```
 
 Updates use only `npm add <new asset URL>` over the installed package: npm replaces it in place. Do not run `npm remove @earendil-works/pi-coding-agent` while `@raven428/pi-web` is installed: npm either keeps this build as a peer without a `package.json` entry, or installs the registry `@earendil-works/pi-coding-agent@1.8.0` with a separate `pi-ai@1.8.0`. Only `npm add <asset URL>` makes this build a direct dependency again.
