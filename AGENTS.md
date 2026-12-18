@@ -110,3 +110,9 @@ PATCH="${PWD}/sources/${NAME}/patches/NNN-<description>.patch"
 - Changes outside the scope of the task are not allowed in patches.
 - Every patch is described in the list of patches of `sources/<name>/README.md`, and a changed patch set follows the `TAG4REL` and version rules of `README.md`.
 - Temporary patch worktrees under `/var/tmp/wt4gh` never outlive the task; `git -C "${UP}" worktree list` shows leftovers, which are removed the same way.
+
+## Versions in recipe READMEs
+
+- `sources/pi/README.md`, `sources/pi-web/README.md` and `sources/pi-subagents/README.md` list the versions of their recipe only in their `## Versions` section: the upstream ref, the package version, the patch number, the release tag, the asset names, the draft names, the asset URLs as shell variables and the releases of other recipes the recipe requires. The rest of the README refers to that section, and its commands use those variables, so a release changes one place of the README plus the `TAG4REL` command of `README.md`.
+- A release of another recipe is named only in its own `## Versions` section and in the requirements of the recipe that needs it; other text links to them.
+- Upstream versions inside the descriptions of patches and limitations, such as what a patch was adapted to or the data of a pinned upstream package, stay where they are: they change only with the upstream ref, which reworks those descriptions anyway. So does history, such as the trees of past measurements.

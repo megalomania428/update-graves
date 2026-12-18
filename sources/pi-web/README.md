@@ -3,16 +3,32 @@
 <!-- markdownlint-disable MD013 -->
 <!-- cspell:ignore setpriv reuid regid enum jmfederico patchset subkey subsession toolArgs toolContent subsessions cwds virtualkeyboardpolicy Σtotal unrepaired rebind selftest ENOENT filecmp fsync pathlib -->
 
-Patched build of [pi-web](https://github.com/jmfederico/pi-web), distributed as the `@raven428/pi-web` npm tarball in [GitHub Releases](https://github.com/megalomania428/update-graves/releases). The upstream ref and the patch number live in `build.yaml`: `ref: v1.202609.0` with `patch: 20` and `patch_width: 3` sets the package version to `1.202609.0-p020`. Pull requests and manual builds use `1.202609.0-p020.dev.<run>.<attempt>` and the shared `v999` draft.
+Patched build of [pi-web](https://github.com/jmfederico/pi-web), distributed as the `@raven428/pi-web` npm tarball in [GitHub Releases](https://github.com/megalomania428/update-graves/releases). The current release is in [Versions](#versions).
 
 `pi2lc` has its own semver in `pi2lc/package.json`, starting at `0.1.0` and independent of the pi-web version: every change under `pi2lc/` raises it, and its release asset is `pi2lc-<version>.tgz`. Pull requests and manual builds use `<version>-dev.<run>.<attempt>`.
 
-Installation: one `npm add` of this tarball and the tarball of the [`pi` recipe](../pi/README.md) in one directory, such as `~/.local/pi-dev`. Pi is the only peer dependency of pi-web, so `npm i -g` of pi-web alone takes the latest Pi from the registry. For example:
+## Versions
+
+The versions of this recipe are listed only here; the rest of this README refers to this section. They come from `upstream.ref`, `upstream.patch` and `upstream.patch_width` of `build.yaml` and the version of `pi2lc/package.json`, and the `TAG4REL` command of the root `README.md` names the same tag.
+
+- Upstream: `v1.202609.0`.
+- Release: package version `1.202609.0-p020`, tag `pi-web-v1.202609.0p020`, asset `pi-web-1_202609_0-p020.tgz`.
+- `pi2lc` in the same release: `0.1.1`, asset `pi2lc-0.1.1.tgz`.
+- Pull requests and manual builds: `1.202609.0-p020.dev.<run>.<attempt>` in the shared `v999` draft.
+- Requires Pi `0.85.1` of the [`pi` recipe](../pi/README.md); prompt cache warming of patch `020` needs its release `p003` or later.
+- Asset URLs for the commands of this README:
 
 ```bash
-cd ~/.local/pi-dev && npm add \
-  'https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p020/pi-web-1_202609_0-p020.tgz' \
-  'https://github.com/megalomania428/update-graves/releases/download/pi-v0.85.1p004/pi-0_85_1-p004.tgz'
+PI_WEB_URL='https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p020/pi-web-1_202609_0-p020.tgz'
+PI2LC_URL='https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p020/pi2lc-0.1.1.tgz'
+```
+
+## Installation
+
+Installation: one `npm add` of this tarball and the tarball of the [`pi` recipe](../pi/README.md) in one directory, such as `~/.local/pi-dev`. Pi is the only peer dependency of pi-web, so `npm i -g` of pi-web alone takes the latest Pi from the registry. For example, with `PI_WEB_URL` from [Versions](#versions) and `PI_URL` from the [Versions of the `pi` recipe](../pi/README.md#versions):
+
+```bash
+cd ~/.local/pi-dev && npm add "${PI_WEB_URL}" "${PI_URL}"
 ```
 
 An installation of an earlier release kept `@earendil-works/pi-ai` next to pi-web. Run the command above in its directory, then `npm remove @earendil-works/pi-ai`, and check that `ls node_modules/@earendil-works` there lists only `pi-coding-agent`: Pi carries its own copies of the other `@earendil-works` packages, including peer copies that `npm ls --depth=0` does not show.
@@ -190,7 +206,7 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
   - archiving a session with its descendants stays one operation over both trees: a failure on any step undoes it in both
   - `pi-web-archive` prints the data directory as its first line, lists both trees in `--repair`, `--reverse` and `--opencode` and stops on a root, project, year or month directory of either it cannot list, where the normal mode lists neither tree and, when the flat file is gone, looks for a file it has already placed in the project directories of the record in both trees; the normal mode, `--repair` and `--opencode` put a file into the tree its header or its opencode parent names, except that the normal mode leaves a file an interrupted run has placed in the day of either tree where it lies when the flat file is gone or identical to it, while a different flat file is a problem and its record stays in the index, and a flat file without an index record goes to the tree where an earlier run left its copy in the day slot or its record in the summary of its month, else to the tree of its header; `--opencode` gives a file without a record in its own day of either tree a record in that tree; the command also removes an `archived-children/` it has created and left empty; `docs/config.md` names both trees for a move of the data directory
 - `020-cache-warming-sessions` – show and stop the prompt cache warming of idle sessions, and keep an open `ask_user` answerable after its runtime closes:
-  - a built-in hidden extension `pi-web-cache-warming` listens to the `cache_warming_transition` events of pi with cache warming (the `pi` recipe from `p003`) and publishes the session status on each of them, also the last one of a runtime being closed; it has no tools, commands or prompt hooks and never reports its own failures as session errors; with upstream pi it never fires and nothing warms
+  - a built-in hidden extension `pi-web-cache-warming` listens to the `cache_warming_transition` events of pi with cache warming (the `pi` recipe release in [Versions](#versions)) and publishes the session status on each of them, also the last one of a runtime being closed; it has no tools, commands or prompt hooks and never reports its own failures as session errors; with upstream pi it never fires and nothing warms
   - the session status gets `cacheWarming` while pi keeps the prompt cache of an idle session warm: the state, the time of the next refresh, the prompt size in tokens, the cost of the refreshes since the last real request and of every refresh in the session file, abandoned branches included; a session PI WEB counts as working – an agent run, a shell command, compaction, a queued or just accepted prompt – does not count and shows the flame again when the work ends
   - `GET /sessions/cache-warming` lists the warming sessions of the machine with their name, model, project and workspace; the Actions palette command **Cache warming** shows them with the prompt size, the time to the next refresh and both costs, a click on a row opens the session, also in another project or one another tab has just created, and the flame button of the row stops warming
   - a flame marks a warming session in the session list, a collapsed row that hides one and a project that has one, through the machine status flag `core:warming`, which lights no activity dot of projects and machines
@@ -250,10 +266,10 @@ The deviations are split by step: `deviations/<step>-<name>.json` holds the agre
 
 `pi2lc-<version>.tgz`, a separate asset of the same release, is the `@raven428/pi2lc` command-line tool that converts pi sessions into the LibreChat import format, imports them into LibreChat and optionally shares them. It needs Node.js >=22.19.0 and depends neither on pi nor on PI WEB at run time.
 
-Installation: `npm i -g <asset .tgz URL>`. For example:
+Installation: `npm i -g <asset .tgz URL>`. For example, with `PI2LC_URL` from [Versions](#versions):
 
 ```bash
-npm i -g 'https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p020/pi2lc-0.1.1.tgz'
+npm i -g "${PI2LC_URL}"
 ```
 
 Commands:
