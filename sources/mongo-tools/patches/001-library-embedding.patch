@@ -1,0 +1,1138 @@
+diff -ruN -x .git a/common/archive/graves_test.go b/common/archive/graves_test.go
+--- a/common/archive/graves_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/common/archive/graves_test.go	2026-12-18 10:55:00.116063469 +0000
+@@ -0,0 +1,71 @@
++//go:build unit
++
++package archive
++
++import (
++	"bytes"
++	"os"
++	"strings"
++	"testing"
++
++	"github.com/mongodb/mongo-tools/common/intents"
++	"github.com/mongodb/mongo-tools/common/log"
++	"github.com/mongodb/mongo-tools/common/options"
++)
++
++func TestNewPreludeGraves(t *testing.T) {
++	const record = "archive prelude `db.c`"
++	verbosity := options.Verbosity{VLevel: log.Info}
++	globalOut := &bytes.Buffer{}
++	log.SetWriter(globalOut)
++	log.SetVerbosity(verbosity)
++	t.Cleanup(func() {
++		log.SetWriter(os.Stderr)
++		log.SetVerbosity(nil)
++	})
++	instanceOut := &bytes.Buffer{}
++	instance := log.NewToolLogger(verbosity)
++	instance.SetWriter(instanceOut)
++	type args struct {
++		gravesLog *log.ToolLogger
++	}
++	tests := []struct {
++		name         string
++		args         args
++		wantGlobal   bool
++		wantInstance bool
++	}{
++		{
++			name:         "the records go to the logger of the instance",
++			args:         args{gravesLog: instance},
++			wantInstance: true,
++		},
++		{
++			name:       "without a logger the records go to the global logger",
++			wantGlobal: true,
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			globalOut.Reset()
++			instanceOut.Reset()
++			manager := intents.NewIntentManager()
++			manager.Put(&intents.Intent{DB: "db", C: "c"})
++			got, err := NewPreludeGraves(manager, 1, "7.0.0", "100.20.1", tt.args.gravesLog)
++			if err != nil {
++				t.Fatalf("NewPreludeGraves() error = %v", err)
++			}
++			if got.GravesLog != tt.args.gravesLog {
++				t.Errorf("Prelude.GravesLog = %p, want %p", got.GravesLog, tt.args.gravesLog)
++			}
++			if got := strings.Contains(globalOut.String(), record); got != tt.wantGlobal {
++				t.Errorf("record in the global logger = %v, want %v: %q",
++					got, tt.wantGlobal, globalOut.String())
++			}
++			if got := strings.Contains(instanceOut.String(), record); got != tt.wantInstance {
++				t.Errorf("record in the logger of the instance = %v, want %v: %q",
++					got, tt.wantInstance, instanceOut.String())
++			}
++		})
++	}
++}
+diff -ruN -x .git a/common/archive/prelude.go b/common/archive/prelude.go
+--- a/common/archive/prelude.go	2026-12-18 10:26:34.200619145 +0000
++++ b/common/archive/prelude.go	2026-12-18 10:53:59.570620644 +0000
+@@ -100,6 +100,18 @@
+ 	concurrentColls int,
+ 	serverVersion, toolVersion string,
+ ) (*Prelude, error) {
++	return NewPreludeGraves(manager, concurrentColls, serverVersion, toolVersion, nil)
++}
++
++// NewPreludeGraves is NewPrelude with the logger of the instance: the records
++// of the prelude, those of this function included, go to gravesLog, and nil
++// means the global logger.
++func NewPreludeGraves(
++	manager *intents.Manager,
++	concurrentColls int,
++	serverVersion, toolVersion string,
++	gravesLog *log.ToolLogger,
++) (*Prelude, error) {
+ 	prelude := Prelude{
+ 		Header: &Header{
+ 			FormatVersion:         archiveFormatVersion,
+@@ -109,6 +121,7 @@
+ 		},
+ 		NamespaceMetadatasByDB: make(map[string][]*CollectionMetadata, 0),
+ 	}
++	prelude.GravesLog = gravesLog
+ 	allIntents := manager.Intents()
+ 	for _, intent := range allIntents {
+ 		if intent.MetadataFile != nil {
+diff -ruN -x .git a/common/db/db.go b/common/db/db.go
+--- a/common/db/db.go	2026-12-18 10:26:34.208619341 +0000
++++ b/common/db/db.go	2026-12-18 13:54:30.249581895 +0000
+@@ -124,6 +124,7 @@
+ 	}
+ 	err = client.Ping(context.Background(), nil)
+ 	if err != nil {
++		_ = client.Disconnect(context.Background())
+ 		return nil, fmt.Errorf(
+ 			"failed to connect to %s: %v",
+ 			util.SanitizeURI(opts.ConnectionString),
+@@ -547,6 +548,10 @@
+ 		clientopt.SetDisableOCSPEndpointCheck(cs.SSLDisableOCSPEndpointCheck)
+ 	}
+ 
++	if opts.GravesDialer != nil {
++		clientopt.SetDialer(opts.GravesDialer)
++	}
++
+ 	return mongo.Connect(clientopt)
+ }
+ 
+diff -ruN -x .git a/common/db/graves_test.go b/common/db/graves_test.go
+--- a/common/db/graves_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/common/db/graves_test.go	2026-12-18 13:55:20.246797791 +0000
+@@ -0,0 +1,174 @@
++//go:build unit
++
++package db
++
++import (
++	"context"
++	"errors"
++	"net"
++	"slices"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/mongodb/mongo-tools/common/options"
++	"github.com/stretchr/testify/require"
++)
++
++// gravesDialer records the addresses that the driver dials and refuses them.
++type gravesDialer struct {
++	mu    sync.Mutex
++	calls []string
++}
++
++func (d *gravesDialer) DialContext(_ context.Context, network, address string) (net.Conn, error) {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	d.calls = append(d.calls, network+" "+address)
++	return nil, errors.New("dial refused by test")
++}
++
++func (d *gravesDialer) seen() []string {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	return slices.Clone(d.calls)
++}
++
++func Test_configureClient(t *testing.T) {
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	require.NoError(t, err)
++	t.Cleanup(func() { _ = listener.Close() })
++	accepted := make(chan struct{}, 1)
++	go func() {
++		for {
++			conn, err := listener.Accept()
++			if err != nil {
++				return
++			}
++			_ = conn.Close()
++			select {
++			case accepted <- struct{}{}:
++			default:
++			}
++		}
++	}()
++	type args struct {
++		host   string
++		dialer *gravesDialer
++	}
++	tests := []struct {
++		name         string
++		args         args
++		wantDialed   bool
++		wantAccepted bool
++	}{
++		{
++			name:       "the dialer of the options opens the connections",
++			args:       args{host: "127.0.0.1:1", dialer: &gravesDialer{}},
++			wantDialed: true,
++		},
++		{
++			name:         "without a dialer the driver dials itself",
++			args:         args{host: listener.Addr().String()},
++			wantAccepted: true,
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			enabled := options.EnabledOptions{Connection: true, Namespace: true, URI: true}
++			opts := options.New("test", "", "", "", true, enabled)
++			_, err := opts.ParseArgs([]string{
++				"--uri", "mongodb://" + tt.args.host + "/test", "--serverSelectionTimeout=1",
++			})
++			require.NoError(t, err)
++			if tt.args.dialer != nil {
++				opts.GravesDialer = tt.args.dialer
++			}
++			client, err := configureClient(*opts)
++			require.NoError(t, err)
++			t.Cleanup(func() { _ = client.Disconnect(context.Background()) })
++			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++			defer cancel()
++			require.Error(t, client.Ping(ctx, nil), "ping without a MongoDB server")
++			if tt.wantDialed {
++				require.Contains(t, tt.args.dialer.seen(), "tcp "+tt.args.host)
++			}
++			if tt.wantAccepted {
++				select {
++				case <-accepted:
++				case <-time.After(10 * time.Second):
++					t.Fatal("the driver did not connect to the listener")
++				}
++			}
++		})
++	}
++}
++
++func TestNewSessionProvider_Graves(t *testing.T) {
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	require.NoError(t, err)
++	t.Cleanup(func() { _ = listener.Close() })
++	var mu sync.Mutex
++	accepts := 0
++	go func() {
++		for {
++			conn, err := listener.Accept()
++			if err != nil {
++				return
++			}
++			_ = conn.Close()
++			mu.Lock()
++			accepts++
++			mu.Unlock()
++		}
++	}()
++	acceptCount := func() int {
++		mu.Lock()
++		defer mu.Unlock()
++		return accepts
++	}
++	type args struct {
++		host   string
++		dialer *gravesDialer
++	}
++	tests := []struct {
++		name string
++		args args
++	}{
++		{
++			name: "no dialer calls after the failed ping with the dialer of the options",
++			args: args{host: "127.0.0.1:1", dialer: &gravesDialer{}},
++		},
++		{
++			name: "no connections after the failed ping without a dialer",
++			args: args{host: listener.Addr().String()},
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			count := acceptCount
++			if tt.args.dialer != nil {
++				count = func() int { return len(tt.args.dialer.seen()) }
++			}
++			enabled := options.EnabledOptions{Connection: true, Namespace: true, URI: true}
++			opts := options.New("test", "", "", "", true, enabled)
++			_, err := opts.ParseArgs([]string{
++				"--uri", "mongodb://" + tt.args.host + "/test?heartbeatFrequencyMS=500",
++				"--serverSelectionTimeout=1",
++			})
++			require.NoError(t, err)
++			if tt.args.dialer != nil {
++				opts.GravesDialer = tt.args.dialer
++			}
++			before := count()
++			sp, err := NewSessionProvider(*opts)
++			require.ErrorContains(t, err, "failed to connect to mongodb://")
++			require.Nil(t, sp)
++			require.Greater(t, count(), before, "the client monitored the server")
++			time.Sleep(300 * time.Millisecond)
++			settled := count()
++			time.Sleep(2 * time.Second)
++			require.Equal(t, settled, count(), "connections after the failed ping")
++		})
++	}
++}
+diff -ruN -x .git a/common/log/graves_test.go b/common/log/graves_test.go
+--- a/common/log/graves_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/common/log/graves_test.go	2026-12-18 10:55:00.112063373 +0000
+@@ -0,0 +1,116 @@
++//go:build unit
++
++package log
++
++import (
++	"bytes"
++	"reflect"
++	"strings"
++	"testing"
++)
++
++func TestToolLogger_SetGravesSink(t *testing.T) {
++	type record struct {
++		minVerb int
++		msg     string
++	}
++	records := func(minVerb int, logvf string) []record {
++		return []record{
++			{minVerb: minVerb, msg: "logv"},
++			{minVerb: minVerb, msg: logvf},
++			{minVerb: minVerb, msg: "writer"},
++		}
++	}
++	type args struct {
++		minVerb int
++	}
++	tests := []struct {
++		name      string
++		args      args
++		verbosity int
++		sink      bool
++		reset     bool
++		want      []record
++		wantOut   bool
++	}{
++		{
++			name:      "Always reaches the sink",
++			args:      args{minVerb: Always},
++			verbosity: DebugHigh,
++			sink:      true,
++			want:      records(Always, "logvf 0"),
++		},
++		{
++			name:      "Info reaches the sink",
++			args:      args{minVerb: Info},
++			verbosity: DebugHigh,
++			sink:      true,
++			want:      records(Info, "logvf 1"),
++		},
++		{
++			name:      "DebugLow reaches the sink",
++			args:      args{minVerb: DebugLow},
++			verbosity: DebugHigh,
++			sink:      true,
++			want:      records(DebugLow, "logvf 2"),
++		},
++		{
++			name:      "DebugHigh reaches the sink",
++			args:      args{minVerb: DebugHigh},
++			verbosity: DebugHigh,
++			sink:      true,
++			want:      records(DebugHigh, "logvf 3"),
++		},
++		{
++			name:      "the verbosity filters records before the sink",
++			args:      args{minVerb: DebugLow},
++			verbosity: Info,
++			sink:      true,
++		},
++		{
++			name:      "nil restores the writer",
++			args:      args{minVerb: Info},
++			verbosity: DebugHigh,
++			sink:      true,
++			reset:     true,
++			wantOut:   true,
++		},
++		{
++			name:      "without a sink the writer gets the records",
++			args:      args{minVerb: Info},
++			verbosity: DebugHigh,
++			wantOut:   true,
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			out := &bytes.Buffer{}
++			tl := NewToolLogger(nil)
++			tl.SetWriter(out)
++			tl.verbosity = tt.verbosity
++			var got []record
++			if tt.sink {
++				tl.SetGravesSink(func(minVerb int, msg string) {
++					got = append(got, record{minVerb: minVerb, msg: msg})
++				})
++			}
++			if tt.reset {
++				tl.SetGravesSink(nil)
++			}
++			tl.Logv(tt.args.minVerb, "logv")
++			tl.Logvf(tt.args.minVerb, "logvf %d", tt.args.minVerb)
++			if _, err := tl.Writer(tt.args.minVerb).Write([]byte("writer")); err != nil {
++				t.Fatalf("ToolLogger.Writer().Write() error = %v", err)
++			}
++			if !reflect.DeepEqual(got, tt.want) {
++				t.Errorf("records of the sink = %v, want %v", got, tt.want)
++			}
++			if gotOut := out.Len() != 0; gotOut != tt.wantOut {
++				t.Errorf("output of the writer = %q, want output %v", out.String(), tt.wantOut)
++			}
++			if tt.wantOut && !strings.Contains(out.String(), "\tlogv\n") {
++				t.Errorf("output of the writer = %q, want the upstream line", out.String())
++			}
++		})
++	}
++}
+diff -ruN -x .git a/common/log/tool_logger.go b/common/log/tool_logger.go
+--- a/common/log/tool_logger.go	2026-12-18 10:26:34.232619929 +0000
++++ b/common/log/tool_logger.go	2026-12-18 13:11:37.170798604 +0000
+@@ -34,6 +34,7 @@
+ 	writer    io.Writer
+ 	format    string
+ 	verbosity int
++	sink      func(minVerb int, msg string)
+ }
+ 
+ type VerbosityLevel interface {
+@@ -58,6 +59,16 @@
+ 	tl.writer = writer
+ }
+ 
++// SetGravesSink passes each record that the verbosity lets through to sink,
++// with its verbosity and without the time, instead of the writer; nil restores
++// the writer. Sink runs under the mutex of the logger, so a write of sink to
++// the same logger blocks forever.
++func (tl *ToolLogger) SetGravesSink(sink func(minVerb int, msg string)) {
++	tl.mutex.Lock()
++	defer tl.mutex.Unlock()
++	tl.sink = sink
++}
++
+ func (tl *ToolLogger) SetDateFormat(dateFormat string) {
+ 	tl.format = dateFormat
+ }
+@@ -70,7 +81,7 @@
+ 	if minVerb <= tl.verbosity {
+ 		tl.mutex.Lock()
+ 		defer tl.mutex.Unlock()
+-		tl.log(fmt.Sprintf(format, a...))
++		tl.log(minVerb, fmt.Sprintf(format, a...))
+ 	}
+ }
+ 
+@@ -82,11 +93,15 @@
+ 	if minVerb <= tl.verbosity {
+ 		tl.mutex.Lock()
+ 		defer tl.mutex.Unlock()
+-		tl.log(msg)
++		tl.log(minVerb, msg)
+ 	}
+ }
+ 
+-func (tl *ToolLogger) log(msg string) {
++func (tl *ToolLogger) log(minVerb int, msg string) {
++	if tl.sink != nil {
++		tl.sink(minVerb, msg)
++		return
++	}
+ 	fmt.Fprintf(tl.writer, "%v\t%v\n", time.Now().Format(tl.format), msg)
+ }
+ 
+diff -ruN -x .git a/common/options/graves_dialer.go b/common/options/graves_dialer.go
+--- a/common/options/graves_dialer.go	1970-01-01 00:00:00.000000000 +0000
++++ b/common/options/graves_dialer.go	2026-12-18 13:54:40.477830642 +0000
+@@ -0,0 +1,14 @@
++package options
++
++import (
++	"context"
++	"net"
++)
++
++// GravesDialer opens the connections of the client to MongoDB servers in place
++// of the dialer of the driver; it has the method set of ContextDialer of the
++// driver options. Among others, the SRV and TXT lookups, the HTTP requests of
++// OCSP and authentication and, with the gssapi tag, Kerberos bypass it.
++type GravesDialer interface {
++	DialContext(ctx context.Context, network, address string) (net.Conn, error)
++}
+diff -ruN -x .git a/common/options/options.go b/common/options/options.go
+--- a/common/options/options.go	2026-12-18 10:26:34.232619929 +0000
++++ b/common/options/options.go	2026-12-18 13:54:40.477830642 +0000
+@@ -116,6 +116,10 @@
+ 
+ 	// Will attempt to parse positional arguments as connection strings if true
+ 	parsePositionalArgsAsURI bool
++
++	// GravesDialer, if set, opens the connections to MongoDB servers. Among
++	// others, SRV and TXT lookups, HTTP requests and gssapi Kerberos bypass it.
++	GravesDialer GravesDialer
+ }
+ 
+ type Namespace struct {
+diff -ruN -x .git a/mongodump/graves.go b/mongodump/graves.go
+--- a/mongodump/graves.go	1970-01-01 00:00:00.000000000 +0000
++++ b/mongodump/graves.go	2026-12-18 10:54:12.498928596 +0000
+@@ -0,0 +1,40 @@
++package mongodump
++
++import (
++	"io"
++
++	"github.com/mongodb/mongo-tools/common/archive"
++	"github.com/mongodb/mongo-tools/common/intents"
++)
++
++// gravesIntentManager returns a new intent manager with the logger of dump.
++func (dump *MongoDump) gravesIntentManager() *intents.Manager {
++	manager := intents.NewIntentManager()
++	manager.GravesLog = dump.GravesLog
++	return manager
++}
++
++// gravesMultiplexer returns a new multiplexer of the archive with the logger of
++// dump.
++func (dump *MongoDump) gravesMultiplexer(out io.WriteCloser) *archive.Multiplexer {
++	mux := archive.NewMultiplexer(out, dump.shutdownIntentsNotifier)
++	mux.GravesLog = dump.GravesLog
++	return mux
++}
++
++// gravesMuxIn returns the input of the multiplexer for intent with the logger
++// of dump.
++func (dump *MongoDump) gravesMuxIn(intent *intents.Intent) *archive.MuxIn {
++	return &archive.MuxIn{Mux: dump.archive.Mux, Intent: intent, GravesLog: dump.GravesLog}
++}
++
++// gravesPrelude returns the prelude of the archive with the logger of dump.
++func (dump *MongoDump) gravesPrelude() (*archive.Prelude, error) {
++	return archive.NewPreludeGraves(
++		dump.manager,
++		dump.OutputOptions.NumParallelCollections,
++		dump.serverVersion,
++		dump.ToolOptions.VersionStr,
++		dump.GravesLog,
++	)
++}
+diff -ruN -x .git a/mongodump/graves_test.go b/mongodump/graves_test.go
+--- a/mongodump/graves_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/mongodump/graves_test.go	2026-12-18 10:55:00.116063469 +0000
+@@ -0,0 +1,328 @@
++//go:build unit
++
++package mongodump
++
++import (
++	"bytes"
++	"os"
++	"strings"
++	"testing"
++
++	"github.com/mongodb/mongo-tools/common/archive"
++	"github.com/mongodb/mongo-tools/common/db"
++	"github.com/mongodb/mongo-tools/common/intents"
++	"github.com/mongodb/mongo-tools/common/log"
++	"github.com/mongodb/mongo-tools/common/options"
++	"go.mongodb.org/mongo-driver/v2/bson"
++)
++
++// gravesLoggers sends the global logger to a buffer for the time of the test
++// and returns the buffers of the global logger and of two loggers of instances.
++func gravesLoggers(t *testing.T) (map[string]*bytes.Buffer, *log.ToolLogger, *log.ToolLogger) {
++	t.Helper()
++	verbosity := options.Verbosity{VLevel: log.DebugHigh}
++	outs := map[string]*bytes.Buffer{
++		"global": {}, "instance": {}, "other": {},
++	}
++	log.SetWriter(outs["global"])
++	log.SetVerbosity(verbosity)
++	t.Cleanup(func() {
++		log.SetWriter(os.Stderr)
++		log.SetVerbosity(nil)
++	})
++	instance := log.NewToolLogger(verbosity)
++	instance.SetWriter(outs["instance"])
++	other := log.NewToolLogger(verbosity)
++	other.SetWriter(outs["other"])
++	return outs, instance, other
++}
++
++// checkGravesRecord fails the test unless record is in the buffer named want
++// and in no other buffer of outs.
++func checkGravesRecord(t *testing.T, outs map[string]*bytes.Buffer, record, want string) {
++	t.Helper()
++	for name, out := range outs {
++		if got := strings.Contains(out.String(), record); got != (name == want) {
++			t.Errorf("record %q in the %s logger = %v, want %v: %q",
++				record, name, got, name == want, out.String())
++		}
++	}
++}
++
++func TestMongoDump_Init(t *testing.T) {
++	const record = "initializing mongodump object"
++	outs, instance, other := gravesLoggers(t)
++	type fields struct {
++		GravesLog *log.ToolLogger
++	}
++	tests := []struct {
++		name       string
++		fields     fields
++		optionsLog *log.ToolLogger
++		want       *log.ToolLogger
++		wantOut    string
++	}{
++		{
++			name:       "the logger of the options becomes the logger of the dump",
++			optionsLog: instance,
++			want:       instance,
++			wantOut:    "instance",
++		},
++		{
++			name:       "the logger of the dump wins",
++			fields:     fields{GravesLog: instance},
++			optionsLog: other,
++			want:       instance,
++			wantOut:    "instance",
++		},
++		{
++			name:    "without loggers the record goes to the global logger",
++			wantOut: "global",
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			for _, out := range outs {
++				out.Reset()
++			}
++			enabled := options.EnabledOptions{Connection: true, Namespace: true, URI: true}
++			toolOptions := options.New("mongodump", "", "", "", true, enabled)
++			_, err := toolOptions.ParseArgs([]string{
++				"--uri", "mongodb://127.0.0.1:1/", "--serverSelectionTimeout=1",
++			})
++			if err != nil {
++				t.Fatalf("ToolOptions.ParseArgs() error = %v", err)
++			}
++			toolOptions.GravesLog = tt.optionsLog
++			x := &MongoDump{
++				ToolOptions:   toolOptions,
++				InputOptions:  &InputOptions{},
++				OutputOptions: &OutputOptions{},
++				GravesLog:     tt.fields.GravesLog,
++			}
++			if err := x.Init(); err == nil {
++				t.Fatal("MongoDump.Init() error = nil, want an error without a server")
++			}
++			if x.GravesLog != tt.want {
++				t.Errorf("MongoDump.GravesLog = %p, want %p", x.GravesLog, tt.want)
++			}
++			checkGravesRecord(t, outs, record, tt.wantOut)
++		})
++	}
++}
++
++func TestMongoDump_NewIntentFromOptions(t *testing.T) {
++	const record = "unknown UUID BSON type 'string'"
++	outs, instance, other := gravesLoggers(t)
++	type fields struct {
++		GravesLog *log.ToolLogger
++	}
++	tests := []struct {
++		name    string
++		fields  fields
++		ciLog   *log.ToolLogger
++		want    *log.ToolLogger
++		wantOut string
++	}{
++		{
++			name:    "the collection information gets the logger of the dump",
++			fields:  fields{GravesLog: instance},
++			want:    instance,
++			wantOut: "instance",
++		},
++		{
++			name:    "the logger of the collection information stays",
++			fields:  fields{GravesLog: instance},
++			ciLog:   other,
++			want:    other,
++			wantOut: "other",
++		},
++		{
++			name:    "without loggers the record goes to the global logger",
++			wantOut: "global",
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			for _, out := range outs {
++				out.Reset()
++			}
++			x := &MongoDump{
++				OutputOptions: &OutputOptions{Out: "-"},
++				GravesLog:     tt.fields.GravesLog,
++			}
++			ci := &db.CollectionInfo{
++				Name:      "v",
++				Type:      "view",
++				Info:      bson.M{"uuid": "x"},
++				GravesLog: tt.ciLog,
++			}
++			if _, err := x.NewIntentFromOptions("db", ci); err != nil {
++				t.Fatalf("MongoDump.NewIntentFromOptions() error = %v", err)
++			}
++			if ci.GravesLog != tt.want {
++				t.Errorf("CollectionInfo.GravesLog = %p, want %p", ci.GravesLog, tt.want)
++			}
++			checkGravesRecord(t, outs, record, tt.wantOut)
++		})
++	}
++}
++
++func TestMongoDump_gravesIntentManager(t *testing.T) {
++	instance := log.NewToolLogger(nil)
++	type fields struct {
++		GravesLog *log.ToolLogger
++	}
++	tests := []struct {
++		name   string
++		fields fields
++		want   *log.ToolLogger
++	}{
++		{
++			name:   "the manager gets the logger of the dump",
++			fields: fields{GravesLog: instance},
++			want:   instance,
++		},
++		{
++			name: "without a logger the manager has none",
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			x := &MongoDump{GravesLog: tt.fields.GravesLog}
++			got := x.gravesIntentManager()
++			if got == nil {
++				t.Fatal("MongoDump.gravesIntentManager() = nil")
++			}
++			if got.GravesLog != tt.want {
++				t.Errorf("Manager.GravesLog = %p, want %p", got.GravesLog, tt.want)
++			}
++		})
++	}
++}
++
++func TestMongoDump_gravesMultiplexer(t *testing.T) {
++	instance := log.NewToolLogger(nil)
++	type fields struct {
++		GravesLog *log.ToolLogger
++	}
++	tests := []struct {
++		name   string
++		fields fields
++		want   *log.ToolLogger
++	}{
++		{
++			name:   "the multiplexer gets the logger of the dump",
++			fields: fields{GravesLog: instance},
++			want:   instance,
++		},
++		{
++			name: "without a logger the multiplexer has none",
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			x := &MongoDump{GravesLog: tt.fields.GravesLog}
++			got := x.gravesMultiplexer(nil)
++			if got == nil || got.Control == nil {
++				t.Fatalf("MongoDump.gravesMultiplexer() = %v, want a new multiplexer", got)
++			}
++			if got.GravesLog != tt.want {
++				t.Errorf("Multiplexer.GravesLog = %p, want %p", got.GravesLog, tt.want)
++			}
++		})
++	}
++}
++
++func TestMongoDump_gravesMuxIn(t *testing.T) {
++	instance := log.NewToolLogger(nil)
++	type fields struct {
++		GravesLog *log.ToolLogger
++	}
++	tests := []struct {
++		name   string
++		fields fields
++		want   *log.ToolLogger
++	}{
++		{
++			name:   "the input gets the logger of the dump",
++			fields: fields{GravesLog: instance},
++			want:   instance,
++		},
++		{
++			name: "without a logger the input has none",
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			mux := &archive.Multiplexer{}
++			x := &MongoDump{
++				archive:   &archive.Writer{Mux: mux},
++				GravesLog: tt.fields.GravesLog,
++			}
++			intent := &intents.Intent{DB: "db", C: "c"}
++			got := x.gravesMuxIn(intent)
++			if got.Mux != mux || got.Intent != intent {
++				t.Errorf("MuxIn = {Mux: %p, Intent: %p}, want {Mux: %p, Intent: %p}",
++					got.Mux, got.Intent, mux, intent)
++			}
++			if got.GravesLog != tt.want {
++				t.Errorf("MuxIn.GravesLog = %p, want %p", got.GravesLog, tt.want)
++			}
++		})
++	}
++}
++
++func TestMongoDump_gravesPrelude(t *testing.T) {
++	const record = "archive prelude `db.c`"
++	outs, instance, _ := gravesLoggers(t)
++	type fields struct {
++		GravesLog *log.ToolLogger
++	}
++	tests := []struct {
++		name    string
++		fields  fields
++		want    *log.ToolLogger
++		wantOut string
++	}{
++		{
++			name:    "the prelude gets the logger of the dump",
++			fields:  fields{GravesLog: instance},
++			want:    instance,
++			wantOut: "instance",
++		},
++		{
++			name:    "without a logger the record goes to the global logger",
++			wantOut: "global",
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			for _, out := range outs {
++				out.Reset()
++			}
++			manager := intents.NewIntentManager()
++			manager.Put(&intents.Intent{DB: "db", C: "c"})
++			x := &MongoDump{
++				ToolOptions:   &options.ToolOptions{VersionStr: "100.20.1"},
++				OutputOptions: &OutputOptions{NumParallelCollections: 2},
++				manager:       manager,
++				serverVersion: "7.0.0",
++				GravesLog:     tt.fields.GravesLog,
++			}
++			got, err := x.gravesPrelude()
++			if err != nil {
++				t.Fatalf("MongoDump.gravesPrelude() error = %v", err)
++			}
++			if got.GravesLog != tt.want {
++				t.Errorf("Prelude.GravesLog = %p, want %p", got.GravesLog, tt.want)
++			}
++			h := got.Header
++			if h.ToolVersion != "100.20.1" || h.ServerVersion != "7.0.0" ||
++				h.ConcurrentCollections != 2 {
++				t.Errorf("Prelude.Header = %+v, want the versions and 2 collections", h)
++			}
++			checkGravesRecord(t, outs, record, tt.wantOut)
++		})
++	}
++}
+diff -ruN -x .git a/mongodump/mongodump.go b/mongodump/mongodump.go
+--- a/mongodump/mongodump.go	2026-12-18 10:26:34.272620908 +0000
++++ b/mongodump/mongodump.go	2026-12-18 10:54:12.534929454 +0000
+@@ -137,6 +137,9 @@
+ 
+ // Init performs preliminary setup operations for MongoDump.
+ func (dump *MongoDump) Init() error {
++	if dump.GravesLog == nil {
++		dump.GravesLog = dump.ToolOptions.GravesLog
++	}
+ 	log.Logvf(log.DebugHigh, "initializing mongodump object")
+ 
+ 	pref, err := db.NewReadPreference(
+@@ -180,7 +183,7 @@
+ 		log.Logvf(log.Always, db.WarningNonPrimaryMongosConnection)
+ 	}
+ 
+-	dump.manager = intents.NewIntentManager()
++	dump.manager = dump.gravesIntentManager()
+ 
+ 	return nil
+ }
+@@ -284,7 +287,7 @@
+ 			// The archive.Writer needs its own copy of archiveOut because things
+ 			// like the prelude are not written by the multiplexer.
+ 			Out: archiveOut,
+-			Mux: archive.NewMultiplexer(archiveOut, dump.shutdownIntentsNotifier),
++			Mux: dump.gravesMultiplexer(archiveOut),
+ 		}
+ 		go dump.archive.Mux.Run()
+ 		defer func() {
+@@ -394,12 +397,7 @@
+ 	}
+ 
+ 	if dump.OutputOptions.Archive != "" {
+-		dump.archive.Prelude, err = archive.NewPrelude(
+-			dump.manager,
+-			dump.OutputOptions.NumParallelCollections,
+-			dump.serverVersion,
+-			dump.ToolOptions.VersionStr,
+-		)
++		dump.archive.Prelude, err = dump.gravesPrelude()
+ 		if err != nil {
+ 			return fmt.Errorf("creating archive prelude: %v", err)
+ 		}
+diff -ruN -x .git a/mongodump/prepare.go b/mongodump/prepare.go
+--- a/mongodump/prepare.go	2026-12-18 10:26:34.276621006 +0000
++++ b/mongodump/prepare.go	2026-12-18 10:54:12.534929454 +0000
+@@ -231,7 +231,7 @@
+ 		C:             "oplog",
+ 	}
+ 	if dump.OutputOptions.Archive != "" {
+-		oplogIntent.BSONFile = &archive.MuxIn{Mux: dump.archive.Mux, Intent: oplogIntent}
++		oplogIntent.BSONFile = dump.gravesMuxIn(oplogIntent)
+ 	} else {
+ 		oplogIntent.BSONFile = &realBSONFile{
+ 			path:   dump.outputPath("oplog.bson", ""),
+@@ -262,10 +262,7 @@
+ 		}
+ 
+ 		if dump.OutputOptions.Archive != "" {
+-			intent.BSONFile = &archive.MuxIn{
+-				Mux:    dump.archive.Mux,
+-				Intent: &intent,
+-			}
++			intent.BSONFile = dump.gravesMuxIn(&intent)
+ 		} else {
+ 			intent.BSONFile = &realBSONFile{
+ 				path: filepath.Join(
+@@ -322,6 +319,9 @@
+ 		Type:          ci.Type,
+ 	}
+ 
++	if ci.GravesLog == nil {
++		ci.GravesLog = dump.GravesLog
++	}
+ 	// Populate the intent with the collection UUID or the empty string
+ 	intent.UUID = ci.GetUUID()
+ 
+@@ -333,7 +333,7 @@
+ 		if dump.OutputOptions.Archive != "" {
+ 			// if archive mode, then the output should be written using an output
+ 			// muxer.
+-			intent.BSONFile = &archive.MuxIn{Intent: intent, Mux: dump.archive.Mux}
++			intent.BSONFile = dump.gravesMuxIn(intent)
+ 			if dump.OutputOptions.Archive == "-" {
+ 				intent.Location = "archive on stdout"
+ 			} else {
+diff -ruN -x .git a/mongoexport/graves_test.go b/mongoexport/graves_test.go
+--- a/mongoexport/graves_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/mongoexport/graves_test.go	2026-12-18 10:55:00.116063469 +0000
+@@ -0,0 +1,122 @@
++//go:build unit
++
++package mongoexport
++
++import (
++	"bytes"
++	"os"
++	"strings"
++	"testing"
++
++	"github.com/mongodb/mongo-tools/common/log"
++	"github.com/mongodb/mongo-tools/common/options"
++)
++
++// gravesLoggers sends the global logger to a buffer for the time of the test
++// and returns the buffers of the global logger and of a logger of the instance.
++func gravesLoggers(t *testing.T) (map[string]*bytes.Buffer, *log.ToolLogger) {
++	t.Helper()
++	verbosity := options.Verbosity{VLevel: log.DebugHigh}
++	outs := map[string]*bytes.Buffer{"global": {}, "instance": {}}
++	log.SetWriter(outs["global"])
++	log.SetVerbosity(verbosity)
++	t.Cleanup(func() {
++		log.SetWriter(os.Stderr)
++		log.SetVerbosity(nil)
++	})
++	instance := log.NewToolLogger(verbosity)
++	instance.SetWriter(outs["instance"])
++	return outs, instance
++}
++
++// checkGravesRecord fails the test unless record is in the buffer named want
++// and in no other buffer of outs.
++func checkGravesRecord(t *testing.T, outs map[string]*bytes.Buffer, record, want string) {
++	t.Helper()
++	for name, out := range outs {
++		if got := strings.Contains(out.String(), record); got != (name == want) {
++			t.Errorf("record %q in the %s logger = %v, want %v: %q",
++				record, name, got, name == want, out.String())
++		}
++	}
++}
++
++func TestNew(t *testing.T) {
++	const record = "csv flag is deprecated; please use --type=csv instead"
++	outs, instance := gravesLoggers(t)
++	type args struct {
++		gravesLog *log.ToolLogger
++	}
++	tests := []struct {
++		name    string
++		args    args
++		wantOut string
++	}{
++		{
++			name:    "the exporter takes the logger of the options",
++			args:    args{gravesLog: instance},
++			wantOut: "instance",
++		},
++		{
++			name:    "without a logger the record goes to the global logger",
++			wantOut: "global",
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			for _, out := range outs {
++				out.Reset()
++			}
++			opts := Options{
++				ToolOptions: &options.ToolOptions{
++					Namespace: &options.Namespace{DB: "db", Collection: "c"},
++					GravesLog: tt.args.gravesLog,
++				},
++				OutputFormatOptions: &OutputFormatOptions{
++					CSVOutputType: true,
++					JSONFormat:    "bogus",
++				},
++				InputOptions: &InputOptions{},
++			}
++			got, err := New(opts)
++			if err == nil || got != nil {
++				t.Fatalf("New() = %v, %v, want an error of the settings", got, err)
++			}
++			checkGravesRecord(t, outs, record, tt.wantOut)
++		})
++	}
++}
++
++func TestMongoExport_progressWriter(t *testing.T) {
++	outs, instance := gravesLoggers(t)
++	type fields struct {
++		GravesLog *log.ToolLogger
++	}
++	tests := []struct {
++		name    string
++		fields  fields
++		wantOut string
++	}{
++		{
++			name:    "the progress goes to the logger of the instance",
++			fields:  fields{GravesLog: instance},
++			wantOut: "instance",
++		},
++		{
++			name:    "without a logger the progress goes to the global logger",
++			wantOut: "global",
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			for _, out := range outs {
++				out.Reset()
++			}
++			x := &MongoExport{GravesLog: tt.fields.GravesLog}
++			if _, err := x.progressWriter().Write([]byte("progress")); err != nil {
++				t.Fatalf("MongoExport.progressWriter().Write() error = %v", err)
++			}
++			checkGravesRecord(t, outs, "\tprogress", tt.wantOut)
++		})
++	}
++}
+diff -ruN -x .git a/mongoexport/mongoexport.go b/mongoexport/mongoexport.go
+--- a/mongoexport/mongoexport.go	2026-12-18 10:26:34.280621104 +0000
++++ b/mongoexport/mongoexport.go	2026-12-18 10:54:12.534929454 +0000
+@@ -99,6 +99,7 @@
+ 		ToolOptions: opts.ToolOptions,
+ 		OutputOpts:  opts.OutputFormatOptions,
+ 		InputOpts:   opts.InputOptions,
++		GravesLog:   opts.ToolOptions.GravesLog,
+ 	}
+ 
+ 	err := exporter.validateSettings()
+@@ -138,7 +139,7 @@
+ 	}
+ 
+ 	progressManager := progress.NewBarWriter(
+-		log.Writer(0),
++		exporter.progressWriter(),
+ 		progressBarWaitTime,
+ 		progressBarLength,
+ 		false,
+@@ -150,6 +151,15 @@
+ 	return exporter, nil
+ }
+ 
++// progressWriter returns the writer of the progress bars: the logger of the
++// instance when it is set and the global logger otherwise.
++func (exp *MongoExport) progressWriter() io.Writer {
++	if exp.GravesLog != nil {
++		return exp.GravesLog.Writer(0)
++	}
++	return log.Writer(0)
++}
++
+ // Close cleans up all the resources for a MongoExport instance.
+ func (exp *MongoExport) Close() {
+ 	exp.SessionProvider.Close()
