@@ -12,15 +12,15 @@ Patched build of [pi-web](https://github.com/jmfederico/pi-web), distributed as 
 The versions of this recipe are listed only here; the rest of this README refers to this section. They come from `upstream.ref`, `upstream.patch` and `upstream.patch_width` of `build.yaml` and the version of `pi2lc/package.json`, and the `TAG4REL` command of the root `README.md` names the same tag.
 
 - Upstream: `v1.202609.0`.
-- Release: package version `1.202609.0-p020`, tag `pi-web-v1.202609.0p020`, asset `pi-web-1_202609_0-p020.tgz`.
+- Release: package version `1.202609.0-p021`, tag `pi-web-v1.202609.0p021`, asset `pi-web-1_202609_0-p021.tgz`.
 - `pi2lc` in the same release: `0.1.1`, asset `pi2lc-0.1.1.tgz`.
-- Pull requests and manual builds: `1.202609.0-p020.dev.<run>.<attempt>` in the shared `v999` draft.
+- Pull requests and manual builds: `1.202609.0-p021.dev.<run>.<attempt>` in the shared `v999` draft.
 - Requires Pi `0.85.1` of the [`pi` recipe](../pi/README.md); prompt cache warming of patch `020` needs its release `p003` or later.
 - Asset URLs for the commands of this README:
 
 ```bash
-PI_WEB_URL='https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p020/pi-web-1_202609_0-p020.tgz'
-PI2LC_URL='https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p020/pi2lc-0.1.1.tgz'
+PI_WEB_URL='https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p021/pi-web-1_202609_0-p021.tgz'
+PI2LC_URL='https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p021/pi2lc-0.1.1.tgz'
 ```
 
 ## Installation
@@ -227,6 +227,9 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
   - a stop that reaches a file still being accepted, also while it waits in `session_start`, fails that request and clears the link, so nothing stays tracked
   - a stop of an id that is neither open nor being accepted is remembered for ten minutes, up to 1024 ids, and refuses a later acceptance of that id, so a request delayed before it reserved the id, such as one that waits on a slow disk, cannot open a child its caller already stopped
   - every tracked child, `spawn_subsession` ones included, notifies its parent only after 1 s of idle, so the continuation after a compaction stays in the same work period; a child stopped, archived or closed within that second notifies at once, also when an archive that still reads the session list holds the child as the second ends, and the daemon's own stop (`dispose`) within that second sends nothing; a child whose notice is still to come counts as working in `list_subsessions`, `check_subsession`, `yield_to_subsessions` and the `Still working` line; without label and report the notice text is unchanged
+  - a session that waits for the result of its tracked child claims the child's work period with a `custom` entry `pi-web.subsession.claim` (`data: { version: 1, sessionId, state }`), announced with `subsessions.claim` in `GET /runtime`: `awaiting` claims the period under way or the next one, also of a child accepted after the entry, `returned` says the result reached the waiting call, `released` drops the claim, and a new prompt, steer or follow-up to the child drops a `returned` claim the same way; only an entry the open runtime of that session appends counts, never one read from the history, only for the session's own tracked child, and the end of that period uses the claim up
+  - at the end of a claimed period the parent gets the completion without a new turn: after `returned` as `Subsession <id> (<label>) stopped working (<status>). Its result was returned to the call that awaited it; if that result was lost, read it with check_subsession.`, after `awaiting` as the full notice with label and report, and the same holds for the notice of a claimed child stopped before it started working; a released claim, or one whose runtime closed in the meantime, leaves the ordinary notice that wakes the parent
+  - Stop in the parent's chat also aborts the turn of every child its runtime claimed as `awaiting`, a turn whose prompt is accepted but has not started as it starts; closing the parent's runtime aborts no child; claims live only in the memory of the session daemon, so a restart drops them and nothing is told after it
 - `022-single-pi-peer` – Pi is the only peer dependency:
   - `@earendil-works/pi-ai` and `@earendil-works/pi-agent-core` stay only as dev dependencies for types and tests, so npm installs no copies of them next to Pi
   - the server has its own string enum schema for `thinkingLevel` of `spawn_session` and `spawn_subsession` and its own model comparison instead of those of `pi-ai`, with the same JSON schema and result
