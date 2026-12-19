@@ -1,6 +1,6 @@
 diff -ruN -x .git a/src/server/sessions/piSessionManagerGateway.test.ts b/src/server/sessions/piSessionManagerGateway.test.ts
---- a/src/server/sessions/piSessionManagerGateway.test.ts	2026-12-15 05:55:30.674885603 +0000
-+++ b/src/server/sessions/piSessionManagerGateway.test.ts	2026-12-15 09:09:27.079535047 +0000
+--- a/src/server/sessions/piSessionManagerGateway.test.ts	2026-12-18 06:23:41.440050717 +0000
++++ b/src/server/sessions/piSessionManagerGateway.test.ts	2026-12-18 06:23:42.696081002 +0000
 @@ -1,4 +1,4 @@
 -import { appendFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 +import { appendFile, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
@@ -77,8 +77,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionManagerGateway.test.ts b/src/se
    it("matches cwds that differ only by trailing separator or redundant segments", () => {
      const sessions = [sessionEntry("a", cwd)];
 diff -ruN -x .git a/src/server/sessions/piSessionManagerGateway.ts b/src/server/sessions/piSessionManagerGateway.ts
---- a/src/server/sessions/piSessionManagerGateway.ts	2026-12-15 05:55:30.674885603 +0000
-+++ b/src/server/sessions/piSessionManagerGateway.ts	2026-12-15 09:09:31.331635890 +0000
+--- a/src/server/sessions/piSessionManagerGateway.ts	2026-12-18 06:23:41.440050717 +0000
++++ b/src/server/sessions/piSessionManagerGateway.ts	2026-12-18 06:23:42.696081002 +0000
 @@ -1,4 +1,5 @@
 -import type { Dirent, Stats } from "node:fs";
 +import { createReadStream, type Dirent, type Stats } from "node:fs";
@@ -170,8 +170,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionManagerGateway.ts b/src/server/
    try {
      const names = await readdir(sessionDir);
 diff -ruN -x .git a/src/server/sessions/piSessionService.forkRebind.acceptance.test.ts b/src/server/sessions/piSessionService.forkRebind.acceptance.test.ts
---- a/src/server/sessions/piSessionService.forkRebind.acceptance.test.ts	2026-12-15 05:55:31.542906821 +0000
-+++ b/src/server/sessions/piSessionService.forkRebind.acceptance.test.ts	2026-12-15 08:59:11.528630382 +0000
+--- a/src/server/sessions/piSessionService.forkRebind.acceptance.test.ts	2026-12-18 06:23:42.216069429 +0000
++++ b/src/server/sessions/piSessionService.forkRebind.acceptance.test.ts	2026-12-18 06:23:42.696081002 +0000
 @@ -160,6 +160,7 @@
      pendingExtensionDialogStore: dialogs,
      workspaceActivity,
@@ -181,8 +181,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.forkRebind.acceptance.t
      ...(options.subsessions === true ? { spawnTargets: { resolveSpawnTarget: () => Promise.resolve({ allowed: true as const, cwd }) } } : {}),
      logger,
 diff -ruN -x .git a/src/server/sessions/piSessionService.spawnSubsession.test.ts b/src/server/sessions/piSessionService.spawnSubsession.test.ts
---- a/src/server/sessions/piSessionService.spawnSubsession.test.ts	2026-12-15 05:55:31.542906821 +0000
-+++ b/src/server/sessions/piSessionService.spawnSubsession.test.ts	2026-12-15 20:34:37.485693842 +0000
+--- a/src/server/sessions/piSessionService.spawnSubsession.test.ts	2026-12-18 06:23:42.220069525 +0000
++++ b/src/server/sessions/piSessionService.spawnSubsession.test.ts	2026-12-18 20:36:46.293644793 +0000
 @@ -1,11 +1,17 @@
 -import { mkdtemp, rm, writeFile } from "node:fs/promises";
 +import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
@@ -373,7 +373,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.spawnSubsession.test.ts
        });
  
        await service.status(sessionRef("child-fork-1", "/workspace-feature"));
-@@ -1324,10 +1351,1540 @@
+@@ -1324,10 +1351,2074 @@
          createAgentRuntime: runtimeCreator(fake.runtime),
          sessionManager: sessionGateway([]),
          heartbeatIntervalMs: 60_000,
@@ -1088,6 +1088,540 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.spawnSubsession.test.ts
 +        expect(paired).toHaveLength(1999);
 +        expect(paired).not.toContain("😀");
 +        await service.dispose();
++      });
++
++      describe("a work period claimed by the parent that waits for its result", () => {
++        const returnedNotice = "Subsession child-1 (agent, run 1) stopped working (idle). Its result was returned to the call that awaited it; if that result was lost, read it with check_subsession.";
++
++        function claimEntry(state: string, sessionId = "child-1", extra: Partial<EntryRecord> = {}): EntryRecord {
++          return { type: "custom", id: `claim-${state}-${sessionId}`, timestamp: new Date().toISOString(), customType: "pi-web.subsession.claim", data: { version: 1, sessionId, state }, ...extra };
++        }
++
++        function claim(handle: FakeRuntimeHandle, state: string, sessionId = "child-1"): void {
++          handle.emit({ type: "entry_appended", entry: claimEntry(state, sessionId) });
++        }
++
++        async function claimedChild(options: HarnessOptions = {}) {
++          const fx = await adoptionFixture();
++          const setup = await trackedSetup(fx, options);
++          const parentRuntime = setup.h.runtimes.get("parent-1");
++          const childRuntime = setup.h.runtimes.get("child-1");
++          if (parentRuntime === undefined || childRuntime === undefined) throw new Error("fixtures missing");
++          return { ...setup, fx, parentRuntime, childRuntime, adopt: () => setup.service.start(fx.workspace, { sessionFile: setup.childFile, tracked: true, label: "agent, run 1" }) };
++        }
++
++        async function settle(): Promise<void> {
++          await new Promise<void>((resolve) => { setTimeout(resolve, 40); });
++        }
++
++        const wake = { triggerTurn: true, deliverAs: "followUp" };
++
++        it("writes the short notice without waking the parent when the claim is awaiting before the child is accepted and then returned", async () => {
++          const { service, parentRuntime, childRuntime, adopt } = await claimedChild();
++          claim(parentRuntime, "awaiting");
++          await adopt();
++          claim(parentRuntime, "returned");
++
++          workPeriod(childRuntime);
++
++          await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1); });
++          expect(parentRuntime.calls.sendCustomMessage[0]?.message).toMatchObject({ customType: "subsession.completion", content: returnedNotice, details: { sessionId: "child-1" } });
++          expect(parentRuntime.calls.sendCustomMessage[0]?.options).toEqual({ triggerTurn: false });
++          await service.dispose();
++        });
++
++        it("writes the ordinary notice that wakes the parent without a claim", async () => {
++          const { service, parentRuntime, childRuntime, adopt } = await claimedChild();
++          await adopt();
++
++          workPeriod(childRuntime);
++
++          await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1); });
++          expect(parentRuntime.calls.sendCustomMessage[0]?.message.content).toBe("Subsession child-1 (agent, run 1) stopped working (idle).\nNo other tracked subsessions are working.\n\n--- SUBSESSION OUTPUT: child-1 ---\n(no output)");
++          expect(parentRuntime.calls.sendCustomMessage[0]?.options).toEqual(wake);
++          await service.dispose();
++        });
++
++        it("writes the full notice with the report but without waking the parent when the claim stays awaiting", async () => {
++          const { service, parentRuntime, childRuntime, child, adopt } = await claimedChild();
++          await adopt();
++          claim(parentRuntime, "awaiting");
++
++          workPeriod(childRuntime, () => { child.store.all.push(reportEntry("r1", "stopped by the user", new Date().toISOString())); });
++
++          await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1); });
++          expect(parentRuntime.calls.sendCustomMessage[0]?.message.content).toBe(
++            "Subsession child-1 (agent, run 1) stopped working (idle).\nNo other tracked subsessions are working.\n\n--- SUBSESSION REPORT: child-1 ---\nstopped by the user\n\n--- SUBSESSION OUTPUT: child-1 ---\n(no output)",
++          );
++          expect(parentRuntime.calls.sendCustomMessage[0]?.options).toEqual({ triggerTurn: false });
++          await service.dispose();
++        });
++
++        it("wakes the parent after a released claim", async () => {
++          const { service, parentRuntime, childRuntime, adopt } = await claimedChild();
++          claim(parentRuntime, "awaiting");
++          await adopt();
++          claim(parentRuntime, "released");
++
++          workPeriod(childRuntime);
++
++          await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1); });
++          expect(String(parentRuntime.calls.sendCustomMessage[0]?.message.content)).toContain("No other tracked subsessions are working.");
++          expect(parentRuntime.calls.sendCustomMessage[0]?.options).toEqual(wake);
++          await service.dispose();
++        });
++
++        it("wakes the parent with the full notice when the claim is released after it was returned, while the child works on", async () => {
++          const { service, parentRuntime, childRuntime, child, adopt } = await claimedChild();
++          claim(parentRuntime, "awaiting");
++          await adopt();
++          claim(parentRuntime, "returned");
++          childRuntime.session.isStreaming = true;
++          childRuntime.emit({ type: "agent_start" });
++
++          claim(parentRuntime, "released");
++          child.store.all.push(reportEntry("r1", "the continued work", new Date().toISOString()));
++          childRuntime.session.isStreaming = false;
++          childRuntime.emit({ type: "agent_end" });
++
++          await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1); });
++          expect(String(parentRuntime.calls.sendCustomMessage[0]?.message.content)).toContain("--- SUBSESSION REPORT: child-1 ---\nthe continued work");
++          expect(parentRuntime.calls.sendCustomMessage[0]?.options).toEqual(wake);
++          await service.dispose();
++        });
++
++        it("wakes the parent with the full notice when a new prompt reaches the idle child after its result was returned", async () => {
++          const { service, fx, parentRuntime, childRuntime, child, adopt } = await claimedChild();
++          claim(parentRuntime, "awaiting");
++          await adopt();
++          claim(parentRuntime, "returned");
++
++          await service.prompt(sessionRef("child-1", fx.workspace), "one more thing");
++          workPeriod(childRuntime, () => { child.store.all.push(reportEntry("r1", "the new turn", new Date().toISOString())); });
++
++          await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1); });
++          expect(String(parentRuntime.calls.sendCustomMessage[0]?.message.content)).toContain("--- SUBSESSION REPORT: child-1 ---\nthe new turn");
++          expect(parentRuntime.calls.sendCustomMessage[0]?.options).toEqual(wake);
++          await service.dispose();
++        });
++
++        it("wakes the parent with the full notice when a steer reaches the running child after its result was returned", async () => {
++          const { service, fx, parentRuntime, childRuntime, child, adopt } = await claimedChild();
++          claim(parentRuntime, "awaiting");
++          await adopt();
++          claim(parentRuntime, "returned");
++          childRuntime.session.isStreaming = true;
++          childRuntime.emit({ type: "agent_start" });
++
++          await service.prompt(sessionRef("child-1", fx.workspace), "change course", "steer");
++          child.store.all.push(reportEntry("r1", "the steered work", new Date().toISOString()));
++          childRuntime.session.isStreaming = false;
++          childRuntime.emit({ type: "agent_end" });
++
++          await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1); });
++          expect(String(parentRuntime.calls.sendCustomMessage[0]?.message.content)).toContain("--- SUBSESSION REPORT: child-1 ---\nthe steered work");
++          expect(parentRuntime.calls.sendCustomMessage[0]?.options).toEqual(wake);
++          await service.dispose();
++        });
++
++        it("keeps the claim of a call that still waits when the child gets a prompt", async () => {
++          const { service, fx, parentRuntime, childRuntime, adopt } = await claimedChild();
++          claim(parentRuntime, "awaiting");
++          await adopt();
++
++          await service.prompt(sessionRef("child-1", fx.workspace), "the task");
++          claim(parentRuntime, "returned");
++          workPeriod(childRuntime);
++
++          await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1); });
++          expect(parentRuntime.calls.sendCustomMessage[0]?.message).toMatchObject({ content: returnedNotice });
++          expect(parentRuntime.calls.sendCustomMessage[0]?.options).toEqual({ triggerTurn: false });
++          await service.dispose();
++        });
++
++        it("ignores entries that are malformed, of another type or version, or name no child", async () => {
++          const { service, parentRuntime, childRuntime, adopt } = await claimedChild();
++          await adopt();
++          const bad: Partial<EntryRecord>[] = [
++            { data: { version: 2, sessionId: "child-1", state: "awaiting" } },
++            { data: { version: 1, sessionId: "", state: "awaiting" } },
++            { data: { version: 1, sessionId: "child-1", state: "paused" } },
++            { data: "awaiting" },
++            { customType: "pi-web.subsession.other" },
++            { type: "message" },
++          ];
++          for (const patch of bad) parentRuntime.emit({ type: "entry_appended", entry: { ...claimEntry("awaiting"), ...patch } });
++          claim(parentRuntime, "returned");
++
++          workPeriod(childRuntime);
++
++          await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1); });
++          expect(parentRuntime.calls.sendCustomMessage[0]?.options).toEqual(wake);
++          await service.dispose();
++        });
++
++        it("does not take a claim of a closed runtime, also after the parent is open again", async () => {
++          const { service, fx, parentRuntime, childRuntime, adopt } = await claimedChild();
++          await adopt();
++          claim(parentRuntime, "awaiting");
++          claim(parentRuntime, "returned");
++          await service.stop(sessionRef("parent-1", fx.workspace));
++          await service.status(sessionRef("parent-1", fx.workspace));
++
++          workPeriod(childRuntime);
++
++          await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1); });
++          expect(String(parentRuntime.calls.sendCustomMessage[0]?.message.content)).toContain("No other tracked subsessions are working.");
++          expect(parentRuntime.calls.sendCustomMessage[0]?.options).toEqual(wake);
++          await service.dispose();
++        });
++
++        it("does not take a claim that the history of the branch holds when the parent opens", async () => {
++          const { service, fx, parent, parentRuntime, childRuntime, adopt } = await claimedChild();
++          parent.store.all.push(claimEntry("awaiting"), claimEntry("returned", "child-1", { id: "claim-2" }));
++          await service.stop(sessionRef("parent-1", fx.workspace));
++          await service.status(sessionRef("parent-1", fx.workspace));
++          await adopt();
++
++          workPeriod(childRuntime);
++
++          await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1); });
++          expect(String(parentRuntime.calls.sendCustomMessage[0]?.message.content)).toContain("No other tracked subsessions are working.");
++          expect(parentRuntime.calls.sendCustomMessage[0]?.options).toEqual(wake);
++          await service.dispose();
++        });
++
++        describe("when another open session claims the child of the first parent", () => {
++          async function twoParents() {
++            const setup = await claimedChild();
++            const secondFile = join(setup.fx.sessionDir, "parent-2.jsonl");
++            await writeSessionFile(secondFile, { id: "parent-2", cwd: setup.fx.workspace });
++            setup.h.addSession("parent-2", secondFile, setup.fx.workspace);
++            await setup.service.start(setup.fx.workspace, { sessionFile: secondFile });
++            const second = setup.h.runtimes.get("parent-2");
++            if (second === undefined) throw new Error("fixtures missing");
++            await setup.adopt();
++            return { ...setup, second };
++          }
++
++          it("keeps the claim of the first parent and leaves the second one's unused", async () => {
++            const { service, parentRuntime, childRuntime, second } = await twoParents();
++            claim(parentRuntime, "awaiting");
++            claim(second, "awaiting");
++            claim(second, "returned");
++
++            workPeriod(childRuntime);
++
++            await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1); });
++            expect(String(parentRuntime.calls.sendCustomMessage[0]?.message.content)).toContain("--- SUBSESSION OUTPUT: child-1 ---");
++            expect(parentRuntime.calls.sendCustomMessage[0]?.options).toEqual({ triggerTurn: false });
++            expect(second.calls.sendCustomMessage).toHaveLength(0);
++            await service.dispose();
++          });
++
++          it("wakes the first parent when only the second one claimed", async () => {
++            const { service, parentRuntime, childRuntime, second } = await twoParents();
++            claim(second, "awaiting");
++
++            workPeriod(childRuntime);
++
++            await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1); });
++            expect(parentRuntime.calls.sendCustomMessage[0]?.options).toEqual(wake);
++            await service.dispose();
++          });
++
++          it("does not abort the child on Stop of the second session", async () => {
++            const { service, fx, childRuntime, second } = await twoParents();
++            claim(second, "awaiting");
++
++            await service.abort(sessionRef("parent-2", fx.workspace));
++
++            expect(second.calls.abort).toBe(1);
++            expect(childRuntime.calls.abort).toBe(0);
++            await service.dispose();
++          });
++        });
++
++        it("uses a claim up at the end of the period: the next period notifies as usual", async () => {
++          const { service, parentRuntime, childRuntime, adopt } = await claimedChild();
++          await adopt();
++          claim(parentRuntime, "awaiting");
++          claim(parentRuntime, "returned");
++
++          workPeriod(childRuntime);
++          await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1); });
++          workPeriod(childRuntime);
++          await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(2); });
++
++          expect(parentRuntime.calls.sendCustomMessage[0]?.options).toEqual({ triggerTurn: false });
++          expect(parentRuntime.calls.sendCustomMessage[1]?.options).toEqual(wake);
++          await service.dispose();
++        });
++
++        it("tells a child that was stopped before it started working without waking the parent while its claim is awaiting", async () => {
++          const { service, fx, parentRuntime, adopt } = await claimedChild();
++          claim(parentRuntime, "awaiting");
++          await adopt();
++
++          await service.stop(sessionRef("child-1", fx.workspace));
++
++          expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1);
++          expect(parentRuntime.calls.sendCustomMessage[0]?.message).toMatchObject({
++            customType: "subsession.completion", details: { sessionId: "child-1" },
++            content: "Subsession child-1 (agent, run 1) was stopped before it started working (stopped).\nNo other tracked subsessions are working.\n\n--- SUBSESSION OUTPUT: child-1 ---\n(no output)",
++          });
++          expect(parentRuntime.calls.sendCustomMessage[0]?.options).toEqual({ triggerTurn: false });
++          await service.dispose();
++        });
++
++        it("tells a child that was stopped before it started working only that its result was returned while its claim is returned", async () => {
++          const { service, fx, parentRuntime, adopt } = await claimedChild();
++          claim(parentRuntime, "awaiting");
++          claim(parentRuntime, "returned");
++          await adopt();
++
++          await service.stop(sessionRef("child-1", fx.workspace));
++
++          expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1);
++          expect(parentRuntime.calls.sendCustomMessage[0]?.message).toMatchObject({
++            customType: "subsession.completion", details: { sessionId: "child-1" },
++            content: "Subsession child-1 (agent, run 1) was stopped before it started working (stopped). Its result was returned to the call that awaited it; if that result was lost, read it with check_subsession.",
++          });
++          expect(parentRuntime.calls.sendCustomMessage[0]?.options).toEqual({ triggerTurn: false });
++          await service.stop(sessionRef("child-1", fx.workspace));
++          expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1);
++          await service.dispose();
++        });
++
++        it("repeats the short notice of a returned unstarted child when the queue of the busy parent dropped it", async () => {
++          const { service, fx, parent, parentRuntime, adopt } = await claimedChild();
++          claim(parentRuntime, "awaiting");
++          claim(parentRuntime, "returned");
++          await adopt();
++          const queued: { customType: string; content: string; details?: unknown }[] = [];
++          parentRuntime.session.isStreaming = true;
++          parentRuntime.session.sendCustomMessage = (message, options) => {
++            parentRuntime.calls.sendCustomMessage.push({ message, options });
++            if (parentRuntime.session.isStreaming) queued.push(message);
++            else parent.store.all.push({ type: "custom_message", id: `c${String(parent.store.all.length + 1)}`, timestamp: new Date().toISOString(), customType: message.customType, details: message.details });
++            return Promise.resolve();
++          };
++          parentRuntime.session.clearQueue = () => {
++            parentRuntime.calls.clearQueue += 1;
++            queued.length = 0;
++            return { steering: [], followUp: [] };
++          };
++
++          await service.stop(sessionRef("child-1", fx.workspace));
++          await service.abort(sessionRef("parent-1", fx.workspace));
++          parentRuntime.session.isStreaming = false;
++          parentRuntime.emit({ type: "agent_end" });
++
++          await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(2); });
++          for (const call of parentRuntime.calls.sendCustomMessage) {
++            expect(call.message.content).toBe("Subsession child-1 (agent, run 1) was stopped before it started working (stopped). Its result was returned to the call that awaited it; if that result was lost, read it with check_subsession.");
++            expect(call.options).toEqual({ triggerTurn: false });
++          }
++          await service.dispose();
++        });
++
++        describe("Stop of the parent", () => {
++          async function threeChildren() {
++            const setup = await claimedChild();
++            const { fx, h, service, parentFile, parentRuntime } = setup;
++            const files: Record<string, string> = {};
++            for (const id of ["child-2", "child-3"]) {
++              files[id] = join(fx.sessionDir, `${id}.jsonl`);
++              await writeSessionFile(files[id], { id, cwd: fx.workspace, parentSession: parentFile });
++              h.addSession(id, files[id], fx.workspace);
++              await service.start(fx.workspace, { sessionFile: files[id], tracked: true, label: id });
++            }
++            const otherParentFile = join(fx.sessionDir, "parent-2.jsonl");
++            await writeSessionFile(otherParentFile, { id: "parent-2", cwd: fx.workspace });
++            h.addSession("parent-2", otherParentFile, fx.workspace);
++            await service.start(fx.workspace, { sessionFile: otherParentFile });
++            const strangerFile = join(fx.sessionDir, "child-4.jsonl");
++            await writeSessionFile(strangerFile, { id: "child-4", cwd: fx.workspace, parentSession: otherParentFile });
++            h.addSession("child-4", strangerFile, fx.workspace);
++            await service.start(fx.workspace, { sessionFile: strangerFile, tracked: true });
++            await setup.adopt();
++            const runtimes = Object.fromEntries(["child-1", "child-2", "child-3", "child-4"].map((id) => {
++              const handle = h.runtimes.get(id);
++              if (handle === undefined) throw new Error("fixtures missing");
++              return [id, handle];
++            }));
++            claim(parentRuntime, "awaiting", "child-1");
++            claim(parentRuntime, "awaiting", "child-2");
++            claim(parentRuntime, "returned", "child-2");
++            claim(parentRuntime, "awaiting", "child-4");
++            return { ...setup, runtimes };
++          }
++
++          it("aborts the turn of a child claimed as awaiting and no other child", async () => {
++            const { service, fx, runtimes } = await threeChildren();
++
++            await service.abort(sessionRef("parent-1", fx.workspace));
++
++            await vi.waitFor(() => { expect(runtimes["child-1"]?.calls.abort).toBe(1); });
++            await settle();
++            expect(runtimes["child-2"]?.calls.abort).toBe(0);
++            expect(runtimes["child-3"]?.calls.abort).toBe(0);
++            expect(runtimes["child-4"]?.calls.abort).toBe(0);
++            await service.dispose();
++          });
++
++          it("ends before the abort of the child does", async () => {
++            const { service, fx, runtimes } = await threeChildren();
++            let releaseChild!: () => void;
++            let childAborted!: () => void;
++            const aborted = new Promise<void>((resolve) => { childAborted = resolve; });
++            const child = runtimes["child-1"];
++            if (child === undefined) throw new Error("fixtures missing");
++            child.session.abort = () => {
++              child.calls.abort += 1;
++              childAborted();
++              return new Promise<void>((resolve) => { releaseChild = resolve; });
++            };
++
++            await service.abort(sessionRef("parent-1", fx.workspace));
++            await aborted;
++
++            expect(child.calls.abort).toBe(1);
++            releaseChild();
++            child.session.abort = () => Promise.resolve();
++            await service.dispose();
++          });
++
++          it("does not abort the child when the runtime of the parent closes", async () => {
++            const { service, fx, runtimes } = await threeChildren();
++
++            await service.stop(sessionRef("parent-1", fx.workspace));
++            await settle();
++
++            for (const handle of Object.values(runtimes)) expect(handle.calls.abort).toBe(0);
++            await service.dispose();
++          });
++
++          it("leaves the claim in place so the end of the period records the notice without waking the parent", async () => {
++            const { service, fx, parentRuntime, runtimes } = await threeChildren();
++            await service.abort(sessionRef("parent-1", fx.workspace));
++            const child = runtimes["child-1"];
++            if (child === undefined) throw new Error("fixtures missing");
++
++            workPeriod(child);
++
++            await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1); });
++            expect(parentRuntime.calls.sendCustomMessage[0]?.options).toEqual({ triggerTurn: false });
++            await service.dispose();
++          });
++
++          describe("while the prompt of the claimed child awaits its run", () => {
++            /** A prompt that stays pending, as when a slow `before_agent_start` of another extension delays the run. */
++            function holdPrompt(child: FakeRuntimeHandle): () => void {
++              let release!: () => void;
++              const held = new Promise<void>((resolve) => { release = resolve; });
++              child.session.prompt = (text: string, options: unknown) => {
++                child.calls.prompt.push({ text, options });
++                return held;
++              };
++              return release;
++            }
++
++            it("aborts the run of the child as it starts, because the abort before it stopped nothing", async () => {
++              const { service, fx, runtimes, parentRuntime } = await threeChildren();
++              const child = runtimes["child-1"];
++              if (child === undefined) throw new Error("fixtures missing");
++              const release = holdPrompt(child);
++              await service.prompt(sessionRef("child-1", fx.workspace), "the task");
++
++              await service.abort(sessionRef("parent-1", fx.workspace));
++              await vi.waitFor(() => { expect(child.calls.abort).toBe(1); });
++              await settle();
++              expect(child.calls.abort).toBe(1);
++              child.emit({ type: "agent_start" });
++
++              await vi.waitFor(() => { expect(child.calls.abort).toBe(2); });
++              expect(parentRuntime.calls.abort).toBe(1);
++              release();
++              await service.dispose();
++            });
++
++            it("aborts only the run that was waiting, not a later one", async () => {
++              const { service, fx, runtimes } = await threeChildren();
++              const child = runtimes["child-1"];
++              if (child === undefined) throw new Error("fixtures missing");
++              const release = holdPrompt(child);
++              await service.prompt(sessionRef("child-1", fx.workspace), "the task");
++              await service.abort(sessionRef("parent-1", fx.workspace));
++              await vi.waitFor(() => { expect(child.calls.abort).toBe(1); });
++              child.emit({ type: "agent_start" });
++              await vi.waitFor(() => { expect(child.calls.abort).toBe(2); });
++              child.emit({ type: "agent_end" });
++              release();
++              await settle();
++
++              workPeriod(child);
++              await settle();
++
++              expect(child.calls.abort).toBe(2);
++              await service.dispose();
++            });
++
++            it("aborts nothing later when the prompt ended without a run, and for a child nobody claimed", async () => {
++              const { service, fx, runtimes } = await threeChildren();
++              const claimed = runtimes["child-1"];
++              const unclaimed = runtimes["child-3"];
++              if (claimed === undefined || unclaimed === undefined) throw new Error("fixtures missing");
++              const releaseClaimed = holdPrompt(claimed);
++              const releaseUnclaimed = holdPrompt(unclaimed);
++              await service.prompt(sessionRef("child-1", fx.workspace), "the task");
++              await service.prompt(sessionRef("child-3", fx.workspace), "another task");
++              await service.abort(sessionRef("parent-1", fx.workspace));
++              await vi.waitFor(() => { expect(claimed.calls.abort).toBe(1); });
++              releaseClaimed();
++              await settle();
++
++              workPeriod(claimed);
++              unclaimed.emit({ type: "agent_start" });
++              await settle();
++
++              expect(claimed.calls.abort).toBe(1);
++              expect(unclaimed.calls.abort).toBe(0);
++              releaseUnclaimed();
++              await service.dispose();
++            });
++          });
++
++          it("records the entry of the child once when the parent streams, the notice is returned and Stop follows", async () => {
++            const { service, fx, parent, parentRuntime, childRuntime, adopt } = await claimedChild();
++            const pending: { customType: string; details?: unknown }[] = [];
++            parentRuntime.session.isStreaming = true;
++            parentRuntime.session.sendCustomMessage = (message, options) => {
++              parentRuntime.calls.sendCustomMessage.push({ message, options });
++              if (parentRuntime.session.isStreaming && options?.triggerTurn === false) pending.push(message);
++              else parent.store.all.push({ type: "custom_message", id: `c${String(parent.store.all.length + 1)}`, timestamp: new Date().toISOString(), customType: message.customType, details: message.details });
++              return Promise.resolve();
++            };
++            await adopt();
++            claim(parentRuntime, "awaiting");
++            claim(parentRuntime, "returned");
++
++            workPeriod(childRuntime);
++            await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1); });
++            await service.abort(sessionRef("parent-1", fx.workspace));
++            parentRuntime.session.isStreaming = false;
++            for (const message of pending.splice(0)) {
++              parent.store.all.push({ type: "custom_message", id: `c${String(parent.store.all.length + 1)}`, timestamp: new Date().toISOString(), customType: message.customType, details: message.details });
++            }
++            parentRuntime.emit({ type: "agent_end" });
++            await settle();
++
++            const completions = parent.store.all.filter((entry) => entry.customType === "subsession.completion");
++            expect(completions.map((entry) => entry.details)).toEqual([{ sessionId: "child-1" }]);
++            expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1);
++            await service.dispose();
++          });
++        });
 +      });
 +
 +      describe("a child that never began a work period", () => {
@@ -1915,8 +2449,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.spawnSubsession.test.ts
 +  });
  });
 diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/sessions/piSessionService.ts
---- a/src/server/sessions/piSessionService.ts	2026-12-15 05:55:31.650909460 +0000
-+++ b/src/server/sessions/piSessionService.ts	2026-12-15 20:34:31.009555776 +0000
+--- a/src/server/sessions/piSessionService.ts	2026-12-18 06:23:42.344072514 +0000
++++ b/src/server/sessions/piSessionService.ts	2026-12-18 20:36:26.421166981 +0000
 @@ -1,7 +1,7 @@
  import { randomUUID } from "node:crypto";
  import { statSync } from "node:fs";
@@ -1942,19 +2476,27 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  import type { WorkspaceActivityService } from "../activity/workspaceActivityService.js";
  import type { CwdAttribution, WorkspaceAttribution } from "../status/workspaceAttribution.js";
  import { sessionCacheWarming, warmedRequestModel, withCacheWarmingExtension, type PiCacheWarmingStatus } from "./cacheWarming.js";
-@@ -244,6 +245,11 @@
+@@ -242,6 +243,19 @@
+   parentId: string;
+   childId: string;
    text: string;
- }
- 
++  wakeParent?: boolean;
++}
++
++interface SubsessionClaim {
++  parent: PiAgentSession;
++  childSessionId: string;
++  state: "awaiting" | "returned";
++}
++
 +interface HeldSubsessionNotification {
 +  notification: DeferredSubsessionNotification;
 +  queueCleared: boolean;
-+}
-+
++  returned: boolean;
+ }
+ 
  interface TreeExclusiveOperationTarget {
-   sessionId: string;
-   session?: PiAgentSession;
-@@ -289,6 +295,7 @@
+@@ -289,6 +303,7 @@
    childSessionFile?: string;
    parentSessionFile?: string;
    cwd?: string;
@@ -1962,7 +2504,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  }
  
  interface PersistedParentSubsessionLink {
-@@ -296,6 +303,7 @@
+@@ -296,6 +311,7 @@
    spawnedSessionId: string;
    spawnedSessionFile?: string;
    cwd?: string;
@@ -1970,7 +2512,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  }
  
  interface PersistedChildSubsessionLink {
-@@ -450,6 +458,10 @@
+@@ -450,6 +466,10 @@
     */
    readBranch?(path: string): Promise<unknown[] | undefined>;
    create(cwd: string, options?: { parentSession?: string }): PiSessionManager;
@@ -1981,7 +2523,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    /**
     * Cross-project listing of Pi's session stores (the default store plus any
     * env-configured session dir). Session cleanup scans every project at once;
-@@ -599,6 +611,11 @@
+@@ -599,6 +619,11 @@
     * caller opens an existing one, so "open" is the default.
     */
    startupIntent?: "create" | "open";
@@ -1993,7 +2535,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  }
  
  /**
-@@ -623,6 +640,9 @@
+@@ -623,6 +648,9 @@
    | { kind: "clear"; reason: SessionNotificationClearReason }
    | { kind: "defer" };
  
@@ -2003,7 +2545,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  const CLEAR_RUNTIME_NOTIFICATIONS: NotificationClosePolicy = { kind: "clear", reason: "runtime-close" };
  const DEFER_RUNTIME_NOTIFICATIONS: NotificationClosePolicy = { kind: "defer" };
  
-@@ -1120,6 +1140,8 @@
+@@ -1120,6 +1148,8 @@
    createAgentRuntime?: CreateAgentRuntime;
    modelRuntime: ModelRuntime;
    heartbeatIntervalMs?: number;
@@ -2012,7 +2554,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    workspaceActivity?: Pick<WorkspaceActivityService, "applySessionStatus" | "applySessionActivity" | "removeSession" | "reconcileSessionActivity">;
    /**
     * Resolves session cwds to the projects and workspaces that own them, so the
-@@ -1238,6 +1260,10 @@
+@@ -1238,6 +1268,10 @@
    private readonly treeExclusiveRuntimeOperationCounts = new WeakMap<PiSessionRuntime, number>();
    private readonly treeExclusiveSessionOperationCounts = new Map<string, number>();
    private readonly deferredSubsessionNotifications = new WeakMap<PiAgentSession, DeferredSubsessionNotification[]>();
@@ -2023,7 +2565,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    private readonly compactionPromptQueues = new Map<string, QueuedPrompt[]>();
    private readonly compactionDrainTimers = new Map<string, NodeJS.Timeout>();
    private readonly authLossWarnings = new Set<string>();
-@@ -1255,6 +1281,19 @@
+@@ -1255,6 +1289,21 @@
     * child that works again (and stops again) notifies the parent each time.
     */
    private readonly subsessionNotifyArmed = new Map<string, boolean>();
@@ -2032,6 +2574,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
 +  private readonly subsessionWorked = new Set<string>();
 +  /** Where the current work period of a tracked child began: its last branch entry and the time. */
 +  private readonly subsessionPeriodStarts = new Map<string, SubsessionPeriodStart>();
++  /** Parent session id -> tracked child id -> the claim of the child's current or next work period by the parent runtime that waits for its result; memory only. */
++  private readonly subsessionClaims = new Map<string, Map<string, SubsessionClaim>>();
 +  /** Ids reserved by an in-flight adoption of a ready session file, whatever the cwd. */
 +  private readonly adoptingSessionIds = new Set<string>();
 +  /** Adopting ids a stop reached before the adoption ended: the adoption fails instead of leaving a stopped child tracked. */
@@ -2043,7 +2587,16 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    private readonly archiveStore: SessionArchiveRepository;
    private readonly agentDir: string;
    private readonly sessionManager: PiSessionManagerGateway;
-@@ -1305,6 +1344,7 @@
+@@ -1275,6 +1324,8 @@
+   private readonly retainedNotificationSessions = new Set<string>();
+   /** Prompts accepted for a session whose agent run has not started yet; the run's first event ends the wait. */
+   private readonly promptsAwaitingStart = new WeakMap<PiAgentSession, Set<AcceptedPrompt>>();
++  /** Sessions the parent's Stop reached while a prompt still awaited its run: that run is aborted as it starts, because an abort before it has nothing to stop. */
++  private readonly abortWhenRunStarts = new WeakSet<PiAgentSession>();
+   /** Sessions whose runtime `closeActive` took down; their late status or activity must not reach the workspace activity. */
+   private readonly closedSessions = new WeakSet<PiAgentSession>();
+   private readonly spawnTargets: SpawnTargetResolver | undefined;
+@@ -1305,6 +1356,7 @@
    private readonly pendingExtensionDialogStore: PendingExtensionDialogStore;
    private readonly extensionDialogsTimeoutMs: number;
    private readonly sessionReplacementWaitMs: number;
@@ -2051,7 +2604,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    /** The parked extension Promise resolvers behind the store's open dialogs. */
    private readonly dialogWaiters = new ExtensionDialogWaiters();
    private readonly catalogRefreshStatus: CatalogRefreshStatus | undefined;
-@@ -1335,6 +1375,7 @@
+@@ -1335,6 +1387,7 @@
      this.pendingExtensionDialogStore = deps.pendingExtensionDialogStore ?? new PendingExtensionDialogStore();
      this.extensionDialogsTimeoutMs = deps.extensionDialogsTimeoutMs ?? DEFAULT_EXTENSION_DIALOGS_TIMEOUT_MS;
      this.sessionReplacementWaitMs = deps.sessionReplacementWaitMs ?? DEFAULT_SESSION_REPLACEMENT_WAIT_MS;
@@ -2059,7 +2612,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      this.catalogRefreshStatus = deps.catalogRefreshStatus;
      this.config = deps.config;
      this.unreadPublicationRetryInitialMs = Math.max(
-@@ -1541,7 +1582,7 @@
+@@ -1541,7 +1594,7 @@
          skippedBusySessionIds.add(input.sessionId);
          continue;
        }
@@ -2068,7 +2621,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
        readyArchiveInputs.push(input);
      }
      await this.archiveStoreArchiveMany(readyArchiveInputs);
-@@ -1585,6 +1626,7 @@
+@@ -1585,6 +1638,7 @@
      const activeSessions = Array.from(new Set(this.active.values()));
      for (const active of activeSessions) {
        this.forgetUnreadActivity(active.runtime.session);
@@ -2076,17 +2629,18 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
        this.pendingAskStore.forgetSession(active.runtime.session.sessionId);
        this.endSessionExtensionDialogs(active.runtime.session.sessionId);
      }
-@@ -1599,6 +1641,9 @@
+@@ -1599,6 +1653,10 @@
      this.subsessionLinks.clear();
      this.subsessionHydratedParents.clear();
      this.subsessionNotifyArmed.clear();
 +    for (const timer of this.subsessionNotifyTimers.values()) clearTimeout(timer);
 +    this.subsessionNotifyTimers.clear();
 +    this.subsessionPeriodStarts.clear();
++    this.subsessionClaims.clear();
      this.notificationStore.clearAll("service-dispose");
      await Promise.all(activeSessions.map(async (active) => {
        active.unsubscribe();
-@@ -1632,8 +1677,229 @@
+@@ -1632,8 +1690,229 @@
      return [...unarchivedSessions, ...archivedSessions];
    }
  
@@ -2318,7 +2872,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    }
  
    private async startSession(cwd: string, options: InternalStartSessionOptions): Promise<ClientSession> {
-@@ -2221,19 +2487,24 @@
+@@ -2221,19 +2500,24 @@
      const childIds = this.subsessionChildren.get(parentSessionId);
      if (childIds === undefined) return [];
      const authorizedChildIds = [...childIds].filter((childId) => this.subsessionLinkBelongsToParent(parentSessionId, parentFile, childId));
@@ -2344,7 +2898,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      };
    }
  
-@@ -2326,13 +2597,21 @@
+@@ -2326,13 +2610,86 @@
      const parentSessionId = this.subsessionParents.get(childSessionId);
      this.subsessionParents.delete(childSessionId);
      this.subsessionLinks.delete(childSessionId);
@@ -2352,6 +2906,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
 +    this.subsessionWorked.delete(childSessionId);
 +    this.unstartedNotified.delete(childSessionId);
 +    this.forgetSubsessionPeriod(childSessionId);
++    for (const claims of this.subsessionClaims.values()) claims.delete(childSessionId);
++    this.pruneSubsessionClaims();
      if (parentSessionId === undefined) return;
      const children = this.subsessionChildren.get(parentSessionId);
      children?.delete(childSessionId);
@@ -2359,15 +2915,78 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    }
  
 +  private forgetSubsessionPeriod(childSessionId: string): void {
++    const wasArmed = this.subsessionNotifyArmed.get(childSessionId) === true;
 +    this.clearSubsessionNotifyTimer(childSessionId);
 +    this.subsessionNotifyArmed.delete(childSessionId);
 +    this.subsessionPeriodStarts.delete(childSessionId);
++    const parentId = this.subsessionLinks.get(childSessionId)?.parentSessionId;
++    if (wasArmed && parentId !== undefined) {
++      this.subsessionClaims.get(parentId)?.delete(childSessionId);
++      this.pruneSubsessionClaims();
++    }
++  }
++
++  private pruneSubsessionClaims(): void {
++    for (const [parentId, claims] of this.subsessionClaims) {
++      if (claims.size === 0) this.subsessionClaims.delete(parentId);
++    }
++  }
++
++  /** Records a claim entry appended by the open runtime of a parent that waits for its tracked child. */
++  private recordSubsessionClaim(session: PiAgentSession, event: unknown): void {
++    const entry = getProperty(event, "entry");
++    if (!isRecord(entry) || entry["type"] !== "custom" || entry["customType"] !== SUBSESSION_CLAIM_CUSTOM_TYPE) return;
++    const data = entry["data"];
++    if (!isRecord(data) || data["version"] !== 1) return;
++    const childId = data["sessionId"];
++    const state = data["state"];
++    if (typeof childId !== "string" || childId === "") return;
++    if (state !== "awaiting" && state !== "returned" && state !== "released") return;
++    if (!this.isCurrentActiveSession(session)) return;
++    const parentId = session.sessionId;
++    const claims = this.subsessionClaims.get(parentId);
++    if (state === "awaiting") {
++      const linkedParentId = this.subsessionLinks.get(childId)?.parentSessionId;
++      if (linkedParentId !== undefined && linkedParentId !== parentId) return;
++      const own = claims ?? new Map<string, SubsessionClaim>();
++      own.set(childId, { parent: session, childSessionId: childId, state: "awaiting" });
++      this.subsessionClaims.set(parentId, own);
++      return;
++    }
++    const claim = claims?.get(childId);
++    if (claim?.parent !== session) return;
++    if (state === "returned") {
++      claim.state = "returned";
++      return;
++    }
++    claims?.delete(childId);
++    this.pruneSubsessionClaims();
++  }
++
++  /** A new request of a child whose result was returned ends that claim, as a `released` entry would: the period then reports and wakes the parent. */
++  private releaseReturnedSubsessionClaim(session: PiAgentSession): void {
++    const link = this.subsessionLinkForActiveChild(session);
++    if (link === undefined) return;
++    const claims = this.subsessionClaims.get(link.parentSessionId);
++    if (claims?.get(link.childSessionId)?.state !== "returned") return;
++    claims.delete(link.childSessionId);
++    this.pruneSubsessionClaims();
++  }
++
++  /** Takes the claim of the child's finished period; it counts only while the runtime that wrote it is open. */
++  private claimForPeriod(link: TrackedSubsessionLink): SubsessionClaim | undefined {
++    const claims = this.subsessionClaims.get(link.parentSessionId);
++    const claim = claims?.get(link.childSessionId);
++    if (claims === undefined || claim === undefined) return undefined;
++    claims.delete(link.childSessionId);
++    this.pruneSubsessionClaims();
++    return this.isCurrentActiveSession(claim.parent) ? claim : undefined;
 +  }
 +
    private persistSubsessionLink(link: TrackedSubsessionLink): void {
      const parent = this.activeParentForSubsessionLink(link)?.runtime.session;
      if (parent === undefined) return;
-@@ -2475,6 +2754,8 @@
+@@ -2475,6 +2832,8 @@
  
    private subsessionStatus(session: PiAgentSession): SubsessionStatus {
      if (this.hasActiveWork(session)) return "working";
@@ -2376,7 +2995,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      if (this.activities.get(session.sessionId)?.phase === "error") return "error";
      return "idle";
    }
-@@ -2485,35 +2766,105 @@
+@@ -2485,35 +2844,115 @@
      return [...childIds].filter((childId) => {
        const link = this.subsessionLinks.get(childId);
        const active = link === undefined ? undefined : this.activeChildForSubsessionLink(link);
@@ -2445,6 +3064,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
 +      return;
 +    }
      this.subsessionNotifyArmed.set(childId, false);
++    const claim = this.claimForPeriod(link);
 +    const periodStart = this.subsessionPeriodStarts.get(childId);
 +    this.subsessionPeriodStarts.delete(childId);
      const status: SubsessionStatus = this.activities.get(childId)?.phase === "error" ? "error" : "idle";
@@ -2456,8 +3076,10 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
 +    const reportSection = report === undefined ? "" : `${formatSubsessionNotificationReport(childId, report)}\n\n`;
 +    const next = this.otherSubsessionsHint(link.parentSessionId, childId);
 +    const name = link.label === undefined ? childId : `${childId} (${link.label})`;
-+    const text = `Subsession ${name} stopped working (${status}).\n${next}\n\n${reportSection}${outputSection}`;
-+    void this.notifyParentOfSubsession(link.parentSessionId, childId, text);
++    const text = claim?.state === "returned"
++      ? `Subsession ${name} stopped working (${status}). Its result was returned to the call that awaited it; if that result was lost, read it with check_subsession.`
++      : `Subsession ${name} stopped working (${status}).\n${next}\n\n${reportSection}${outputSection}`;
++    void this.notifyParentOfSubsession(link.parentSessionId, childId, text, { wakeParent: claim === undefined });
 +  }
 +
 +  private otherSubsessionsHint(parentSessionId: string, exceptChildId?: string): string {
@@ -2483,31 +3105,46 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
 +    const childId = link.childSessionId;
 +    if (this.unstartedNotified.has(childId)) return;
 +    this.unstartedNotified.add(childId);
-+    await this.notifyParentOfSubsession(link.parentSessionId, childId, this.unstartedSubsessionNotice(link.parentSessionId, childId, link.label), { unlessCompleted: true });
++    const claim = this.claimForPeriod(link);
++    const returned = claim?.state === "returned";
++    await this.notifyParentOfSubsession(link.parentSessionId, childId, this.unstartedSubsessionNotice(link.parentSessionId, childId, link.label, returned), {
++      unlessCompleted: true,
++      returned,
++      ...(claim === undefined ? {} : { wakeParent: false }),
++    });
 +  }
 +
-+  private unstartedSubsessionNotice(parentId: string, childId: string, label: string | undefined): string {
++  private unstartedSubsessionNotice(parentId: string, childId: string, label: string | undefined, returned = false): string {
 +    const name = label === undefined ? childId : `${childId} (${label})`;
++    if (returned) return `Subsession ${name} was stopped before it started working (stopped). Its result was returned to the call that awaited it; if that result was lost, read it with check_subsession.`;
 +    return `Subsession ${name} was stopped before it started working (stopped).\n${this.otherSubsessionsHint(parentId)}\n\n${formatSubsessionNotificationOutput(childId, "")}`;
    }
  
    private async getOrOpenParentForSubsession(parentSessionId: string, childSessionId: string): Promise<PiAgentSession> {
-@@ -2552,9 +2903,13 @@
+@@ -2552,29 +2991,118 @@
     * queues behind in-flight work (`deliverAs: "followUp"`), preserving the
     * established "queue if busy, send and act if idle" behavior.
     */
 -  private async notifyParentOfSubsession(parentId: string, childId: string, text: string): Promise<void> {
-+  private async notifyParentOfSubsession(parentId: string, childId: string, text: string, options: { unlessCompleted?: boolean } = {}): Promise<void> {
++  private async notifyParentOfSubsession(parentId: string, childId: string, text: string, options: { unlessCompleted?: boolean; wakeParent?: boolean; returned?: boolean } = {}): Promise<void> {
++    const wakeParent = options.wakeParent ?? true;
      try {
        const session = await this.getOrOpenParentForSubsession(parentId, childId);
 +      if (options.unlessCompleted === true) {
 +        if (hasSubsessionCompletion(session.sessionManager.getBranch(), childId)) return;
-+        this.holdUnstartedNotification(session, { parentId, childId, text });
++        this.holdUnstartedNotification(session, { parentId, childId, text }, options.returned === true);
 +      }
        if (this.treeNavigations.has(session)) {
          const pending = this.deferredSubsessionNotifications.get(session) ?? [];
-         pending.push({ parentId, childId, text });
-@@ -2567,14 +2922,97 @@
+-        pending.push({ parentId, childId, text });
++        pending.push({ parentId, childId, text, wakeParent });
+         this.deferredSubsessionNotifications.set(session, pending);
+         return;
+       }
+-      await this.deliverSubsessionNotification(session, { parentId, childId, text });
++      await this.deliverSubsessionNotification(session, { parentId, childId, text }, wakeParent);
+     } catch (error: unknown) {
+       this.logSubsessionNotificationFailure(parentId, childId, error);
      }
    }
  
@@ -2521,9 +3158,9 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      this.publishStatus(session);
    }
  
-+  private holdUnstartedNotification(session: PiAgentSession, notification: DeferredSubsessionNotification): void {
++  private holdUnstartedNotification(session: PiAgentSession, notification: DeferredSubsessionNotification, returned: boolean): void {
 +    const held = this.heldUnstartedNotifications.get(session) ?? new Map<string, HeldSubsessionNotification>();
-+    held.set(notification.childId, { notification, queueCleared: false });
++    held.set(notification.childId, { notification, queueCleared: false, returned });
 +    this.heldUnstartedNotifications.set(session, held);
 +  }
 +
@@ -2567,8 +3204,9 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
 +        if (held?.get(childId)?.queueCleared === false) continue;
 +        if (!(await this.childNeverStarted(link))) continue;
 +        if (!canRecord() || this.childIsOpenOrAccepted(childId) || hasSubsessionCompletion(session.sessionManager.getBranch(), childId)) continue;
++        const returned = held?.get(childId)?.returned === true;
 +        held?.delete(childId);
-+        await this.deliverSubsessionNotification(session, { parentId, childId, text: this.unstartedSubsessionNotice(parentId, childId, link.label) }, false);
++        await this.deliverSubsessionNotification(session, { parentId, childId, text: this.unstartedSubsessionNotice(parentId, childId, link.label, returned) }, false);
 +      }
 +    } catch (error: unknown) {
 +      this.logger.info({ parentSessionId: parentId, error: errorMessage(error) }, "failed to reconcile unfinished subsession links");
@@ -2607,7 +3245,15 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    private logSubsessionNotificationFailure(parentId: string, childId: string, error: unknown): void {
      this.logger.info(
        { parentSessionId: parentId, sessionId: childId, error: error instanceof Error ? error.message : String(error) },
-@@ -3222,7 +3660,7 @@
+@@ -2838,6 +3366,7 @@
+       this.publishStatus(session);
+       return;
+     }
++    this.releaseReturnedSubsessionClaim(session);
+     // A chat message answers the session's open ask in the user's own words, so
+     // the form is void: keeping it open would invite answers to questions the
+     // conversation has already moved past. Ignored duplicates skip this on
+@@ -3222,7 +3751,7 @@
        "Stop current session activity before archiving",
        async () => {
          const archiveInput = await this.archiveInputForSession(session);
@@ -2616,7 +3262,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
          await this.archiveStore.archive(archiveInput);
          await this.forgetUnreadSessions([archiveInput]);
        },
-@@ -3291,7 +3729,7 @@
+@@ -3291,7 +3820,7 @@
        async () => {
          for (const item of readyPlanItems) {
            try {
@@ -2625,7 +3271,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
              readyInputs.push(item.input);
            } catch (error: unknown) {
              failures.push({ sessionId: item.input.sessionId, error: errorMessage(error) });
-@@ -3336,7 +3774,7 @@
+@@ -3336,7 +3865,7 @@
          for (const target of plan.targets) {
            if (target.archived) this.publishNotificationMutations(this.notificationStore.clearSession(target.id, "archive"));
          }
@@ -2634,7 +3280,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
          await this.archiveStoreArchiveMany(archiveInputs);
        },
      );
-@@ -3486,6 +3924,7 @@
+@@ -3486,6 +4015,7 @@
      const session = await this.getOrOpen(ref);
      this.clearCompactionPromptQueue(session.sessionId);
      clearSessionQueue(session);
@@ -2642,7 +3288,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      this.publishStatus(session);
      return this.statusFromSession(session);
    }
-@@ -3503,6 +3942,7 @@
+@@ -3503,12 +4033,14 @@
      const sessionId = active.runtime.session.sessionId;
      this.clearCompactionPromptQueue(sessionId);
      clearSessionQueue(active.runtime.session);
@@ -2650,9 +3296,36 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      // Settle run-scoped dialogs now, at abort-request time: pi's agent loop
      // waits for a parked `tool_call` dialog handler before it can emit
      // `agent_end`, so leaving settlement to the `agent_end` observer would
-@@ -3522,9 +3962,10 @@
+     // strand the dialog until its timeout. Settling before the runtime abort
+     // also means a failing or hung abort cannot strand the parked waiter.
+     this.abortRunScopedExtensionDialogs(sessionId);
++    this.abortClaimedSubsessions(active);
+     try {
+       await this.abortSessionOperations(active.runtime.session);
+       this.publishActivity(active.runtime.session, "stopped", "idle");
+@@ -3521,10 +4053,30 @@
+     }
    }
  
++  /** Stop in a parent's chat also aborts the children its runtime claimed as awaiting; it does not wait for them. */
++  private abortClaimedSubsessions(parent: ActiveSession<PiSessionRuntime>): void {
++    const parentSession = parent.runtime.session;
++    const sessionId = parentSession.sessionId;
++    for (const claim of [...(this.subsessionClaims.get(sessionId)?.values() ?? [])]) {
++      if (claim.parent !== parentSession || claim.state !== "awaiting") continue;
++      const childId = claim.childSessionId;
++      const link = this.subsessionLinks.get(childId);
++      if (link?.parentSessionId !== sessionId) continue;
++      const child = this.activeChildForSubsessionLink(link);
++      if (child === undefined) continue;
++      this.dropSettledPrompts(child.runtime.session);
++      if ((this.promptsAwaitingStart.get(child.runtime.session)?.size ?? 0) > 0) this.abortWhenRunStarts.add(child.runtime.session);
++      void this.abort({ id: childId, cwd: child.runtime.session.sessionManager.getCwd() }).catch((error: unknown) => {
++        this.logger.info({ parentSessionId: sessionId, sessionId: childId, error }, "failed to abort a claimed subsession");
++      });
++    }
++  }
++
    async stop(ref: PiSessionRef): Promise<void> {
 +    if (this.adoptingSessionIds.has(ref.id)) this.stoppedAdoptions.add(ref.id);
      const active = this.activeForRef(ref);
@@ -2662,7 +3335,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
        return;
      }
      // A session whose open is parked (e.g. on a session_start dialog) is not
-@@ -3535,6 +3976,13 @@
+@@ -3535,6 +4087,13 @@
        await this.closeActive(startup.sessionId);
        return;
      }
@@ -2676,7 +3349,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      this.publishNotificationMutations(this.notificationStore.clearSessionIdentity(ref.id, canonicalizeStoredCwd(ref.cwd), "runtime-close"));
    }
  
-@@ -3664,7 +4112,14 @@
+@@ -3664,7 +4223,14 @@
      return [...names];
    }
  
@@ -2692,12 +3365,13 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      // A session whose open is parked on a `session_start` dialog holds its
      // pending open until the dialog settles; settle it first so closing cannot
      // block behind the dialog timeout (which `0` makes infinite).
-@@ -3681,6 +4136,19 @@
+@@ -3681,6 +4247,20 @@
      }
      if (!active) return;
      this.forgetUnreadActivity(active.runtime.session);
 +    const closing = active.runtime.session;
 +    this.heldUnstartedNotifications.delete(closing);
++    this.subsessionClaims.delete(sessionId);
 +    // A parent that goes away in the same operation has nobody to tell, and a
 +    // notice would open it again.
 +    const childLink = this.subsessionLinkForActiveChild(closing);
@@ -2712,7 +3386,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      // An open ask is meaningful only while the runtime that posted it exists: no
      // one is left to receive the answers, so it is dropped without an outcome.
      this.pendingAskStore.forgetSession(sessionId);
-@@ -3696,14 +4164,18 @@
+@@ -3696,14 +4276,18 @@
      // Disarm subsession notification before teardown so the abort below cannot
      // emit a "stopped working" event that notifies the parent (e.g. on archive).
      // The parent/children link is kept so the parent can still see the child.
@@ -2734,7 +3408,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      }
    }
  
-@@ -3824,6 +4296,17 @@
+@@ -3824,6 +4408,17 @@
      target: SessionOpenTarget = {},
      waitForSwitch = true,
    ): Promise<ActiveSession<PiSessionRuntime>> {
@@ -2752,7 +3426,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      const { sessionFile, verified = false } = target;
      const active = this.activeForRef({ id: sessionId, cwd });
      const activeFile = verified ? sessionFile : undefined;
-@@ -4012,6 +4495,7 @@
+@@ -4012,6 +4607,7 @@
        } else {
          await this.recoverSubsessionTrackingForOpenedSession(runtime.session);
        }
@@ -2760,15 +3434,27 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
        startup.report(STARTUP_PHASE_EXTENSIONS);
        // Before the extensions bind: a `session_start` dialog already publishes
        // the status. An archived session opens read-only and takes no answers.
-@@ -4462,6 +4946,7 @@
+@@ -4462,8 +5058,15 @@
          if (tools?.size === 0) this.runningTools.delete(session);
        }
        if (eventType === "agent_end") this.abortRunScopedExtensionDialogs(session.sessionId);
 +      if (eventType === "agent_end" || eventType === "agent_settled") this.scheduleUnstartedReconcile(session);
        if (eventType === "compaction_end") this.scheduleCompactionQueueDrain(session.sessionId);
        if (eventType === "agent_start" || eventType === "agent_end") {
++        if (eventType === "agent_start" && this.abortWhenRunStarts.has(session)) {
++          void this.abortSessionOperations(session).catch((error: unknown) => {
++            this.logger.info({ sessionId: session.sessionId, error }, "failed to abort a run that started after the Stop of its parent");
++          });
++        }
++        this.abortWhenRunStarts.delete(session);
          this.promptsAwaitingStart.delete(session);
-@@ -4474,6 +4959,7 @@
+         this.scheduleCompactionQueueDrain(session.sessionId);
+       }
+@@ -4471,9 +5074,11 @@
+       if (eventType !== "message_update" && eventType !== "tool_execution_update" && eventType !== "bash_execution_update") {
+         this.publishStatus(session);
+       }
++      if (eventType === "entry_appended") this.recordSubsessionClaim(session, event);
        this.updateSubsessionTracking(session);
      });
      this.active.set(session.sessionId, active);
@@ -2776,7 +3462,28 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    }
  
    /**
-@@ -5325,6 +5811,7 @@
+@@ -4655,7 +5260,7 @@
+     const notifications = this.deferredSubsessionNotifications.get(session) ?? [];
+     this.deferredSubsessionNotifications.delete(session);
+     for (const notification of notifications) {
+-      void this.deliverSubsessionNotification(session, notification).catch((error: unknown) => {
++      void this.deliverSubsessionNotification(session, notification, notification.wakeParent ?? true).catch((error: unknown) => {
+         this.logSubsessionNotificationFailure(notification.parentId, notification.childId, error);
+       });
+     }
+@@ -4969,7 +5574,10 @@
+         dropped = true;
+       }
+     }
+-    if (prompts.size === 0) this.promptsAwaitingStart.delete(session);
++    if (prompts.size === 0) {
++      this.promptsAwaitingStart.delete(session);
++      this.abortWhenRunStarts.delete(session);
++    }
+     return dropped;
+   }
+ 
+@@ -5325,6 +5933,7 @@
      childSessionFile,
      parentSessionFile,
      cwd: parentLink.cwd ?? session.cwd,
@@ -2784,7 +3491,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    };
  }
  
-@@ -5359,6 +5846,7 @@
+@@ -5359,6 +5968,7 @@
      ...(link.spawnedSessionFile === undefined ? {} : { childSessionFile: link.spawnedSessionFile }),
      parentSessionFile,
      ...(link.cwd === undefined ? {} : { cwd: link.cwd }),
@@ -2792,7 +3499,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    };
  }
  
-@@ -5369,6 +5857,7 @@
+@@ -5369,6 +5979,7 @@
      spawnedSessionId: link.childSessionId,
      ...(link.childSessionFile === undefined ? {} : { spawnedSessionFile: link.childSessionFile }),
      ...(link.cwd === undefined ? {} : { cwd: link.cwd }),
@@ -2800,7 +3507,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    };
  }
  
-@@ -5389,11 +5878,13 @@
+@@ -5389,11 +6000,13 @@
    if (spawnedBySessionId === undefined || spawnedBySessionId === "" || spawnedSessionId === undefined || spawnedSessionId === "") return undefined;
    const spawnedSessionFile = getString(data, "spawnedSessionFile");
    const cwd = getString(data, "cwd");
@@ -2814,7 +3521,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    };
  }
  
-@@ -5461,14 +5952,24 @@
+@@ -5461,14 +6074,24 @@
  
  async function clearParentSession(sessionFile: string): Promise<void> {
    const content = await readFile(sessionFile, "utf8");
@@ -2847,12 +3554,15 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  }
  
  function clearParentSessionHeader(sessionManager: PiSessionManager): void {
-@@ -5676,6 +6177,30 @@
+@@ -5676,6 +6299,33 @@
  
  const SUBSESSION_NOTIFICATION_MAX_OUTPUT_CHARS = 2000;
  
 +/** custom entry type a tracked child appends to report the outcome of its latest work period. */
 +const SUBSESSION_REPORT_CUSTOM_TYPE = "pi-web.subsession.report";
++
++/** custom entry type a session appends to claim the work period of the tracked child whose result it waits for. */
++const SUBSESSION_CLAIM_CUSTOM_TYPE = "pi-web.subsession.claim";
 +
 +/** Idle time a tracked child must keep before its parent is notified, so a continuation (after compaction, say) joins the same period. */
 +const SUBSESSION_SETTLE_DELAY_MS = 1000;
@@ -2878,7 +3588,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  /** Avoid duplicating a partial result in context when deliberate inspection can return the full output. */
  function formatSubsessionNotificationOutput(childSessionId: string, text: string): string {
    if (text.length > SUBSESSION_NOTIFICATION_MAX_OUTPUT_CHARS) {
-@@ -5684,6 +6209,54 @@
+@@ -5684,6 +6334,54 @@
    return `--- SUBSESSION OUTPUT: ${childSessionId} ---\n${text === "" ? "(no output)" : text}`;
  }
  
@@ -2934,8 +3644,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  function finalAssistantText(messages: readonly unknown[]): string {
    for (let i = messages.length - 1; i >= 0; i--) {
 diff -ruN -x .git a/src/server/sessions/sessionRoutes.test.ts b/src/server/sessions/sessionRoutes.test.ts
---- a/src/server/sessions/sessionRoutes.test.ts	2026-12-15 05:55:31.650909460 +0000
-+++ b/src/server/sessions/sessionRoutes.test.ts	2026-12-15 09:01:16.035668410 +0000
+--- a/src/server/sessions/sessionRoutes.test.ts	2026-12-18 06:23:42.344072514 +0000
++++ b/src/server/sessions/sessionRoutes.test.ts	2026-12-18 06:23:42.704081195 +0000
 @@ -34,7 +34,7 @@
  import { PiSessionService, type PiSessionManagerGateway } from "./piSessionService.js";
  import { testModelRuntime } from "./piSessionService.testSupport.js";
@@ -3017,8 +3727,8 @@ diff -ruN -x .git a/src/server/sessions/sessionRoutes.test.ts b/src/server/sessi
    }
  
 diff -ruN -x .git a/src/server/sessions/sessionRoutes.ts b/src/server/sessions/sessionRoutes.ts
---- a/src/server/sessions/sessionRoutes.ts	2026-12-15 05:55:31.650909460 +0000
-+++ b/src/server/sessions/sessionRoutes.ts	2026-12-15 09:09:27.087535236 +0000
+--- a/src/server/sessions/sessionRoutes.ts	2026-12-18 06:23:42.344072514 +0000
++++ b/src/server/sessions/sessionRoutes.ts	2026-12-18 06:23:42.704081195 +0000
 @@ -1,4 +1,5 @@
  import type { FastifyInstance, FastifyReply } from "fastify";
 +import { isAbsolute } from "node:path";
@@ -3100,8 +3810,8 @@ diff -ruN -x .git a/src/server/sessions/sessionRoutes.ts b/src/server/sessions/s
    if (!Object.hasOwn(record, field)) throw new Error(`${field} field is required`);
    const value = record[field];
 diff -ruN -x .git a/src/server/sessions/sessionService.ts b/src/server/sessions/sessionService.ts
---- a/src/server/sessions/sessionService.ts	2026-12-15 05:55:31.650909460 +0000
-+++ b/src/server/sessions/sessionService.ts	2026-12-15 08:56:11.060221817 +0000
+--- a/src/server/sessions/sessionService.ts	2026-12-18 06:23:42.348072611 +0000
++++ b/src/server/sessions/sessionService.ts	2026-12-18 06:23:42.704081195 +0000
 @@ -40,6 +40,13 @@
  
  export type SessionRouteRef = ClientSessionRef;
@@ -3131,8 +3841,8 @@ diff -ruN -x .git a/src/server/sessions/sessionService.ts b/src/server/sessions/
    status(ref: SessionRouteRef): Promise<ClientSessionStatus>;
    streamSnapshot(ref: SessionRouteRef): Promise<SessionStreamSnapshot>;
 diff -ruN -x .git a/src/server/sessions/spawnSubsessionTool.test.ts b/src/server/sessions/spawnSubsessionTool.test.ts
---- a/src/server/sessions/spawnSubsessionTool.test.ts	2026-12-15 05:55:30.694886092 +0000
-+++ b/src/server/sessions/spawnSubsessionTool.test.ts	2026-12-15 09:05:30.681875708 +0000
+--- a/src/server/sessions/spawnSubsessionTool.test.ts	2026-12-18 06:23:41.464051295 +0000
++++ b/src/server/sessions/spawnSubsessionTool.test.ts	2026-12-18 06:23:42.704081195 +0000
 @@ -222,6 +222,28 @@
      expect(result.terminate).toBeUndefined();
    });
@@ -3163,8 +3873,8 @@ diff -ruN -x .git a/src/server/sessions/spawnSubsessionTool.test.ts b/src/server
      const partial = { sessionId: "child-1", cwd: "/repos/a", status: "working" as const, finalText: "SECRET PARTIAL OUTPUT", messageCount: 4 };
      const check = vi.fn(() => Promise.resolve(partial));
 diff -ruN -x .git a/src/server/sessions/spawnSubsessionTool.ts b/src/server/sessions/spawnSubsessionTool.ts
---- a/src/server/sessions/spawnSubsessionTool.ts	2026-12-15 05:55:31.398903301 +0000
-+++ b/src/server/sessions/spawnSubsessionTool.ts	2026-12-15 08:56:58.761387767 +0000
+--- a/src/server/sessions/spawnSubsessionTool.ts	2026-12-18 06:23:42.064065763 +0000
++++ b/src/server/sessions/spawnSubsessionTool.ts	2026-12-18 06:23:42.704081195 +0000
 @@ -59,6 +59,7 @@
    sessionId: string;
    cwd: string;
@@ -3207,9 +3917,9 @@ diff -ruN -x .git a/src/server/sessions/spawnSubsessionTool.ts b/src/server/sess
          content: [{ type: "text", text }],
          details: result,
 diff -ruN -x .git a/src/shared/apiTypes.ts b/src/shared/apiTypes.ts
---- a/src/shared/apiTypes.ts	2026-12-15 05:55:31.650909460 +0000
-+++ b/src/shared/apiTypes.ts	2026-12-15 08:56:11.052221621 +0000
-@@ -81,6 +81,13 @@
+--- a/src/shared/apiTypes.ts	2026-12-18 06:23:42.348072611 +0000
++++ b/src/shared/apiTypes.ts	2026-12-18 07:49:45.073110533 +0000
+@@ -81,6 +81,17 @@
   */
  export const PI_WEB_CAPABILITIES = {
    pluginLifecycle: "plugins.lifecycle",
@@ -3220,19 +3930,24 @@ diff -ruN -x .git a/src/shared/apiTypes.ts b/src/shared/apiTypes.ts
 +   * `pi-web.subsession.report` entry to the completion notice.
 +   */
 +  sessionsCreateFromFile: "sessions.create.from-file",
++  /** A session waiting for its tracked child's result claims the child's work period
++   * (`pi-web.subsession.claim`): a claimed completion reaches the parent without a new
++   * turn, and Stop in the parent's chat also aborts a child claimed as `awaiting`. */
++  subsessionsClaim: "subsessions.claim",
  } as const;
  
  export type PiWebCapability = typeof PI_WEB_CAPABILITIES[keyof typeof PI_WEB_CAPABILITIES];
 diff -ruN -x .git a/src/shared/capabilities.ts b/src/shared/capabilities.ts
---- a/src/shared/capabilities.ts	2026-12-15 05:55:30.714886580 +0000
-+++ b/src/shared/capabilities.ts	2026-12-15 08:56:11.056221719 +0000
-@@ -13,12 +13,15 @@
+--- a/src/shared/capabilities.ts	2026-12-18 06:23:41.484051778 +0000
++++ b/src/shared/capabilities.ts	2026-12-18 07:49:45.073110533 +0000
+@@ -13,12 +13,17 @@
    PI_WEB_CAPABILITIES.pluginLifecycle,
  ] as const satisfies readonly PiWebCapability[];
  
 -export const SESSIOND_RUNTIME_CAPABILITIES = [] as const satisfies readonly PiWebCapability[];
 +export const SESSIOND_RUNTIME_CAPABILITIES = [
 +  PI_WEB_CAPABILITIES.sessionsCreateFromFile,
++  PI_WEB_CAPABILITIES.subsessionsClaim,
 +] as const satisfies readonly PiWebCapability[];
  
  // Populated entries map each capability to the components that must both
@@ -3240,6 +3955,7 @@ diff -ruN -x .git a/src/shared/capabilities.ts b/src/shared/capabilities.ts
  const EFFECTIVE_CAPABILITY_REQUIREMENTS = {
    [PI_WEB_CAPABILITIES.pluginLifecycle]: ["web"],
 +  [PI_WEB_CAPABILITIES.sessionsCreateFromFile]: ["sessiond"],
++  [PI_WEB_CAPABILITIES.subsessionsClaim]: ["sessiond"],
  } as const satisfies Record<PiWebCapability, readonly PiWebServiceComponent[]>;
  
  export function isPiWebCapability(value: unknown): value is PiWebCapability {
