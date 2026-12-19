@@ -205,14 +205,14 @@ When a pull request changes an application's upstream ref or release asset, vers
 - `pi-subagents`:
 
   ```bash
-  git checkout master && git pull; TAG4REL='pi-subagents-v0.69.0p002'
+  git checkout master && git pull; TAG4REL='pi-subagents-v0.69.0p003'
   git tag -fm $(git branch --sho) ${TAG4REL} && git push --force origin ${TAG4REL}
   ```
 
 - `pi-web`:
 
   ```bash
-  git checkout master && git pull; TAG4REL='pi-web-v1.202609.0p020'
+  git checkout master && git pull; TAG4REL='pi-web-v1.202609.0p021'
   git tag -fm $(git branch --sho) ${TAG4REL} && git push --force origin ${TAG4REL}
   ```
 
