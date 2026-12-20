@@ -1,6 +1,6 @@
 diff -ruN -x .git a/common/archive/graves_test.go b/common/archive/graves_test.go
 --- a/common/archive/graves_test.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/common/archive/graves_test.go	2026-12-18 10:55:00.116063469 +0000
++++ b/common/archive/graves_test.go	2026-12-19 11:02:41.359495869 +0000
 @@ -0,0 +1,71 @@
 +//go:build unit
 +
@@ -74,8 +74,8 @@ diff -ruN -x .git a/common/archive/graves_test.go b/common/archive/graves_test.g
 +	}
 +}
 diff -ruN -x .git a/common/archive/prelude.go b/common/archive/prelude.go
---- a/common/archive/prelude.go	2026-12-18 10:26:34.200619145 +0000
-+++ b/common/archive/prelude.go	2026-12-18 10:53:59.570620644 +0000
+--- a/common/archive/prelude.go	2026-12-19 10:25:54.909117374 +0000
++++ b/common/archive/prelude.go	2026-12-19 11:02:41.363495977 +0000
 @@ -100,6 +100,18 @@
  	concurrentColls int,
  	serverVersion, toolVersion string,
@@ -104,39 +104,123 @@ diff -ruN -x .git a/common/archive/prelude.go b/common/archive/prelude.go
  	for _, intent := range allIntents {
  		if intent.MetadataFile != nil {
 diff -ruN -x .git a/common/db/db.go b/common/db/db.go
---- a/common/db/db.go	2026-12-18 10:26:34.208619341 +0000
-+++ b/common/db/db.go	2026-12-18 13:54:30.249581895 +0000
-@@ -124,6 +124,7 @@
+--- a/common/db/db.go	2026-12-19 10:25:54.917117569 +0000
++++ b/common/db/db.go	2026-12-19 15:33:16.688556725 +0000
+@@ -16,6 +16,7 @@
+ 	"encoding/pem"
+ 	"errors"
+ 	"fmt"
++	"maps"
+ 	"os"
+ 	"strings"
+ 	"sync"
+@@ -118,12 +119,22 @@
+ 
+ // NewSessionProvider constructs a session provider, including a connected client.
+ func NewSessionProvider(opts options.ToolOptions) (*SessionProvider, error) {
++	if opts.URI == nil || opts.ConnectionString == "" {
++		if err := opts.NormalizeOptionsAndURI(); err != nil {
++			return nil, fmt.Errorf("error configuring the connector: %v", err)
++		}
++	}
+ 	client, err := configureClient(opts)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("error configuring the connector: %v", err)
  	}
- 	err = client.Ping(context.Background(), nil)
+-	err = client.Ping(context.Background(), nil)
++	ctx := opts.GravesPingContext
++	if ctx == nil {
++		ctx = context.Background()
++	}
++	err = client.Ping(ctx, nil)
  	if err != nil {
 +		_ = client.Disconnect(context.Background())
  		return nil, fmt.Errorf(
  			"failed to connect to %s: %v",
  			util.SanitizeURI(opts.ConnectionString),
-@@ -547,6 +548,10 @@
+@@ -327,6 +338,24 @@
+ 
+ // configure the client according to the options set in the uri and in the provided ToolOptions, with ToolOptions having precedence.
+ func configureClient(opts options.ToolOptions) (*mongo.Client, error) {
++	return GravesNewClient(opts)
++}
++
++// Tests capture the final options here, before the driver starts monitoring.
++var gravesConnect = mongo.Connect
++
++// GravesNewClient uses the tool settings without calling Ping or waiting for
++// a server. Background monitoring may dial immediately. The caller owns the
++// client and must call Disconnect when done.
++func GravesNewClient(opts options.ToolOptions) (*mongo.Client, error) {
++	clientopt, err := gravesClientOptions(opts)
++	if err != nil {
++		return nil, err
++	}
++	return gravesConnect(clientopt)
++}
++
++func gravesClientOptions(opts options.ToolOptions) (*mopt.ClientOptions, error) {
+ 	if opts.URI == nil || opts.ConnectionString == "" {
+ 		// XXX Normal operations shouldn't ever reach here because a URI should
+ 		// be created in options parsing, but tests still manually construct
+@@ -487,7 +516,8 @@
+ 			cred.AuthMechanism = cs.AuthMechanism
+ 			cred.AuthMechanismProperties = cs.AuthMechanismProperties
+ 		case "MONGODB-OIDC":
+-			if env, ok := cs.AuthMechanismProperties["ENVIRONMENT"]; ok && env == "azure" {
++			properties := maps.Clone(cs.AuthMechanismProperties)
++			if env, ok := properties["ENVIRONMENT"]; ok && env == "azure" {
+ 				_, okApp := os.LookupEnv("AZURE_APP_CLIENT_ID")
+ 				_, okClient := os.LookupEnv("AZURE_IDENTITY_CLIENT_ID")
+ 				_, okTenant := os.LookupEnv("AZURE_TENANT_ID")
+@@ -496,7 +526,7 @@
+ 					cred.OIDCMachineCallback = AKSCallback
+ 					// We must delete the ENVIRONMENT because we are using a custom
+ 					// callback
+-					delete(cs.AuthMechanismProperties, "ENVIRONMENT")
++					delete(properties, "ENVIRONMENT")
+ 				} else if okApp || okClient || okTenant || okToken {
+ 					return nil, fmt.Errorf(
+ 						"must set all of AZURE_TENANT_ID, AZURE_APP_CLIENT, AZURE_IDENTITY_CLIENT_ID, " +
+@@ -508,7 +538,7 @@
+ 			// Password is never used
+ 			cred.AuthSource = cs.AuthSource
+ 			cred.AuthMechanism = cs.AuthMechanism
+-			cred.AuthMechanismProperties = cs.AuthMechanismProperties
++			cred.AuthMechanismProperties = properties
+ 		}
+ 		// Technically, an empty password is possible, but the tools don't have the
+ 		// means to easily distinguish and so require a non-empty password.
+@@ -547,7 +577,11 @@
  		clientopt.SetDisableOCSPEndpointCheck(cs.SSLDisableOCSPEndpointCheck)
  	}
  
+-	return mongo.Connect(clientopt)
 +	if opts.GravesDialer != nil {
 +		clientopt.SetDialer(opts.GravesDialer)
 +	}
 +
- 	return mongo.Connect(clientopt)
++	return clientopt, nil
  }
  
+ // buildTLSConfig assembles the tls.Config the tools connect with from the SSL/TLS options and the
 diff -ruN -x .git a/common/db/graves_test.go b/common/db/graves_test.go
 --- a/common/db/graves_test.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/common/db/graves_test.go	2026-12-18 13:55:20.246797791 +0000
-@@ -0,0 +1,174 @@
++++ b/common/db/graves_test.go	2026-12-19 15:55:55.159720540 +0000
+@@ -0,0 +1,472 @@
 +//go:build unit
 +
 +package db
 +
 +import (
 +	"context"
++	"crypto/tls"
++	"crypto/x509"
 +	"errors"
++	"fmt"
++	"maps"
 +	"net"
++	"os"
 +	"slices"
 +	"sync"
 +	"testing"
@@ -144,6 +228,10 @@ diff -ruN -x .git a/common/db/graves_test.go b/common/db/graves_test.go
 +
 +	"github.com/mongodb/mongo-tools/common/options"
 +	"github.com/stretchr/testify/require"
++	"go.mongodb.org/mongo-driver/v2/mongo"
++	mopt "go.mongodb.org/mongo-driver/v2/mongo/options"
++	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
++	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/dns"
 +)
 +
 +// gravesDialer records the addresses that the driver dials and refuses them.
@@ -163,6 +251,239 @@ diff -ruN -x .git a/common/db/graves_test.go b/common/db/graves_test.go
 +	d.mu.Lock()
 +	defer d.mu.Unlock()
 +	return slices.Clone(d.calls)
++}
++
++func gravesToolOptions(t *testing.T, raw string) options.ToolOptions {
++	t.Helper()
++	uri, err := options.NewURI(raw)
++	require.NoError(t, err)
++	return options.ToolOptions{
++		AppName:      "graves-test",
++		URI:          uri,
++		Connection:   &options.Connection{Timeout: 3, ServerSelectionTimeout: 10},
++		SSL:          &options.SSL{},
++		Auth:         &options.Auth{},
++		Namespace:    &options.Namespace{},
++		GravesDialer: &gravesDialer{},
++	}
++}
++
++func Test_gravesClientOptions(t *testing.T) {
++	resolver, connect := dns.DefaultResolver, gravesConnect
++	t.Cleanup(func() {
++		dns.DefaultResolver = resolver
++		gravesConnect = connect
++	})
++	stop := errors.New("captured client options")
++	var captured *mopt.ClientOptions
++	gravesConnect = func(opts ...*mopt.ClientOptions) (*mongo.Client, error) {
++		if len(opts) == 1 {
++			captured = opts[0]
++		}
++		return nil, stop
++	}
++	var srv, txt int
++	dns.DefaultResolver = &dns.Resolver{
++		LookupSRV: func(service, proto, host string) (string, []*net.SRV, error) {
++			require.Equal(t, "mongodb", service)
++			require.Equal(t, "tcp", proto)
++			require.Equal(t, "cluster.example.test", host)
++			srv++
++			return "", []*net.SRV{{Target: "node.example.test.", Port: 27018}}, nil
++		},
++		LookupTXT: func(host string) ([]string, error) {
++			require.Equal(t, "cluster.example.test", host)
++			txt++
++			return []string{"authSource=admin&replicaSet=rs0"}, nil
++		},
++	}
++	tests := []struct {
++		name string
++		uri  string
++		srv  bool
++	}{
++		{name: "fields"},
++		{
++			name: "SRV with TXT and TLS",
++			uri:  "mongodb+srv://cluster.example.test/?readPreference=secondary",
++			srv:  true,
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			raw := tt.uri
++			if raw == "" {
++				raw = "mongodb://127.0.0.1:27019"
++			}
++			opts := gravesToolOptions(t, raw)
++			if !tt.srv {
++				opts.URI = nil
++				opts.Host, opts.Port = "127.0.0.1", "27019"
++			}
++			opts.Direct = !tt.srv
++			opts.Username, opts.Password = "user", "secret"
++			opts.Source, opts.Mechanism = "local", "SCRAM-SHA-256"
++			opts.ReadPreference = readpref.Primary()
++			if tt.srv {
++				cs := opts.ParsedConnString()
++				opts.Source, opts.ReplicaSetName = cs.AuthSource, cs.ReplicaSet
++				opts.UseSSL, opts.SSLCAFile = cs.SSL, "testdata/ca-ia.pem"
++			}
++			for _, create := range []func(options.ToolOptions) (*mongo.Client, error){
++				GravesNewClient, configureClient,
++			} {
++				captured = nil
++				client, err := create(opts)
++				if client != nil {
++					_ = client.Disconnect(context.Background())
++				}
++				require.ErrorIs(t, err, stop)
++				require.NotNil(t, captured)
++				got := captured
++				require.Equal(t, "graves-test", *got.AppName)
++				require.Equal(t, 3*time.Second, *got.ConnectTimeout)
++				require.Equal(t, 10*time.Second, *got.ServerSelectionTimeout)
++				require.Same(t, opts.GravesDialer, got.Dialer)
++				require.Empty(t, opts.GravesDialer.(*gravesDialer).seen())
++				require.NotNil(t, got.Auth)
++				require.Equal(t, "user", got.Auth.Username)
++				require.Equal(t, "secret", got.Auth.Password)
++				require.True(t, got.Auth.PasswordSet)
++				require.Equal(t, "SCRAM-SHA-256", got.Auth.AuthMechanism)
++				if tt.srv {
++					require.Equal(t, []string{"node.example.test:27018"}, got.Hosts)
++					require.Nil(t, got.Direct)
++					require.Equal(t, "admin", got.Auth.AuthSource)
++					require.Equal(t, "rs0", *got.ReplicaSet)
++					require.Equal(t, readpref.SecondaryMode, got.ReadPreference.Mode())
++					require.NotNil(t, got.TLSConfig)
++					require.Equal(t, uint16(tls.VersionTLS12), got.TLSConfig.MinVersion)
++					require.NotNil(t, got.TLSConfig.RootCAs)
++					pem, err := os.ReadFile("testdata/ca-ia.pem")
++					require.NoError(t, err)
++					roots := x509.NewCertPool()
++					require.True(t, roots.AppendCertsFromPEM(pem))
++					require.True(t, roots.Equal(got.TLSConfig.RootCAs))
++					require.Equal(t, 1, srv)
++					require.Equal(t, 1, txt)
++				} else {
++					require.Equal(t, []string{"127.0.0.1:27019"}, got.Hosts)
++					require.True(t, *got.Direct)
++					require.Nil(t, got.ReplicaSet)
++					require.Equal(t, "local", got.Auth.AuthSource)
++					require.Equal(t, readpref.PrimaryMode, got.ReadPreference.Mode())
++					require.Nil(t, got.TLSConfig)
++				}
++			}
++		})
++	}
++	for _, environment := range []struct {
++		name    string
++		value   string
++		present int
++	}{
++		{name: "azure all AKS", value: "azure", present: 4},
++		{name: "azure partial AKS", value: "azure", present: 1},
++		{name: "azure no AKS", value: "azure"},
++		{name: "other environment", value: "gcp", present: 4},
++	} {
++		t.Run(environment.name, func(t *testing.T) {
++			keys := []string{
++				"AZURE_APP_CLIENT_ID", "AZURE_IDENTITY_CLIENT_ID",
++				"AZURE_TENANT_ID", "AZURE_FEDERATED_TOKEN_FILE",
++			}
++			for i, key := range keys {
++				t.Setenv(key, "test")
++				if i >= environment.present {
++					require.NoError(t, os.Unsetenv(key))
++				}
++			}
++			for _, factoryFirst := range []bool{true, false} {
++				t.Run(fmt.Sprint(factoryFirst), func(t *testing.T) {
++					opts := gravesToolOptions(t, "mongodb://user@127.0.0.1:27017/"+
++						"?authMechanism=MONGODB-OIDC&authMechanismProperties=ENVIRONMENT:"+
++						environment.value+",TOKEN_RESOURCE:resource")
++					opts.Auth.Mechanism = "MONGODB-OIDC"
++					original := maps.Clone(opts.ParsedConnString().AuthMechanismProperties)
++					factory := func() error { _, err := GravesNewClient(opts); return err }
++					provider := func() error { _, err := NewSessionProvider(opts); return err }
++					order := []func() error{factory, provider}
++					if !factoryFirst {
++						order = []func() error{provider, factory}
++					}
++					for _, create := range order {
++						captured = nil
++						err := create()
++						require.Equal(t, original, opts.ParsedConnString().AuthMechanismProperties)
++						if environment.value == "azure" && environment.present == 1 {
++							require.ErrorContains(t, err, "must set all of")
++							require.Nil(t, captured)
++							continue
++						}
++						require.ErrorContains(t, err, stop.Error())
++						require.NotNil(t, captured)
++						require.NotNil(t, captured.Auth)
++						require.Equal(t, []string{"127.0.0.1:27017"}, captured.Hosts)
++						require.Same(t, opts.GravesDialer, captured.Dialer)
++						require.Equal(t, "user", captured.Auth.Username)
++						require.Equal(t, opts.ParsedConnString().AuthSource, captured.Auth.AuthSource)
++						require.Equal(t, "MONGODB-OIDC", captured.Auth.AuthMechanism)
++						require.Equal(t, "resource", captured.Auth.AuthMechanismProperties["TOKEN_RESOURCE"])
++						if environment.value == "azure" && environment.present == 4 {
++							require.NotNil(t, captured.Auth.OIDCMachineCallback)
++							require.NotContains(t, captured.Auth.AuthMechanismProperties, "ENVIRONMENT")
++						} else {
++							require.Nil(t, captured.Auth.OIDCMachineCallback)
++							require.Equal(t, environment.value, captured.Auth.AuthMechanismProperties["ENVIRONMENT"])
++						}
++					}
++				})
++			}
++		})
++	}
++}
++
++func TestGravesNewClient(t *testing.T) {
++	tests := []struct {
++		name    string
++		badCA   bool
++		badAuth bool
++		wantErr bool
++	}{
++		{name: "unreachable server needs no ping"},
++		{name: "local TLS error", badCA: true, wantErr: true},
++		{name: "unsupported auth mechanism", badAuth: true, wantErr: true},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			opts := gravesToolOptions(t, "mongodb://127.0.0.1:27017")
++			if tt.badCA {
++				opts.UseSSL, opts.SSLCAFile = true, t.TempDir()+"/missing.pem"
++			}
++			if tt.badAuth {
++				opts.Username, opts.Mechanism = "user", "GRAVES-INVALID"
++			}
++			d := opts.GravesDialer.(*gravesDialer)
++			start := time.Now()
++			client, err := GravesNewClient(opts)
++			elapsed := time.Since(start)
++			if client != nil {
++				t.Cleanup(func() { _ = client.Disconnect(context.Background()) })
++			}
++			if tt.wantErr {
++				require.Error(t, err)
++				require.Nil(t, client)
++				require.Empty(t, d.seen())
++				return
++			}
++			require.NoError(t, err)
++			require.NotNil(t, client)
++			require.Less(t, elapsed, 5*time.Second)
++			require.Eventually(t, func() bool {
++				return slices.Contains(d.seen(), "tcp 127.0.0.1:27017")
++			}, 5*time.Second, 10*time.Millisecond)
++		})
++	}
 +}
 +
 +func Test_configureClient(t *testing.T) {
@@ -261,11 +582,16 @@ diff -ruN -x .git a/common/db/graves_test.go b/common/db/graves_test.go
 +	type args struct {
 +		host   string
 +		dialer *gravesDialer
++		cancel bool
 +	}
 +	tests := []struct {
 +		name string
 +		args args
 +	}{
++		{
++			name: "canceled context stops server selection",
++			args: args{host: "127.0.0.1:1", dialer: &gravesDialer{}, cancel: true},
++		},
 +		{
 +			name: "no dialer calls after the failed ping with the dialer of the options",
 +			args: args{host: "127.0.0.1:1", dialer: &gravesDialer{}},
@@ -291,21 +617,72 @@ diff -ruN -x .git a/common/db/graves_test.go b/common/db/graves_test.go
 +			if tt.args.dialer != nil {
 +				opts.GravesDialer = tt.args.dialer
 +			}
++			if tt.args.cancel {
++				ctx, cancel := context.WithCancel(context.Background())
++				cancel()
++				opts.GravesPingContext = ctx
++				opts.ServerSelectionTimeout = 10
++			}
 +			before := count()
++			start := time.Now()
 +			sp, err := NewSessionProvider(*opts)
++			elapsed := time.Since(start)
 +			require.ErrorContains(t, err, "failed to connect to mongodb://")
 +			require.Nil(t, sp)
-+			require.Greater(t, count(), before, "the client monitored the server")
++			if tt.args.cancel {
++				require.ErrorContains(t, err, context.Canceled.Error())
++				require.Less(t, elapsed, 5*time.Second)
++			} else {
++				require.GreaterOrEqual(t, elapsed, 900*time.Millisecond)
++				require.Greater(t, count(), before, "the client monitored the server")
++			}
 +			time.Sleep(300 * time.Millisecond)
 +			settled := count()
 +			time.Sleep(2 * time.Second)
 +			require.Equal(t, settled, count(), "connections after the failed ping")
 +		})
 +	}
++	for _, uriKind := range []string{"nil", "empty", "provided"} {
++		for _, canceled := range []bool{false, true} {
++			t.Run(fmt.Sprintf("%s canceled=%t", uriKind, canceled), func(t *testing.T) {
++				opts := gravesToolOptions(t, "mongodb://user:secret@127.0.0.1:27019")
++				opts.Connection.Host, opts.Connection.Port = "127.0.0.1", "27019"
++				opts.Connection.ServerSelectionTimeout = 1
++				opts.Auth.Username, opts.Auth.Password = "user", "secret"
++				opts.SSL.UseSSL = true
++				if uriKind == "nil" {
++					opts.URI = nil
++				} else if uriKind == "empty" {
++					opts.URI = &options.URI{}
++				}
++				if canceled {
++					ctx, cancel := context.WithCancel(context.Background())
++					cancel()
++					opts.GravesPingContext = ctx
++				}
++				sp, err := NewSessionProvider(opts)
++				require.Nil(t, sp)
++				require.ErrorContains(t, err, "failed to connect to mongodb://")
++				require.ErrorContains(t, err, "127.0.0.1:27019")
++				require.NotContains(t, err.Error(), "secret")
++				if canceled {
++					require.ErrorContains(t, err, context.Canceled.Error())
++				}
++				d := opts.GravesDialer.(*gravesDialer)
++				if !canceled {
++					require.Contains(t, d.seen(), "tcp 127.0.0.1:27019")
++				}
++				time.Sleep(300 * time.Millisecond)
++				settled := len(d.seen())
++				time.Sleep(700 * time.Millisecond)
++				require.Len(t, d.seen(), settled)
++			})
++		}
++	}
 +}
 diff -ruN -x .git a/common/log/graves_test.go b/common/log/graves_test.go
 --- a/common/log/graves_test.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/common/log/graves_test.go	2026-12-18 10:55:00.112063373 +0000
++++ b/common/log/graves_test.go	2026-12-19 11:02:41.363495977 +0000
 @@ -0,0 +1,116 @@
 +//go:build unit
 +
@@ -424,8 +801,8 @@ diff -ruN -x .git a/common/log/graves_test.go b/common/log/graves_test.go
 +	}
 +}
 diff -ruN -x .git a/common/log/tool_logger.go b/common/log/tool_logger.go
---- a/common/log/tool_logger.go	2026-12-18 10:26:34.232619929 +0000
-+++ b/common/log/tool_logger.go	2026-12-18 13:11:37.170798604 +0000
+--- a/common/log/tool_logger.go	2026-12-19 10:25:54.965118748 +0000
++++ b/common/log/tool_logger.go	2026-12-19 11:02:41.363495977 +0000
 @@ -34,6 +34,7 @@
  	writer    io.Writer
  	format    string
@@ -480,7 +857,7 @@ diff -ruN -x .git a/common/log/tool_logger.go b/common/log/tool_logger.go
  
 diff -ruN -x .git a/common/options/graves_dialer.go b/common/options/graves_dialer.go
 --- a/common/options/graves_dialer.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/common/options/graves_dialer.go	2026-12-18 13:54:40.477830642 +0000
++++ b/common/options/graves_dialer.go	2026-12-19 11:02:41.363495977 +0000
 @@ -0,0 +1,14 @@
 +package options
 +
@@ -497,9 +874,17 @@ diff -ruN -x .git a/common/options/graves_dialer.go b/common/options/graves_dial
 +	DialContext(ctx context.Context, network, address string) (net.Conn, error)
 +}
 diff -ruN -x .git a/common/options/options.go b/common/options/options.go
---- a/common/options/options.go	2026-12-18 10:26:34.232619929 +0000
-+++ b/common/options/options.go	2026-12-18 13:54:40.477830642 +0000
-@@ -116,6 +116,10 @@
+--- a/common/options/options.go	2026-12-19 10:25:54.965118748 +0000
++++ b/common/options/options.go	2026-12-19 11:03:15.584416774 +0000
+@@ -9,6 +9,7 @@
+ package options
+ 
+ import (
++	"context"
+ 	"encoding/pem"
+ 	"fmt"
+ 	"os"
+@@ -116,6 +117,14 @@
  
  	// Will attempt to parse positional arguments as connection strings if true
  	parsePositionalArgsAsURI bool
@@ -507,12 +892,16 @@ diff -ruN -x .git a/common/options/options.go b/common/options/options.go
 +	// GravesDialer, if set, opens the connections to MongoDB servers. Among
 +	// others, SRV and TXT lookups, HTTP requests and gssapi Kerberos bypass it.
 +	GravesDialer GravesDialer
++
++	// GravesPingContext applies only to the initial Ping in NewSessionProvider.
++	// A nil context keeps the upstream context.Background().
++	GravesPingContext context.Context
  }
  
  type Namespace struct {
 diff -ruN -x .git a/mongodump/graves.go b/mongodump/graves.go
 --- a/mongodump/graves.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/mongodump/graves.go	2026-12-18 10:54:12.498928596 +0000
++++ b/mongodump/graves.go	2026-12-19 11:02:41.363495977 +0000
 @@ -0,0 +1,40 @@
 +package mongodump
 +
@@ -556,7 +945,7 @@ diff -ruN -x .git a/mongodump/graves.go b/mongodump/graves.go
 +}
 diff -ruN -x .git a/mongodump/graves_test.go b/mongodump/graves_test.go
 --- a/mongodump/graves_test.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/mongodump/graves_test.go	2026-12-18 10:55:00.116063469 +0000
++++ b/mongodump/graves_test.go	2026-12-19 11:02:41.367496085 +0000
 @@ -0,0 +1,328 @@
 +//go:build unit
 +
@@ -887,8 +1276,8 @@ diff -ruN -x .git a/mongodump/graves_test.go b/mongodump/graves_test.go
 +	}
 +}
 diff -ruN -x .git a/mongodump/mongodump.go b/mongodump/mongodump.go
---- a/mongodump/mongodump.go	2026-12-18 10:26:34.272620908 +0000
-+++ b/mongodump/mongodump.go	2026-12-18 10:54:12.534929454 +0000
+--- a/mongodump/mongodump.go	2026-12-19 10:25:55.013119925 +0000
++++ b/mongodump/mongodump.go	2026-12-19 11:02:41.367496085 +0000
 @@ -137,6 +137,9 @@
  
  // Init performs preliminary setup operations for MongoDump.
@@ -932,8 +1321,8 @@ diff -ruN -x .git a/mongodump/mongodump.go b/mongodump/mongodump.go
  			return fmt.Errorf("creating archive prelude: %v", err)
  		}
 diff -ruN -x .git a/mongodump/prepare.go b/mongodump/prepare.go
---- a/mongodump/prepare.go	2026-12-18 10:26:34.276621006 +0000
-+++ b/mongodump/prepare.go	2026-12-18 10:54:12.534929454 +0000
+--- a/mongodump/prepare.go	2026-12-19 10:25:55.013119925 +0000
++++ b/mongodump/prepare.go	2026-12-19 11:02:41.367496085 +0000
 @@ -231,7 +231,7 @@
  		C:             "oplog",
  	}
@@ -976,7 +1365,7 @@ diff -ruN -x .git a/mongodump/prepare.go b/mongodump/prepare.go
  			} else {
 diff -ruN -x .git a/mongoexport/graves_test.go b/mongoexport/graves_test.go
 --- a/mongoexport/graves_test.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/mongoexport/graves_test.go	2026-12-18 10:55:00.116063469 +0000
++++ b/mongoexport/graves_test.go	2026-12-19 11:02:41.371496193 +0000
 @@ -0,0 +1,122 @@
 +//go:build unit
 +
@@ -1101,8 +1490,8 @@ diff -ruN -x .git a/mongoexport/graves_test.go b/mongoexport/graves_test.go
 +	}
 +}
 diff -ruN -x .git a/mongoexport/mongoexport.go b/mongoexport/mongoexport.go
---- a/mongoexport/mongoexport.go	2026-12-18 10:26:34.280621104 +0000
-+++ b/mongoexport/mongoexport.go	2026-12-18 10:54:12.534929454 +0000
+--- a/mongoexport/mongoexport.go	2026-12-19 10:25:55.021120121 +0000
++++ b/mongoexport/mongoexport.go	2026-12-19 11:02:41.371496193 +0000
 @@ -99,6 +99,7 @@
  		ToolOptions: opts.ToolOptions,
  		OutputOpts:  opts.OutputFormatOptions,
