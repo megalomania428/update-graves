@@ -12,15 +12,15 @@ Patched build of [pi-web](https://github.com/jmfederico/pi-web), distributed as 
 The versions of this recipe are listed only here; the rest of this README refers to this section. They come from `upstream.ref`, `upstream.patch` and `upstream.patch_width` of `build.yaml` and the version of `pi2lc/package.json`, and the `TAG4REL` command of the root `README.md` names the same tag.
 
 - Upstream: `v1.202609.0`.
-- Release: package version `1.202609.0-p022`, tag `pi-web-v1.202609.0p022`, asset `pi-web-1_202609_0-p022.tgz`.
+- Release: package version `1.202609.0-p023`, tag `pi-web-v1.202609.0p023`, asset `pi-web-1_202609_0-p023.tgz`.
 - `pi2lc` in the same release: `0.1.1`, asset `pi2lc-0.1.1.tgz`.
-- Pull requests and manual builds: `1.202609.0-p022.dev.<run>.<attempt>` in the shared `v999` draft.
+- Pull requests and manual builds: `1.202609.0-p023.dev.<run>.<attempt>` in the shared `v999` draft.
 - Requires Pi `0.85.1` of the [`pi` recipe](../pi/README.md); prompt cache warming of patch `020` needs its release `p003` or later.
 - Asset URLs for the commands of this README:
 
 ```bash
-PI_WEB_URL='https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p022/pi-web-1_202609_0-p022.tgz'
-PI2LC_URL='https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p022/pi2lc-0.1.1.tgz'
+PI_WEB_URL='https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p023/pi-web-1_202609_0-p023.tgz'
+PI2LC_URL='https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p023/pi2lc-0.1.1.tgz'
 ```
 
 ## Installation
@@ -233,6 +233,8 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
   - a tracked child's own history starts after its own `pi-web.subsession.spawned` marker; the session daemon announces this with `sessions.create.from-file.history` in `GET /runtime`
     - entries a ready file brings before the marker, such as the parent's history in a fork, never reopen an `ask_user` question set and never count as the child's work or output
     - the output in `check_subsession` and in the completion notice comes only from the child's own answers; a session without its own marker, such as a `/fork` copy of a child, keeps its whole branch
+  - `POST /sessions/:id/prompt` takes an optional boolean `idleOnly`, announced with `sessions.prompt.idle-only` in `GET /runtime`: with `true`, a session that works – a run, a compaction, a shell command, queued input or a prompt accepted but not started – answers 409 `Session is busy`, and the text is neither queued nor delivered; a value other than a boolean is 400
+  - a session renames its tracked child with a `custom` entry `pi-web.subsession.label` (`data: { version: 1, sessionId, label }`, the label as `POST /sessions` takes it), announced with `subsessions.label` in `GET /runtime`: an entry the open runtime of that session appends for its own tracked child renames the child at once, other entries are ignored, and the latest label in the parent's file names the child again when the parent or the child is opened later, also after a restart; the label follows the child id in later notices, `list_subsessions` and `check_subsession`
 - `022-single-pi-peer` – Pi is the only peer dependency:
   - `@earendil-works/pi-ai` and `@earendil-works/pi-agent-core` stay only as dev dependencies for types and tests, so npm installs no copies of them next to Pi
   - the server has its own string enum schema for `thinkingLevel` of `spawn_session` and `spawn_subsession` and its own model comparison instead of those of `pi-ai`, with the same JSON schema and result

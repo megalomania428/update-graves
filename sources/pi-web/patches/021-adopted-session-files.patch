@@ -1,6 +1,6 @@
 diff -ruN -x .git a/src/server/sessions/piSessionManagerGateway.test.ts b/src/server/sessions/piSessionManagerGateway.test.ts
---- a/src/server/sessions/piSessionManagerGateway.test.ts	2026-12-19 11:01:11.301048472 +0000
-+++ b/src/server/sessions/piSessionManagerGateway.test.ts	2026-12-19 11:01:12.805089657 +0000
+--- a/src/server/sessions/piSessionManagerGateway.test.ts	2026-12-21 11:36:55.916536364 +0000
++++ b/src/server/sessions/piSessionManagerGateway.test.ts	2026-12-21 11:36:57.132564725 +0000
 @@ -1,4 +1,4 @@
 -import { appendFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 +import { appendFile, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
@@ -77,8 +77,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionManagerGateway.test.ts b/src/se
    it("matches cwds that differ only by trailing separator or redundant segments", () => {
      const sessions = [sessionEntry("a", cwd)];
 diff -ruN -x .git a/src/server/sessions/piSessionManagerGateway.ts b/src/server/sessions/piSessionManagerGateway.ts
---- a/src/server/sessions/piSessionManagerGateway.ts	2026-12-19 11:01:11.301048472 +0000
-+++ b/src/server/sessions/piSessionManagerGateway.ts	2026-12-19 11:01:12.805089657 +0000
+--- a/src/server/sessions/piSessionManagerGateway.ts	2026-12-21 11:36:55.916536364 +0000
++++ b/src/server/sessions/piSessionManagerGateway.ts	2026-12-21 11:36:57.136564818 +0000
 @@ -1,4 +1,5 @@
 -import type { Dirent, Stats } from "node:fs";
 +import { createReadStream, type Dirent, type Stats } from "node:fs";
@@ -170,8 +170,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionManagerGateway.ts b/src/server/
    try {
      const names = await readdir(sessionDir);
 diff -ruN -x .git a/src/server/sessions/piSessionService.askUser.test.ts b/src/server/sessions/piSessionService.askUser.test.ts
---- a/src/server/sessions/piSessionService.askUser.test.ts	2026-12-19 11:01:12.285075419 +0000
-+++ b/src/server/sessions/piSessionService.askUser.test.ts	2026-12-19 12:51:07.280970671 +0000
+--- a/src/server/sessions/piSessionService.askUser.test.ts	2026-12-21 11:36:56.804557074 +0000
++++ b/src/server/sessions/piSessionService.askUser.test.ts	2026-12-21 11:36:57.136564818 +0000
 @@ -15,7 +15,7 @@
   * test needs a live runtime to deliver answers into, and `branch` for the
   * session file entries that runtime opens with.
@@ -221,8 +221,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.askUser.test.ts b/src/s
        await service.dispose();
      }
 diff -ruN -x .git a/src/server/sessions/piSessionService.forkRebind.acceptance.test.ts b/src/server/sessions/piSessionService.forkRebind.acceptance.test.ts
---- a/src/server/sessions/piSessionService.forkRebind.acceptance.test.ts	2026-12-19 11:01:12.161072023 +0000
-+++ b/src/server/sessions/piSessionService.forkRebind.acceptance.test.ts	2026-12-19 11:01:12.805089657 +0000
+--- a/src/server/sessions/piSessionService.forkRebind.acceptance.test.ts	2026-12-21 11:36:56.696554556 +0000
++++ b/src/server/sessions/piSessionService.forkRebind.acceptance.test.ts	2026-12-21 11:36:57.136564818 +0000
 @@ -160,6 +160,7 @@
      pendingExtensionDialogStore: dialogs,
      workspaceActivity,
@@ -231,9 +231,57 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.forkRebind.acceptance.t
      ...(options.sessionReplacementWaitMs === undefined ? {} : { sessionReplacementWaitMs: options.sessionReplacementWaitMs }),
      ...(options.subsessions === true ? { spawnTargets: { resolveSpawnTarget: () => Promise.resolve({ allowed: true as const, cwd }) } } : {}),
      logger,
+diff -ruN -x .git a/src/server/sessions/piSessionService.promptQueue.test.ts b/src/server/sessions/piSessionService.promptQueue.test.ts
+--- a/src/server/sessions/piSessionService.promptQueue.test.ts	2026-12-21 11:36:56.684554276 +0000
++++ b/src/server/sessions/piSessionService.promptQueue.test.ts	2026-12-21 13:14:42.050720429 +0000
+@@ -6,6 +6,7 @@
+ import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import { PiSessionService } from "./piSessionService.js";
++import { SESSION_BUSY_MESSAGE } from "./sessionService.js";
+ import { CapturingSessionEventHub, createTestModelRuntime, fakeRuntime, runtimeCreator, seedCredential, sessionGateway, sessionRecord, sessionRef, TEST_MODEL_ID, TEST_MODEL_PROVIDER, testModelRuntime, type RuntimeCreator } from "./piSessionService.testSupport.js";
+ 
+ const TEST_AGENT_DIR = "/tmp/pi-web-test-agent";
+@@ -173,6 +174,36 @@
+     await service.dispose();
+   });
+ 
++  it("refuses an idle-only prompt and sends nothing while the session works or a prompt awaits its start", async () => {
++    const sent: string[] = [];
++    let finish: (() => void) | undefined;
++    const fake = fakeRuntime("idle-only-session", {
++      prompt: (text: string) => {
++        sent.push(text);
++        return new Promise<void>((resolve) => { finish = resolve; });
++      },
++    });
++    const service = new PiSessionService(new CapturingSessionEventHub(), {
++      agentDir: TEST_AGENT_DIR,
++      modelRuntime: testModelRuntime,
++      createAgentRuntime: runtimeCreator(fake.runtime),
++      sessionManager: sessionGateway([sessionRecord("idle-only-session")]),
++      heartbeatIntervalMs: 60_000,
++    });
++
++    await expect(service.prompt(sessionRef("idle-only-session"), "invalid", undefined, undefined, { idleOnly: "yes" })).rejects.toThrow("Prompt idleOnly must be a boolean");
++    await service.prompt(sessionRef("idle-only-session"), "first", undefined, undefined, { idleOnly: true });
++    expect(sent).toEqual(["first"]);
++    // The first prompt is accepted, but its run has not started: the session is not idle.
++    await expect(service.prompt(sessionRef("idle-only-session"), "second", undefined, undefined, { idleOnly: true })).rejects.toThrow(SESSION_BUSY_MESSAGE);
++    fake.session.isStreaming = true;
++    await expect(service.prompt(sessionRef("idle-only-session"), "third", "followUp", undefined, { idleOnly: true })).rejects.toThrow(SESSION_BUSY_MESSAGE);
++    expect(sent).toEqual(["first"]);
++    fake.session.isStreaming = false;
++    finish?.();
++    await service.dispose();
++  });
++
+   it("does not enqueue duplicate queued message text", async () => {
+     const fake = fakeRuntime("dedupe-session", {
+       isStreaming: true,
 diff -ruN -x .git a/src/server/sessions/piSessionService.spawnSubsession.test.ts b/src/server/sessions/piSessionService.spawnSubsession.test.ts
---- a/src/server/sessions/piSessionService.spawnSubsession.test.ts	2026-12-19 11:01:12.161072023 +0000
-+++ b/src/server/sessions/piSessionService.spawnSubsession.test.ts	2026-12-19 12:51:07.292970978 +0000
+--- a/src/server/sessions/piSessionService.spawnSubsession.test.ts	2026-12-21 11:36:56.696554556 +0000
++++ b/src/server/sessions/piSessionService.spawnSubsession.test.ts	2026-12-21 21:15:21.704495677 +0000
 @@ -1,11 +1,17 @@
 -import { mkdtemp, rm, writeFile } from "node:fs/promises";
 +import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
@@ -424,7 +472,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.spawnSubsession.test.ts
        });
  
        await service.status(sessionRef("child-fork-1", "/workspace-feature"));
-@@ -1324,10 +1351,2116 @@
+@@ -1324,10 +1351,2261 @@
          createAgentRuntime: runtimeCreator(fake.runtime),
          sessionManager: sessionGateway([]),
          heartbeatIntervalMs: 60_000,
@@ -906,6 +954,39 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.spawnSubsession.test.ts
 +        await restarted.start(fx.workspace);
 +        await expect(restarted.listSubsessions("parent-1", parentFile)).resolves.toEqual([
 +          { sessionId: "child-1", cwd: fx.workspace, status: "idle", label: "worker, pi-subagents run 1" },
++        ]);
++        await restarted.dispose();
++      });
++
++      it("names a tracked child by the latest label its open parent recorded, also after a restart", async () => {
++        const fx = await adoptionFixture();
++        const { h, service, parent, parentFile, childFile } = await trackedSetup(fx);
++        await service.start(fx.workspace, { sessionFile: childFile, tracked: true, label: "worker, pi-subagents run 1" });
++        const parentRuntime = h.runtimes.get("parent-1");
++        if (parentRuntime === undefined) throw new Error("fixtures missing");
++        const labelEntry = (id: string, data: unknown): EntryRecord => ({ type: "custom", id, timestamp: new Date().toISOString(), customType: "pi-web.subsession.label", data });
++        const entries = [
++          labelEntry("label-1", { version: 1, sessionId: "child-1", label: "worker, pi-subagents run 2" }),
++          labelEntry("label-2", { version: 2, sessionId: "child-1", label: "another version" }),
++          labelEntry("label-3", { version: 1, sessionId: "child-1", label: "two\nlines" }),
++          labelEntry("label-4", { version: 1, sessionId: "child-1", label: "   " }),
++          labelEntry("label-5", { version: 1, sessionId: "child-2", label: "not a child of this parent" }),
++        ];
++        for (const entry of entries) {
++          parent.store.all.push(entry);
++          parentRuntime.emit({ type: "entry_appended", entry });
++        }
++
++        await expect(service.listSubsessions("parent-1", parentFile)).resolves.toEqual([
++          { sessionId: "child-1", cwd: fx.workspace, status: "idle", label: "worker, pi-subagents run 2" },
++        ]);
++        await expect(service.checkSubsession("parent-1", "child-1", parentFile)).resolves.toMatchObject({ label: "worker, pi-subagents run 2" });
++        await service.dispose();
++
++        const restarted = h.newService();
++        await restarted.start(fx.workspace);
++        await expect(restarted.listSubsessions("parent-1", parentFile)).resolves.toEqual([
++          { sessionId: "child-1", cwd: fx.workspace, status: "idle", label: "worker, pi-subagents run 2" },
 +        ]);
 +        await restarted.dispose();
 +      });
@@ -1423,6 +1504,118 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.spawnSubsession.test.ts
 +          expect(parentRuntime.calls.sendCustomMessage[0]?.options).toEqual({ triggerTurn: false });
 +          expect(parentRuntime.calls.sendCustomMessage[1]?.options).toEqual(wake);
 +          await service.dispose();
++        });
++
++        it("ends a settling period before a new awaiting claim, so the claim waits for the work of the new launch", async () => {
++          const { service, parentRuntime, childRuntime, adopt } = await claimedChild({ settleDelayMs: 100 });
++          await adopt();
++          claim(parentRuntime, "awaiting");
++          workPeriod(childRuntime);
++          // A resume claims the child again while its first period still settles, and its turn starts after the settle delay.
++          claim(parentRuntime, "awaiting");
++          await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1); });
++          await new Promise<void>((resolve) => { setTimeout(resolve, 250); });
++          expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1);
++          workPeriod(childRuntime);
++          await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(2); });
++          expect(parentRuntime.calls.sendCustomMessage.map((call) => call.options)).toEqual([{ triggerTurn: false }, { triggerTurn: false }]);
++          await service.dispose();
++        });
++
++        it("ends a settling period under its returned claim when a new launch releases that claim, waiting or not", async () => {
++          for (const awaited of [true, false]) {
++            const { service, parentRuntime, childRuntime, adopt } = await claimedChild({ settleDelayMs: 100 });
++            await adopt();
++            claim(parentRuntime, "awaiting");
++            workPeriod(childRuntime);
++            claim(parentRuntime, "returned");
++            // A resume gives up the claim of the call that took the result while the period of that result still settles.
++            claim(parentRuntime, "released");
++            if (awaited) claim(parentRuntime, "awaiting");
++            await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1); });
++            expect(parentRuntime.calls.sendCustomMessage[0]?.message.content).toBe(returnedNotice);
++            await new Promise<void>((resolve) => { setTimeout(resolve, 250); });
++            expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1);
++            workPeriod(childRuntime);
++            await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(2); });
++            const options = parentRuntime.calls.sendCustomMessage.map((call) => call.options);
++            expect(options).toEqual([{ triggerTurn: false }, awaited ? { triggerTurn: false } : wake]);
++            await service.dispose();
++          }
++        });
++
++        it("keeps an awaiting claim for the turn of its launch when work after an earlier turn opens a period again", async () => {
++          for (const earlier of ["async", "returned"] as const) {
++            const { service, parentRuntime, childRuntime, adopt } = await claimedChild({ settleDelayMs: 100 });
++            await adopt();
++            if (earlier === "returned") claim(parentRuntime, "awaiting");
++            workPeriod(childRuntime);
++            if (earlier === "returned") claim(parentRuntime, "returned");
++            childRuntime.session.isCompacting = true;
++            childRuntime.emit({ type: "compaction_start" });
++            if (earlier === "returned") claim(parentRuntime, "released");
++            claim(parentRuntime, "awaiting");
++            await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1); });
++            // An event of the child while the compaction still runs opens a period again; it ends before the new turn.
++            childRuntime.emit({ type: "entry_appended", entry: { type: "custom", customType: "extension-state", data: {} } });
++            childRuntime.session.isCompacting = false;
++            childRuntime.emit({ type: "compaction_end" });
++            await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(2); });
++            workPeriod(childRuntime);
++            await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(3); });
++            // The turn of the launch took the claim: a later turn wakes the parent.
++            workPeriod(childRuntime);
++            await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(4); });
++            const options = parentRuntime.calls.sendCustomMessage.map((call) => call.options);
++            const first = earlier === "returned" ? { triggerTurn: false } : wake;
++            expect(options, earlier).toEqual([first, { triggerTurn: false }, { triggerTurn: false }, wake]);
++            await service.dispose();
++          }
++        });
++
++        it("ends an unclaimed period at once when a new launch claims the child while announced work holds it", async () => {
++          const { service, parentRuntime, childRuntime, adopt } = await claimedChild({ settleDelayMs: 100 });
++          await adopt();
++          workPeriod(childRuntime);
++          // A compaction after the turn of an unclaimed period takes the settle timer away.
++          childRuntime.session.isCompacting = true;
++          childRuntime.emit({ type: "compaction_start" });
++          claim(parentRuntime, "awaiting");
++          await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1); });
++          childRuntime.session.isCompacting = false;
++          await new Promise<void>((resolve) => { setTimeout(resolve, 250); });
++          expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1);
++          workPeriod(childRuntime);
++          await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(2); });
++          expect(parentRuntime.calls.sendCustomMessage.map((call) => call.options)).toEqual([wake, { triggerTurn: false }]);
++          await service.dispose();
++        });
++
++        it("ends a settling period under its own claim at once when a new launch claims the child while work holds it", async () => {
++          const kinds = ["awaiting", "released then awaiting", "released"] as const;
++          for (const [kind, announced] of kinds.flatMap((each) => [[each, false], [each, true]] as const)) {
++            const { service, parentRuntime, childRuntime, adopt } = await claimedChild({ settleDelayMs: 100 });
++            await adopt();
++            claim(parentRuntime, "awaiting");
++            workPeriod(childRuntime);
++            claim(parentRuntime, "returned");
++            // A compaction after the turn holds the child while the new launch claims it.
++            childRuntime.session.isCompacting = true;
++            // Announced by an event, the compaction takes the settle timer away while the period stays open.
++            if (announced) childRuntime.emit({ type: "compaction_start" });
++            if (kind !== "awaiting") claim(parentRuntime, "released");
++            if (kind !== "released") claim(parentRuntime, "awaiting");
++            await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(1); });
++            expect(parentRuntime.calls.sendCustomMessage[0]?.message.content, `${kind}, announced ${String(announced)}`).toBe(returnedNotice);
++            childRuntime.session.isCompacting = false;
++            await new Promise<void>((resolve) => { setTimeout(resolve, 250); });
++            expect(parentRuntime.calls.sendCustomMessage, `${kind}, announced ${String(announced)}`).toHaveLength(1);
++            workPeriod(childRuntime);
++            await vi.waitFor(() => { expect(parentRuntime.calls.sendCustomMessage).toHaveLength(2); });
++            const options = parentRuntime.calls.sendCustomMessage.map((call) => call.options);
++            expect(options, `${kind}, announced ${String(announced)}`).toEqual([{ triggerTurn: false }, kind === "released" ? wake : { triggerTurn: false }]);
++            await service.dispose();
++          }
 +        });
 +
 +        it("tells a child that was stopped before it started working without waking the parent while its claim is awaiting", async () => {
@@ -2542,8 +2735,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.spawnSubsession.test.ts
 +  });
  });
 diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/sessions/piSessionService.ts
---- a/src/server/sessions/piSessionService.ts	2026-12-19 11:01:12.285075419 +0000
-+++ b/src/server/sessions/piSessionService.ts	2026-12-19 12:51:07.272970467 +0000
+--- a/src/server/sessions/piSessionService.ts	2026-12-21 11:36:56.808557168 +0000
++++ b/src/server/sessions/piSessionService.ts	2026-12-21 21:15:12.240253304 +0000
 @@ -1,7 +1,7 @@
  import { randomUUID } from "node:crypto";
  import { statSync } from "node:fs";
@@ -2559,7 +2752,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    SessionWarning,
  } from "../../shared/apiTypes.js";
 -import type { SessionRouteRef, SessionRouteService } from "./sessionService.js";
-+import type { SessionRouteRef, SessionRouteService, StartSessionRequest } from "./sessionService.js";
++import { SESSION_BUSY_MESSAGE, type SessionRouteRef, type SessionRouteService, type StartSessionRequest } from "./sessionService.js";
  
  import { type AuthChange } from "./authService.js";
  import { canonicalizeStoredCwd, cwdPathsEqual } from "../workingDirectory.js";
@@ -2569,7 +2762,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  import type { WorkspaceActivityService } from "../activity/workspaceActivityService.js";
  import type { CwdAttribution, WorkspaceAttribution } from "../status/workspaceAttribution.js";
  import { sessionCacheWarming, warmedRequestModel, withCacheWarmingExtension, type PiCacheWarmingStatus } from "./cacheWarming.js";
-@@ -242,6 +243,19 @@
+@@ -242,6 +243,21 @@
    parentId: string;
    childId: string;
    text: string;
@@ -2580,6 +2773,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
 +  parent: PiAgentSession;
 +  childSessionId: string;
 +  state: "awaiting" | "returned";
++  /** The child started a turn after an awaiting claim: the work of the launch that wrote it. */
++  turnStarted?: boolean;
 +}
 +
 +interface HeldSubsessionNotification {
@@ -2589,7 +2784,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  }
  
  interface TreeExclusiveOperationTarget {
-@@ -289,6 +303,7 @@
+@@ -289,6 +305,7 @@
    childSessionFile?: string;
    parentSessionFile?: string;
    cwd?: string;
@@ -2597,7 +2792,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  }
  
  interface PersistedParentSubsessionLink {
-@@ -296,6 +311,7 @@
+@@ -296,6 +313,7 @@
    spawnedSessionId: string;
    spawnedSessionFile?: string;
    cwd?: string;
@@ -2605,7 +2800,20 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  }
  
  interface PersistedChildSubsessionLink {
-@@ -450,6 +466,10 @@
+@@ -335,6 +353,12 @@
+   throw new Error('Prompt streamingBehavior must be "steer" or "followUp"');
+ }
+ 
++function parsePromptIdleOnly(value: unknown): boolean {
++  if (value === undefined) return false;
++  if (typeof value === "boolean") return value;
++  throw new Error("Prompt idleOnly must be a boolean");
++}
++
+ type SessionArchiveRepository = Pick<SessionArchiveStore, "list" | "get" | "archive" | "restore" | "isArchived"> & {
+   archiveMany?: (sessions: readonly ArchiveSessionInput[]) => Promise<ArchivedSessionRecord[]>;
+   deleteArchived?: (sessionId: string, cwd: string) => Promise<void>;
+@@ -450,6 +474,10 @@
     */
    readBranch?(path: string): Promise<unknown[] | undefined>;
    create(cwd: string, options?: { parentSession?: string }): PiSessionManager;
@@ -2616,7 +2824,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    /**
     * Cross-project listing of Pi's session stores (the default store plus any
     * env-configured session dir). Session cleanup scans every project at once;
-@@ -599,6 +619,11 @@
+@@ -599,6 +627,11 @@
     * caller opens an existing one, so "open" is the default.
     */
    startupIntent?: "create" | "open";
@@ -2628,7 +2836,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  }
  
  /**
-@@ -623,6 +648,9 @@
+@@ -623,6 +656,9 @@
    | { kind: "clear"; reason: SessionNotificationClearReason }
    | { kind: "defer" };
  
@@ -2638,7 +2846,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  const CLEAR_RUNTIME_NOTIFICATIONS: NotificationClosePolicy = { kind: "clear", reason: "runtime-close" };
  const DEFER_RUNTIME_NOTIFICATIONS: NotificationClosePolicy = { kind: "defer" };
  
-@@ -1120,6 +1148,8 @@
+@@ -1120,6 +1156,8 @@
    createAgentRuntime?: CreateAgentRuntime;
    modelRuntime: ModelRuntime;
    heartbeatIntervalMs?: number;
@@ -2647,7 +2855,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    workspaceActivity?: Pick<WorkspaceActivityService, "applySessionStatus" | "applySessionActivity" | "removeSession" | "reconcileSessionActivity">;
    /**
     * Resolves session cwds to the projects and workspaces that own them, so the
-@@ -1238,6 +1268,10 @@
+@@ -1238,6 +1276,10 @@
    private readonly treeExclusiveRuntimeOperationCounts = new WeakMap<PiSessionRuntime, number>();
    private readonly treeExclusiveSessionOperationCounts = new Map<string, number>();
    private readonly deferredSubsessionNotifications = new WeakMap<PiAgentSession, DeferredSubsessionNotification[]>();
@@ -2658,7 +2866,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    private readonly compactionPromptQueues = new Map<string, QueuedPrompt[]>();
    private readonly compactionDrainTimers = new Map<string, NodeJS.Timeout>();
    private readonly authLossWarnings = new Set<string>();
-@@ -1255,6 +1289,21 @@
+@@ -1255,6 +1297,21 @@
     * child that works again (and stops again) notifies the parent each time.
     */
    private readonly subsessionNotifyArmed = new Map<string, boolean>();
@@ -2680,7 +2888,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    private readonly archiveStore: SessionArchiveRepository;
    private readonly agentDir: string;
    private readonly sessionManager: PiSessionManagerGateway;
-@@ -1275,6 +1324,8 @@
+@@ -1275,6 +1332,8 @@
    private readonly retainedNotificationSessions = new Set<string>();
    /** Prompts accepted for a session whose agent run has not started yet; the run's first event ends the wait. */
    private readonly promptsAwaitingStart = new WeakMap<PiAgentSession, Set<AcceptedPrompt>>();
@@ -2689,7 +2897,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    /** Sessions whose runtime `closeActive` took down; their late status or activity must not reach the workspace activity. */
    private readonly closedSessions = new WeakSet<PiAgentSession>();
    private readonly spawnTargets: SpawnTargetResolver | undefined;
-@@ -1305,6 +1356,7 @@
+@@ -1305,6 +1364,7 @@
    private readonly pendingExtensionDialogStore: PendingExtensionDialogStore;
    private readonly extensionDialogsTimeoutMs: number;
    private readonly sessionReplacementWaitMs: number;
@@ -2697,7 +2905,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    /** The parked extension Promise resolvers behind the store's open dialogs. */
    private readonly dialogWaiters = new ExtensionDialogWaiters();
    private readonly catalogRefreshStatus: CatalogRefreshStatus | undefined;
-@@ -1335,6 +1387,7 @@
+@@ -1335,6 +1395,7 @@
      this.pendingExtensionDialogStore = deps.pendingExtensionDialogStore ?? new PendingExtensionDialogStore();
      this.extensionDialogsTimeoutMs = deps.extensionDialogsTimeoutMs ?? DEFAULT_EXTENSION_DIALOGS_TIMEOUT_MS;
      this.sessionReplacementWaitMs = deps.sessionReplacementWaitMs ?? DEFAULT_SESSION_REPLACEMENT_WAIT_MS;
@@ -2705,7 +2913,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      this.catalogRefreshStatus = deps.catalogRefreshStatus;
      this.config = deps.config;
      this.unreadPublicationRetryInitialMs = Math.max(
-@@ -1541,7 +1594,7 @@
+@@ -1541,7 +1602,7 @@
          skippedBusySessionIds.add(input.sessionId);
          continue;
        }
@@ -2714,7 +2922,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
        readyArchiveInputs.push(input);
      }
      await this.archiveStoreArchiveMany(readyArchiveInputs);
-@@ -1585,6 +1638,7 @@
+@@ -1585,6 +1646,7 @@
      const activeSessions = Array.from(new Set(this.active.values()));
      for (const active of activeSessions) {
        this.forgetUnreadActivity(active.runtime.session);
@@ -2722,7 +2930,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
        this.pendingAskStore.forgetSession(active.runtime.session.sessionId);
        this.endSessionExtensionDialogs(active.runtime.session.sessionId);
      }
-@@ -1599,6 +1653,10 @@
+@@ -1599,6 +1661,10 @@
      this.subsessionLinks.clear();
      this.subsessionHydratedParents.clear();
      this.subsessionNotifyArmed.clear();
@@ -2733,7 +2941,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      this.notificationStore.clearAll("service-dispose");
      await Promise.all(activeSessions.map(async (active) => {
        active.unsubscribe();
-@@ -1632,8 +1690,229 @@
+@@ -1632,8 +1698,229 @@
      return [...unarchivedSessions, ...archivedSessions];
    }
  
@@ -2965,7 +3173,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    }
  
    private async startSession(cwd: string, options: InternalStartSessionOptions): Promise<ClientSession> {
-@@ -2203,7 +2482,7 @@
+@@ -2203,7 +2490,7 @@
    private restorePendingAsk(session: PiAgentSession, closesMissing = false): void {
      if (!this.askUserEnabled) return;
      try {
@@ -2974,7 +3182,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
        if (ask !== undefined) this.pendingAskStore.restore(session.sessionId, ask);
        else if (closesMissing) this.pendingAskStore.forgetSession(session.sessionId);
      } catch (error: unknown) {
-@@ -2221,19 +2500,24 @@
+@@ -2221,19 +2508,24 @@
      const childIds = this.subsessionChildren.get(parentSessionId);
      if (childIds === undefined) return [];
      const authorizedChildIds = [...childIds].filter((childId) => this.subsessionLinkBelongsToParent(parentSessionId, parentFile, childId));
@@ -3001,7 +3209,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      };
    }
  
-@@ -2326,13 +2610,86 @@
+@@ -2326,13 +2618,130 @@
      const parentSessionId = this.subsessionParents.get(childSessionId);
      this.subsessionParents.delete(childSessionId);
      this.subsessionLinks.delete(childSessionId);
@@ -3051,7 +3259,10 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
 +    if (state === "awaiting") {
 +      const linkedParentId = this.subsessionLinks.get(childId)?.parentSessionId;
 +      if (linkedParentId !== undefined && linkedParentId !== parentId) return;
-+      const own = claims ?? new Map<string, SubsessionClaim>();
++      // A new launch claims a child whose earlier period is still open after its turn: that period ends first,
++      // with its own claim or none, so the new claim waits for the work of the new launch.
++      this.finishPeriodAfterTurn(childId);
++      const own = this.subsessionClaims.get(parentId) ?? new Map<string, SubsessionClaim>();
 +      own.set(childId, { parent: session, childSessionId: childId, state: "awaiting" });
 +      this.subsessionClaims.set(parentId, own);
 +      return;
@@ -3062,8 +3273,20 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
 +      claim.state = "returned";
 +      return;
 +    }
++    // A new launch gives up the claim of the call that took the result while the period of that result still
++    // settles: the period ends first and uses the claim up, so the parent is not woken for a returned result.
++    if (claim.state === "returned" && this.finishPeriodAfterTurn(childId)) return;
 +    claims?.delete(childId);
 +    this.pruneSubsessionClaims();
++  }
++
++  /** Renames the tracked child of the open runtime that appended the entry; the parent's file names it again after a restart. */
++  private recordSubsessionLabel(session: PiAgentSession, event: unknown): void {
++    const renamed = parseSubsessionLabelEntry(getProperty(event, "entry"));
++    if (renamed === undefined || !this.isCurrentActiveSession(session)) return;
++    const link = this.subsessionLinks.get(renamed.sessionId);
++    if (link?.parentSessionId !== session.sessionId) return;
++    this.subsessionLinks.set(renamed.sessionId, { ...link, label: renamed.label });
 +  }
 +
 +  /** A new request of a child whose result was returned ends that claim, as a `released` entry would: the period then reports and wakes the parent. */
@@ -3076,20 +3299,67 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
 +    this.pruneSubsessionClaims();
 +  }
 +
-+  /** Takes the claim of the child's finished period; it counts only while the runtime that wrote it is open. */
-+  private claimForPeriod(link: TrackedSubsessionLink): SubsessionClaim | undefined {
++  /**
++   * Ends at once the open period of a child whose turn is over, whether it settles or work after the turn (a
++   * compaction, a command, a tree operation) holds it: a later end would take the claim of a new launch. A turn
++   * that still runs keeps its period, which ends as usual.
++   */
++  private finishPeriodAfterTurn(childId: string): boolean {
++    const child = this.active.get(childId)?.runtime.session;
++    if (child === undefined || this.subsessionNotifyArmed.get(childId) !== true) return false;
++    if (child.isStreaming || child.pendingMessageCount > 0) return false;
++    this.clearSubsessionNotifyTimer(childId);
++    this.finishSubsessionPeriod(child, true);
++    return true;
++  }
++
++  /**
++   * Takes the claim of the child's finished period; it counts only while the runtime that wrote it is open. An
++   * awaiting claim waits for the turn its launch starts: a work period that ends before that turn (work after an
++   * earlier turn, say) leaves the claim in place and does not wake the parent either.
++   */
++  private claimForPeriod(link: TrackedSubsessionLink, period = false): SubsessionClaim | undefined {
 +    const claims = this.subsessionClaims.get(link.parentSessionId);
 +    const claim = claims?.get(link.childSessionId);
 +    if (claims === undefined || claim === undefined) return undefined;
++    if (period && claim.state === "awaiting" && claim.turnStarted !== true) {
++      return this.isCurrentActiveSession(claim.parent) ? claim : undefined;
++    }
 +    claims.delete(link.childSessionId);
 +    this.pruneSubsessionClaims();
 +    return this.isCurrentActiveSession(claim.parent) ? claim : undefined;
 +  }
 +
++  /** A turn of a child is the work its awaiting claim waits for. */
++  private markClaimedTurn(session: PiAgentSession): void {
++    const link = this.subsessionLinkForActiveChild(session);
++    if (link === undefined) return;
++    const claim = this.subsessionClaims.get(link.parentSessionId)?.get(link.childSessionId);
++    if (claim?.state === "awaiting") claim.turnStarted = true;
++  }
++
    private persistSubsessionLink(link: TrackedSubsessionLink): void {
      const parent = this.activeParentForSubsessionLink(link)?.runtime.session;
      if (parent === undefined) return;
-@@ -2475,6 +2832,8 @@
+@@ -2395,6 +2804,7 @@
+     // exact live child file/header before tracking. Do not negatively cache a
+     // scan while a candidate child is temporarily unavailable.
+     const entries = parentManager.getEntries?.() ?? parentManager.getBranch();
++    const labels = latestSubsessionLabels(entries, parentSessionId);
+     let complete = true;
+     for (const entry of entries) {
+       const link = parsePersistedParentSubsessionLink(entry);
+@@ -2404,7 +2814,8 @@
+         complete = false;
+         continue;
+       }
+-      await this.registerVerifiedSubsession(verified);
++      const label = labels.get(verified.childSessionId);
++      await this.registerVerifiedSubsession(label === undefined ? verified : { ...verified, label });
+     }
+     return complete;
+   }
+@@ -2475,6 +2886,8 @@
  
    private subsessionStatus(session: PiAgentSession): SubsessionStatus {
      if (this.hasActiveWork(session)) return "working";
@@ -3098,7 +3368,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      if (this.activities.get(session.sessionId)?.phase === "error") return "error";
      return "idle";
    }
-@@ -2485,35 +2844,115 @@
+@@ -2485,35 +2898,115 @@
      return [...childIds].filter((childId) => {
        const link = this.subsessionLinks.get(childId);
        const active = link === undefined ? undefined : this.activeChildForSubsessionLink(link);
@@ -3167,7 +3437,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
 +      return;
 +    }
      this.subsessionNotifyArmed.set(childId, false);
-+    const claim = this.claimForPeriod(link);
++    const claim = this.claimForPeriod(link, true);
 +    const periodStart = this.subsessionPeriodStarts.get(childId);
 +    this.subsessionPeriodStarts.delete(childId);
      const status: SubsessionStatus = this.activities.get(childId)?.phase === "error" ? "error" : "idle";
@@ -3225,7 +3495,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    }
  
    private async getOrOpenParentForSubsession(parentSessionId: string, childSessionId: string): Promise<PiAgentSession> {
-@@ -2552,29 +2991,118 @@
+@@ -2552,29 +3045,118 @@
     * queues behind in-flight work (`deliverAs: "followUp"`), preserving the
     * established "queue if busy, send and act if idle" behavior.
     */
@@ -3349,15 +3619,47 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    private logSubsessionNotificationFailure(parentId: string, childId: string, error: unknown): void {
      this.logger.info(
        { parentSessionId: parentId, sessionId: childId, error: error instanceof Error ? error.message : String(error) },
-@@ -2838,6 +3366,7 @@
+@@ -2818,8 +3400,9 @@
+     return commands.sort((a, b) => a.name.localeCompare(b.name));
+   }
+ 
+-  async prompt(ref: PiSessionRef, text: unknown, streamingBehavior?: unknown, attachments?: unknown, options?: { echoUserMessage?: boolean }): Promise<void> {
++  async prompt(ref: PiSessionRef, text: unknown, streamingBehavior?: unknown, attachments?: unknown, options?: { echoUserMessage?: boolean; idleOnly?: unknown }): Promise<void> {
+     const promptText = requirePromptText(text);
++    const idleOnly = parsePromptIdleOnly(options?.idleOnly);
+     // Command-forwarded prompts (e.g. /skill:*) are expanded by the agent, which
+     // streams the canonical message back. The client doesn't render the raw
+     // command text, so the server must not echo it either, or it would show up
+@@ -2831,6 +3414,9 @@
+     await this.assertWritable(ref);
+     const session = await this.getOrOpen(ref);
+     this.assertTreeNavigationInactive(session, "send a prompt");
++    // An idle-only prompt starts a run of an idle session or nothing: work under way, queued input or a prompt
++    // accepted but not started refuses it before anything changes.
++    if (idleOnly && this.isWorkingForWarming(session)) throw new Error(SESSION_BUSY_MESSAGE);
+     const isQueued = session.isStreaming || session.isCompacting;
+     const behavior = isQueued ? requestedBehavior ?? "followUp" : undefined;
+     if (isQueued && images.length === 0 && this.hasQueuedMessageText(session, promptText)) {
+@@ -2838,11 +3424,18 @@
        this.publishStatus(session);
        return;
      }
-+    this.releaseReturnedSubsessionClaim(session);
++    if (!idleOnly) this.releaseReturnedSubsessionClaim(session);
      // A chat message answers the session's open ask in the user's own words, so
      // the form is void: keeping it open would invite answers to questions the
      // conversation has already moved past. Ignored duplicates skip this on
-@@ -3222,7 +3751,7 @@
+     // purpose: they must not void an ask posted after the queued original.
+     await this.voidOpenAskForUserMessage(session);
++    if (idleOnly) {
++      // Checked again after the only wait, with none before the submit, which marks the prompt as accepted at once.
++      // Only input that started work during the wait refuses it here, and such a prompt voids the open ask itself.
++      if (this.isWorkingForWarming(session)) throw new Error(SESSION_BUSY_MESSAGE);
++      this.releaseReturnedSubsessionClaim(session);
++    }
+     if (session.isCompacting) {
+       this.enqueuePromptDuringCompaction(session, promptText, behavior ?? "followUp", images, echoUserMessage);
+       return;
+@@ -3222,7 +3815,7 @@
        "Stop current session activity before archiving",
        async () => {
          const archiveInput = await this.archiveInputForSession(session);
@@ -3366,7 +3668,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
          await this.archiveStore.archive(archiveInput);
          await this.forgetUnreadSessions([archiveInput]);
        },
-@@ -3291,7 +3820,7 @@
+@@ -3291,7 +3884,7 @@
        async () => {
          for (const item of readyPlanItems) {
            try {
@@ -3375,7 +3677,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
              readyInputs.push(item.input);
            } catch (error: unknown) {
              failures.push({ sessionId: item.input.sessionId, error: errorMessage(error) });
-@@ -3336,7 +3865,7 @@
+@@ -3336,7 +3929,7 @@
          for (const target of plan.targets) {
            if (target.archived) this.publishNotificationMutations(this.notificationStore.clearSession(target.id, "archive"));
          }
@@ -3384,7 +3686,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
          await this.archiveStoreArchiveMany(archiveInputs);
        },
      );
-@@ -3486,6 +4015,7 @@
+@@ -3486,6 +4079,7 @@
      const session = await this.getOrOpen(ref);
      this.clearCompactionPromptQueue(session.sessionId);
      clearSessionQueue(session);
@@ -3392,7 +3694,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      this.publishStatus(session);
      return this.statusFromSession(session);
    }
-@@ -3503,12 +4033,14 @@
+@@ -3503,12 +4097,14 @@
      const sessionId = active.runtime.session.sessionId;
      this.clearCompactionPromptQueue(sessionId);
      clearSessionQueue(active.runtime.session);
@@ -3407,7 +3709,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      try {
        await this.abortSessionOperations(active.runtime.session);
        this.publishActivity(active.runtime.session, "stopped", "idle");
-@@ -3521,10 +4053,30 @@
+@@ -3521,10 +4117,30 @@
      }
    }
  
@@ -3439,7 +3741,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
        return;
      }
      // A session whose open is parked (e.g. on a session_start dialog) is not
-@@ -3535,6 +4087,13 @@
+@@ -3535,6 +4151,13 @@
        await this.closeActive(startup.sessionId);
        return;
      }
@@ -3453,7 +3755,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      this.publishNotificationMutations(this.notificationStore.clearSessionIdentity(ref.id, canonicalizeStoredCwd(ref.cwd), "runtime-close"));
    }
  
-@@ -3664,7 +4223,14 @@
+@@ -3664,7 +4287,14 @@
      return [...names];
    }
  
@@ -3469,7 +3771,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      // A session whose open is parked on a `session_start` dialog holds its
      // pending open until the dialog settles; settle it first so closing cannot
      // block behind the dialog timeout (which `0` makes infinite).
-@@ -3681,6 +4247,20 @@
+@@ -3681,6 +4311,20 @@
      }
      if (!active) return;
      this.forgetUnreadActivity(active.runtime.session);
@@ -3490,7 +3792,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      // An open ask is meaningful only while the runtime that posted it exists: no
      // one is left to receive the answers, so it is dropped without an outcome.
      this.pendingAskStore.forgetSession(sessionId);
-@@ -3696,14 +4276,18 @@
+@@ -3696,14 +4340,18 @@
      // Disarm subsession notification before teardown so the abort below cannot
      // emit a "stopped working" event that notifies the parent (e.g. on archive).
      // The parent/children link is kept so the parent can still see the child.
@@ -3512,7 +3814,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      }
    }
  
-@@ -3824,6 +4408,17 @@
+@@ -3824,6 +4472,17 @@
      target: SessionOpenTarget = {},
      waitForSwitch = true,
    ): Promise<ActiveSession<PiSessionRuntime>> {
@@ -3530,7 +3832,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      const { sessionFile, verified = false } = target;
      const active = this.activeForRef({ id: sessionId, cwd });
      const activeFile = verified ? sessionFile : undefined;
-@@ -4012,6 +4607,7 @@
+@@ -4012,6 +4671,7 @@
        } else {
          await this.recoverSubsessionTrackingForOpenedSession(runtime.session);
        }
@@ -3538,7 +3840,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
        startup.report(STARTUP_PHASE_EXTENSIONS);
        // Before the extensions bind: a `session_start` dialog already publishes
        // the status. An archived session opens read-only and takes no answers.
-@@ -4462,8 +5058,15 @@
+@@ -4462,18 +5122,31 @@
          if (tools?.size === 0) this.runningTools.delete(session);
        }
        if (eventType === "agent_end") this.abortRunScopedExtensionDialogs(session.sessionId);
@@ -3552,13 +3854,17 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
 +        }
 +        this.abortWhenRunStarts.delete(session);
          this.promptsAwaitingStart.delete(session);
++        if (eventType === "agent_start") this.markClaimedTurn(session);
          this.scheduleCompactionQueueDrain(session.sessionId);
        }
-@@ -4471,9 +5074,11 @@
+       // Content progress is delivered above; it does not change operational status.
        if (eventType !== "message_update" && eventType !== "tool_execution_update" && eventType !== "bash_execution_update") {
          this.publishStatus(session);
        }
-+      if (eventType === "entry_appended") this.recordSubsessionClaim(session, event);
++      if (eventType === "entry_appended") {
++        this.recordSubsessionClaim(session, event);
++        this.recordSubsessionLabel(session, event);
++      }
        this.updateSubsessionTracking(session);
      });
      this.active.set(session.sessionId, active);
@@ -3566,7 +3872,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    }
  
    /**
-@@ -4655,7 +5260,7 @@
+@@ -4655,7 +5328,7 @@
      const notifications = this.deferredSubsessionNotifications.get(session) ?? [];
      this.deferredSubsessionNotifications.delete(session);
      for (const notification of notifications) {
@@ -3575,7 +3881,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
          this.logSubsessionNotificationFailure(notification.parentId, notification.childId, error);
        });
      }
-@@ -4969,7 +5574,10 @@
+@@ -4969,7 +5642,10 @@
          dropped = true;
        }
      }
@@ -3587,7 +3893,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      return dropped;
    }
  
-@@ -5325,6 +5933,7 @@
+@@ -5325,6 +6001,7 @@
      childSessionFile,
      parentSessionFile,
      cwd: parentLink.cwd ?? session.cwd,
@@ -3595,7 +3901,50 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    };
  }
  
-@@ -5359,6 +5968,7 @@
+@@ -5347,11 +6024,41 @@
+     if (link === undefined) continue;
+     if (link.spawnedBySessionId !== parentSessionId || link.spawnedSessionId !== childSessionId) continue;
+     if (link.spawnedSessionFile === undefined || !sessionPathsEqual(link.spawnedSessionFile, childSessionFile)) continue;
+-    return link;
++    const label = latestSubsessionLabels(entries, parentSessionId).get(childSessionId);
++    return label === undefined ? link : { ...link, label };
+   }
+   return undefined;
+ }
+ 
++/** A `pi-web.subsession.label` entry with a label as `POST /sessions` takes it: one line, 1 to 200 characters after trimming. */
++function parseSubsessionLabelEntry(entry: unknown): { sessionId: string; label: string } | undefined {
++  if (!isRecord(entry) || entry["type"] !== "custom" || entry["customType"] !== SUBSESSION_LABEL_CUSTOM_TYPE) return undefined;
++  const data = entry["data"];
++  if (!isRecord(data) || data["version"] !== 1) return undefined;
++  const sessionId = data["sessionId"];
++  const raw = data["label"];
++  if (typeof sessionId !== "string" || sessionId === "" || typeof raw !== "string") return undefined;
++  for (let index = 0; index < raw.length; index++) {
++    const code = raw.charCodeAt(index);
++    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029) return undefined;
++  }
++  const label = raw.trim();
++  const length = Array.from(label).length;
++  return length === 0 || length > SUBSESSION_LABEL_MAX_LENGTH ? undefined : { sessionId, label };
++}
++
++/** The label of each child of a parent its file names last, by a link with a label or by a label entry. */
++function latestSubsessionLabels(entries: readonly unknown[], parentSessionId: string): Map<string, string> {
++  const labels = new Map<string, string>();
++  for (const entry of entries) {
++    const link = parsePersistedParentSubsessionLink(entry);
++    if (link?.spawnedBySessionId === parentSessionId && link.label !== undefined) labels.set(link.spawnedSessionId, link.label);
++    const renamed = parseSubsessionLabelEntry(entry);
++    if (renamed !== undefined) labels.set(renamed.sessionId, renamed.label);
++  }
++  return labels;
++}
++
+ function trackedSubsessionLinkFromParentLink(parentSessionId: string, link: PersistedParentSubsessionLink, parentSessionFile: string): TrackedSubsessionLink {
+   return {
+     parentSessionId,
+@@ -5359,6 +6066,7 @@
      ...(link.spawnedSessionFile === undefined ? {} : { childSessionFile: link.spawnedSessionFile }),
      parentSessionFile,
      ...(link.cwd === undefined ? {} : { cwd: link.cwd }),
@@ -3603,7 +3952,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    };
  }
  
-@@ -5369,6 +5979,7 @@
+@@ -5369,6 +6077,7 @@
      spawnedSessionId: link.childSessionId,
      ...(link.childSessionFile === undefined ? {} : { spawnedSessionFile: link.childSessionFile }),
      ...(link.cwd === undefined ? {} : { cwd: link.cwd }),
@@ -3611,7 +3960,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    };
  }
  
-@@ -5389,11 +6000,13 @@
+@@ -5389,11 +6098,13 @@
    if (spawnedBySessionId === undefined || spawnedBySessionId === "" || spawnedSessionId === undefined || spawnedSessionId === "") return undefined;
    const spawnedSessionFile = getString(data, "spawnedSessionFile");
    const cwd = getString(data, "cwd");
@@ -3625,7 +3974,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    };
  }
  
-@@ -5407,6 +6020,26 @@
+@@ -5407,6 +6118,26 @@
    return { spawnedBySessionId, spawnedSessionId };
  }
  
@@ -3652,7 +4001,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  function nonEmptyString(value: string | undefined): string | undefined {
    return value === undefined || value === "" ? undefined : value;
  }
-@@ -5461,14 +6094,24 @@
+@@ -5461,14 +6192,24 @@
  
  async function clearParentSession(sessionFile: string): Promise<void> {
    const content = await readFile(sessionFile, "utf8");
@@ -3685,7 +4034,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  }
  
  function clearParentSessionHeader(sessionManager: PiSessionManager): void {
-@@ -5676,6 +6319,33 @@
+@@ -5676,6 +6417,38 @@
  
  const SUBSESSION_NOTIFICATION_MAX_OUTPUT_CHARS = 2000;
  
@@ -3694,6 +4043,11 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
 +
 +/** custom entry type a session appends to claim the work period of the tracked child whose result it waits for. */
 +const SUBSESSION_CLAIM_CUSTOM_TYPE = "pi-web.subsession.claim";
++
++/** custom entry type a session appends to rename the label of its own tracked child. */
++const SUBSESSION_LABEL_CUSTOM_TYPE = "pi-web.subsession.label";
++
++const SUBSESSION_LABEL_MAX_LENGTH = 200;
 +
 +/** Idle time a tracked child must keep before its parent is notified, so a continuation (after compaction, say) joins the same period. */
 +const SUBSESSION_SETTLE_DELAY_MS = 1000;
@@ -3719,7 +4073,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  /** Avoid duplicating a partial result in context when deliberate inspection can return the full output. */
  function formatSubsessionNotificationOutput(childSessionId: string, text: string): string {
    if (text.length > SUBSESSION_NOTIFICATION_MAX_OUTPUT_CHARS) {
-@@ -5684,6 +6354,54 @@
+@@ -5684,6 +6457,54 @@
    return `--- SUBSESSION OUTPUT: ${childSessionId} ---\n${text === "" ? "(no output)" : text}`;
  }
  
@@ -3775,18 +4129,46 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  function finalAssistantText(messages: readonly unknown[]): string {
    for (let i = messages.length - 1; i >= 0; i--) {
 diff -ruN -x .git a/src/server/sessions/sessionRoutes.test.ts b/src/server/sessions/sessionRoutes.test.ts
---- a/src/server/sessions/sessionRoutes.test.ts	2026-12-19 11:01:12.285075419 +0000
-+++ b/src/server/sessions/sessionRoutes.test.ts	2026-12-19 11:01:12.817089986 +0000
+--- a/src/server/sessions/sessionRoutes.test.ts	2026-12-21 11:36:56.808557168 +0000
++++ b/src/server/sessions/sessionRoutes.test.ts	2026-12-21 13:14:42.050720429 +0000
 @@ -34,7 +34,7 @@
  import { PiSessionService, type PiSessionManagerGateway } from "./piSessionService.js";
  import { testModelRuntime } from "./piSessionService.testSupport.js";
  import { SessionNotificationStore } from "./sessionNotificationStore.js";
 -import type { SessionRouteRef, SessionRouteService } from "./sessionService.js";
-+import type { SessionRouteRef, SessionRouteService, StartSessionRequest } from "./sessionService.js";
++import { SESSION_BUSY_MESSAGE, type SessionRouteRef, type SessionRouteService, type StartSessionRequest } from "./sessionService.js";
  import type { ClientSession } from "../types.js";
  import { registerSessionRoutes } from "./sessionRoutes.js";
  import type { NormalizedSessionCleanupRequest } from "./sessionCleanup.js";
-@@ -1183,6 +1183,50 @@
+@@ -878,6 +878,27 @@
+     }
+   });
+ 
++  it("passes idleOnly to the service and answers a busy session with 409", async () => {
++    const routeApp = Fastify({ logger: false });
++    await routeApp.register(fastifyWebsocket);
++    const eventHub = new SessionEventHub();
++    const routeService = new CapturingRouteSessionService();
++    registerSessionRoutes(routeApp, routeService, eventHub);
++
++    try {
++      const accepted = await routeApp.inject({ method: "POST", url: "/sessions/session-1/prompt", payload: { cwd: "/repo", text: "resume", idleOnly: true } });
++      expect(accepted.statusCode).toBe(200);
++      expect(routeService.calls.at(-1)).toEqual({ lookup: { id: "session-1", cwd: resolve("/repo") }, text: "resume", idleOnly: true });
++
++      const busy = await routeApp.inject({ method: "POST", url: "/sessions/session-1/prompt", payload: { cwd: "/repo", text: "busy", idleOnly: true } });
++      expect(busy.statusCode).toBe(409);
++      expect(busy.json()).toEqual({ error: SESSION_BUSY_MESSAGE });
++    } finally {
++      await routeService.dispose();
++      await routeApp.close();
++    }
++  });
++
+   it("forwards prompt attachments and supports the save-attachments route", async () => {
+     const routeApp = Fastify({ logger: false });
+     await routeApp.register(fastifyWebsocket);
+@@ -1183,6 +1204,50 @@
      }
    });
  
@@ -3837,7 +4219,7 @@ diff -ruN -x .git a/src/server/sessions/sessionRoutes.test.ts b/src/server/sessi
    it("rejects malformed bulk mutation bodies before calling the service", async () => {
      const routeApp = Fastify({ logger: false });
      await routeApp.register(fastifyWebsocket);
-@@ -1229,7 +1273,7 @@
+@@ -1229,7 +1294,7 @@
    readonly cancelAskCalls: { lookup: SessionRouteRef; askId: string }[] = [];
    readonly answerDialogCalls: { lookup: SessionRouteRef; dialogId: string; value: ExtensionDialogAnswer }[] = [];
    readonly cancelDialogCalls: { lookup: SessionRouteRef; dialogId: string }[] = [];
@@ -3846,7 +4228,7 @@ diff -ruN -x .git a/src/server/sessions/sessionRoutes.test.ts b/src/server/sessi
    askError: Error | undefined;
    dialogError: Error | undefined;
    reloadError: Error | undefined;
-@@ -1327,8 +1371,8 @@
+@@ -1327,8 +1392,8 @@
  
    list(): never { throw unusedRouteMethod("list"); }
  
@@ -3857,16 +4239,42 @@ diff -ruN -x .git a/src/server/sessions/sessionRoutes.test.ts b/src/server/sessi
      return Promise.resolve({ id: "session-1", path: "/tmp/session-1.jsonl", cwd, created: "2026-06-25T00:00:00.000Z", modified: "2026-06-25T00:00:00.000Z", messageCount: 0, firstMessage: "" });
    }
  
+@@ -1417,8 +1482,9 @@
+   cycleThinkingLevel(): never { throw unusedRouteMethod("cycleThinkingLevel"); }
+   commands(): Promise<[]> { return Promise.resolve([]); }
+ 
+-  prompt(lookup: SessionRouteRef, text: unknown, _streamingBehavior?: unknown, attachments?: unknown): Promise<void> {
+-    this.calls.push(attachments === undefined ? { lookup, text } : { lookup, text, attachments });
++  prompt(lookup: SessionRouteRef, text: unknown, _streamingBehavior?: unknown, attachments?: unknown, options?: { idleOnly?: unknown }): Promise<void> {
++    if (text === "busy") return Promise.reject(new Error(SESSION_BUSY_MESSAGE));
++    this.calls.push({ lookup, text, ...(attachments === undefined ? {} : { attachments }), ...(options?.idleOnly === undefined ? {} : { idleOnly: options.idleOnly }) });
+     return Promise.resolve();
+   }
+ 
 diff -ruN -x .git a/src/server/sessions/sessionRoutes.ts b/src/server/sessions/sessionRoutes.ts
---- a/src/server/sessions/sessionRoutes.ts	2026-12-19 11:01:12.285075419 +0000
-+++ b/src/server/sessions/sessionRoutes.ts	2026-12-19 11:01:12.817089986 +0000
-@@ -1,4 +1,5 @@
+--- a/src/server/sessions/sessionRoutes.ts	2026-12-21 11:36:56.812557261 +0000
++++ b/src/server/sessions/sessionRoutes.ts	2026-12-21 13:14:42.046720333 +0000
+@@ -1,9 +1,10 @@
  import type { FastifyInstance, FastifyReply } from "fastify";
 +import { isAbsolute } from "node:path";
  import { ASK_USER_ID_MAX_LENGTH, ASK_USER_OPTION_LIMIT, ASK_USER_OTHER_TEXT_MAX_LENGTH, ASK_USER_QUESTION_LIMIT, EXTENSION_DIALOG_ID_MAX_LENGTH, EXTENSION_DIALOG_INPUT_MAX_LENGTH, SESSION_TREE_CUSTOM_INSTRUCTIONS_MAX_LENGTH, SESSION_UNREAD_CATALOG_ID_MAX_LENGTH, SESSION_UNREAD_CWD_MAX_LENGTH, SESSION_UNREAD_SESSION_ID_MAX_LENGTH, type AskUserAnswer, type AskUserSubmission, type ExtensionDialogAnswerRequest, type ExtensionDialogCancelRequest, type SessionBulkMutationRequest, type SessionBulkMutationRef, type SessionCleanupRequest, type SessionModelScopeMode, type SessionTreeForkRequest, type SessionTreeNavigateRequest, type SessionTreeSummaryChoice, type SessionUnreadAcknowledgeRequest } from "../../shared/apiTypes.js";
  import { projectBrowserMessageResponse } from "../browserMessageProjection.js";
  import { normalizeRequestCwd } from "../workingDirectory.js";
-@@ -43,14 +44,18 @@
+ import type { SessionEventHub } from "../realtime/sessionEventHub.js";
+-import type { SessionRouteRef, SessionRouteService } from "./sessionService.js";
++import { SESSION_BUSY_MESSAGE, type SessionRouteRef, type SessionRouteService } from "./sessionService.js";
+ import { normalizeSessionCleanupRequest } from "./sessionCleanup.js";
+ 
+ interface SessionQuery {
+@@ -20,6 +21,7 @@
+   text?: unknown;
+   streamingBehavior?: unknown;
+   attachments?: unknown;
++  idleOnly?: unknown;
+ }
+ 
+ interface AttachmentsRequestBody {
+@@ -43,14 +45,18 @@
      }
    });
  
@@ -3887,7 +4295,16 @@ diff -ruN -x .git a/src/server/sessions/sessionRoutes.ts b/src/server/sessions/s
      } catch (error) {
        return reply.code(400).send({ error: errorMessage(error) });
      }
-@@ -697,6 +702,52 @@
+@@ -303,7 +309,7 @@
+   app.post<{ Params: { sessionId: string }; Body: PromptRequestBody | undefined }>(`${prefix}/sessions/:sessionId/prompt`, async (request, reply) => {
+     try {
+       const body = optionalRecord(request.body);
+-      await sessions.prompt(sessionRefFromBody(request.params.sessionId, body), body["text"], body["streamingBehavior"], body["attachments"]);
++      await sessions.prompt(sessionRefFromBody(request.params.sessionId, body), body["text"], body["streamingBehavior"], body["attachments"], { idleOnly: body["idleOnly"] });
+       return { accepted: true };
+     } catch (error) {
+       return reply.code(mutationErrorStatus(error)).send({ error: errorMessage(error) });
+@@ -697,6 +703,52 @@
    return value;
  }
  
@@ -3940,13 +4357,26 @@ diff -ruN -x .git a/src/server/sessions/sessionRoutes.ts b/src/server/sessions/s
  function requireNullableString(record: Record<string, unknown>, field: string): string | null {
    if (!Object.hasOwn(record, field)) throw new Error(`${field} field is required`);
    const value = record[field];
+@@ -749,7 +801,8 @@
+   return error instanceof Error ? error.message : String(error);
+ }
+ 
+-function mutationErrorStatus(error: unknown): 400 | 404 {
++function mutationErrorStatus(error: unknown): 400 | 404 | 409 {
++  if (errorMessage(error) === SESSION_BUSY_MESSAGE) return 409;
+   return isSessionNotFoundError(error) ? 404 : 400;
+ }
+ 
 diff -ruN -x .git a/src/server/sessions/sessionService.ts b/src/server/sessions/sessionService.ts
---- a/src/server/sessions/sessionService.ts	2026-12-19 11:01:12.285075419 +0000
-+++ b/src/server/sessions/sessionService.ts	2026-12-19 11:01:12.817089986 +0000
-@@ -40,6 +40,13 @@
+--- a/src/server/sessions/sessionService.ts	2026-12-21 11:36:56.812557261 +0000
++++ b/src/server/sessions/sessionService.ts	2026-12-21 13:14:42.046720333 +0000
+@@ -40,6 +40,16 @@
  
  export type SessionRouteRef = ClientSessionRef;
  
++/** The error of an idle-only prompt to a session that works, has queued input or a prompt accepted but not started. */
++export const SESSION_BUSY_MESSAGE = "Session is busy";
++
 +export interface StartSessionRequest {
 +  startupToken?: string;
 +  sessionFile?: string;
@@ -3957,7 +4387,7 @@ diff -ruN -x .git a/src/server/sessions/sessionService.ts b/src/server/sessions/
  /**
   * Route-facing session contract for PI WEB's HTTP/WebSocket API.
   *
-@@ -52,9 +59,11 @@
+@@ -52,9 +62,11 @@
    /**
     * Create a session. `startupToken` is an opaque label the caller supplies so
     * it can recognise this construction's startup progress reports; the service
@@ -3971,9 +4401,19 @@ diff -ruN -x .git a/src/server/sessions/sessionService.ts b/src/server/sessions/
    messages(ref: SessionRouteRef, page?: { before?: number; limit?: number }): Promise<ClientMessagePage>;
    status(ref: SessionRouteRef): Promise<ClientSessionStatus>;
    streamSnapshot(ref: SessionRouteRef): Promise<SessionStreamSnapshot>;
+@@ -85,7 +97,8 @@
+   setThinkingLevel(ref: SessionRouteRef, level: string): Promise<ClientSessionStatus>;
+   cycleThinkingLevel(ref: SessionRouteRef): Promise<ClientSessionStatus>;
+   commands(ref: SessionRouteRef): Promise<ClientCommand[]>;
+-  prompt(ref: SessionRouteRef, text: unknown, streamingBehavior?: unknown, attachments?: unknown): Promise<void>;
++  /** With `options.idleOnly` a session that is not idle refuses with `SESSION_BUSY_MESSAGE` and gets nothing. */
++  prompt(ref: SessionRouteRef, text: unknown, streamingBehavior?: unknown, attachments?: unknown, options?: { idleOnly?: unknown }): Promise<void>;
+   saveAttachments(ref: SessionRouteRef, attachments: unknown, folder?: string): Promise<SavedPromptAttachment[]>;
+   cleanupPreview(request: NormalizedSessionCleanupRequest): Promise<ClientSessionCleanupPreviewResponse>;
+   cleanup(request: NormalizedSessionCleanupRequest): Promise<ClientSessionCleanupExecuteResponse>;
 diff -ruN -x .git a/src/server/sessions/spawnSubsessionTool.test.ts b/src/server/sessions/spawnSubsessionTool.test.ts
---- a/src/server/sessions/spawnSubsessionTool.test.ts	2026-12-19 11:01:11.321049020 +0000
-+++ b/src/server/sessions/spawnSubsessionTool.test.ts	2026-12-19 11:01:12.817089986 +0000
+--- a/src/server/sessions/spawnSubsessionTool.test.ts	2026-12-21 11:36:55.936536830 +0000
++++ b/src/server/sessions/spawnSubsessionTool.test.ts	2026-12-21 11:36:57.148565097 +0000
 @@ -222,6 +222,28 @@
      expect(result.terminate).toBeUndefined();
    });
@@ -4004,8 +4444,8 @@ diff -ruN -x .git a/src/server/sessions/spawnSubsessionTool.test.ts b/src/server
      const partial = { sessionId: "child-1", cwd: "/repos/a", status: "working" as const, finalText: "SECRET PARTIAL OUTPUT", messageCount: 4 };
      const check = vi.fn(() => Promise.resolve(partial));
 diff -ruN -x .git a/src/server/sessions/spawnSubsessionTool.ts b/src/server/sessions/spawnSubsessionTool.ts
---- a/src/server/sessions/spawnSubsessionTool.ts	2026-12-19 11:01:11.969066766 +0000
-+++ b/src/server/sessions/spawnSubsessionTool.ts	2026-12-19 11:01:12.817089986 +0000
+--- a/src/server/sessions/spawnSubsessionTool.ts	2026-12-21 11:36:56.524550544 +0000
++++ b/src/server/sessions/spawnSubsessionTool.ts	2026-12-21 11:36:57.148565097 +0000
 @@ -59,6 +59,7 @@
    sessionId: string;
    cwd: string;
@@ -4048,9 +4488,9 @@ diff -ruN -x .git a/src/server/sessions/spawnSubsessionTool.ts b/src/server/sess
          content: [{ type: "text", text }],
          details: result,
 diff -ruN -x .git a/src/shared/apiTypes.ts b/src/shared/apiTypes.ts
---- a/src/shared/apiTypes.ts	2026-12-19 11:01:12.293075637 +0000
-+++ b/src/shared/apiTypes.ts	2026-12-19 12:51:07.204968732 +0000
-@@ -81,6 +81,23 @@
+--- a/src/shared/apiTypes.ts	2026-12-21 11:36:56.812557261 +0000
++++ b/src/shared/apiTypes.ts	2026-12-21 13:14:42.046720333 +0000
+@@ -81,6 +81,33 @@
   */
  export const PI_WEB_CAPABILITIES = {
    pluginLifecycle: "plugins.lifecycle",
@@ -4071,13 +4511,23 @@ diff -ruN -x .git a/src/shared/apiTypes.ts b/src/shared/apiTypes.ts
 +   * history, never reopen an `ask_user`, count as its work or become its output.
 +   */
 +  sessionsCreateFromFileHistory: "sessions.create.from-file.history",
++  /**
++   * `POST /sessions/:id/prompt` takes `idleOnly: true`: a session that works, has queued input or a prompt
++   * accepted but not started answers 409 and gets nothing, so the caller starts a run of an idle session or none.
++   */
++  sessionsPromptIdleOnly: "sessions.prompt.idle-only",
++  /**
++   * A session renames its tracked child with a `pi-web.subsession.label` entry: one its open runtime appends
++   * renames the child at once, and the latest one in its file names the child again after a restart.
++   */
++  subsessionsLabel: "subsessions.label",
  } as const;
  
  export type PiWebCapability = typeof PI_WEB_CAPABILITIES[keyof typeof PI_WEB_CAPABILITIES];
 diff -ruN -x .git a/src/shared/capabilities.ts b/src/shared/capabilities.ts
---- a/src/shared/capabilities.ts	2026-12-19 11:01:11.341049567 +0000
-+++ b/src/shared/capabilities.ts	2026-12-19 12:51:07.204968732 +0000
-@@ -13,12 +13,19 @@
+--- a/src/shared/capabilities.ts	2026-12-21 11:36:55.952537204 +0000
++++ b/src/shared/capabilities.ts	2026-12-21 13:14:42.046720333 +0000
+@@ -13,12 +13,23 @@
    PI_WEB_CAPABILITIES.pluginLifecycle,
  ] as const satisfies readonly PiWebCapability[];
  
@@ -4086,6 +4536,8 @@ diff -ruN -x .git a/src/shared/capabilities.ts b/src/shared/capabilities.ts
 +  PI_WEB_CAPABILITIES.sessionsCreateFromFile,
 +  PI_WEB_CAPABILITIES.subsessionsClaim,
 +  PI_WEB_CAPABILITIES.sessionsCreateFromFileHistory,
++  PI_WEB_CAPABILITIES.sessionsPromptIdleOnly,
++  PI_WEB_CAPABILITIES.subsessionsLabel,
 +] as const satisfies readonly PiWebCapability[];
  
  // Populated entries map each capability to the components that must both
@@ -4095,6 +4547,8 @@ diff -ruN -x .git a/src/shared/capabilities.ts b/src/shared/capabilities.ts
 +  [PI_WEB_CAPABILITIES.sessionsCreateFromFile]: ["sessiond"],
 +  [PI_WEB_CAPABILITIES.subsessionsClaim]: ["sessiond"],
 +  [PI_WEB_CAPABILITIES.sessionsCreateFromFileHistory]: ["sessiond"],
++  [PI_WEB_CAPABILITIES.sessionsPromptIdleOnly]: ["sessiond"],
++  [PI_WEB_CAPABILITIES.subsessionsLabel]: ["sessiond"],
  } as const satisfies Record<PiWebCapability, readonly PiWebServiceComponent[]>;
  
  export function isPiWebCapability(value: unknown): value is PiWebCapability {
