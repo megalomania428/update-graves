@@ -1,0 +1,1509 @@
+diff -ruN -x .git a/src/extension/control-notices.ts b/src/extension/control-notices.ts
+--- a/src/extension/control-notices.ts	2026-12-22 15:24:14.649384941 +0000
++++ b/src/extension/control-notices.ts	2026-12-22 15:34:47.456512983 +0000
+@@ -10,6 +10,8 @@
+ 	asyncDir?: string;
+ 	childIntercomTarget?: string;
+ 	noticeText?: string;
++	/** RPC `callerOwned`: a visible notice that never starts a turn. */
++	callerOwned?: boolean;
+ }
+ 
+ export function controlNoticeTarget(details: SubagentControlMessageDetails): string | undefined {
+@@ -37,7 +39,7 @@
+ 			display: true,
+ 			details: { ...input.details, childIntercomTarget, noticeText },
+ 		},
+-		{ triggerTurn: input.details.source === "async" },
++		{ triggerTurn: input.details.source === "async" && input.details.callerOwned !== true },
+ 	);
+ }
+ 
+diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
+--- a/src/extension/index.ts	2026-12-22 15:34:47.340510199 +0000
++++ b/src/extension/index.ts	2026-12-22 15:34:47.456512983 +0000
+@@ -768,6 +768,7 @@
+ 		getContext: () => state.lastUiContext,
+ 		execute: (id, params, signal, onUpdate, ctx) => executor.executePublic(id, params, signal, onUpdate, ctx),
+ 		state,
++		supervisorReply: (input) => supervisorChannel.reply(input),
+ 	});
+ 
+ 
+@@ -1155,7 +1156,8 @@
+ 
+ 	pi.on("session_compact", (event) => {
+ 		if (event.reason !== "manual") return;
+-		const hasActiveAsyncWork = [...state.asyncJobs.values()].some((job) => job.status === "queued" || job.status === "running");
++		// The calling code owns its runs: they never start a turn of the parent's model, also not after a compaction.
++		const hasActiveAsyncWork = [...state.asyncJobs.values()].some((job) => !job.callerOwned && (job.status === "queued" || job.status === "running"));
+ 		if (!hasActiveAsyncWork || !withLastUiContext(() => true)) return;
+ 		pi.sendMessage(
+ 			{
+diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
+--- a/src/extension/rpc.ts	2026-12-22 15:24:14.653385037 +0000
++++ b/src/extension/rpc.ts	2026-12-22 15:34:47.456512983 +0000
+@@ -7,6 +7,7 @@
+ import { reconcileAsyncRun } from "../runs/background/stale-run-reconciler.ts";
+ import type { SubagentParamsLike } from "../runs/foreground/subagent-executor.ts";
+ import { resolveCurrentSessionId } from "../shared/session-identity.ts";
++import { markCallerOwnedRequest } from "../shared/caller-owned.ts";
+ import {
+ 	type AsyncJobStep,
+ 	type Details,
+@@ -16,6 +17,7 @@
+ 	SUBAGENT_ASYNC_COMPLETE_EVENT,
+ 	SUBAGENT_CHILD_STATUS_EVENT,
+ 	SUBAGENT_PROCESS_TERMINAL_EVENT,
++	SUBAGENT_SUPERVISOR_REQUEST_EVENT,
+ 	SUBAGENT_LIFECYCLE_ARTIFACT_VERSION,
+ 	type SubagentChildStatusEvent,
+ } from "../shared/types.ts";
+@@ -31,7 +33,7 @@
+ export const SUBAGENT_RPC_READY_EVENT = "subagents:rpc:v1:ready";
+ export const SUBAGENT_RPC_REPLY_EVENT_PREFIX = "subagents:rpc:v1:reply:";
+ 
+-export const SUBAGENT_RPC_METHODS = ["ping", "status", "manage", "spawn", "steer", "interrupt", "stop", "resume"] as const;
++export const SUBAGENT_RPC_METHODS = ["ping", "status", "manage", "spawn", "steer", "interrupt", "stop", "resume", "reply"] as const;
+ export type SubagentRpcMethod = typeof SUBAGENT_RPC_METHODS[number];
+ 
+ export interface SubagentRpcRequestEnvelope {
+@@ -174,6 +176,13 @@
+ 
+ type StatusRpcParams = Pick<SubagentParamsLike, "id" | "runId" | "dir" | "index" | "view" | "lines">;
+ 
++/** A reply of the calling code to a pending supervisor request of one of its runs. */
++export interface SupervisorReplyInput {
++	runId: string;
++	replyTo: string;
++	message: string;
++}
++
+ function buildFleetStatus(
+ 	state: SubagentState | undefined,
+ 	keyState: FleetKeyState,
+@@ -317,6 +326,8 @@
+ 	now?: () => number;
+ 	/** Native live state, projected into the optional public fleet-status capability. */
+ 	state?: SubagentState;
++	/** Answers a pending supervisor request (RPC `reply`); throws when there is no such request. */
++	supervisorReply?: (input: SupervisorReplyInput) => { replyTo: string; runId: string; agent: string };
+ }
+ 
+ class SubagentRpcError extends Error {
+@@ -456,6 +467,8 @@
+ 			launchResolvedExtensions: { version: 1, source: "launch-resolved" },
+ 			runtimeAcknowledgedExtensions: { version: 1, source: "child-runtime", event: "subagent:acknowledge-extension" },
+ 			processTerminalProof: { version: 1, lifecycleArtifactVersion: SUBAGENT_LIFECYCLE_ARTIFACT_VERSION },
++			callerOwnedRuns: true,
++			supervisorReply: true,
+ 		},
+ 		events: {
+ 			ready: SUBAGENT_RPC_READY_EVENT,
+@@ -464,6 +477,7 @@
+ 			asyncComplete: SUBAGENT_ASYNC_COMPLETE_EVENT,
+ 			childStatus: SUBAGENT_CHILD_STATUS_EVENT,
+ 			processTerminal: SUBAGENT_PROCESS_TERMINAL_EVENT,
++			supervisorRequest: SUBAGENT_SUPERVISOR_REQUEST_EVENT,
+ 		},
+ 		session: sessionData(ctx),
+ 	};
+@@ -511,8 +525,19 @@
+ 	return output;
+ }
+ 
++function callerOwnedOption(input: Record<string, unknown>, method: SubagentRpcMethod): boolean {
++	if (input.callerOwned !== undefined && typeof input.callerOwned !== "boolean") {
++		throw new SubagentRpcError("invalid_params", `RPC ${method} callerOwned must be a boolean.`);
++	}
++	return input.callerOwned === true;
++}
++
+ function spawnParams(params: unknown): SubagentParamsLike {
+-	const input = assertRecordParams(params, "spawn");
++	const { callerOwned: _callerOwned, ...input } = assertRecordParams(params, "spawn");
++	const callerOwned = callerOwnedOption({ callerOwned: _callerOwned }, "spawn");
++	if (callerOwned && (input.workflowScript !== undefined || input.workflowScriptPath !== undefined || input.workflow !== undefined)) {
++		throw new SubagentRpcError("invalid_params", "RPC spawn callerOwned supports single-agent runs only.");
++	}
+ 	const normalized = normalizePublicSubagentExecution(input);
+ 	if (!normalized.ok) throw new SubagentRpcError("invalid_params", normalized.error);
+ 	if (normalized.params.action !== undefined) {
+@@ -521,7 +546,8 @@
+ 	if (input.async === false) {
+ 		throw new SubagentRpcError("invalid_params", "RPC spawn only supports detached async launches; omit async or set async: true.");
+ 	}
+-	return { ...(normalized.params as SubagentParamsLike), async: true };
++	const output: SubagentParamsLike = { ...(normalized.params as SubagentParamsLike), async: true };
++	return callerOwned ? markCallerOwnedRequest(output) : output;
+ }
+ 
+ function steerParams(params: unknown): SubagentParamsLike {
+@@ -550,12 +576,32 @@
+ 		throw new SubagentRpcError("invalid_params", "RPC resume output must be a non-empty path.");
+ 	if (input.outputMode !== undefined && input.outputMode !== "file-only")
+ 		throw new SubagentRpcError("invalid_params", "RPC resume supports only file-only output mode.");
+-	return {
++	const callerOwned = callerOwnedOption(input, "resume");
++	const output: SubagentParamsLike = {
+ 		action: "resume",
+ 		...target,
+ 		message: input.message.trim(),
+ 		...(typeof input.output === "string" ? { output: input.output.trim(), outputMode: "file-only" } : {}),
+ 	};
++	return callerOwned ? markCallerOwnedRequest(output) : output;
++}
++
++function replyToSupervisor(params: unknown, options: RegisterSubagentRpcBridgeOptions): { replyTo: string; runId: string; agent: string } {
++	const input = assertRecordParams(params, "reply");
++	for (const field of ["runId", "replyTo", "message"] as const) {
++		const value = input[field];
++		if (typeof value !== "string" || !value.trim() || (field !== "message" && /[\r\n]/.test(value))) {
++			throw new SubagentRpcError("invalid_params", `RPC reply requires a non-empty ${field}.`);
++		}
++	}
++	if (!options.supervisorReply) throw new SubagentRpcError("unsupported_method", "RPC reply is not available in this runtime.");
++	try {
++		return options.supervisorReply({ runId: (input.runId as string).trim(), replyTo: (input.replyTo as string).trim(), message: (input.message as string).trim() });
++	} catch (error) {
++		const message = error instanceof Error ? error.message : String(error);
++		// A missing request or a request of another run is the caller's mistake; a reply that could not be written is not.
++		throw new SubagentRpcError(/^No pending supervisor request|belongs to run/.test(message) ? "not_found" : "execution_failed", message);
++	}
+ }
+ 
+ function stopAsyncRun(
+@@ -765,6 +811,9 @@
+ 	if (request.method === "resume") {
+ 		return executeChecked(options, ctx, request.requestId, request.method, resumeParams(request.params));
+ 	}
++	if (request.method === "reply") {
++		return replyToSupervisor(request.params, options);
++	}
+ 	throw new SubagentRpcError("unsupported_method", `Unsupported subagent RPC method: ${String(request.method)}`);
+ }
+ 
+diff -ruN -x .git a/src/extension/steering-notices.ts b/src/extension/steering-notices.ts
+--- a/src/extension/steering-notices.ts	2026-12-22 15:24:14.653385037 +0000
++++ b/src/extension/steering-notices.ts	2026-12-22 15:34:47.456512983 +0000
+@@ -7,6 +7,8 @@
+ 	source?: "async";
+ 	asyncDir?: string;
+ 	noticeText?: string;
++	/** RPC `callerOwned`: a visible notice that never starts a turn. */
++	callerOwned?: boolean;
+ }
+ 
+ export function formatSteeringNotice(details: Pick<SubagentSteeringMessageDetails, "runId" | "requestId" | "state" | "message">): string {
+@@ -31,5 +33,5 @@
+ 		content: noticeText,
+ 		display: true,
+ 		details: { ...input.details, noticeText },
+-	}, { triggerTurn: true });
++	}, { triggerTurn: input.details.callerOwned !== true });
+ }
+diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/native-supervisor-channel.ts
+--- a/src/intercom/native-supervisor-channel.ts	2026-12-22 15:34:47.344510296 +0000
++++ b/src/intercom/native-supervisor-channel.ts	2026-12-22 15:34:47.460513079 +0000
+@@ -5,7 +5,7 @@
+ import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+ import { Type } from "typebox";
+ import type { ChildSupervisorMetadata } from "../runs/shared/child-runtime-config.ts";
+-import { INTERCOM_DETACH_REQUEST_EVENT, POLL_INTERVAL_MS, TEMP_ROOT_DIR, type ControlEvent, type IntercomEventBus, type SubagentState } from "../shared/types.ts";
++import { INTERCOM_DETACH_REQUEST_EVENT, POLL_INTERVAL_MS, SUBAGENT_SUPERVISOR_REQUEST_EVENT, TEMP_ROOT_DIR, type ControlEvent, type IntercomEventBus, type SubagentState } from "../shared/types.ts";
+ import { writeAtomicJson } from "../shared/atomic-json.ts";
+ import { shouldUseNativeFsWatch } from "../shared/watch-strategy.ts";
+ import {
+@@ -98,6 +98,8 @@
+ 	/** Retained scheduled states for the current runtime owner, never foreign owners. */
+ 	getCurrentOwnerStates?: () => Iterable<SubagentState>;
+ 	platform?: NodeJS.Platform;
++	/** Whether a run without a native async job (a PI WEB hosted child) is caller-owned. */
++	isCallerOwnedRun?: (runId: string) => boolean;
+ 	watch?: SupervisorWatch;
+ 	timers?: Pick<typeof globalThis, "setInterval" | "clearInterval" | "setImmediate" | "clearImmediate">;
+ }
+@@ -633,6 +635,8 @@
+ 	dispose: () => void;
+ 	pending: Map<string, PendingSupervisorRequest>;
+ 	getSupervisorRequestState: (event: ControlEvent) => SupervisorRequestState;
++	/** The calling code answers a pending request (RPC `reply`); throws when there is no such request. */
++	reply: (input: { runId: string; replyTo: string; message: string }) => { replyTo: string; runId: string; agent: string };
+ } {
+ 	const watch = deps.watch ?? fs.watch;
+ 	const timers = deps.timers ?? globalThis;
+@@ -642,6 +646,9 @@
+ 		}
+ 		return state;
+ 	};
++	/** A request of a caller-owned run goes to the calling code: a visible record without a turn and an event. */
++	const callerOwnedRun = (request: SupervisorRequest): boolean =>
++		runState(request).asyncJobs.get(request.runId)?.callerOwned === true || deps.isCallerOwnedRun?.(request.runId) === true;
+ 	const pending = new Map<string, PendingSupervisorRequest>();
+ 	const requestCorrelations = new Map<string, SupervisorRequestCorrelation>();
+ 	const correlationKey = (request: { runId: string; agent: string; childIndex: number; toolCallId?: string }): string | undefined => {
+@@ -759,6 +766,7 @@
+ 			rememberPendingRequest(request);
+ 			pending.set(request.id, request);
+ 			markForegroundSupervisorAttention(request, state);
++			const callerOwned = callerOwnedRun(request);
+ 			// The ask is already queued above. A sendMessage failure (no UI, stale context) must not
+ 			// lose it, and must not abort the loop before the remaining asks register.
+ 			try {
+@@ -779,10 +787,24 @@
+ 						requestBody: request.message,
+ 						replyHint: supervisorReplyHint(request.id),
+ 					},
+-				}, { triggerTurn: true });
++				}, { triggerTurn: !callerOwned });
+ 			} catch (error) {
+ 				console.error(`Failed to surface supervisor request ${request.id} as a user turn:`, error);
+ 			}
++			if (callerOwned) {
++				(pi as { events?: IntercomEventBus }).events?.emit(SUBAGENT_SUPERVISOR_REQUEST_EVENT, {
++					requestId: request.id,
++					// RPC `reply` takes this value as its `replyTo`.
++					replyTo: request.id,
++					runId: request.runId,
++					agent: request.agent,
++					childIndex: request.childIndex,
++					reason: request.reason,
++					message: request.message,
++					...(request.interview !== undefined ? { interview: request.interview } : {}),
++					expiresAt: requestExpiresAt(request, Date.now()),
++				});
++			}
+ 			(pi as { events?: IntercomEventBus }).events?.emit(INTERCOM_DETACH_REQUEST_EVENT, {
+ 				requestId: request.id,
+ 				runId: request.runId,
+@@ -854,6 +876,18 @@
+ 
+ 	return {
+ 		registerTools: registerParentTools,
++		reply: (input) => {
++			poll();
++			const request = pending.get(input.replyTo);
++			if (!request || !request.expectsReply) throw new Error(`No pending supervisor request found for replyTo '${input.replyTo}'.`);
++			if (request.runId !== input.runId) throw new Error(`Supervisor request ${input.replyTo} belongs to run ${request.runId}, not ${input.runId}.`);
++			const reply = writeReply(request, input.message);
++			appendSupervisorReplyEntry(pi, request, reply);
++			observeRequestLifecycle(request, "resolved");
++			pending.delete(request.id);
++			clearForegroundSupervisorAttention(request, pending, state);
++			return { replyTo: request.id, runId: request.runId, agent: request.agent };
++		},
+ 		activateTransport: () => {
+ 			if (!started) return;
+ 			poll();
+diff -ruN -x .git a/src/runs/background/async-execution.ts b/src/runs/background/async-execution.ts
+--- a/src/runs/background/async-execution.ts	2026-12-22 15:24:14.661385228 +0000
++++ b/src/runs/background/async-execution.ts	2026-12-22 15:34:47.460513079 +0000
+@@ -324,6 +324,8 @@
+ 	workflowKey?: string;
+ 	lane?: WorkflowLaneMetadata;
+ 	workflowAwaitAsync?: boolean;
++	/** RPC `callerOwned`: recorded in the status, the runner config, the results and the recovery descriptor. */
++	callerOwned?: boolean;
+ 	activeAsyncCapacity?: ActiveAsyncCapacityHandle;
+ 	externalJobFollowUp?: {
+ 		sourceRunId: string;
+@@ -2045,6 +2047,7 @@
+ 		...(artifactsDir ? { artifactsDir } : {}),
+ 		artifactConfig,
+ 		...(capabilityCeiling ? { capabilityCeiling } : {}),
++		...(params.callerOwned ? { callerOwned: true as const } : {}),
+ 	};
+ 	if (!externalRunner) {
+ 		try {
+@@ -2154,6 +2157,7 @@
+ 				controlIntercomTarget,
+ 				childIntercomTargets: childIntercomTarget ? [childIntercomTarget(agent, 0)] : undefined,
+ 				resultMode: "single",
++				...(params.callerOwned ? { callerOwned: true as const } : {}),
+ 				launchContractDigest,
+ 				launchResolvedExtensions,
+ 				runFanoutBudget,
+@@ -2177,6 +2181,7 @@
+ 				runId: id,
+ 				...(ctx.currentSessionId ? { sessionId: ctx.currentSessionId } : {}),
+ 				...(initialCompletionOwnerId ? { completionOwnerId: initialCompletionOwnerId } : {}),
++				...(params.callerOwned ? { callerOwned: true as const } : {}),
+ 				mode: "single",
+ 				state: "running",
+ 				startedAt: initialStatusAt,
+@@ -2251,6 +2256,7 @@
+ 			pid: spawnResult.pid,
+ 			sessionId: ctx.currentSessionId,
+ 			completionOwnerId: ctx.completionOwnerId ?? currentCompletionOwnerId(),
++			...(params.callerOwned ? { callerOwned: true as const } : {}),
+ 			mode: "single",
+ 			agent,
+ 			task: task?.trim() ? PROMPT_REDACTED : undefined,
+diff -ruN -x .git a/src/runs/background/async-job-tracker.ts b/src/runs/background/async-job-tracker.ts
+--- a/src/runs/background/async-job-tracker.ts	2026-12-22 15:24:14.661385228 +0000
++++ b/src/runs/background/async-job-tracker.ts	2026-12-22 15:34:47.460513079 +0000
+@@ -165,6 +165,7 @@
+ 			toolCallId: run.toolCallId,
+ 			status: run.state,
+ 			sessionId: run.sessionId,
++			...(run.callerOwned ? { callerOwned: true as const } : {}),
+ 			activityState: run.activityState,
+ 			lastActivityAt: run.lastActivityAt,
+ 			currentTool: run.currentTool,
+@@ -295,7 +296,7 @@
+ 							if (now - seenAt > 10 * 60 * 1000 || steeringNoticeSeen.size > 200) steeringNoticeSeen.delete(seenKey);
+ 						}
+ 					}
+-					pi.events.emit(SUBAGENT_STEERING_NOTICE_EVENT, { ...notice, source: "async", asyncDir: job.asyncDir, noticeText: notice.message });
++					pi.events.emit(SUBAGENT_STEERING_NOTICE_EVENT, { ...notice, source: "async", asyncDir: job.asyncDir, noticeText: notice.message, ...(job.callerOwned ? { callerOwned: true } : {}) });
+ 					return;
+ 				}
+ 				if ((parsed as { type?: unknown }).type !== "subagent.control") return;
+@@ -316,11 +317,13 @@
+ 					asyncDir: job.asyncDir,
+ 					childIntercomTarget: record.childIntercomTarget,
+ 					noticeText: record.noticeText ?? formatControlNoticeMessage(record.event, record.childIntercomTarget),
++					...(job.callerOwned ? { callerOwned: true } : {}),
+ 				};
+ 				if (record.channels.includes("event")) {
+ 					pi.events.emit(SUBAGENT_CONTROL_EVENT, payload);
+ 				}
+-				if (record.event.type !== "active_long_running" && record.channels.includes("intercom") && record.intercom?.to && record.intercom.message) {
++				// The intercom relay wakes its target: a caller-owned run reports to its code through the event alone.
++				if (!job.callerOwned && record.event.type !== "active_long_running" && record.channels.includes("intercom") && record.intercom?.to && record.intercom.message) {
+ 					pi.events.emit(SUBAGENT_CONTROL_INTERCOM_EVENT, {
+ 						...payload,
+ 						to: record.intercom.to,
+@@ -426,6 +429,7 @@
+ 					pid: job.pid,
+ 					sessionId: job.sessionId,
+ 					completionOwnerId: job.completionOwnerId,
++					...(job.callerOwned ? { callerOwned: true as const } : {}),
+ 					mode: job.mode,
+ 					agents: job.agents,
+ 					chainStepCount: job.chainStepCount,
+@@ -707,6 +711,7 @@
+ 			pid: typeof info.pid === "number" ? info.pid : undefined,
+ 			...(typeof info.sessionId === "string" ? { sessionId: info.sessionId } : {}),
+ 			...(typeof info.completionOwnerId === "string" ? { completionOwnerId: info.completionOwnerId } : {}),
++			...(info.callerOwned === true ? { callerOwned: true as const } : {}),
+ 			mode: info.mode ?? (info.chain ? "chain" : "single"),
+ 			description: info.goal ?? info.task,
+ 			agents,
+diff -ruN -x .git a/src/runs/background/async-resume.ts b/src/runs/background/async-resume.ts
+--- a/src/runs/background/async-resume.ts	2026-12-22 15:24:14.665385323 +0000
++++ b/src/runs/background/async-resume.ts	2026-12-22 15:34:47.460513079 +0000
+@@ -60,6 +60,8 @@
+ 	launchContractDigest?: string;
+ 	runner?: NonNullable<AsyncStatus["steps"]>[number]["runner"];
+ 	externalJob?: NonNullable<AsyncStatus["steps"]>[number]["externalJob"];
++	/** RPC `callerOwned`: the status, the recovery descriptor or the result file of the run records the option. */
++	callerOwned?: boolean;
+ };
+ 
+ interface AsyncResultFile {
+@@ -77,6 +79,7 @@
+ 	thinking?: string;
+ 	launchContractDigest?: string;
+ 	capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
++	callerOwned?: boolean;
+ 	results?: Array<{ agent?: string; sessionName?: string; success?: boolean; sessionFile?: string; intercomTarget?: string; model?: string; thinking?: string; launchContractDigest?: string; capabilityCeiling?: ResolvedSubagentCapabilityCeiling }>;
+ }
+ 
+@@ -141,6 +144,7 @@
+ 		launchContractDigest: validateOptionalString(data, "launchContractDigest", resultPath),
+ 		...(data.capabilityCeiling === undefined ? {} : { capabilityCeiling: parseSubagentCapabilityCeiling(data.capabilityCeiling, `async result file '${resultPath}' capabilityCeiling`) }),
+ 		...(typeof success === "boolean" ? { success } : {}),
++		...(data.callerOwned === true ? { callerOwned: true } : {}),
+ 		...(results ? { results } : {}),
+ 	};
+ }
+@@ -327,6 +331,7 @@
+ 		"launchResolvedExtensions", "runFanoutBudget", "lane", "baseRef",
+ 		"extensionBindings",
+ 		"requiredExtensions",
++		"callerOwned",
+ 	]);
+ 	for (const field of Object.keys(parsed)) {
+ 		if (!allowedFields.has(field)) throw new Error(`Invalid async recovery descriptor '${descriptorPath}': unknown field '${field}'.`);
+@@ -473,6 +478,8 @@
+ 	validateStatusForResume(status, location.asyncDir ? path.join(location.asyncDir, "status.json") : "status.json");
+ 	const recoveryDescriptor = readAsyncRecoveryDescriptor(location.asyncDir ?? undefined);
+ 	const result = location.resultPath ? readResultFile(location.resultPath) : undefined;
++	// The run directory goes with retention while the result file stays: any witness of the option counts.
++	const callerOwned = status?.callerOwned === true || recoveryDescriptor?.callerOwned === true || result?.callerOwned === true;
+ 	const runId = status?.runId ?? result?.runId ?? result?.id ?? location.resolvedId ?? (location.asyncDir ? path.basename(location.asyncDir) : "unknown");
+ 	const mode = resumeTargetMode(status, result);
+ 	if (options.sessionId && ((status && status.sessionId !== options.sessionId) || (result && result.sessionId !== options.sessionId))) {
+@@ -515,6 +522,7 @@
+ 					...(capabilityCeiling ? { capabilityCeiling } : {}),
+ 					...(selectedStep.thinkingCeiling ? { thinkingCeiling: selectedStep.thinkingCeiling } : {}),
+ 					...(recoveryDescriptor ? { recoveryDescriptor } : {}),
++					...(callerOwned ? { callerOwned: true } : {}),
+ 				};
+ 			}
+ 			if (selectedStep?.status === "pending") throw new Error(`Async run '${runId}' child ${requestedIndex} is pending and has not started yet. Wait for it to run or complete before resuming.`);
+@@ -547,6 +555,7 @@
+ 				...(capabilityCeiling ? { capabilityCeiling } : {}),
+ 				...(selected.step.thinkingCeiling ? { thinkingCeiling: selected.step.thinkingCeiling } : {}),
+ 				...(recoveryDescriptor ? { recoveryDescriptor } : {}),
++				...(callerOwned ? { callerOwned: true } : {}),
+ 			};
+ 		}
+ 	}
+@@ -598,6 +607,7 @@
+ 		...(capabilityCeiling ? { capabilityCeiling } : {}),
+ 		...(thinkingCeiling ? { thinkingCeiling } : {}),
+ 		...(recoveryDescriptor ? { recoveryDescriptor } : {}),
++		...(callerOwned ? { callerOwned: true } : {}),
+ 	};
+ }
+ 
+diff -ruN -x .git a/src/runs/background/async-status.ts b/src/runs/background/async-status.ts
+--- a/src/runs/background/async-status.ts	2026-12-22 15:24:14.665385323 +0000
++++ b/src/runs/background/async-status.ts	2026-12-22 15:34:47.460513079 +0000
+@@ -96,6 +96,7 @@
+ 	asyncDir: string;
+ 	toolCallId?: string;
+ 	sessionId?: string;
++	callerOwned?: true;
+ 	state: "queued" | "running" | "complete" | "failed" | "partial" | "paused" | "stopped" | "rejected";
+ 	error?: string;
+ 	activityState?: ActivityState;
+@@ -402,6 +403,7 @@
+ 		asyncDir,
+ 		...(status.toolCallId ? { toolCallId: status.toolCallId } : {}),
+ 		...(status.sessionId ? { sessionId: status.sessionId } : {}),
++		...(status.callerOwned === true ? { callerOwned: true as const } : {}),
+ 		state: status.state,
+ 		...(status.error ? { error: status.error } : {}),
+ 		activityState,
+diff -ruN -x .git a/src/runs/background/notify.ts b/src/runs/background/notify.ts
+--- a/src/runs/background/notify.ts	2026-12-22 15:24:14.669385417 +0000
++++ b/src/runs/background/notify.ts	2026-12-22 15:34:47.460513079 +0000
+@@ -129,6 +129,8 @@
+ 	parallelHandoff?: ParallelHandoffReference;
+ 	scheduleOrigin?: ScheduleOrigin;
+ 	asyncDir?: string;
++	/** RPC `callerOwned`: a visible record that never starts a turn. */
++	callerOwned?: boolean;
+ }
+ 
+ interface NotifyTimerApi {
+@@ -518,6 +520,7 @@
+ 	sessionId: string;
+ 	completionOwnerId: unknown;
+ 	triggerTurn: boolean;
++	callerOwned?: boolean;
+ 	resolve(accepted: boolean): void;
+ }
+ 
+@@ -525,7 +528,8 @@
+ 	if (items.length === 0) return true;
+ 	const details = items.map((item) => item.details);
+ 	const content = details.length === 1 ? formatSingleCompletion(details[0]!) : formatGroupedCompletion(details);
+-	const display = details.some((detail) => detail.source === "foreground" || detail.status !== "completed" || detail.scheduleOrigin !== undefined);
++	const display = items.some((item) => item.callerOwned === true)
++		|| details.some((detail) => detail.source === "foreground" || detail.status !== "completed" || detail.scheduleOrigin !== undefined);
+ 	try {
+ 		pi.sendMessage(
+ 			{
+@@ -735,6 +739,8 @@
+ 	};
+ 
+ 	const deliver = (result: CompletionNotification): Promise<boolean> => {
++		// PI WEB already wrote the visible record of a PI WEB hosted child; the event is for the calling code only.
++		if (result.webHosted === true) return Promise.resolve(true);
+ 		if (disposed || typeof result.sessionId !== "string") {
+ 			traceNotification(disposed ? "disposed" : "missing_session", result);
+ 			return Promise.resolve(false);
+@@ -773,7 +779,8 @@
+ 			details,
+ 			sessionId: result.sessionId,
+ 			completionOwnerId: result.completionOwnerId,
+-			triggerTurn: result.triggerTurn !== false && scheduledCompletionTriggersTurn(result.scheduleOrigin, details.status),
++			triggerTurn: result.triggerTurn !== false && result.callerOwned !== true && scheduledCompletionTriggersTurn(result.scheduleOrigin, details.status),
++			...(result.callerOwned === true ? { callerOwned: true } : {}),
+ 			resolve,
+ 		};
+ 		if (notificationDebug.enabled) item.trace = traceIdentity(result);
+@@ -782,7 +789,7 @@
+ 			return completion;
+ 		}
+ 		const batcher = getBatcher(result);
+-		if (details.status !== "completed") {
++		if (details.status !== "completed" || result.callerOwned === true) {
+ 			batcher.flush();
+ 			emit([item]);
+ 			return completion;
+diff -ruN -x .git a/src/runs/background/result-watcher.ts b/src/runs/background/result-watcher.ts
+--- a/src/runs/background/result-watcher.ts	2026-12-22 15:24:14.669385417 +0000
++++ b/src/runs/background/result-watcher.ts	2026-12-22 15:34:47.464513175 +0000
+@@ -532,7 +532,9 @@
+ 
+ 			const intercomTarget = data.intercomTarget?.trim();
+ 			let intercomDelivered = false;
+-			if (deliverIntercomResults && intercomTarget && triggerTurn) {
++			// The calling code takes the completion of a caller-owned run: its record starts no turn.
++			const effectiveTriggerTurn = triggerTurn && data.callerOwned !== true;
++			if (deliverIntercomResults && intercomTarget && effectiveTriggerTurn) {
+ 				const mode = data.mode === "single" || data.mode === "parallel" || data.mode === "chain" || data.mode === "workflow"
+ 					? data.mode
+ 					: resultChildren.length > 1 ? "chain" : "single";
+@@ -554,7 +556,7 @@
+ 				...data,
+ 				id: data.id ?? runId,
+ 				runId,
+-				triggerTurn,
++				triggerTurn: effectiveTriggerTurn,
+ 				intercomDelivered,
+ 				...(nestedChildren?.length ? { nestedChildren } : {}),
+ 				...(Array.isArray(data.results) ? {
+@@ -589,7 +591,7 @@
+ 				pi.events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, {
+ 					...data,
+ 					runId,
+-					triggerTurn,
++					triggerTurn: effectiveTriggerTurn,
+ 					intercomDelivered,
+ 					...(nestedChildren?.length ? { nestedChildren } : {}),
+ 					...(Array.isArray(data.results) ? {
+diff -ruN -x .git a/src/runs/background/stale-run-reconciler.ts b/src/runs/background/stale-run-reconciler.ts
+--- a/src/runs/background/stale-run-reconciler.ts	2026-12-22 15:24:14.673385512 +0000
++++ b/src/runs/background/stale-run-reconciler.ts	2026-12-22 15:34:47.464513175 +0000
+@@ -20,6 +20,7 @@
+ 	pid?: number;
+ 	sessionId?: string;
+ 	completionOwnerId?: string;
++	callerOwned?: true;
+ 	mode?: SubagentRunMode;
+ 	agents?: string[];
+ 	chainStepCount?: number;
+@@ -207,6 +208,7 @@
+ 		runId: startedRun.runId || path.basename(asyncDir),
+ 		...(startedRun.sessionId ? { sessionId: startedRun.sessionId } : {}),
+ 		...(startedRun.completionOwnerId ? { completionOwnerId: startedRun.completionOwnerId } : {}),
++		...(startedRun.callerOwned ? { callerOwned: true as const } : {}),
+ 		mode: startedRun.mode ?? "single",
+ 		state: "running",
+ 		pid: startedRun.pid,
+@@ -262,6 +264,7 @@
+ 			agent: resultAgent,
+ 			mode: status.mode,
+ 			...(status.completionOwnerId ? { completionOwnerId: status.completionOwnerId } : {}),
++			...(status.callerOwned ? { callerOwned: true } : {}),
+ 			success: false,
+ 			state: "failed",
+ 			summary: message,
+diff -ruN -x .git a/src/runs/background/subagent-runner.ts b/src/runs/background/subagent-runner.ts
+--- a/src/runs/background/subagent-runner.ts	2026-12-22 15:34:47.324509815 +0000
++++ b/src/runs/background/subagent-runner.ts	2026-12-22 15:34:47.464513175 +0000
+@@ -188,6 +188,8 @@
+ 	asyncDir: string;
+ 	sessionId?: string | null;
+ 	completionOwnerId?: string;
++	/** RPC `callerOwned`: copied into the status and every result file of the run. */
++	callerOwned?: true;
+ 	piPackageRoot?: string;
+ 	/** Test seam: module the runner imports its `ChildSessionFactory` from. */
+ 	childSessionFactoryModule?: string;
+@@ -2091,6 +2093,7 @@
+ 		runId: id,
+ 		...(config.sessionId ? { sessionId: config.sessionId } : {}),
+ 		...(config.completionOwnerId ? { completionOwnerId: config.completionOwnerId } : {}),
++		...(config.callerOwned ? { callerOwned: true as const } : {}),
+ 		mode: config.resultMode ?? (flatSteps.length > 1 ? "chain" : "single"),
+ 		...(config.nestedSelf ? { isNested: true } : {}),
+ 		state: "running",
+@@ -2295,6 +2298,7 @@
+ 			cwd,
+ 			sessionId: config.sessionId,
+ 			completionOwnerId: config.completionOwnerId,
++			...(config.callerOwned ? { callerOwned: true } : {}),
+ 			sessionFile: statusPayload.sessionFile ?? latestSessionFile,
+ 		}), (filePath, payload) => writePendingAsyncResultFile(filePath, payload as Record<string, unknown>));
+ 	};
+@@ -5125,6 +5129,7 @@
+ 			runtimeAcknowledgedExtensions: singleRuntimeAcknowledgedExtensions,
+ 			sessionId: config.sessionId,
+ 			completionOwnerId: config.completionOwnerId,
++			...(config.callerOwned ? { callerOwned: true } : {}),
+ 			sessionFile: effectiveSessionFile,
+ 			intercomTarget: config.controlIntercomTarget,
+ 			shareUrl,
+diff -ruN -x .git a/src/runs/background/wait-subscriptions.ts b/src/runs/background/wait-subscriptions.ts
+--- a/src/runs/background/wait-subscriptions.ts	2026-12-22 15:24:14.677385607 +0000
++++ b/src/runs/background/wait-subscriptions.ts	2026-12-22 15:34:47.464513175 +0000
+@@ -58,6 +58,8 @@
+ 	now?: () => number;
+ 	pollIntervalMs?: number;
+ 	kill?: (pid: number, signal?: NodeJS.Signals | 0) => boolean;
++	/** Caller-owned runs that live outside `asyncJobs` and the async status, such as PI WEB children. */
++	isCallerOwnedRun?: (runId: string) => boolean;
+ }
+ 
+ function isNotFound(error: unknown): boolean {
+@@ -179,8 +181,14 @@
+ 		unresolvedRestoredForegroundTokens.delete(record.token);
+ 	};
+ 
+-	const settle = (record: WaitSubscriptionRecord, outcome: string, detail: string, completion?: WaitCompletion) => {
++	/** What this parent knows of `runId` without its status; the subscription keeps it from when it was armed. */
++	const knownCallerOwnedRun = (runId: string): boolean =>
++		state.asyncJobs.get(runId)?.callerOwned === true || options.isCallerOwnedRun?.(runId) === true;
++	const settle = (record: WaitSubscriptionRecord, outcome: string, detail: string, completion?: WaitCompletion, run?: AsyncRunSummary) => {
+ 		if (disposed || state.currentSessionId !== record.sessionId) return;
++		// The calling code owns a caller-owned run: a subscription of the model to it fires as a record without a turn,
++		// also when it times out or the run can no longer be reconciled.
++		const callerOwned = record.callerOwned === true || run?.callerOwned === true || knownCallerOwnedRun(record.runId);
+ 		try {
+ 			remove(record);
+ 		} catch (error) {
+@@ -198,7 +206,7 @@
+ 					outcome,
+ 					...(completion ? { completions: [completion] } : {}),
+ 				},
+-			}, { triggerTurn: true });
++			}, { triggerTurn: !callerOwned });
+ 		} catch (error) {
+ 			console.error(`Failed to deliver wait subscription '${record.token}' after clearing it:`, error);
+ 		}
+@@ -244,7 +252,7 @@
+ 			return;
+ 		}
+ 		if (needsAttention(run)) {
+-			settle(record, "needs attention", "Inspect the run status and answer any pending supervisor request.");
++			settle(record, "needs attention", "Inspect the run status and answer any pending supervisor request.", undefined, run);
+ 			return;
+ 		}
+ 		if (run.state !== "queued" && run.state !== "running") {
+@@ -256,7 +264,7 @@
+ 			}
+ 			const detail = formatResumeFirstFailedRunDetail(run) ?? "Inspect the run status for its final output.";
+ 			const archiveDetail = completion?.archivePath ? ` Completion archive: ${completion.archivePath}.` : "";
+-			settle(record, run.state === "complete" ? "completed" : run.state, `${detail}${archiveDetail}`, completion);
++			settle(record, run.state === "complete" ? "completed" : run.state, `${detail}${archiveDetail}`, completion, run);
+ 		}
+ 	};
+ 
+@@ -305,6 +313,7 @@
+ 				requestedId: input.requestedId,
+ 				createdAt,
+ 				expiresAt: createdAt + input.timeoutMs,
++				...(knownCallerOwnedRun(input.runId) ? { callerOwned: true as const } : {}),
+ 			};
+ 			fs.mkdirSync(subscriptionsDir, { recursive: true });
+ 			writeAtomicJson(subscriptionFile(subscriptionsDir, record.token), record);
+diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foreground/subagent-executor.ts
+--- a/src/runs/foreground/subagent-executor.ts	2026-12-22 15:34:47.352510487 +0000
++++ b/src/runs/foreground/subagent-executor.ts	2026-12-22 15:34:50.984597639 +0000
+@@ -80,6 +80,7 @@
+ import { finalizeSingleOutput, injectSingleOutputInstruction, normalizeSingleOutputOverride, outputPathMappingFromTask, resolveSingleOutputPath, validateFileOnlyOutputMode } from "../shared/single-output.ts";
+ import { assertJsonSchemaObject, cleanupStructuredOutputRuntime, createStructuredOutputRuntime } from "../shared/structured-output.ts";
+ import { compactForegroundDetails, getSingleResultOutput, readStatus, resolveChildCwd, sumResultsCost, sumResultsUsage, toAgentToolUsage } from "../../shared/utils.ts";
++import { callerOwnedResumeRefusal, takeCallerOwnedRequest } from "../../shared/caller-owned.ts";
+ import { createTaskMutationArbiter } from "../shared/llm-intent-arbiter.ts";
+ import { discardPreservedWorktrees, formatParallelHandoffError, formatParallelHandoffReference, formatStoredParallelHandoffCleanup, parallelHandoffPath, readParallelHandoffManifest, recordParallelHandoffMerge, recordParallelHandoffSupersession, writeParallelHandoffGroup, writeWorktreeSetupHandoff } from "../shared/parallel-handoff.ts";
+ import { summarizeContextModes, type ContextMode, type ContextSummary } from "../shared/context-mode.ts";
+@@ -539,6 +540,8 @@
+ 	capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
+ 	runFanoutBudget: RunFanoutBudgetDescriptor;
+ 	topLevelAsyncCapacityEligible: boolean;
++	/** RPC `callerOwned`: the calling code takes the completion of this run. */
++	callerOwned?: boolean;
+ 	/** PI WEB: the single child starts as a tracked session of the daemon and its tool call returns at once. */
+ 	webAsync?: boolean;
+ 	/** The signal of the parent's tool call; a `workflowScript` step has its own `signal` as well. */
+@@ -1690,6 +1693,8 @@
+ 	intercomBridge: IntercomBridgeState;
+ 	parentSessionFile: string | null;
+ 	absoluteDeadlineAt?: number;
++	/** RPC `callerOwned`: the follow-up is the calling code's as well. */
++	callerOwned?: boolean;
+ }): Promise<AgentToolResult<Details>> {
+ 	if (input.target.kind === "live" || input.target.state === "running" || input.target.state === "queued") {
+ 		return { content: [{ type: "text", text: `External-job run '${input.target.runId}' is still running. Wait for completion, then use subagent({ action: "resume", id: "${input.target.runId}", message: "..." }).` }], isError: true, details: { mode: "management", results: [] } };
+@@ -1783,6 +1788,7 @@
+ 		capabilityCeiling: resolveCurrentSubagentCapabilityCeiling(currentSessionId),
+ 		runFanoutBudget: createRunFanoutBudget(runId, resolveMaxSubagentSpawnsPerRun(input.deps.config.maxSubagentSpawnsPerRun)),
+ 		activeAsyncCapacity,
++		...(input.callerOwned ? { callerOwned: true } : {}),
+ 		externalJobFollowUp: { sourceRunId: input.target.runId, sourceStepIndex: input.target.index, parentProviderJobId: externalJob.providerJobId, requestId, requestDigest },
+ 	}));
+ 	if (result.isError) {
+@@ -1899,6 +1905,8 @@
+ 	parentModel?: ParentModel;
+ 	absoluteDeadlineAt?: number;
+ 	signal?: AbortSignal;
++	/** RPC `callerOwned`: the revived run is the calling code's as well. */
++	callerOwned?: boolean;
+ }): Promise<AgentToolResult<Details>> {
+ 	const followUp = (input.params.message ?? input.params.task ?? "").trim();
+ 	const attachChain = (input.params.chain?.length ?? 0) > 0 ? input.params.chain as ChainStep[] : undefined;
+@@ -1937,6 +1945,12 @@
+ 		return { content: [{ type: "text", text: message }], isError: true, details: { mode: "management", results: [] } };
+ 	}
+ 
++	// The owner is named before the state of the run: a running caller-owned run is refused as owned, not as running.
++	if (input.callerOwned !== true && target.source === "async" && target.callerOwned === true) {
++		const requested = input.params.id ?? input.params.runId ?? input.params.dir ?? target.runId;
++		return { content: [{ type: "text", text: callerOwnedResumeRefusal(requested) }], isError: true, details: { mode: "management", results: [] } };
++	}
++
+ 	if (target.kind === "live" && !attachChain) {
+ 		return {
+ 			content: [{
+@@ -2021,6 +2035,7 @@
+ 			intercomBridge,
+ 			parentSessionFile,
+ 			absoluteDeadlineAt: input.absoluteDeadlineAt,
++			...(input.callerOwned ? { callerOwned: true } : {}),
+ 		});
+ 	}
+ 
+@@ -2225,6 +2240,7 @@
+ 		sessionRoot: input.deps.getSubagentSessionRoot(parentSessionFile ?? revivalSessionFile),
+ 		...(recoveryDescriptor?.sessionDir ? { sessionDir: recoveryDescriptor.sessionDir } : {}),
+ 		sessionFile: revivalSessionFile,
++		...(input.callerOwned ? { callerOwned: true } : {}),
+ 		revivalLease: {
+ 			sessionFile: revivalSessionFile,
+ 			runId,
+@@ -3522,6 +3538,7 @@
+ 			workflowKey: params.workflowKey,
+ 			lane: params.lane,
+ 			workflowAwaitAsync: params.workflowAwaitAsync,
++			...(data.callerOwned ? { callerOwned: true } : {}),
+ 		}));
+ 		return waitForWorkflowAsyncSingleResult(params, asyncResult, { runId: id, task: params.task ?? "", signal: data.signal, state: deps.state, kill: deps.kill });
+ 	}
+@@ -5153,6 +5170,8 @@
+ 	const delegatedZeroToolBudgets = new WeakSet<object>();
+ 	const delegatedExecutions = new WeakSet<object>();
+ 	const publicExecutions = new WeakSet<object>();
++	/** Requests the RPC bridge marked `callerOwned`; the model's tool never reaches this set. */
++	const callerOwnedExecutions = new WeakSet<object>();
+ 	const workflowResourcePermits = new WeakMap<object, WorkflowResourcePermit>();
+ 	const workflowPermitContexts = new WeakMap<object, { root: WorkflowChildPermit } | { child: WorkflowChildPermitContext }>();
+ 	const warnedArtifactPackageDirs = new Set<string>();
+@@ -5173,6 +5192,7 @@
+ 		const allowZeroToolBudget = delegatedZeroToolBudgets.has(params);
+ 		const delegatedExecution = delegatedExecutions.has(params);
+ 		const publicExecution = publicExecutions.has(params);
++		const callerOwned = callerOwnedExecutions.has(params);
+ 		const workflowResourcePermit = workflowResourcePermits.get(params);
+ 		const workflowPermitContext = workflowPermitContexts.get(params);
+ 		const webResumeSessionFile = webResumeSessionFiles.get(params);
+@@ -6784,7 +6804,7 @@
+ 					if (workflowPermitContext) workflowPermitContexts.set(next, workflowPermitContext);
+ 					return execute(_id, next, signal, onUpdate, ctx, preserveActiveSession, parentModelOverride);
+ 				}
+-				return resumeAsyncRun(omitUndefinedProperties({ params: paramsWithResolvedCwd, requestCwd, ctx, deps, parentModel: requestParentModel, signal }));
++				return resumeAsyncRun(omitUndefinedProperties({ params: paramsWithResolvedCwd, requestCwd, ctx, deps, parentModel: requestParentModel, signal, ...(callerOwned ? { callerOwned: true } : {}) }));
+ 			}
+ 			if (action === "steer") {
+ 				if (paramsWithResolvedCwd.mode !== undefined && resolveSteerDeliveryMode(paramsWithResolvedCwd.mode) === undefined) {
+@@ -7624,6 +7644,7 @@
+ 			effectiveAsync: effectiveAsync && !webAsync,
+ 			...(webAsync ? { webAsync } : {}),
+ 			parentSignal: workflowParentSignal ?? signal,
++			...(callerOwned ? { callerOwned: true } : {}),
+ 			asyncRunId,
+ 			controlConfig,
+ 			...(delegatedExecution ? { suppressUnchangedDelegationUpdates: true } : {}),
+@@ -7868,6 +7889,7 @@
+ 	): Promise<AgentToolResult<Details>> => {
+ 		const normalizedAction = typeof params.action === "string" ? params.action.trim() : params.action;
+ 		let requestParams = normalizedAction ? { ...params, action: normalizedAction } : params;
++		if (requestParams !== params && callerOwnedExecutions.has(params)) callerOwnedExecutions.add(requestParams);
+ 		if (normalizedAction) return execute(id, requestParams, signal, onUpdate, ctx).then(withAggregatedToolUsage);
+ 		// Same PI WEB default as in execute, decided before the foreground guard.
+ 		if (isWebForegroundWorkflowCall(requestParams) && webForegroundByDefault(ctx)) requestParams = { ...requestParams, async: false };
+@@ -7891,6 +7913,8 @@
+ 		onUpdate: ((r: AgentToolResult<Details>) => void) | undefined,
+ 		ctx: ExtensionContext,
+ 	): Promise<AgentToolResult<Details>> => {
++		// Only the RPC bridge marks a request; a `callerOwned` field the model passes to the tool is never read.
++		const callerOwned = takeCallerOwnedRequest(params);
+ 		const normalized = normalizePublicSubagentExecution(params);
+ 		if (!normalized.ok) {
+ 			return Promise.resolve({ content: [{ type: "text", text: normalized.error }], isError: true, details: { mode: normalized.mode, results: [] } });
+@@ -7912,6 +7936,7 @@
+ 			return Promise.resolve({ content: [{ type: "text", text: loaded.error }], isError: true, details: { mode: publicParams.action ? "management" : "workflow", results: [] } });
+ 		}
+ 		publicExecutions.add(loaded.params!);
++		if (callerOwned) callerOwnedExecutions.add(loaded.params!);
+ 		return executeWithSingleDispatchGuard(id, loaded.params!, signal, onUpdate, ctx);
+ 	};
+ 
+diff -ruN -x .git a/src/shared/caller-owned.ts b/src/shared/caller-owned.ts
+--- a/src/shared/caller-owned.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/shared/caller-owned.ts	2026-12-22 15:34:47.472513367 +0000
+@@ -0,0 +1,25 @@
++/**
++ * Runs whose completion the calling code takes (RPC `callerOwned`): their outcome,
++ * errors, stops and control events never start a turn of the parent's model.
++ * Only the RPC bridge can mark a request: the model's `subagent` tool has no
++ * way to set the mark, so a model cannot hide its own runs from itself.
++ */
++const callerOwnedRequests = new WeakSet<object>();
++
++/** The RPC bridge marks the request object it hands to the executor. */
++export function markCallerOwnedRequest<T extends object>(params: T): T {
++	callerOwnedRequests.add(params);
++	return params;
++}
++
++/** Whether the RPC bridge marked this exact request object; the mark is consumed. */
++export function takeCallerOwnedRequest(params: object): boolean {
++	const marked = callerOwnedRequests.has(params);
++	callerOwnedRequests.delete(params);
++	return marked;
++}
++
++/** The refusal of a resume without the option for a run the calling code owns. */
++export function callerOwnedResumeRefusal(runId: string): string {
++	return `run ${runId} is owned by the calling code; resume it with callerOwned: true`;
++}
+diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
+--- a/src/shared/types.ts	2026-12-22 15:34:47.352510487 +0000
++++ b/src/shared/types.ts	2026-12-22 15:34:47.472513367 +0000
+@@ -806,6 +806,8 @@
+ 	/** Captured response identity authority; absence means no declared aliases on revival. */
+ 	modelResponseAliases?: Record<string, string[]>;
+ 	version: 1;
++	/** RPC `callerOwned`: the calling code takes the run's completion; resumes need the option again. */
++	callerOwned?: true;
+ 	launchContractDigest?: string;
+ 	extensionBindings?: ExtensionBindings;
+ 	requiredExtensions?: RequiredChildExtensionSnapshot;
+@@ -1689,6 +1691,7 @@
+ 	pid?: number;
+ 	sessionId?: string;
+ 	completionOwnerId?: string;
++	callerOwned?: true;
+ 	mode?: SubagentRunMode;
+ 	agent?: string;
+ 	agents?: string[];
+@@ -1853,6 +1856,8 @@
+ 	runId: string;
+ 	/** Parent Pi process/window that owns local completion delivery. */
+ 	completionOwnerId?: string;
++	/** RPC `callerOwned`: no outcome or control event of the run starts a turn of the parent's model. */
++	callerOwned?: true;
+ 	/** Host tool-call id retained when it differs from the internal run id. */
+ 	toolCallId?: string;
+ 	sessionId?: string;
+@@ -2028,6 +2033,7 @@
+ 	pid?: number;
+ 	sessionId?: string;
+ 	completionOwnerId?: string;
++	callerOwned?: true;
+ 	activityState?: ActivityState;
+ 	lastActivityAt?: number;
+ 	currentTool?: string;
+@@ -2244,6 +2250,8 @@
+ 	requestedId: string;
+ 	createdAt: number;
+ 	expiresAt: number;
++	/** The target is a caller-owned run: the subscription fires without a turn, also once the run is gone. */
++	callerOwned?: true;
+ }
+ 
+ export interface ActiveAsyncCapacitySnapshot {
+@@ -2366,6 +2374,8 @@
+ export const INTERCOM_DETACH_RESPONSE_EVENT = "pi-intercom:detach-response";
+ export const SUBAGENT_ASYNC_STARTED_EVENT = "subagent:async-started";
+ export const SUBAGENT_ASYNC_COMPLETE_EVENT = "subagent:async-complete";
++/** A supervisor request of a caller-owned run that waits for a reply, for the calling code (RPC `reply` answers it). */
++export const SUBAGENT_SUPERVISOR_REQUEST_EVENT = "subagent:supervisor-request";
+ export const SUBAGENT_PROCESS_TERMINAL_EVENT = "subagent:process-terminal";
+ export const SUBAGENT_FOREGROUND_COMPLETE_EVENT = "subagent:foreground-complete";
+ export const SUBAGENT_CONTROL_EVENT = "subagent:control-event";
+diff -ruN -x .git a/test/integration/async-job-tracker.test.ts b/test/integration/async-job-tracker.test.ts
+--- a/test/integration/async-job-tracker.test.ts	2026-12-22 15:24:14.765387699 +0000
++++ b/test/integration/async-job-tracker.test.ts	2026-12-22 15:34:51.024598599 +0000
+@@ -4,7 +4,7 @@
+ import { afterEach, describe, it } from "node:test";
+ import { registerExternalJobProvider } from "../../src/api/external-job-provider.ts";
+ import { getArtifactsDir } from "../../src/shared/artifacts.ts";
+-import { SUBAGENT_CHILD_STATUS_EVENT, SUBAGENT_CONTROL_EVENT, type ControlEvent } from "../../src/shared/types.ts";
++import { SUBAGENT_CHILD_STATUS_EVENT, SUBAGENT_CONTROL_EVENT, SUBAGENT_CONTROL_INTERCOM_EVENT, SUBAGENT_STEERING_NOTICE_EVENT, type ControlEvent } from "../../src/shared/types.ts";
+ import { ACTIVE_RUN_INDEX_DIR, updateActiveRunIndex } from "../../src/runs/background/active-run-index.ts";
+ import { EXTERNAL_JOB_BRIDGE_REQUEST_DIR } from "../../src/runs/shared/external-job-bridge.ts";
+ import { createNativeSupervisorChannel, ensureSupervisorChannelDir, resolveSupervisorChannelDir } from "../../src/intercom/native-supervisor-channel.ts";
+@@ -1201,6 +1201,50 @@
+ 			removeTempDir(asyncRoot);
+ 		}
+ 	});
++
++	it("marks the control and steering notices of a caller-owned run from its events file and relays none of them to intercom", async () => {
++		const asyncRoot = createTempDir("pi-async-job-tracker-caller-owned-");
++		try {
++			const recorder = createEventRecorder();
++			const state = createState();
++			const ui = createUiContext();
++			const tracker = createTracker(recorder.pi, state as never, asyncRoot, { pollIntervalMs: 10 });
++			tracker.resetJobs(ui.ctx as never);
++			for (const [id, callerOwned] of [["run-plain", false], ["run-owned", true]] as const) {
++				const runDir = path.join(asyncRoot, id);
++				fs.mkdirSync(runDir, { recursive: true });
++				fs.writeFileSync(path.join(runDir, "status.json"), JSON.stringify({
++					runId: id, mode: "single", state: "running", startedAt: 1000, lastUpdate: 2000,
++					steps: [{ agent: "worker", status: "running", startedAt: 1000 }],
++				}), "utf-8");
++				tracker.handleStarted({ id, asyncDir: runDir, agent: "worker", ...(callerOwned ? { callerOwned: true } : {}) });
++				await waitForCondition(() => state.asyncJobs.get(id)?.updatedAt === 2000, `${id} status load`);
++				fs.appendFileSync(path.join(runDir, "events.jsonl"), [
++					{
++						type: "subagent.control",
++						channels: ["event", "intercom"],
++						event: { type: "needs_attention", to: "needs_attention", ts: 1, runId: id, agent: "worker", index: 0, message: "worker needs attention", reason: "idle" },
++						intercom: { to: "orchestrator", message: "worker needs attention" },
++					},
++					{ type: "subagent.steering.notice", requestId: `steer-${id}`, runId: id, state: "failed", message: "Steering failed" },
++				].map((record) => `${JSON.stringify(record)}\n`).join(""), "utf-8");
++				await waitForCondition(() => recorder.events.some((event) => event.channel === SUBAGENT_STEERING_NOTICE_EVENT && (event.data as { runId?: string }).runId === id), `${id} steering notice`);
++			}
++			const marks = (channel: string, id: string) => recorder.events
++				.filter((event) => event.channel === channel)
++				.map((event) => event.data as { runId?: string; event?: { runId?: string }; callerOwned?: boolean })
++				.filter((data) => (data.event?.runId ?? data.runId) === id)
++				.map((data) => data.callerOwned === true);
++			assert.deepEqual(marks(SUBAGENT_CONTROL_EVENT, "run-plain"), [false]);
++			assert.deepEqual(marks(SUBAGENT_CONTROL_EVENT, "run-owned"), [true], "the control notice of a caller-owned run starts no turn");
++			assert.deepEqual(marks(SUBAGENT_CONTROL_INTERCOM_EVENT, "run-plain"), [false]);
++			assert.deepEqual(marks(SUBAGENT_CONTROL_INTERCOM_EVENT, "run-owned"), [], "nothing of a caller-owned run goes to intercom");
++			assert.deepEqual(marks(SUBAGENT_STEERING_NOTICE_EVENT, "run-plain"), [false]);
++			assert.deepEqual(marks(SUBAGENT_STEERING_NOTICE_EVENT, "run-owned"), [true], "the steering notice of a caller-owned run starts no turn");
++		} finally {
++			removeTempDir(asyncRoot);
++		}
++	});
+ 
+ 	it("coalesces close per-job status refreshes into one widget replacement", async () => {
+ 		const asyncRoot = createTempDir("pi-async-job-tracker-coalesce-");
+diff -ruN -x .git a/test/integration/intercom-result-delivery.test.ts b/test/integration/intercom-result-delivery.test.ts
+--- a/test/integration/intercom-result-delivery.test.ts	2026-12-22 15:24:14.773387890 +0000
++++ b/test/integration/intercom-result-delivery.test.ts	2026-12-22 15:57:53.913797873 +0000
+@@ -12,6 +12,7 @@
+ import { waitForSubagents } from "../../src/runs/background/subagent-wait.ts";
+ import { createRunFanoutBudget } from "../../src/runs/shared/run-fanout-budget.ts";
+ import { acquireSessionLease, sessionLeaseDir } from "../../src/runs/shared/session-lease.ts";
++import { markCallerOwnedRequest } from "../../src/shared/caller-owned.ts";
+ import type { MockPi } from "../support/helpers.ts";
+ import {
+ 	createMockPi,
+@@ -603,6 +604,66 @@
+ 		}
+ 	});
+ 
++	it("resume action keeps callerOwned for a completed external-job follow-up", async () => {
++		const sourceRunId = `resume-external-job-owned-${Date.now()}`;
++		const sourceAsyncDir = path.join(ASYNC_DIR, sourceRunId);
++		const followUpMessage = "Continue for the calling code";
++		const requestDigest = externalJobFollowUpRequestDigest({
++			provider: "surf-oracle",
++			parentProviderJobId: "job-parent",
++			promptDigest: externalJobPromptDigest(followUpMessage),
++			options: { tier: "pro" },
++		});
++		const expectedRunId = externalJobFollowUpRunId(requestDigest);
++		const continuationAsyncDir = path.join(ASYNC_DIR, expectedRunId);
++		const resultPath = path.join(RESULTS_DIR, `${expectedRunId}.json`);
++		registerExternalJobProvider({
++			name: "surf-oracle",
++			start: () => { throw new Error("start must not be called"); },
++			followUp: () => ({ providerJobId: "job-child", state: "completed" }),
++			status: (providerJobId) => ({ providerJobId, state: "completed" }),
++			reattach: (providerJobId) => ({ providerJobId, state: "completed" }),
++			result: (providerJobId) => ({ providerJobId, state: "completed", output: "follow-up answer" }),
++		});
++		try {
++			fs.mkdirSync(sourceAsyncDir, { recursive: true });
++			fs.writeFileSync(path.join(sourceAsyncDir, "status.json"), JSON.stringify({
++				runId: sourceRunId,
++				sessionId: "session-123",
++				mode: "single",
++				state: "complete",
++				startedAt: 100,
++				lastUpdate: 200,
++				cwd: tempDir,
++				callerOwned: true,
++				steps: [{
++					agent: "gpt-pro",
++					status: "complete",
++					runner: { type: "external-job", provider: "surf-oracle", options: { tier: "pro" }, capabilities: { stop: false, steer: false, resume: false, structuredOutput: false, toolEvents: false } },
++					externalJob: { provider: "surf-oracle", providerJobId: "job-parent", promptDigest: externalJobPromptDigest("original prompt"), options: { tier: "pro" }, state: "completed" },
++				}],
++			}, null, 2), "utf-8");
++			const { executor } = makeExecutor({ agents: [makeAgent("gpt-pro", { runner: { type: "external-job", provider: "surf-oracle", options: { tier: "pro" } } })] });
++			const request = markCallerOwnedRequest({ action: "resume", id: sourceRunId, message: followUpMessage });
++			const started = await executor.executePublic("resume-external-job-owned", request, new AbortController().signal, undefined, makeMinimalCtx(tempDir));
++			assert.equal(started.isError, undefined, started.content[0]?.text ?? "follow-up failed");
++			assert.equal(started.details?.asyncId, expectedRunId);
++			const deadline = Date.now() + 10_000;
++			while (!fs.existsSync(resultPath)) {
++				if (Date.now() >= deadline) assert.fail("Timed out waiting for the caller-owned external-job follow-up result");
++				serviceExternalJobBridgeRequests(continuationAsyncDir);
++				await new Promise((resolve) => setTimeout(resolve, 25));
++			}
++			const status = JSON.parse(fs.readFileSync(path.join(continuationAsyncDir, "status.json"), "utf-8")) as { callerOwned?: boolean };
++			assert.equal(status.callerOwned, true, "the follow-up is the calling code's");
++			assert.equal((JSON.parse(fs.readFileSync(resultPath, "utf-8")) as { callerOwned?: boolean }).callerOwned, true, "its completion starts no turn of the parent");
++		} finally {
++			fs.rmSync(sourceAsyncDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
++			fs.rmSync(continuationAsyncDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
++			fs.rmSync(resultPath, { force: true });
++		}
++	});
++
+ 	it("resume action starts an indexed external-job follow-up from multi-child async runs", async () => {
+ 		const sourceRunId = `resume-external-job-multi-${Date.now()}`;
+ 		const sourceAsyncDir = path.join(ASYNC_DIR, sourceRunId);
+diff -ruN -x .git a/test/unit/caller-owned-runs.test.ts b/test/unit/caller-owned-runs.test.ts
+--- a/test/unit/caller-owned-runs.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/test/unit/caller-owned-runs.test.ts	2026-12-22 15:34:47.472513367 +0000
+@@ -0,0 +1,442 @@
++import assert from "node:assert/strict";
++import { execFileSync } from "node:child_process";
++import { randomUUID } from "node:crypto";
++import { EventEmitter } from "node:events";
++import * as fs from "node:fs";
++import * as os from "node:os";
++import * as path from "node:path";
++import { afterEach, describe, it } from "node:test";
++import { fileURLToPath } from "node:url";
++import { handleSubagentControlNotice } from "../../src/extension/control-notices.ts";
++import { SUBAGENT_RPC_PROTOCOL_VERSION, SUBAGENT_RPC_REQUEST_EVENT, registerSubagentRpcBridge, subagentRpcReplyEvent, type SubagentRpcReplyEnvelope } from "../../src/extension/rpc.ts";
++import { handleSubagentSteeringNotice } from "../../src/extension/steering-notices.ts";
++import { createNativeSupervisorChannel, ensureSupervisorChannelDir, resolveSupervisorChannelDir } from "../../src/intercom/native-supervisor-channel.ts";
++import { resolveAsyncResumeTarget } from "../../src/runs/background/async-resume.ts";
++import { summarizeAsyncStatus } from "../../src/runs/background/async-status.ts";
++import registerSubagentNotify from "../../src/runs/background/notify.ts";
++import { resultFilePath, writeAsyncResultFile } from "../../src/runs/background/result-files.ts";
++import { createResultWatcher } from "../../src/runs/background/result-watcher.ts";
++import { createWaitSubscriptionManager } from "../../src/runs/background/wait-subscriptions.ts";
++import { createSubagentExecutor } from "../../src/runs/foreground/subagent-executor.ts";
++import { callerOwnedResumeRefusal, takeCallerOwnedRequest } from "../../src/shared/caller-owned.ts";
++import { ASYNC_DIR, RESULTS_DIR, SUBAGENT_ASYNC_COMPLETE_EVENT, SUBAGENT_SUPERVISOR_REQUEST_EVENT, type AsyncStatus, type ControlEvent, type SubagentState } from "../../src/shared/types.ts";
++
++const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
++const temporary: string[] = [];
++
++afterEach(() => {
++	for (const entry of temporary.splice(0)) fs.rmSync(entry, { recursive: true, force: true });
++});
++
++function tempDir(): string {
++	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-caller-owned-"));
++	temporary.push(dir);
++	return dir;
++}
++
++function makeState(sessionId: string | null = null, ctx: unknown = null): SubagentState {
++	return {
++		baseCwd: process.cwd(),
++		currentSessionId: sessionId,
++		supervisorOwnerSessionId: sessionId,
++		asyncJobs: new Map(),
++		foregroundControls: new Map(),
++		lastForegroundControlId: null,
++		cleanupTimers: new Map(),
++		lastUiContext: ctx as SubagentState["lastUiContext"],
++		poller: null,
++		completionSeen: new Map(),
++		watcher: null,
++		watcherRestartTimer: null,
++		resultFileCoalescer: { schedule: () => false, clear: () => {} },
++	};
++}
++
++class FakeEvents {
++	private handlers = new Map<string, Array<(data: unknown) => void>>();
++
++	on(event: string, handler: (data: unknown) => void): () => void {
++		this.handlers.set(event, [...(this.handlers.get(event) ?? []), handler]);
++		return () => this.handlers.set(event, (this.handlers.get(event) ?? []).filter((candidate) => candidate !== handler));
++	}
++
++	emit(event: string, data: unknown): void {
++		for (const handler of [...(this.handlers.get(event) ?? [])]) handler(data);
++	}
++}
++
++function rpcContext() {
++	return { cwd: "/repo", sessionManager: { getSessionId: () => "session-1", getSessionFile: () => "/sessions/parent.jsonl" } } as never;
++}
++
++function rpc(events: FakeEvents, requestId: string, method: string, params?: unknown): Promise<SubagentRpcReplyEnvelope> {
++	const reply = new Promise<SubagentRpcReplyEnvelope>((resolve) => {
++		const unsubscribe = events.on(subagentRpcReplyEvent(requestId), (payload) => {
++			unsubscribe();
++			resolve(payload as SubagentRpcReplyEnvelope);
++		});
++	});
++	events.emit(SUBAGENT_RPC_REQUEST_EVENT, { version: SUBAGENT_RPC_PROTOCOL_VERSION, requestId, method, ...(params !== undefined ? { params } : {}) });
++	return reply;
++}
++
++function errorCode(reply: SubagentRpcReplyEnvelope): string | undefined {
++	return reply.success ? undefined : reply.error.code;
++}
++
++describe("RPC callerOwned", () => {
++	it("marks spawn and resume requests only through the bridge and refuses what it cannot own", async () => {
++		const events = new FakeEvents();
++		const executed: Array<{ params: Record<string, unknown>; marked: boolean }> = [];
++		const bridge = registerSubagentRpcBridge({
++			events,
++			getContext: rpcContext,
++			execute: async (_id, params) => {
++				executed.push({ params: params as Record<string, unknown>, marked: takeCallerOwnedRequest(params) });
++				return { content: [{ type: "text", text: "ok" }], details: { mode: "single", results: [] } } as never;
++			},
++		});
++		try {
++			assert.equal((await rpc(events, "spawn-owned", "spawn", { agent: "worker", task: "Do it", callerOwned: true })).success, true);
++			assert.equal((await rpc(events, "spawn-plain", "spawn", { agent: "worker", task: "Do it" })).success, true);
++			assert.equal((await rpc(events, "resume-owned", "resume", { id: "run-1", message: "Go on", callerOwned: true })).success, true);
++			assert.equal((await rpc(events, "resume-plain", "resume", { id: "run-1", message: "Go on", callerOwned: false })).success, true);
++			assert.deepEqual(executed.map((entry) => entry.marked), [true, false, true, false]);
++			assert.ok(executed.every((entry) => !("callerOwned" in entry.params)), "the option never reaches the executor as a field");
++
++			assert.equal(errorCode(await rpc(events, "spawn-workflow", "spawn", { workflowScript: "return 1", callerOwned: true })), "invalid_params");
++			assert.equal(errorCode(await rpc(events, "spawn-string", "spawn", { agent: "worker", task: "Do it", callerOwned: "yes" })), "invalid_params");
++			assert.equal(errorCode(await rpc(events, "resume-string", "resume", { id: "run-1", message: "Go on", callerOwned: 1 })), "invalid_params");
++			assert.equal(executed.length, 4, "refused requests never reach the executor");
++		} finally {
++			bridge.dispose();
++		}
++	});
++
++	it("announces the options in ping and forwards replies", async () => {
++		const events = new FakeEvents();
++		const executed: unknown[] = [];
++		const replies: unknown[] = [];
++		const bridge = registerSubagentRpcBridge({
++			events,
++			getContext: rpcContext,
++			execute: async (_id, params) => {
++				executed.push(params);
++				return { content: [{ type: "text", text: "ok" }], details: { mode: "single", results: [] } } as never;
++			},
++			supervisorReply: (input) => {
++				replies.push(input);
++				if (input.replyTo === "missing") throw new Error("No pending supervisor request found for replyTo 'missing'.");
++				return { replyTo: input.replyTo, runId: input.runId, agent: "worker" };
++			},
++		});
++		try {
++			const ping = await rpc(events, "ping", "ping") as { success: true; data: { methods: string[]; capabilities: Record<string, unknown>; events: Record<string, unknown> } };
++			assert.ok(ping.data.methods.includes("reply"));
++			assert.equal(ping.data.capabilities.callerOwnedRuns, true);
++			assert.equal(ping.data.capabilities.supervisorReply, true);
++			assert.equal(ping.data.events.supervisorRequest, SUBAGENT_SUPERVISOR_REQUEST_EVENT);
++
++			const reply = await rpc(events, "reply", "reply", { runId: "run-1", replyTo: "request-1", message: " Proceed " }) as { success: true; data: unknown };
++			assert.deepEqual(reply.data, { replyTo: "request-1", runId: "run-1", agent: "worker" });
++			assert.deepEqual(replies[0], { runId: "run-1", replyTo: "request-1", message: "Proceed" });
++			assert.equal(errorCode(await rpc(events, "reply-missing", "reply", { runId: "run-1", replyTo: "missing", message: "x" })), "not_found");
++			assert.equal(errorCode(await rpc(events, "reply-empty", "reply", { runId: "run-1", replyTo: "request-1", message: " " })), "invalid_params");
++			assert.equal(executed.length, 0, "ping and reply never reach the executor");
++		} finally {
++			bridge.dispose();
++		}
++	});
++});
++
++describe("caller-owned runs never start a parent turn", () => {
++	it("records the completion visibly without a turn and leaves PI WEB hosted completions to PI WEB", () => {
++		const events = new EventEmitter();
++		const sent: Array<{ message: { display?: boolean }; options: { triggerTurn?: boolean } }> = [];
++		const pi = {
++			events: { on: (event: string, handler: (data: unknown) => void) => { events.on(event, handler); return () => events.off(event, handler); }, emit: (event: string, data: unknown) => events.emit(event, data) },
++			sendMessage: (message: { display?: boolean }, options: { triggerTurn?: boolean }) => { sent.push({ message, options }); },
++		};
++		const notifier = registerSubagentNotify(pi as never, { currentSessionId: "session-1", completionOwnerId: "owner-1" } as never, { batchConfig: { enabled: false } });
++		try {
++			const base = { source: "async", sessionId: "session-1", completionOwnerId: "owner-1", agent: "worker", mode: "single", success: true, state: "complete", summary: "Done" };
++			events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { ...base, id: "run-plain" });
++			events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { ...base, id: "run-owned", callerOwned: true });
++			events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { ...base, id: "run-failed", success: false, state: "failed", callerOwned: true });
++			events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { ...base, id: "run-web", callerOwned: true, webHosted: true, triggerTurn: false });
++			assert.equal(sent.length, 3, "the PI WEB hosted completion is not recorded twice");
++			assert.equal(sent[0]?.options.triggerTurn, true, "a run without the option wakes the parent as before");
++			assert.deepEqual(sent.slice(1).map((entry) => [entry.options.triggerTurn, entry.message.display]), [[false, true], [false, true]]);
++		} finally {
++			notifier.dispose();
++		}
++	});
++
++	it("delivers control and steering notices of caller-owned runs without a turn", () => {
++		const sent: Array<{ options: { triggerTurn?: boolean } }> = [];
++		const pi = { sendMessage: (_message: unknown, options: { triggerTurn?: boolean }) => { sent.push({ options }); } };
++		const event: ControlEvent = { type: "needs_attention", to: "needs_attention", ts: 1, runId: "run-1", agent: "worker", index: 0, message: "worker needs attention", reason: "idle" };
++		handleSubagentControlNotice({ pi: pi as never, state: makeState(), visibleControlNotices: new Set(), details: { event, source: "async" } });
++		handleSubagentControlNotice({ pi: pi as never, state: makeState(), visibleControlNotices: new Set(), details: { event, source: "async", callerOwned: true } });
++		const state = makeState("session-1");
++		const notice = { requestId: "steer-1", runId: "run-1", state: "failed" as const, message: "Steering failed", currentSessionId: "session-1" };
++		handleSubagentSteeringNotice({ pi: pi as never, state, details: notice as never });
++		handleSubagentSteeringNotice({ pi: pi as never, state, details: { ...notice, requestId: "steer-2", callerOwned: true } as never });
++		assert.deepEqual(sent.map((entry) => entry.options.triggerTurn), [true, false, true, false]);
++	});
++
++	it("hands a supervisor request of a caller-owned run to the code and takes its reply", () => {
++		const sessionId = `session-${randomUUID()}`;
++		const ownedRun = `run-${randomUUID()}`;
++		const plainRun = `run-${randomUUID()}`;
++		const channels: string[] = [];
++		const writeRequest = (runId: string): string => {
++			const channelDir = resolveSupervisorChannelDir(runId, "worker", 0);
++			channels.push(channelDir);
++			ensureSupervisorChannelDir(channelDir);
++			const id = randomUUID();
++			fs.writeFileSync(path.join(channelDir, "requests", `${id}.json`), JSON.stringify({
++				type: "subagent.supervisor.request", id, createdAt: Date.now(), reason: "need_decision", message: "Which one?",
++				expectsReply: true, orchestratorSessionId: sessionId, runId, agent: "worker", childIndex: 0,
++			}));
++			return id;
++		};
++		const ownedRequest = writeRequest(ownedRun);
++		const plainRequest = writeRequest(plainRun);
++		const emitted: Array<{ event: string; data: { requestId?: string; replyTo?: string; runId?: string } }> = [];
++		const sent: Array<{ details?: { id?: string }; triggerTurn?: boolean }> = [];
++		const pi = {
++			getAllTools: () => [],
++			registerTool: () => {},
++			appendEntry: () => {},
++			sendMessage: (message: { details?: { id?: string } }, options?: { triggerTurn?: boolean }) => { sent.push({ details: message.details, triggerTurn: options?.triggerTurn }); },
++			events: { on: () => () => {}, emit: (event: string, data: { requestId?: string; replyTo?: string; runId?: string }) => { emitted.push({ event, data }); } },
++		};
++		const ctx = { sessionManager: { getSessionId: () => sessionId, getSessionFile: () => null, getEntries: () => [] } };
++		const channel = createNativeSupervisorChannel(pi as never, makeState(sessionId, ctx), { platform: "darwin", isCallerOwnedRun: (runId) => runId === ownedRun });
++		try {
++			channel.start();
++			assert.equal(channel.hasPendingRequests(), true);
++			assert.equal(sent.find((entry) => entry.details?.id === ownedRequest)?.triggerTurn, false);
++			assert.equal(sent.find((entry) => entry.details?.id === plainRequest)?.triggerTurn, true);
++			assert.deepEqual(emitted.filter((entry) => entry.event === SUBAGENT_SUPERVISOR_REQUEST_EVENT).map((entry) => [entry.data.requestId, entry.data.replyTo, entry.data.runId]), [[ownedRequest, ownedRequest, ownedRun]]);
++			const event = emitted.find((entry) => entry.event === SUBAGENT_SUPERVISOR_REQUEST_EVENT)!.data;
++			assert.throws(() => channel.reply({ runId: plainRun, replyTo: event.replyTo!, message: "No" }), /belongs to run/);
++			assert.deepEqual(channel.reply({ runId: event.runId!, replyTo: event.replyTo!, message: "The first" }), { replyTo: ownedRequest, runId: ownedRun, agent: "worker" });
++			const reply = JSON.parse(fs.readFileSync(path.join(resolveSupervisorChannelDir(ownedRun, "worker", 0), "replies", `${ownedRequest}.json`), "utf-8")) as { message?: string };
++			assert.equal(reply.message, "The first");
++			assert.throws(() => channel.reply({ runId: ownedRun, replyTo: ownedRequest, message: "Again" }), /No pending supervisor request/);
++		} finally {
++			channel.dispose();
++			for (const channelDir of channels) fs.rmSync(channelDir, { recursive: true, force: true });
++		}
++	});
++});
++
++describe("resume of caller-owned runs", () => {
++	it("knows a caller-owned run by its status or by its result file alone", () => {
++		const root = tempDir();
++		const asyncRoot = path.join(root, "runs");
++		const resultsDir = path.join(root, "results");
++		const sessionFile = path.join(root, "child.jsonl");
++		fs.writeFileSync(sessionFile, "");
++		const writeStatus = (runId: string, extra: Record<string, unknown>) => {
++			fs.mkdirSync(path.join(asyncRoot, runId), { recursive: true });
++			fs.writeFileSync(path.join(asyncRoot, runId, "status.json"), JSON.stringify({
++				runId, mode: "single", state: "complete", startedAt: 100, endedAt: 200, lastUpdate: 200, cwd: root, sessionFile, steps: [{ agent: "worker", status: "complete" }], ...extra,
++			}));
++		};
++		writeStatus("run-owned", { callerOwned: true });
++		writeStatus("run-plain", {});
++		// The run directory went with retention; only the result file is left.
++		writeAsyncResultFile(resultFilePath(resultsDir, "run-kept"), {
++			id: "run-kept", runId: "run-kept", agent: "worker", mode: "single", state: "complete", success: true, cwd: root, sessionId: "session-1", sessionFile, callerOwned: true,
++			results: [{ agent: "worker", success: true, sessionFile }],
++		});
++		const resolve = (id: string) => resolveAsyncResumeTarget({ id }, { asyncDirRoot: asyncRoot, resultsDir });
++		assert.equal(resolve("run-owned").callerOwned, true);
++		assert.equal(resolve("run-kept").callerOwned, true);
++		assert.equal(resolve("run-plain").callerOwned, undefined);
++		assert.equal(callerOwnedResumeRefusal("run-owned"), "run run-owned is owned by the calling code; resume it with callerOwned: true");
++	});
++
++	it("refuses a resume without the option before anything starts, also when only the result file is left", async () => {
++		const root = tempDir();
++		const sessionFile = path.join(root, "child.jsonl");
++		fs.writeFileSync(sessionFile, "");
++		const owned = `caller-owned-${randomUUID()}`;
++		const kept = `caller-owned-${randomUUID()}`;
++		const running = `caller-owned-${randomUUID()}`;
++		fs.mkdirSync(path.join(ASYNC_DIR, owned), { recursive: true });
++		fs.mkdirSync(path.join(ASYNC_DIR, running), { recursive: true });
++		temporary.push(path.join(ASYNC_DIR, owned), path.join(ASYNC_DIR, running), path.join(RESULTS_DIR, `${owned}.json`), path.join(RESULTS_DIR, `${kept}.json`));
++		// A running caller-owned run is refused as owned before it is refused as running.
++		fs.writeFileSync(path.join(ASYNC_DIR, running, "status.json"), JSON.stringify({
++			runId: running, mode: "single", state: "running", sessionId: "session-1", startedAt: 100, lastUpdate: 150, cwd: root, sessionFile, callerOwned: true,
++			steps: [{ agent: "worker", status: "running", sessionFile }],
++		}));
++		fs.writeFileSync(path.join(ASYNC_DIR, owned, "status.json"), JSON.stringify({
++			runId: owned, mode: "single", state: "complete", sessionId: "session-1", startedAt: 100, endedAt: 200, lastUpdate: 200, cwd: root, sessionFile, callerOwned: true,
++			steps: [{ agent: "worker", status: "complete", sessionFile }],
++		}));
++		writeAsyncResultFile(resultFilePath(RESULTS_DIR, kept), {
++			id: kept, runId: kept, agent: "worker", mode: "single", state: "complete", success: true, cwd: root, sessionId: "session-1", sessionFile, callerOwned: true,
++			results: [{ agent: "worker", success: true, sessionFile }],
++		});
++		const state = makeState("session-1");
++		const executor = createSubagentExecutor({
++			pi: { events: { emit() {}, on() { return () => {}; } }, getSessionName() { return "parent"; } } as never,
++			state,
++			config: { maxSubagentDepth: 2, control: {}, intercomBridge: {} } as never,
++			asyncByDefault: false,
++			tempArtifactsDir: root,
++			getSubagentSessionRoot: () => root,
++			expandTilde: (value) => value,
++			discoverAgents: () => ({ agents: [{ name: "worker", description: "Worker", prompt: "Do work" }] as never }),
++			allowMutatingManagementActions: true,
++		});
++		const ctx = { cwd: root, hasUI: false, sessionManager: { getSessionId: () => "session-1", getSessionFile: () => null }, modelRegistry: { getAvailable: () => [] } } as never;
++		for (const id of [owned, kept, running]) {
++			const result = await executor.execute("resume", { action: "resume", id, message: "Continue" }, new AbortController().signal, undefined, ctx);
++			assert.equal(result.isError, true, id);
++			assert.equal(result.content.map((part) => ("text" in part ? part.text : "")).join(""), callerOwnedResumeRefusal(id));
++		}
++		assert.equal(state.asyncJobs.size, 0, "no run was started");
++	});
++
++	it("keeps the option of a run in the summary a reloaded parent restores its jobs from", () => {
++		const asyncDir = tempDir();
++		const status = { runId: "run-1", mode: "single", state: "running", startedAt: 1, lastUpdate: 1, callerOwned: true, steps: [{ agent: "worker", status: "running" }] } as unknown as AsyncStatus;
++		assert.equal(summarizeAsyncStatus(asyncDir, status).callerOwned, true);
++		assert.equal(summarizeAsyncStatus(asyncDir, { ...status, callerOwned: undefined }).callerOwned, undefined);
++	});
++});
++
++describe("other wake paths of caller-owned runs", () => {
++	it("publishes a caller-owned result without a turn and without intercom delivery", async () => {
++		const resultsDir = tempDir();
++		const emitted: Array<{ event: string; data: { triggerTurn?: boolean } }> = [];
++		const delivered: Array<{ triggerTurn?: boolean }> = [];
++		const state = makeState("session-1");
++		state.completionOwnerId = "owner-1";
++		writeAsyncResultFile(path.join(resultsDir, "run-owned.json"), {
++			id: "run-owned", runId: "run-owned", sessionId: "session-1", completionOwnerId: "owner-1", mode: "single", success: true, state: "complete", summary: "Done",
++			results: [{ agent: "worker", output: "Done", success: true }], intercomTarget: "parent-target", callerOwned: true,
++		});
++		const watcher = createResultWatcher({ events: { on: () => () => {}, emit: (event: string, data: unknown) => { emitted.push({ event, data: data as { triggerTurn?: boolean } }); } } }, state, resultsDir, 60_000, {
++			platform: "linux",
++			coalesceDelayMs: 0,
++			deliverIntercomResults: true,
++			notifier: { deliver: async (result) => { delivered.push(result as { triggerTurn?: boolean }); return true; } },
++		});
++		try {
++			watcher.primeExistingResults();
++			await new Promise((resolve) => setTimeout(resolve, 20));
++		} finally {
++			watcher.stopResultWatcher();
++		}
++		assert.equal(emitted.some((entry) => entry.event === "subagent:result-intercom"), false, "the result goes to no intercom target");
++		assert.deepEqual(emitted.filter((entry) => entry.event === SUBAGENT_ASYNC_COMPLETE_EVENT).map((entry) => entry.data.triggerTurn), [false]);
++		assert.deepEqual(delivered.map((entry) => entry.triggerTurn), [false]);
++	});
++
++	it("never batches a caller-owned completion with other completions", () => {
++		const events = new EventEmitter();
++		const sent: Array<{ options: { triggerTurn?: boolean } }> = [];
++		const pi = {
++			events: { on: (event: string, handler: (data: unknown) => void) => { events.on(event, handler); return () => events.off(event, handler); }, emit: (event: string, data: unknown) => events.emit(event, data) },
++			sendMessage: (_message: unknown, options: { triggerTurn?: boolean }) => { sent.push({ options }); },
++		};
++		const notifier = registerSubagentNotify(pi as never, { currentSessionId: "session-1", completionOwnerId: "owner-1" } as never, {
++			batchConfig: { enabled: true, debounceMs: 150, maxWaitMs: 1000, stragglerDebounceMs: 75, stragglerMaxWaitMs: 400, stragglerWindowMs: 2000 },
++			timers: { setTimeout: () => 0, clearTimeout: () => {} } as never,
++			now: () => 0,
++		});
++		try {
++			const base = { source: "async", sessionId: "session-1", completionOwnerId: "owner-1", agent: "worker", mode: "single", success: true, state: "complete", summary: "Done" };
++			events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { ...base, id: "run-plain" });
++			assert.equal(sent.length, 0, "a plain completion waits for its batch");
++			events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { ...base, id: "run-owned", callerOwned: true });
++			assert.deepEqual(sent.map((entry) => entry.options.triggerTurn), [true, false], "the waiting batch goes out first, the caller-owned record alone and without a turn");
++		} finally {
++			notifier.dispose();
++		}
++	});
++
++	it("fires a wait subscription of the model on a caller-owned run without a turn", () => {
++		const root = tempDir();
++		const asyncRoot = path.join(root, "runs");
++		const writeStatus = (state: string, extra: Record<string, unknown> = {}) => {
++			fs.mkdirSync(path.join(asyncRoot, "run-owned"), { recursive: true });
++			fs.writeFileSync(path.join(asyncRoot, "run-owned", "status.json"), JSON.stringify({
++				runId: "run-owned", mode: "single", state, sessionId: "session-1", startedAt: Date.now(), lastUpdate: Date.now(), callerOwned: true, steps: [{ agent: "worker", status: state }], ...extra,
++			}));
++		};
++		const sent: Array<boolean | undefined> = [];
++		const manager = createWaitSubscriptionManager({
++			events: new FakeEvents(),
++			sendMessage: (_message: unknown, options?: { triggerTurn?: boolean }) => { sent.push(options?.triggerTurn); },
++		} as never, makeState("session-1"), { asyncDirRoot: asyncRoot, resultsDir: path.join(root, "results"), subscriptionsDir: path.join(root, "subscriptions"), pollIntervalMs: 60_000, kill: () => true });
++		try {
++			writeStatus("running", { pid: 999_999 });
++			manager.arm({ targetKind: "async", runId: "run-owned", requestedId: "run-owned", timeoutMs: 30_000 });
++			writeStatus("complete");
++			manager.reconcile();
++			assert.deepEqual(sent, [false]);
++		} finally {
++			manager.dispose();
++		}
++	});
++
++	it("fires an expired wait subscription on a caller-owned run without a turn after a reload, once the run is gone", () => {
++		const root = tempDir();
++		let clock = 1_000;
++		const options = { asyncDirRoot: path.join(root, "runs"), resultsDir: path.join(root, "results"), subscriptionsDir: path.join(root, "subscriptions"), pollIntervalMs: 60_000, kill: () => true, now: () => clock };
++		const sent: Array<boolean | undefined> = [];
++		const pi = { events: new FakeEvents(), sendMessage: (_message: unknown, options?: { triggerTurn?: boolean }) => { sent.push(options?.triggerTurn); } } as never;
++		const state = makeState("session-1");
++		state.asyncJobs.set("run-owned", { asyncId: "run-owned", callerOwned: true } as never);
++		const armed = createWaitSubscriptionManager(pi, state, options);
++		armed.arm({ targetKind: "async", runId: "run-owned", requestedId: "run-owned", timeoutMs: 1_000 });
++		armed.dispose();
++		// The reloaded parent no longer knows the run, and its status is gone.
++		const reloaded = createWaitSubscriptionManager(pi, makeState("session-1"), options);
++		try {
++			reloaded.restore();
++			clock = 5_000;
++			reloaded.reconcile();
++			assert.deepEqual(sent, [false]);
++		} finally {
++			reloaded.dispose();
++		}
++	});
++
++	it("does not resume the parent after a manual compaction for caller-owned runs", () => {
++		const script = String.raw`
++			import os from "node:os";
++			import path from "node:path";
++			import registerSubagentExtension from "./index.ts";
++			const handlers = new Map();
++			const events = { listeners: new Map(), on(name, handler) { this.listeners.set(name, handler); return () => this.listeners.delete(name); }, emit(name, payload) { this.listeners.get(name)?.(payload); } };
++			const sent = [];
++			const pi = new Proxy({
++				events,
++				on(name, handler) { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
++				registerTool() {}, registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {},
++				sendMessage(message, options) { sent.push({ message, options }); }, getSessionName() { return undefined; },
++			}, { get(target, prop) { return prop in target ? target[prop] : () => undefined; } });
++			const ctx = { cwd: process.cwd(), hasUI: true, ui: { setWidget() {}, requestRender() {}, onTerminalInput() { return () => {}; }, getEditorText() { return ""; }, notify() {}, theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } } }, sessionManager: { getSessionId() { return "owned-compact-session"; }, getSessionFile() { return null; }, getEntries() { return []; } }, modelRegistry: { getAvailable() { return []; } } };
++			registerSubagentExtension(pi);
++			for (const handler of handlers.get("session_start")) await handler({}, ctx);
++			events.emit("subagent:async-started", { id: "owned", pid: 1, sessionId: "owned-compact-session", mode: "single", agent: "worker", callerOwned: true, asyncDir: path.join(os.tmpdir(), "pi-owned-compaction-test") });
++			sent.length = 0;
++			for (const handler of handlers.get("session_before_compact")) await handler({ reason: "manual", signal: new AbortController().signal });
++			for (const handler of handlers.get("session_compact")) await handler({ reason: "manual" });
++			if (sent.some((entry) => entry.message?.customType === "subagent-compaction-resume")) throw new Error("resumed the parent for a caller-owned run");
++			for (const handler of handlers.get("session_shutdown")) await handler();
++		`;
++		const env = { ...process.env };
++		delete env.PI_SUBAGENT_CHILD;
++		execFileSync(process.execPath, ["--experimental-strip-types", "--import", "./test/support/register-loader.mjs", "--input-type=module", "--eval", script], { cwd: projectRoot, env, stdio: "pipe" });
++	});
++});
