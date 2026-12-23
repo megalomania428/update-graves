@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regressions P36-P38, P41-P44, P46-P50; run: bash tests/scripts.sh
+# Regressions P36-P38, P41-P44, P46-P50 and snapshot clones; run: bash tests/scripts.sh
 # cspell:ignore args cacheinfo chmod dirname gitlink gitmodules mktree NOSYSTEM repo
 # cspell:ignore submodules subproject textconv noprefix symlink
 set -euo pipefail
@@ -43,7 +43,8 @@ requirements() {
   for tool in bash git sha256sum grep find sort mktemp awk tr wc cmp; do
     command -v "${tool}" >/dev/null || fail "missing tool: ${tool}"
   done
-  for tool in review-bundle.sh spec-files.sh precedents.sh; do
+  for tool in review-bundle.sh spec-files.sh precedents.sh root-snapshot.sh \
+    review-clone.sh; do
     [[ -x "${scripts}/${tool}" ]] || fail "missing executable: ${tool}"
   done
   printf 'Тесты\n' | LC_ALL=C.UTF-8 grep -qiF 'тесты' ||
@@ -167,6 +168,57 @@ changes() {
     fail 'changes returned nonzero'
   grep -qFx '+new' "${tmp}/changes" || fail 'labeled attachment change missing'
   grep -qFx '+replace' "${tmp}/changes" || fail 'new labeled replace diff missing'
+}
+snapshot_root() {
+  repo
+  printf 'base\n' >"${tree}/kept.txt"
+  printf 'base\n' >"${tree}/patched.txt"
+  printf 'ignored.txt\n' >"${tree}/.gitignore"
+  git -C "${tree}" add -A
+  git -C "${tree}" commit -q -m base
+  printf 'patched\n' >"${tree}/patched.txt"
+  printf 'new\n' >"${tree}/new.txt"
+  printf 'junk\n' >"${tree}/ignored.txt"
+  cp -- "${tree}/.git/index" "${tmp}/index.before"
+  git -C "${tree}" status --porcelain >"${tmp}/status.before"
+  head="$(git -C "${tree}" rev-parse HEAD)"
+  commit="$("${scripts}/root-snapshot.sh" create "${tree}" "${tmp}/snap")" ||
+    fail 'snapshot returned nonzero'
+  [[ "$(git -C "${tmp}/snap" rev-parse master)" == "${commit}" ]] ||
+    fail 'snapshot branch does not hold the printed commit'
+  [[ "$(git -C "${tmp}/snap" rev-parse "${commit}^")" == "${head}" ]] ||
+    fail 'snapshot parent is not the work tree HEAD'
+  cmp -s -- "${tmp}/index.before" "${tree}/.git/index" || fail 'work tree index changed'
+  git -C "${tree}" status --porcelain >"${tmp}/status.after"
+  cmp -s -- "${tmp}/status.before" "${tmp}/status.after" ||
+    fail 'work tree status changed'
+  clone="$("${scripts}/review-clone.sh" create "${tmp}/snap")" ||
+    fail 'review clone returned nonzero'
+  [[ "$(cat -- "${clone}/patched.txt")" == patched ]] || fail 'patched file missing'
+  [[ "$(cat -- "${clone}/new.txt")" == new ]] || fail 'untracked file missing'
+  [[ ! -e "${clone}/ignored.txt" ]] || fail 'ignored file leaked into snapshot'
+  [[ -s "${clone}/.git/objects/info/alternates" ]] || fail 'review clone is not shared'
+  "${scripts}/review-clone.sh" remove "${clone}" || fail 'review clone removal failed'
+  [[ ! -e "${clone}" ]] || fail 'review clone left behind'
+  "${scripts}/root-snapshot.sh" remove "${tmp}/snap" || fail 'snapshot removal failed'
+  [[ ! -e "${tmp}/snap" ]] || fail 'snapshot left behind'
+}
+guarded_removal() {
+  local rc=0
+  mkdir -p -- "${tmp}/plain" "${TMPDIR}/review-clone.fake/tree" "${tmp}/outside/tree"
+  : >"${tmp}/outside/.pi-review-clone"
+  "${scripts}/root-snapshot.sh" remove "${tmp}/plain" 2>/dev/null || rc=$?
+  [[ "${rc}" -eq 2 && -d "${tmp}/plain" ]] ||
+    fail 'snapshot removal accepted a plain directory'
+  rc=0
+  "${scripts}/review-clone.sh" remove "${TMPDIR}/review-clone.fake/tree" 2>/dev/null ||
+    rc=$?
+  [[ "${rc}" -eq 2 && -d "${TMPDIR}/review-clone.fake" ]] ||
+    fail 'clone removal accepted a directory without marker'
+  rc=0
+  "${scripts}/review-clone.sh" remove "${tmp}/outside/tree" 2>/dev/null || rc=$?
+  [[ "${rc}" -eq 2 && -d "${tmp}/outside" ]] ||
+    fail 'clone removal accepted a directory outside TMPDIR'
 }
 precedents() {
   local locale="$1" word="$2" expected="$3" output
@@ -411,6 +463,11 @@ if [[ "${failed}" -eq 0 ]]; then
     rm -rf -- "${tmp}/files" "${tmp}/base"
   done
   run 'changes labeled directories' changes
+  rm -rf -- "${tmp}/run" "${tmp}/changes"
+  run 'root snapshot and review clone' snapshot_root
+  rm -rf -- "${tmp}/repo" "${tmp}/snap" "${tmp}/index.before" "${tmp}/status."*
+  run 'guarded removal' guarded_removal
+  rm -rf -- "${tmp}/plain" "${tmp}/outside" "${TMPDIR}/review-clone.fake"
   rm -rf -- "${tmp}/run" "${tmp}/changes"
   for locale in C POSIX C.UTF-8; do
     run "P38 ${locale} Cyrillic" precedents "${locale}" \
