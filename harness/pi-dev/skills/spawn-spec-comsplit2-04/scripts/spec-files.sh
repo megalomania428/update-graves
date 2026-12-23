@@ -147,13 +147,13 @@ changes() {
   empty="$(mktemp -d)"
   trap '[[ -z "${empty:-}" ]] || rm -rf -- "${empty}"' EXIT
   exec 3>"${out}"
-  for part in '.md' '-replace.diff' '-files' '-edits'; do
+  for part in '.md' '-replace.diff' '-replace' '-files' '-edits'; do
     a="${run}/spec-v${old}${part}"
     b="${run}/spec-v${new}${part}"
     if [[ ! -e "${a}" && ! -e "${b}" ]]; then
       continue
     fi
-    if [[ "${part}" == -files || "${part}" == -edits ]]; then
+    if [[ "${part}" != .md && "${part}" != -replace.diff ]]; then
       [[ -e "${a}" ]] || a="${empty}"
       [[ -e "${b}" ]] || b="${empty}"
     else

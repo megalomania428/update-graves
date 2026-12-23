@@ -154,6 +154,20 @@ newline() {
   [[ "${rc}" -ne 0 ]] || fail 'newline name accepted'
   grep -q '^error:' "${tmp}/err" || fail 'newline rejection lacks error'
 }
+changes() {
+  local run="${tmp}/run"
+  mkdir -p -- "${run}/spec-v01-files/b" "${run}/spec-v02-files/b" \
+    "${run}/spec-v02-replace"
+  printf 'spec\n' >"${run}/spec-v01.md"
+  printf 'spec\n' >"${run}/spec-v02.md"
+  printf 'old\n' >"${run}/spec-v01-files/b/up.txt"
+  printf 'new\n' >"${run}/spec-v02-files/b/up.txt"
+  printf 'replace\n' >"${run}/spec-v02-replace/b.diff"
+  "${scripts}/spec-files.sh" changes "${run}" 01 02 "${tmp}/changes" >/dev/null ||
+    fail 'changes returned nonzero'
+  grep -qFx '+new' "${tmp}/changes" || fail 'labeled attachment change missing'
+  grep -qFx '+replace' "${tmp}/changes" || fail 'new labeled replace diff missing'
+}
 precedents() {
   local locale="$1" word="$2" expected="$3" output
   local rel='owner/repo/20260101-01-past'
@@ -396,6 +410,8 @@ if [[ "${failed}" -eq 0 ]]; then
     run "P37 newline ${mode}" newline "${mode}"
     rm -rf -- "${tmp}/files" "${tmp}/base"
   done
+  run 'changes labeled directories' changes
+  rm -rf -- "${tmp}/run" "${tmp}/changes"
   for locale in C POSIX C.UTF-8; do
     run "P38 ${locale} Cyrillic" precedents "${locale}" \
       'тесты' 'decisions.md:1:Тесты'
