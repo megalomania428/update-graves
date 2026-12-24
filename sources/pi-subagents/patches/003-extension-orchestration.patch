@@ -1,6 +1,28 @@
+diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
+--- a/docs/tool-reference.md	2026-12-23 07:00:37.680727452 +0000
++++ b/docs/tool-reference.md	2026-12-23 07:00:37.992734899 +0000
+@@ -107,8 +107,9 @@
+ | `merge` | object | - | Attested merge evidence for `lane.recordMerge`; requires a positive PR number, full reviewed/merge SHAs, tree-equivalence and post-merge-check statuses, attestor, and timestamp. |
+ | `supersession` | object | - | Attested replacement-lane evidence for `lane.recordSupersession`; requires a different replacement lane id, attestor, and timestamp. |
+ | `focus` | boolean | false | Focus the newly split host inspector pane for `action: "inspector.open"` or the new Herdr project pane for `action: "project.open"`; not a standalone action. `inspector.command` is read-only and does not contact Herdr or write a binding. Panes open in the background unless you set `focus: true`. Existing saved project panes can be focused through the public project-pane API when Herdr reports a tab or workspace id. |
+-| `view` | `fleet \| transcript` | - | Optional `status` view for the active fleet surface or transcript tail inspection. |
++| `view` | `fleet \| transcript \| turns` | - | Optional `status` view for the active fleet surface, transcript tail inspection, or the structured last turns of one child. |
+ | `lines` | number | `80` | Maximum transcript lines for `action: "status", view: "transcript"`; capped at 500. |
++| `turns` | number | `5` | Last turns for `action: "status", view: "turns"`; 1 to 50. |
+ | `agentScope` | `user \| project \| both` | `both` | Agent discovery scope. Project wins on collisions. |
+ | `capabilities` | boolean | `false` | With `action: "list"`, return compact prompt-free rows and `details.agentCapabilities` machine-readable records for each agent's declared/default routing capabilities. External CLI rows also include their command and passive local availability. |
+ | `async` | boolean | default-on | Background execution. Workflows default to background. `async:false` blocks the parent until completion. A local foreground child runs inside the parent Pi process and never loads the parent's ambient extensions, but it does inherit the providers those extensions registered. A pane-native remote foreground child instead uses the remote machine's provider discovery and configuration. Agents that need MCP tools (`mcpDirectTools`, or MCP tools from an ambient adapter such as pi-mcp-adapter) must run as background children, which load them inside the detached runner process. |
+@@ -339,6 +340,7 @@
+ 
+ - `view: "fleet"` is an optional read-only active-run surface with transcript commands; it does not add steering or stop controls.
+ - `view: "transcript"` tails the selected run's live `output-<index>.log` or persisted session transcript, with `lines` capped at 500.
++- `view: "turns"` returns the last `turns` turns of one child from its session file in `details.turns`: tool times and outcomes (`ok`, `error`, `running` for a call open now, `pending` for a call without a result that is not open: not started yet or waiting for the rest of a parallel batch), parallel batches marked `approximate`, cuts marked `… (truncated)`. Status of one async run also returns `details.activity`.
+ - Nested status shows the root/parent path, nested children, session/artifact paths when known, and nested control commands.
+ - Inside child-safe fanout mode, bare `status` requires an id when no local foreground run is active, so children cannot enumerate unrelated top-level async runs.
+ - Bare `interrupt` still targets only the visible top-level run; interrupting a nested run requires its explicit nested id.
 diff -ruN -x .git a/src/extension/control-notices.ts b/src/extension/control-notices.ts
---- a/src/extension/control-notices.ts	2026-12-22 15:24:14.649384941 +0000
-+++ b/src/extension/control-notices.ts	2026-12-22 15:34:47.456512983 +0000
+--- a/src/extension/control-notices.ts	2026-12-23 06:58:30.117685017 +0000
++++ b/src/extension/control-notices.ts	2026-12-23 07:00:37.812730603 +0000
 @@ -10,6 +10,8 @@
  	asyncDir?: string;
  	childIntercomTarget?: string;
@@ -20,8 +42,8 @@ diff -ruN -x .git a/src/extension/control-notices.ts b/src/extension/control-not
  }
  
 diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
---- a/src/extension/index.ts	2026-12-22 15:34:47.340510199 +0000
-+++ b/src/extension/index.ts	2026-12-22 15:34:47.456512983 +0000
+--- a/src/extension/index.ts	2026-12-23 07:00:37.684727547 +0000
++++ b/src/extension/index.ts	2026-12-23 07:00:37.812730603 +0000
 @@ -768,6 +768,7 @@
  		getContext: () => state.lastUiContext,
  		execute: (id, params, signal, onUpdate, ctx) => executor.executePublic(id, params, signal, onUpdate, ctx),
@@ -41,8 +63,8 @@ diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
  		pi.sendMessage(
  			{
 diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
---- a/src/extension/rpc.ts	2026-12-22 15:24:14.653385037 +0000
-+++ b/src/extension/rpc.ts	2026-12-22 15:34:47.456512983 +0000
+--- a/src/extension/rpc.ts	2026-12-23 06:58:30.117685017 +0000
++++ b/src/extension/rpc.ts	2026-12-23 07:00:37.936733562 +0000
 @@ -7,6 +7,7 @@
  import { reconcileAsyncRun } from "../runs/background/stale-run-reconciler.ts";
  import type { SubagentParamsLike } from "../runs/foreground/subagent-executor.ts";
@@ -68,20 +90,22 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  export type SubagentRpcMethod = typeof SUBAGENT_RPC_METHODS[number];
  
  export interface SubagentRpcRequestEnvelope {
-@@ -174,6 +176,13 @@
+@@ -172,7 +174,14 @@
+ 	goal?: unknown;
+ }
  
- type StatusRpcParams = Pick<SubagentParamsLike, "id" | "runId" | "dir" | "index" | "view" | "lines">;
- 
+-type StatusRpcParams = Pick<SubagentParamsLike, "id" | "runId" | "dir" | "index" | "view" | "lines">;
++type StatusRpcParams = Pick<SubagentParamsLike, "id" | "runId" | "dir" | "index" | "view" | "lines" | "turns">;
++
 +/** A reply of the calling code to a pending supervisor request of one of its runs. */
 +export interface SupervisorReplyInput {
 +	runId: string;
 +	replyTo: string;
 +	message: string;
 +}
-+
+ 
  function buildFleetStatus(
  	state: SubagentState | undefined,
- 	keyState: FleetKeyState,
 @@ -317,6 +326,8 @@
  	now?: () => number;
  	/** Native live state, projected into the optional public fleet-status capability. */
@@ -91,16 +115,36 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
  class SubagentRpcError extends Error {
-@@ -456,6 +467,8 @@
+@@ -400,6 +411,7 @@
+ 	const output: StatusRpcParams = normalizeTargetParamsFromRecord(input);
+ 	if (input.view !== undefined) output.view = input.view as StatusRpcParams["view"];
+ 	if (input.lines !== undefined) output.lines = input.lines as number;
++	if (input.turns !== undefined) output.turns = input.turns as number;
+ 	return output;
+ }
+ 
+@@ -409,7 +421,8 @@
+ 		|| params.dir !== undefined
+ 		|| params.index !== undefined
+ 		|| params.view !== undefined
+-		|| params.lines !== undefined;
++		|| params.lines !== undefined
++		|| params.turns !== undefined;
+ }
+ 
+ function canUseInMemoryStatus(state: SubagentState | undefined, sessionId: string | undefined): state is SubagentState {
+@@ -456,6 +469,10 @@
  			launchResolvedExtensions: { version: 1, source: "launch-resolved" },
  			runtimeAcknowledgedExtensions: { version: 1, source: "child-runtime", event: "subagent:acknowledge-extension" },
  			processTerminalProof: { version: 1, lifecycleArtifactVersion: SUBAGENT_LIFECYCLE_ARTIFACT_VERSION },
 +			callerOwnedRuns: true,
 +			supervisorReply: true,
++			statusActivity: { version: 1 },
++			statusTurns: { version: 1 },
  		},
  		events: {
  			ready: SUBAGENT_RPC_READY_EVENT,
-@@ -464,6 +477,7 @@
+@@ -464,6 +481,7 @@
  			asyncComplete: SUBAGENT_ASYNC_COMPLETE_EVENT,
  			childStatus: SUBAGENT_CHILD_STATUS_EVENT,
  			processTerminal: SUBAGENT_PROCESS_TERMINAL_EVENT,
@@ -108,7 +152,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  		},
  		session: sessionData(ctx),
  	};
-@@ -511,8 +525,19 @@
+@@ -511,8 +529,19 @@
  	return output;
  }
  
@@ -129,7 +173,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  	const normalized = normalizePublicSubagentExecution(input);
  	if (!normalized.ok) throw new SubagentRpcError("invalid_params", normalized.error);
  	if (normalized.params.action !== undefined) {
-@@ -521,7 +546,8 @@
+@@ -521,7 +550,8 @@
  	if (input.async === false) {
  		throw new SubagentRpcError("invalid_params", "RPC spawn only supports detached async launches; omit async or set async: true.");
  	}
@@ -139,7 +183,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
  function steerParams(params: unknown): SubagentParamsLike {
-@@ -550,12 +576,32 @@
+@@ -550,12 +580,32 @@
  		throw new SubagentRpcError("invalid_params", "RPC resume output must be a non-empty path.");
  	if (input.outputMode !== undefined && input.outputMode !== "file-only")
  		throw new SubagentRpcError("invalid_params", "RPC resume supports only file-only output mode.");
@@ -173,7 +217,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
  function stopAsyncRun(
-@@ -765,6 +811,9 @@
+@@ -765,6 +815,9 @@
  	if (request.method === "resume") {
  		return executeChecked(options, ctx, request.requestId, request.method, resumeParams(request.params));
  	}
@@ -183,9 +227,26 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  	throw new SubagentRpcError("unsupported_method", `Unsupported subagent RPC method: ${String(request.method)}`);
  }
  
+diff -ruN -x .git a/src/extension/schemas.ts b/src/extension/schemas.ts
+--- a/src/extension/schemas.ts	2026-12-23 07:00:37.684727547 +0000
++++ b/src/extension/schemas.ts	2026-12-23 07:49:08.479510261 +0000
+@@ -304,10 +304,11 @@
+ 	index: Type.Optional(Type.Integer({ minimum: 0, description: "Zero-based child/transcript index." })),
+ 	childId: Type.Optional(Type.String({ minLength: 1, maxLength: 256, description: "Child-scoped stop identity." })),
+ 	view: Type.Optional(Type.String({
+-		enum: ["fleet", "transcript"],
+-		description: "status view: fleet overview or transcript tail with id/dir and optional index.",
++		enum: ["fleet", "transcript", "turns"],
++		description: "status view: fleet, transcript tail or turns of one child; id/dir, optional index.",
+ 	})),
+ 	lines: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: "Transcript tail lines; default 80." })),
++	turns: Type.Optional(Type.Integer({ minimum: 1, maximum: 50, description: "Turns view: count, default 5." })),
+ 	topic: Type.Optional(Type.String()),
+ 	message: Type.Optional(Type.String({ description: "resume/steer guidance or project.open prompt." })),
+ 	mode: Type.Optional(Type.String({ enum: ["steer", "follow_up", "auto", "plan", "apply"], description: "steer delivery mode; worktree.cleanup supports plan only, no apply/removal." })),
 diff -ruN -x .git a/src/extension/steering-notices.ts b/src/extension/steering-notices.ts
---- a/src/extension/steering-notices.ts	2026-12-22 15:24:14.653385037 +0000
-+++ b/src/extension/steering-notices.ts	2026-12-22 15:34:47.456512983 +0000
+--- a/src/extension/steering-notices.ts	2026-12-23 06:58:30.117685017 +0000
++++ b/src/extension/steering-notices.ts	2026-12-23 07:00:37.812730603 +0000
 @@ -7,6 +7,8 @@
  	source?: "async";
  	asyncDir?: string;
@@ -203,8 +264,8 @@ diff -ruN -x .git a/src/extension/steering-notices.ts b/src/extension/steering-n
 +	}, { triggerTurn: input.details.callerOwned !== true });
  }
 diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/native-supervisor-channel.ts
---- a/src/intercom/native-supervisor-channel.ts	2026-12-22 15:34:47.344510296 +0000
-+++ b/src/intercom/native-supervisor-channel.ts	2026-12-22 15:34:47.460513079 +0000
+--- a/src/intercom/native-supervisor-channel.ts	2026-12-23 07:00:37.684727547 +0000
++++ b/src/intercom/native-supervisor-channel.ts	2026-12-23 07:00:37.812730603 +0000
 @@ -5,7 +5,7 @@
  import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
  import { Type } from "typebox";
@@ -296,8 +357,8 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  			if (!started) return;
  			poll();
 diff -ruN -x .git a/src/runs/background/async-execution.ts b/src/runs/background/async-execution.ts
---- a/src/runs/background/async-execution.ts	2026-12-22 15:24:14.661385228 +0000
-+++ b/src/runs/background/async-execution.ts	2026-12-22 15:34:47.460513079 +0000
+--- a/src/runs/background/async-execution.ts	2026-12-23 06:58:30.129685303 +0000
++++ b/src/runs/background/async-execution.ts	2026-12-23 07:00:37.816730698 +0000
 @@ -324,6 +324,8 @@
  	workflowKey?: string;
  	lane?: WorkflowLaneMetadata;
@@ -340,8 +401,8 @@ diff -ruN -x .git a/src/runs/background/async-execution.ts b/src/runs/background
  			agent,
  			task: task?.trim() ? PROMPT_REDACTED : undefined,
 diff -ruN -x .git a/src/runs/background/async-job-tracker.ts b/src/runs/background/async-job-tracker.ts
---- a/src/runs/background/async-job-tracker.ts	2026-12-22 15:24:14.661385228 +0000
-+++ b/src/runs/background/async-job-tracker.ts	2026-12-22 15:34:47.460513079 +0000
+--- a/src/runs/background/async-job-tracker.ts	2026-12-23 06:58:30.129685303 +0000
++++ b/src/runs/background/async-job-tracker.ts	2026-12-23 07:00:37.816730698 +0000
 @@ -165,6 +165,7 @@
  			toolCallId: run.toolCallId,
  			status: run.state,
@@ -391,8 +452,8 @@ diff -ruN -x .git a/src/runs/background/async-job-tracker.ts b/src/runs/backgrou
  			description: info.goal ?? info.task,
  			agents,
 diff -ruN -x .git a/src/runs/background/async-resume.ts b/src/runs/background/async-resume.ts
---- a/src/runs/background/async-resume.ts	2026-12-22 15:24:14.665385323 +0000
-+++ b/src/runs/background/async-resume.ts	2026-12-22 15:34:47.460513079 +0000
+--- a/src/runs/background/async-resume.ts	2026-12-23 06:58:30.129685303 +0000
++++ b/src/runs/background/async-resume.ts	2026-12-23 07:00:37.816730698 +0000
 @@ -60,6 +60,8 @@
  	launchContractDigest?: string;
  	runner?: NonNullable<AsyncStatus["steps"]>[number]["runner"];
@@ -460,8 +521,8 @@ diff -ruN -x .git a/src/runs/background/async-resume.ts b/src/runs/background/as
  }
  
 diff -ruN -x .git a/src/runs/background/async-status.ts b/src/runs/background/async-status.ts
---- a/src/runs/background/async-status.ts	2026-12-22 15:24:14.665385323 +0000
-+++ b/src/runs/background/async-status.ts	2026-12-22 15:34:47.460513079 +0000
+--- a/src/runs/background/async-status.ts	2026-12-23 06:58:30.129685303 +0000
++++ b/src/runs/background/async-status.ts	2026-12-23 07:00:37.816730698 +0000
 @@ -96,6 +96,7 @@
  	asyncDir: string;
  	toolCallId?: string;
@@ -479,8 +540,8 @@ diff -ruN -x .git a/src/runs/background/async-status.ts b/src/runs/background/as
  		...(status.error ? { error: status.error } : {}),
  		activityState,
 diff -ruN -x .git a/src/runs/background/notify.ts b/src/runs/background/notify.ts
---- a/src/runs/background/notify.ts	2026-12-22 15:24:14.669385417 +0000
-+++ b/src/runs/background/notify.ts	2026-12-22 15:34:47.460513079 +0000
+--- a/src/runs/background/notify.ts	2026-12-23 06:58:30.133685398 +0000
++++ b/src/runs/background/notify.ts	2026-12-23 07:00:37.816730698 +0000
 @@ -129,6 +129,8 @@
  	parallelHandoff?: ParallelHandoffReference;
  	scheduleOrigin?: ScheduleOrigin;
@@ -537,8 +598,8 @@ diff -ruN -x .git a/src/runs/background/notify.ts b/src/runs/background/notify.t
  			emit([item]);
  			return completion;
 diff -ruN -x .git a/src/runs/background/result-watcher.ts b/src/runs/background/result-watcher.ts
---- a/src/runs/background/result-watcher.ts	2026-12-22 15:24:14.669385417 +0000
-+++ b/src/runs/background/result-watcher.ts	2026-12-22 15:34:47.464513175 +0000
+--- a/src/runs/background/result-watcher.ts	2026-12-23 06:58:30.137685493 +0000
++++ b/src/runs/background/result-watcher.ts	2026-12-23 07:00:37.820730794 +0000
 @@ -532,7 +532,9 @@
  
  			const intercomTarget = data.intercomTarget?.trim();
@@ -568,9 +629,169 @@ diff -ruN -x .git a/src/runs/background/result-watcher.ts b/src/runs/background/
  					intercomDelivered,
  					...(nestedChildren?.length ? { nestedChildren } : {}),
  					...(Array.isArray(data.results) ? {
+diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-status.ts
+--- a/src/runs/background/run-status.ts	2026-12-23 06:58:30.137685493 +0000
++++ b/src/runs/background/run-status.ts	2026-12-23 15:34:27.577718891 +0000
+@@ -9,9 +9,11 @@
+ import { formatNestedRunStatusLines } from "../shared/nested-render.ts";
+ import { formatModelThinking } from "../../shared/formatters.ts";
+ import { formatActivityLabel } from "../../shared/status-format.ts";
++import { asyncRunActivity, formatRunActivity } from "../shared/run-activity.ts";
+ import { DIRS, type AsyncStatus, type Details, type ForegroundRunControl, type ForegroundResumeRun, type NestedRunSummary, type SteeringStatus, type SubagentState } from "../../shared/types.ts";
+ import { inspectActiveAsyncCapacityOwner, type ActiveAsyncCapacityInspection } from "./active-async-capacity.ts";
+ import { readStatus } from "../../shared/utils.ts";
++import { formatSessionTurns, readSessionTurns, sessionTurnsLimit } from "../shared/session-turns.ts";
+ import { resolveSubagentIntercomTarget } from "../../intercom/intercom-bridge.ts";
+ import { normalizeExternalCliRunnerStatus } from "../shared/external-cli-contract.ts";
+ import { resolveSubagentResultStatus } from "../../intercom/result-intercom.ts";
+@@ -40,8 +42,9 @@
+ 	runId?: string;
+ 	dir?: string;
+ 	index?: number;
+-	view?: "fleet" | "transcript";
++	view?: "fleet" | "transcript" | "turns";
+ 	lines?: number;
++	turns?: number;
+ }
+ 
+ function formatProcessTerminal(value: AsyncStatus["processTerminal"] | undefined): string {
+@@ -350,13 +353,52 @@
+ 	return lines.join("\n");
+ }
+ 
++/** `view: "turns"` of an async run: the last turns of one child, read from its session file under a trusted root. */
++function asyncRunTurns(status: AsyncStatus, params: RunStatusParams, deps: RunStatusDeps, currentSessionId: string | undefined): AgentToolResult<Details> {
++	const fail = (text: string): AgentToolResult<Details> => ({ content: [{ type: "text", text }], isError: true, details: { mode: "single", results: [] } });
++	if (currentSessionId && status.sessionId !== currentSessionId) return fail("Turns view is only available for async runs owned by the current session.");
++	const steps = status.steps ?? [];
++	if (steps.length === 0) return fail("Turns view needs a run with children; this run records none.");
++	if (params.index === undefined && steps.length !== 1) return fail(`Turns view requires index when the run has ${steps.length} children.`);
++	const index = params.index ?? 0;
++	const step = Number.isInteger(index) ? steps[index] : undefined;
++	if (!step) return fail(`Turns index ${index} is out of range for ${steps.length} children.`);
++	try {
++		// Only a recorded file names the child's session: a shared session directory holds the files of other children too.
++		const sessionFile = step.sessionFile ?? (steps.length === 1 ? status.sessionFile : undefined);
++		if (!sessionFile) return fail(`The session file of child ${index} is not known: the run records no session file for it.`);
++		const within = (root: string, file: string): boolean => file === root || file.startsWith(`${root}${path.sep}`);
++		const roots = deps.sessionRoots ?? [];
++		const resolved = path.resolve(sessionFile);
++		const outside = (): AgentToolResult<Details> => fail(`Refusing to read a session file outside trusted roots: ${sessionFile}`);
++		if (!roots.some((root) => within(path.resolve(root), resolved))) return outside();
++		if (fs.existsSync(resolved)) {
++			// A symlinked directory on the way must not lead the read out of the roots.
++			const real = fs.realpathSync(resolved);
++			const realRoots = roots.flatMap((root) => { try { return [fs.realpathSync(root)]; } catch { return []; } });
++			if (!realRoots.some((root) => within(root, real))) return outside();
++		}
++		const running = status.state === "running" && step.status === "running";
++		// A resume writes on in the same file: the turns after the end of this child are not its own.
++		const endedAt = running ? undefined : step.endedAt ?? status.endedAt;
++		const turns = readSessionTurns(resolved, {
++			limit: sessionTurnsLimit(params.turns),
++			run: { runId: status.runId, startedAt: step.startedAt ?? status.startedAt, ...(endedAt !== undefined ? { endedAt } : {}) },
++			...(running ? { active: { runId: status.runId, openToolCalls: step.openToolCalls ?? [] } } : {}),
++		});
++		return { content: [{ type: "text", text: `Run: ${status.runId}\n${formatSessionTurns(turns)}` }], details: { mode: "single", results: [], turns } };
++	} catch (error) {
++		return fail(error instanceof Error ? error.message : String(error));
++	}
++}
++
+ export function inspectSubagentStatus(params: RunStatusParams, deps: RunStatusDeps = {}): AgentToolResult<Details> {
+ 	const asyncDirRoot = deps.asyncDirRoot ?? DIRS.async;
+ 	const resultsDir = deps.resultsDir ?? DIRS.results;
+ 	const currentSessionId = deps.state?.currentSessionId ?? undefined;
+-	if (params.view && params.view !== "fleet" && params.view !== "transcript") {
++	if (params.view && params.view !== "fleet" && params.view !== "transcript" && params.view !== "turns") {
+ 		return {
+-			content: [{ type: "text", text: `Unknown status view: ${params.view}. Valid: fleet, transcript.` }],
++			content: [{ type: "text", text: `Unknown status view: ${params.view}. Valid: fleet, transcript, turns.` }],
+ 			isError: true,
+ 			details: { mode: "single", results: [] },
+ 		};
+@@ -371,6 +413,13 @@
+ 				?? controls.sort((left, right) => right.updatedAt - left.updatedAt)[0];
+ 			if (foreground) return inspectSubagentStatus({ ...params, id: foreground.runId }, deps);
+ 		}
++		if (params.view === "turns") {
++			return {
++				content: [{ type: "text", text: "Turns view requires an id." }],
++				isError: true,
++				details: { mode: "single", results: [] },
++			};
++		}
+ 		if (deps.nested) {
+ 			return {
+ 				content: [{ type: "text", text: "Child-safe subagent status requires an id when no foreground run is active." }],
+@@ -410,6 +459,13 @@
+ 			location = resolveAsyncRunLocation(params, asyncDirRoot, resultsDir);
+ 		} else if (!params.dir && requestedId) {
+ 			const resolved = resolveSubagentRunId(requestedId, { asyncDirRoot, resultsDir, state: deps.state, nested: deps.nested });
++			if (params.view === "turns" && (resolved?.kind === "foreground" || resolved?.kind === "nested")) {
++				return {
++					content: [{ type: "text", text: "Turns view is available for async runs and PI WEB children only." }],
++					isError: true,
++					details: { mode: "single", results: [] },
++				};
++			}
+ 			if (resolved?.kind === "foreground") {
+ 				const control = deps.state?.foregroundControls.get(resolved.id);
+ 				if (control && deps.state && params.view === "transcript") {
+@@ -491,6 +547,7 @@
+ 					details: { mode: "single", results: [], ...(diskStatus.workflowReceiptPath ? { workflowReceiptPath: diskStatus.workflowReceiptPath } : {}), ...((sidecar ?? overlay) ? { lifecycleStatus: { processTerminal: sidecar ?? overlay } } : {}) },
+ 				};
+ 			}
++			if (params.view === "turns") return asyncRunTurns(diskStatus, params, deps, currentSessionId);
+ 			if (params.view === "transcript") {
+ 				if (currentSessionId && diskStatus.sessionId !== currentSessionId) {
+ 					return {
+@@ -518,6 +575,7 @@
+ 					details: { mode: "single", results: [], ...(status.workflowReceiptPath ? { workflowReceiptPath: status.workflowReceiptPath } : {}), ...((sidecar ?? overlay) ? { lifecycleStatus: { processTerminal: sidecar ?? overlay } } : {}) },
+ 				};
+ 			}
++			if (params.view === "turns") return asyncRunTurns(status, params, deps, currentSessionId);
+ 			if (params.view === "transcript") {
+ 				if (currentSessionId && status.sessionId !== currentSessionId) {
+ 					return {
+@@ -556,6 +614,7 @@
+ 			const started = new Date(status.startedAt).toISOString();
+ 			const updated = status.lastUpdate ? new Date(status.lastUpdate).toISOString() : "n/a";
+ 			const statusActivityText = status.state === "running" ? formatActivityLabel(status.lastActivityAt, status.activityState) : undefined;
++			const runActivity = asyncRunActivity(status);
+ 			const steeringText = formatSteeringSummary(status);
+ 			const processTerminal = readProcessTerminal(asyncDir, { runId: status.runId, runnerProcessInstanceId: status.processTerminal?.runnerProcessInstanceId })
+ 				?? sanitizeProcessTerminal(status.processTerminal, { runId: status.runId, runnerProcessInstanceId: status.processTerminal?.runnerProcessInstanceId }, path.join(asyncDir, "status.json"));
+@@ -580,6 +639,7 @@
+ 				status.capabilityAudit ? `Capability audit: ${status.capabilityAudit.removedTools.length} tools removed, ${status.capabilityAudit.removedExtensionCount} extension entries removed` : undefined,
+ 				status.error ? `Error: ${status.error}` : undefined,
+ 				statusActivityText ? `Activity: ${statusActivityText}` : undefined,
++				`Run activity: ${formatRunActivity(runActivity)}`,
+ 				steeringText ? `Steering: ${steeringText}` : undefined,
+ 				`Mode: ${status.mode}`,
+ 				...(status.preflight ? [formatWorkflowPreflightPlanSummary(status.preflight)] : []),
+@@ -707,7 +767,7 @@
+ 
+ 			const workflowChildren = parseWorkflowChildSummary(status.workflowChildren);
+ 			if (workflowChildren && workflowChildren.workflowRunId !== status.runId) throw new Error("workflowChildren.workflowRunId does not match async status runId.");
+-			return { content: [{ type: "text", text: lines.join("\n") }], details: { mode: "single", results: [], ...(status.workflowReceiptPath ? { workflowReceiptPath: status.workflowReceiptPath } : {}), ...(status.preflight ? { preflight: status.preflight } : {}), ...(status.workflow?.preflightWarnings?.length ? { preflightWarnings: status.workflow.preflightWarnings } : {}), ...(workflowChildren ? { workflowChildren } : {}), ...(runFanoutBudget ? { runFanoutBudget } : {}), ...(processTerminal ? { lifecycleStatus: { processTerminal } } : {}) } };
++			return { content: [{ type: "text", text: lines.join("\n") }], details: { mode: "single", results: [], activity: runActivity, ...(status.workflowReceiptPath ? { workflowReceiptPath: status.workflowReceiptPath } : {}), ...(status.preflight ? { preflight: status.preflight } : {}), ...(status.workflow?.preflightWarnings?.length ? { preflightWarnings: status.workflow.preflightWarnings } : {}), ...(workflowChildren ? { workflowChildren } : {}), ...(runFanoutBudget ? { runFanoutBudget } : {}), ...(processTerminal ? { lifecycleStatus: { processTerminal } } : {}) } };
+ 		}
+ 	}
+ 
+@@ -722,6 +782,9 @@
+ 		try {
+ 			const raw = fs.readFileSync(resultPath, "utf-8");
+ 			const data = JSON.parse(raw) as { id?: string; runId?: string; toolCallId?: string; agent?: string; success?: boolean; summary?: string; output?: string; exitCode?: number; state?: string; stopped?: boolean; timedOut?: boolean; turnBudgetExceeded?: boolean; processSignal?: string | null; sessionFile?: string; timeoutRecovery?: unknown; parallelHandoff?: { path?: string }; results?: Array<{ agent?: string; sessionName?: string; runId?: string; workflowKey?: string; output?: string; summary?: string; sessionFile?: string; state?: string; success?: boolean; exitCode?: number | null; stopped?: boolean; timedOut?: boolean; turnBudgetExceeded?: boolean; interrupted?: boolean; processSignal?: string | null; timeoutRecovery?: unknown }> };
++			if (params.view === "turns") {
++				return { content: [{ type: "text", text: "Turns view needs the async run directory with status.json; only the result file of this run is left." }], isError: true, details: { mode: "single", results: [] } };
++			}
+ 			if (params.view === "transcript") {
+ 				try {
+ 					return { content: [{ type: "text", text: formatAsyncResultTranscript(data, resultPath, { index: params.index, lines: params.lines }) }], details: { mode: "single", results: [] } };
 diff -ruN -x .git a/src/runs/background/stale-run-reconciler.ts b/src/runs/background/stale-run-reconciler.ts
---- a/src/runs/background/stale-run-reconciler.ts	2026-12-22 15:24:14.673385512 +0000
-+++ b/src/runs/background/stale-run-reconciler.ts	2026-12-22 15:34:47.464513175 +0000
+--- a/src/runs/background/stale-run-reconciler.ts	2026-12-23 06:58:30.141685589 +0000
++++ b/src/runs/background/stale-run-reconciler.ts	2026-12-23 07:00:37.820730794 +0000
 @@ -20,6 +20,7 @@
  	pid?: number;
  	sessionId?: string;
@@ -596,9 +817,17 @@ diff -ruN -x .git a/src/runs/background/stale-run-reconciler.ts b/src/runs/backg
  			state: "failed",
  			summary: message,
 diff -ruN -x .git a/src/runs/background/subagent-runner.ts b/src/runs/background/subagent-runner.ts
---- a/src/runs/background/subagent-runner.ts	2026-12-22 15:34:47.324509815 +0000
-+++ b/src/runs/background/subagent-runner.ts	2026-12-22 15:34:47.464513175 +0000
-@@ -188,6 +188,8 @@
+--- a/src/runs/background/subagent-runner.ts	2026-12-23 07:00:37.664727070 +0000
++++ b/src/runs/background/subagent-runner.ts	2026-12-23 17:33:04.765149720 +0000
+@@ -118,6 +118,7 @@
+ } from "../shared/long-running-guard.ts";
+ import { parseSessionTokens } from "../../shared/session-tokens.ts";
+ import type { TokenUsage } from "../../shared/types.ts";
++import { keepCacheTokens } from "../shared/run-activity.ts";
+ import {
+ 	cleanupWorktrees,
+ 	createWorktrees,
+@@ -188,6 +189,8 @@
  	asyncDir: string;
  	sessionId?: string | null;
  	completionOwnerId?: string;
@@ -607,7 +836,15 @@ diff -ruN -x .git a/src/runs/background/subagent-runner.ts b/src/runs/background
  	piPackageRoot?: string;
  	/** Test seam: module the runner imports its `ChildSessionFactory` from. */
  	childSessionFactoryModule?: string;
-@@ -2091,6 +2093,7 @@
+@@ -477,6 +480,7 @@
+ 	delete step.currentToolArgs;
+ 	delete step.currentToolStartedAt;
+ 	delete step.currentPath;
++	delete step.openToolCalls;
+ 	step.recentTools = [];
+ 	step.recentOutput = [];
+ }
+@@ -2091,6 +2095,7 @@
  		runId: id,
  		...(config.sessionId ? { sessionId: config.sessionId } : {}),
  		...(config.completionOwnerId ? { completionOwnerId: config.completionOwnerId } : {}),
@@ -615,7 +852,7 @@ diff -ruN -x .git a/src/runs/background/subagent-runner.ts b/src/runs/background
  		mode: config.resultMode ?? (flatSteps.length > 1 ? "chain" : "single"),
  		...(config.nestedSelf ? { isNested: true } : {}),
  		state: "running",
-@@ -2295,6 +2298,7 @@
+@@ -2295,6 +2300,7 @@
  			cwd,
  			sessionId: config.sessionId,
  			completionOwnerId: config.completionOwnerId,
@@ -623,7 +860,127 @@ diff -ruN -x .git a/src/runs/background/subagent-runner.ts b/src/runs/background
  			sessionFile: statusPayload.sessionFile ?? latestSessionFile,
  		}), (filePath, payload) => writePendingAsyncResultFile(filePath, payload as Record<string, unknown>));
  	};
-@@ -5125,6 +5129,7 @@
+@@ -2693,15 +2699,20 @@
+ 	const activeLongRunningSteps = new Set<number>();
+ 	const mutatingFailureStates = initialStatusSteps.map(() => createMutatingFailureState());
+ 	const pendingToolResults: Array<{ tool: string; path?: string; mutates: boolean; startedAt?: number } | undefined> = initialStatusSteps.map(() => undefined);
+-	type ActiveToolCall = { key: string; tool: string; args: string; startedAt: number; path?: string; blocksSupervisor: boolean };
++	// `order` counts tool starts across all children of the run: of starts in one millisecond, the higher one is the later.
++	type ActiveToolCall = { key: string; tool: string; args: string; startedAt: number; order: number; path?: string; blocksSupervisor: boolean };
++	let toolStartOrder = 0;
+ 	const activeToolCalls = initialStatusSteps.map(() => new Map<string, ActiveToolCall>());
+ 	const activeToolKeysByName = initialStatusSteps.map(() => new Map<string, string[]>());
+ 	const activeToolSequences = initialStatusSteps.map(() => 0);
+-	const latestActiveToolCall = (flatIndex: number): ActiveToolCall | undefined => [...(activeToolCalls[flatIndex]?.values() ?? [])].sort((left, right) => right.startedAt - left.startedAt)[0];
++	// Map order is start order: of calls started in one millisecond, the later one is the latest started.
++	const latestActiveToolCall = (flatIndex: number): ActiveToolCall | undefined => [...(activeToolCalls[flatIndex]?.values() ?? [])].reduce<ActiveToolCall | undefined>((latest, call) => !latest || call.startedAt >= latest.startedAt ? call : latest, undefined);
+ 	const refreshStepCurrentTool = (flatIndex: number): void => {
+ 		const step = statusPayload.steps[flatIndex];
+ 		if (!step) return;
+ 		const active = latestActiveToolCall(flatIndex);
++		const openCalls = [...(activeToolCalls[flatIndex]?.values() ?? [])].map((call) => ({ ...(call.key.startsWith("id:") ? { id: call.key.slice(3) } : {}), name: call.tool, startedAt: call.startedAt, order: call.order }));
++		setOptionalProperty(step, "openToolCalls", openCalls.length > 0 ? openCalls : undefined);
+ 		if (!active) {
+ 			delete step.currentTool;
+ 			delete step.currentToolArgs;
+@@ -2723,11 +2734,13 @@
+ 			tool: event.toolName,
+ 			args: input.argsPreview,
+ 			startedAt: input.now,
++			order: ++toolStartOrder,
+ 			blocksSupervisor: input.blocksSupervisor,
+ 			...(input.currentPath !== undefined ? { path: input.currentPath } : {}),
+ 		};
+-		activeToolCalls[flatIndex]?.set(key, active);
+-		const keysByName = activeToolKeysByName[flatIndex];
++		// Steps appended to a chain after the start have no tracking yet: it starts with their first tool.
++		(activeToolCalls[flatIndex] ??= new Map<string, ActiveToolCall>()).set(key, active);
++		const keysByName = (activeToolKeysByName[flatIndex] ??= new Map<string, string[]>());
+ 		const keys = keysByName?.get(active.tool) ?? [];
+ 		keys.push(key);
+ 		keysByName?.set(active.tool, keys);
+@@ -2791,9 +2804,15 @@
+ 		}));
+ 	};
+ 	const syncTopLevelCurrentTool = (): void => {
++		// Of tools of different children started in one millisecond, the one started later is current.
+ 		const activeStep = statusPayload.steps
+-			.filter((step) => step.status === "running" && typeof step.currentTool === "string" && step.currentTool.length > 0)
+-			.sort((left, right) => (right.currentToolStartedAt ?? 0) - (left.currentToolStartedAt ?? 0))[0];
++			.map((step, index) => ({ step, order: latestActiveToolCall(index)?.order ?? 0 }))
++			.filter(({ step }) => step.status === "running" && typeof step.currentTool === "string" && step.currentTool.length > 0)
++			.reduce<{ step: RunnerStatusStep; order: number } | undefined>((latest, entry) => {
++				const started = entry.step.currentToolStartedAt ?? 0;
++				const latestStarted = latest?.step.currentToolStartedAt ?? 0;
++				return !latest || started > latestStarted || (started === latestStarted && entry.order > latest.order) ? entry : latest;
++			}, undefined)?.step;
+ 		setOptionalProperty(statusPayload, "currentTool", activeStep?.currentTool);
+ 		setOptionalProperty(statusPayload, "currentToolStartedAt", activeStep?.currentToolStartedAt);
+ 		setOptionalProperty(statusPayload, "currentPath", activeStep?.currentPath);
+@@ -3169,12 +3188,18 @@
+ 				const input = usage.input ?? usage.inputTokens ?? 0;
+ 				const output = usage.output ?? usage.outputTokens ?? 0;
+ 				const window = input + (usage.cacheRead ?? usage.cacheReadTokens ?? 0);
++				const cacheRead = usage.cacheRead ?? usage.cacheReadTokens ?? 0;
++				const cacheWrite = usage.cacheWrite ?? 0;
+ 				const previousInput = step.tokens?.input ?? 0;
+ 				const previousOutput = step.tokens?.output ?? 0;
+-				step.tokens = { input: previousInput + input, output: previousOutput + output, total: previousInput + previousOutput + input + output, window, windowPeak: Math.max(step.tokens?.windowPeak ?? 0, window) };
++				const stepCacheRead = (step.tokens?.cacheRead ?? 0) + cacheRead;
++				const stepCacheWrite = (step.tokens?.cacheWrite ?? 0) + cacheWrite;
++				step.tokens = { input: previousInput + input, output: previousOutput + output, total: previousInput + previousOutput + input + output, window, windowPeak: Math.max(step.tokens?.windowPeak ?? 0, window), ...(stepCacheRead > 0 ? { cacheRead: stepCacheRead } : {}), ...(stepCacheWrite > 0 ? { cacheWrite: stepCacheWrite } : {}) };
+ 				const totalInput = statusPayload.totalTokens?.input ?? 0;
+ 				const totalOutput = statusPayload.totalTokens?.output ?? 0;
+-				statusPayload.totalTokens = { input: totalInput + input, output: totalOutput + output, total: totalInput + totalOutput + input + output, window, windowPeak: Math.max(statusPayload.totalTokens?.windowPeak ?? 0, window) };
++				const totalCacheRead = (statusPayload.totalTokens?.cacheRead ?? 0) + cacheRead;
++				const totalCacheWrite = (statusPayload.totalTokens?.cacheWrite ?? 0) + cacheWrite;
++				statusPayload.totalTokens = { input: totalInput + input, output: totalOutput + output, total: totalInput + totalOutput + input + output, window, windowPeak: Math.max(statusPayload.totalTokens?.windowPeak ?? 0, window), ...(totalCacheRead > 0 ? { cacheRead: totalCacheRead } : {}), ...(totalCacheWrite > 0 ? { cacheWrite: totalCacheWrite } : {}) };
+ 				refreshUsageBudget();
+ 			}
+ 			statusPayload.turnCount = Math.max(statusPayload.turnCount ?? 0, step.turnCount);
+@@ -3688,6 +3713,10 @@
+ 			}
+ 			mutatingFailureStates.splice(groupStartFlatIndex, 1, ...dynamicStatusSteps.map(() => createMutatingFailureState()));
+ 			pendingToolResults.splice(groupStartFlatIndex, 1, ...dynamicStatusSteps.map(() => undefined));
++			// Tool tracking follows the materialized children, or their starts are lost or land on other steps.
++			activeToolCalls.splice(groupStartFlatIndex, 1, ...dynamicStatusSteps.map(() => new Map<string, ActiveToolCall>()));
++			activeToolKeysByName.splice(groupStartFlatIndex, 1, ...dynamicStatusSteps.map(() => new Map<string, string[]>()));
++			activeToolSequences.splice(groupStartFlatIndex, 1, ...dynamicStatusSteps.map(() => 0));
+ 			const materializedDelta = dynamicStatusSteps.length - 1;
+ 			for (const group of statusPayload.parallelGroups) {
+ 				if (group.stepIndex === stepIndex) {
+@@ -4323,7 +4352,7 @@
+ 						? { ...fallbackTokens, ...(observedTokens?.window !== undefined ? { window: observedTokens.window } : {}), ...(observedTokens?.windowPeak !== undefined ? { windowPeak: observedTokens.windowPeak } : {}) }
+ 						: null);
+ 					if (!taskTokens) continue;
+-					requiredStatusStep(statusPayload, fi).tokens = taskTokens;
++					requiredStatusStep(statusPayload, fi).tokens = keepCacheTokens(taskTokens, observedTokens);
+ 					previousCumulativeTokens = {
+ 						input: previousCumulativeTokens.input + taskTokens.input,
+ 						output: previousCumulativeTokens.output + taskTokens.output,
+@@ -4334,7 +4363,7 @@
+ 							: {}),
+ 					};
+ 				}
+-				statusPayload.totalTokens = { ...previousCumulativeTokens };
++				statusPayload.totalTokens = keepCacheTokens({ ...previousCumulativeTokens }, statusPayload.totalTokens);
+ 				statusPayload.lastUpdate = Date.now();
+ 				writeStatusPayload();
+ 
+@@ -4766,8 +4795,10 @@
+ 			if (singleResult.capabilityCeiling) statusPayload.capabilityCeiling = singleResult.capabilityCeiling;
+ 			if (singleResult.capabilityAudit) statusPayload.capabilityAudit = singleResult.capabilityAudit;
+ 			if (stepTokens) {
+-				requiredStatusStep(statusPayload, flatIndex).tokens = stepTokens;
+-				statusPayload.totalTokens = { ...previousCumulativeTokens };
++				// The totals of the session file and of the final usage carry no cache counts.
++				const liveTokens = requiredStatusStep(statusPayload, flatIndex).tokens;
++				requiredStatusStep(statusPayload, flatIndex).tokens = keepCacheTokens(stepTokens, liveTokens);
++				statusPayload.totalTokens = keepCacheTokens({ ...previousCumulativeTokens }, statusPayload.totalTokens);
+ 			}
+ 			statusPayload.lastUpdate = stepEndTime;
+ 			writeStatusPayload();
+@@ -5125,6 +5156,7 @@
  			runtimeAcknowledgedExtensions: singleRuntimeAcknowledgedExtensions,
  			sessionId: config.sessionId,
  			completionOwnerId: config.completionOwnerId,
@@ -632,8 +989,8 @@ diff -ruN -x .git a/src/runs/background/subagent-runner.ts b/src/runs/background
  			intercomTarget: config.controlIntercomTarget,
  			shareUrl,
 diff -ruN -x .git a/src/runs/background/wait-subscriptions.ts b/src/runs/background/wait-subscriptions.ts
---- a/src/runs/background/wait-subscriptions.ts	2026-12-22 15:24:14.677385607 +0000
-+++ b/src/runs/background/wait-subscriptions.ts	2026-12-22 15:34:47.464513175 +0000
+--- a/src/runs/background/wait-subscriptions.ts	2026-12-23 06:58:30.145685684 +0000
++++ b/src/runs/background/wait-subscriptions.ts	2026-12-23 07:00:37.824730889 +0000
 @@ -58,6 +58,8 @@
  	now?: () => number;
  	pollIntervalMs?: number;
@@ -695,8 +1052,8 @@ diff -ruN -x .git a/src/runs/background/wait-subscriptions.ts b/src/runs/backgro
  			fs.mkdirSync(subscriptionsDir, { recursive: true });
  			writeAtomicJson(subscriptionFile(subscriptionsDir, record.token), record);
 diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foreground/subagent-executor.ts
---- a/src/runs/foreground/subagent-executor.ts	2026-12-22 15:34:47.352510487 +0000
-+++ b/src/runs/foreground/subagent-executor.ts	2026-12-22 15:34:50.984597639 +0000
+--- a/src/runs/foreground/subagent-executor.ts	2026-12-23 07:00:37.692727738 +0000
++++ b/src/runs/foreground/subagent-executor.ts	2026-12-23 07:00:37.936733562 +0000
 @@ -80,6 +80,7 @@
  import { finalizeSingleOutput, injectSingleOutputInstruction, normalizeSingleOutputOverride, outputPathMappingFromTask, resolveSingleOutputPath, validateFileOnlyOutputMode } from "../shared/single-output.ts";
  import { assertJsonSchemaObject, cleanupStructuredOutputRuntime, createStructuredOutputRuntime } from "../shared/structured-output.ts";
@@ -705,7 +1062,18 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  import { createTaskMutationArbiter } from "../shared/llm-intent-arbiter.ts";
  import { discardPreservedWorktrees, formatParallelHandoffError, formatParallelHandoffReference, formatStoredParallelHandoffCleanup, parallelHandoffPath, readParallelHandoffManifest, recordParallelHandoffMerge, recordParallelHandoffSupersession, writeParallelHandoffGroup, writeWorktreeSetupHandoff } from "../shared/parallel-handoff.ts";
  import { summarizeContextModes, type ContextMode, type ContextSummary } from "../shared/context-mode.ts";
-@@ -539,6 +540,8 @@
+@@ -324,8 +325,9 @@
+ 	supersession?: unknown;
+ 	index?: number;
+ 	childId?: string;
+-	view?: "fleet" | "transcript";
++	view?: "fleet" | "transcript" | "turns";
+ 	lines?: number;
++	turns?: number;
+ 	topic?: string;
+ 	chainName?: string;
+ 	config?: unknown;
+@@ -539,6 +541,8 @@
  	capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
  	runFanoutBudget: RunFanoutBudgetDescriptor;
  	topLevelAsyncCapacityEligible: boolean;
@@ -714,7 +1082,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  	/** PI WEB: the single child starts as a tracked session of the daemon and its tool call returns at once. */
  	webAsync?: boolean;
  	/** The signal of the parent's tool call; a `workflowScript` step has its own `signal` as well. */
-@@ -1690,6 +1693,8 @@
+@@ -1690,6 +1694,8 @@
  	intercomBridge: IntercomBridgeState;
  	parentSessionFile: string | null;
  	absoluteDeadlineAt?: number;
@@ -723,7 +1091,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  }): Promise<AgentToolResult<Details>> {
  	if (input.target.kind === "live" || input.target.state === "running" || input.target.state === "queued") {
  		return { content: [{ type: "text", text: `External-job run '${input.target.runId}' is still running. Wait for completion, then use subagent({ action: "resume", id: "${input.target.runId}", message: "..." }).` }], isError: true, details: { mode: "management", results: [] } };
-@@ -1783,6 +1788,7 @@
+@@ -1783,6 +1789,7 @@
  		capabilityCeiling: resolveCurrentSubagentCapabilityCeiling(currentSessionId),
  		runFanoutBudget: createRunFanoutBudget(runId, resolveMaxSubagentSpawnsPerRun(input.deps.config.maxSubagentSpawnsPerRun)),
  		activeAsyncCapacity,
@@ -731,7 +1099,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		externalJobFollowUp: { sourceRunId: input.target.runId, sourceStepIndex: input.target.index, parentProviderJobId: externalJob.providerJobId, requestId, requestDigest },
  	}));
  	if (result.isError) {
-@@ -1899,6 +1905,8 @@
+@@ -1899,6 +1906,8 @@
  	parentModel?: ParentModel;
  	absoluteDeadlineAt?: number;
  	signal?: AbortSignal;
@@ -740,7 +1108,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  }): Promise<AgentToolResult<Details>> {
  	const followUp = (input.params.message ?? input.params.task ?? "").trim();
  	const attachChain = (input.params.chain?.length ?? 0) > 0 ? input.params.chain as ChainStep[] : undefined;
-@@ -1937,6 +1945,12 @@
+@@ -1937,6 +1946,12 @@
  		return { content: [{ type: "text", text: message }], isError: true, details: { mode: "management", results: [] } };
  	}
  
@@ -753,7 +1121,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  	if (target.kind === "live" && !attachChain) {
  		return {
  			content: [{
-@@ -2021,6 +2035,7 @@
+@@ -2021,6 +2036,7 @@
  			intercomBridge,
  			parentSessionFile,
  			absoluteDeadlineAt: input.absoluteDeadlineAt,
@@ -761,7 +1129,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		});
  	}
  
-@@ -2225,6 +2240,7 @@
+@@ -2225,6 +2241,7 @@
  		sessionRoot: input.deps.getSubagentSessionRoot(parentSessionFile ?? revivalSessionFile),
  		...(recoveryDescriptor?.sessionDir ? { sessionDir: recoveryDescriptor.sessionDir } : {}),
  		sessionFile: revivalSessionFile,
@@ -769,7 +1137,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		revivalLease: {
  			sessionFile: revivalSessionFile,
  			runId,
-@@ -3522,6 +3538,7 @@
+@@ -3522,6 +3539,7 @@
  			workflowKey: params.workflowKey,
  			lane: params.lane,
  			workflowAwaitAsync: params.workflowAwaitAsync,
@@ -777,7 +1145,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		}));
  		return waitForWorkflowAsyncSingleResult(params, asyncResult, { runId: id, task: params.task ?? "", signal: data.signal, state: deps.state, kill: deps.kill });
  	}
-@@ -5153,6 +5170,8 @@
+@@ -5153,6 +5171,8 @@
  	const delegatedZeroToolBudgets = new WeakSet<object>();
  	const delegatedExecutions = new WeakSet<object>();
  	const publicExecutions = new WeakSet<object>();
@@ -786,7 +1154,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  	const workflowResourcePermits = new WeakMap<object, WorkflowResourcePermit>();
  	const workflowPermitContexts = new WeakMap<object, { root: WorkflowChildPermit } | { child: WorkflowChildPermitContext }>();
  	const warnedArtifactPackageDirs = new Set<string>();
-@@ -5173,6 +5192,7 @@
+@@ -5173,6 +5193,7 @@
  		const allowZeroToolBudget = delegatedZeroToolBudgets.has(params);
  		const delegatedExecution = delegatedExecutions.has(params);
  		const publicExecution = publicExecutions.has(params);
@@ -794,7 +1162,16 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		const workflowResourcePermit = workflowResourcePermits.get(params);
  		const workflowPermitContext = workflowPermitContexts.get(params);
  		const webResumeSessionFile = webResumeSessionFiles.get(params);
-@@ -6784,7 +6804,7 @@
+@@ -6724,7 +6745,7 @@
+ 						return withBudget({ content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true, details: { mode: "management", results: [] } });
+ 					}
+ 				}
+-				if (paramsWithResolvedCwd.view === "fleet" || paramsWithResolvedCwd.view === "transcript") {
++				if (paramsWithResolvedCwd.view === "fleet" || paramsWithResolvedCwd.view === "transcript" || paramsWithResolvedCwd.view === "turns") {
+ 					return withBudget(inspectSubagentStatus(paramsWithResolvedCwd, omitUndefinedProperties({ state: deps.state, nested: nestedScope, sessionRoots, abandonedSlotReleaseAfterMs: resolveAbandonedSlotReleaseAfterMs(deps.config.capacity?.abandonedSlotReleaseAfterMs) })));
+ 				}
+ 				const inPiWebParent = webForegroundByDefault(ctx);
+@@ -6792,7 +6813,7 @@
  					if (workflowPermitContext) workflowPermitContexts.set(next, workflowPermitContext);
  					return execute(_id, next, signal, onUpdate, ctx, preserveActiveSession, parentModelOverride);
  				}
@@ -803,7 +1180,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  			}
  			if (action === "steer") {
  				if (paramsWithResolvedCwd.mode !== undefined && resolveSteerDeliveryMode(paramsWithResolvedCwd.mode) === undefined) {
-@@ -7624,6 +7644,7 @@
+@@ -7632,6 +7653,7 @@
  			effectiveAsync: effectiveAsync && !webAsync,
  			...(webAsync ? { webAsync } : {}),
  			parentSignal: workflowParentSignal ?? signal,
@@ -811,7 +1188,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  			asyncRunId,
  			controlConfig,
  			...(delegatedExecution ? { suppressUnchangedDelegationUpdates: true } : {}),
-@@ -7868,6 +7889,7 @@
+@@ -7876,6 +7898,7 @@
  	): Promise<AgentToolResult<Details>> => {
  		const normalizedAction = typeof params.action === "string" ? params.action.trim() : params.action;
  		let requestParams = normalizedAction ? { ...params, action: normalizedAction } : params;
@@ -819,7 +1196,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		if (normalizedAction) return execute(id, requestParams, signal, onUpdate, ctx).then(withAggregatedToolUsage);
  		// Same PI WEB default as in execute, decided before the foreground guard.
  		if (isWebForegroundWorkflowCall(requestParams) && webForegroundByDefault(ctx)) requestParams = { ...requestParams, async: false };
-@@ -7891,6 +7913,8 @@
+@@ -7899,6 +7922,8 @@
  		onUpdate: ((r: AgentToolResult<Details>) => void) | undefined,
  		ctx: ExtensionContext,
  	): Promise<AgentToolResult<Details>> => {
@@ -828,7 +1205,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		const normalized = normalizePublicSubagentExecution(params);
  		if (!normalized.ok) {
  			return Promise.resolve({ content: [{ type: "text", text: normalized.error }], isError: true, details: { mode: normalized.mode, results: [] } });
-@@ -7912,6 +7936,7 @@
+@@ -7920,6 +7945,7 @@
  			return Promise.resolve({ content: [{ type: "text", text: loaded.error }], isError: true, details: { mode: publicParams.action ? "management" : "workflow", results: [] } });
  		}
  		publicExecutions.add(loaded.params!);
@@ -836,9 +1213,597 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		return executeWithSingleDispatchGuard(id, loaded.params!, signal, onUpdate, ctx);
  	};
  
+diff -ruN -x .git a/src/runs/shared/run-activity.ts b/src/runs/shared/run-activity.ts
+--- a/src/runs/shared/run-activity.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/runs/shared/run-activity.ts	2026-12-23 18:35:23.743902862 +0000
+@@ -0,0 +1,152 @@
++import { safeTerminalText } from "../../shared/display-text.ts";
++import type { AsyncStatus, TokenUsage } from "../../shared/types.ts";
++
++/**
++ * Tokens as `status` reports them; `total` is input plus output, the way upstream counts
++ * `totalTokens`.
++ */
++export interface RunActivityTokens {
++  input: number;
++  output: number;
++  cacheRead: number;
++  cacheWrite: number;
++  total: number;
++}
++
++/**
++ * A tool call open now: its id when the event carried one, its name and when it started
++ * (ms).
++ */
++export interface RunOpenToolCall {
++  id?: string;
++  name: string;
++  startedAt: number;
++  /** Async runner only: the number of the start among all tool starts of the run. */
++  order?: number;
++}
++
++/**
++ * The activity of one run, the same in the terminal and in PI WEB. Times are ISO strings.
++ */
++export interface RunActivity {
++  state: string;
++  /** PI WEB only: what the child session does; `closed` when its runtime is not open. */
++  session?: "running" | "compacting" | "idle" | "closed";
++  lastActivityAt?: string;
++  currentTool?: string;
++  currentToolStartedAt?: string;
++  /** Tools open at once; the current tool is the latest started of them. */
++  openTools: number;
++  turnCount: number;
++  toolCount: number;
++  tokens: RunActivityTokens;
++}
++
++/** Marks every cut of the turns view: text, tool arguments and the list of tools. */
++export const TRUNCATED_MARK = "… (truncated)";
++
++export function emptyRunActivityTokens(): RunActivityTokens {
++  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
++}
++
++/**
++ * `tokens` with the cache counts of `observed` it lacks: totals taken from the session
++ * file or the final usage carry no cache counts, the live counts of the run do.
++ */
++export function keepCacheTokens(
++  tokens: TokenUsage,
++  observed: TokenUsage | undefined,
++): TokenUsage {
++  return {
++    ...tokens,
++    ...(tokens.cacheRead === undefined && observed?.cacheRead !== undefined
++      ? { cacheRead: observed.cacheRead }
++      : {}),
++    ...(tokens.cacheWrite === undefined && observed?.cacheWrite !== undefined
++      ? { cacheWrite: observed.cacheWrite }
++      : {}),
++  };
++}
++
++export function isoTime(ms: number | undefined): string | undefined {
++  return typeof ms === "number" && Number.isFinite(ms)
++    ? new Date(ms).toISOString()
++    : undefined;
++}
++
++// Calls of parallel steps come by step, not by start, and the clock may step back
++// between starts: the numbers of the runner tell the later start, time only without them.
++function startedLater(call: RunOpenToolCall, than: RunOpenToolCall): boolean {
++  return call.order !== undefined && than.order !== undefined
++    ? call.order > than.order
++    : call.startedAt >= than.startedAt;
++}
++
++/**
++ * The latest started of the calls in start order: the one the runner numbered higher,
++ * or else the latest by time and, of calls started in one millisecond, the later one.
++ */
++export function latestOpenToolCall(
++  calls: readonly RunOpenToolCall[],
++): RunOpenToolCall | undefined {
++  return calls.reduce<RunOpenToolCall | undefined>(
++    (latest, call) => (!latest || startedLater(call, latest) ? call : latest),
++    undefined,
++  );
++}
++
++/** The activity of a run of the async runner, from its status file. */
++export function asyncRunActivity(status: AsyncStatus): RunActivity {
++  const tokens = status.totalTokens;
++  const input = tokens?.input ?? 0;
++  const output = tokens?.output ?? 0;
++  const lastActivityAt = isoTime(status.lastActivityAt);
++  // The tool on top of the status outlives a step that ended, was stopped or found dead:
++  // only the open calls of running steps tell the current tool.
++  const open = (status.steps ?? []).flatMap((step) =>
++    step.status === "running" ? (step.openToolCalls ?? []) : [],
++  );
++  const current = latestOpenToolCall(open);
++  const currentToolStartedAt = isoTime(current?.startedAt);
++  return {
++    state: status.state,
++    ...(lastActivityAt ? { lastActivityAt } : {}),
++    ...(current ? { currentTool: current.name } : {}),
++    ...(currentToolStartedAt ? { currentToolStartedAt } : {}),
++    openTools: open.length,
++    turnCount: status.turnCount ?? 0,
++    toolCount: status.toolCount ?? 0,
++    tokens: {
++      input,
++      output,
++      cacheRead: tokens?.cacheRead ?? 0,
++      cacheWrite: tokens?.cacheWrite ?? 0,
++      total: input + output,
++    },
++  };
++}
++
++export function formatRunActivityTokens(tokens: RunActivityTokens): string {
++  return `${tokens.total} tokens (input ${tokens.input}, output ${tokens.output}, cache read ${tokens.cacheRead}, cache write ${tokens.cacheWrite})`;
++}
++
++/**
++ * One line of the activity, with the same words in the terminal and in PI WEB; tool names
++ * come from the model.
++ */
++export function formatRunActivity(activity: RunActivity): string {
++  const tool = activity.currentTool
++    ? `tool ${activity.currentTool} since ${activity.currentToolStartedAt ?? "unknown"}${activity.openTools > 1 ? ` (${activity.openTools} open)` : ""}`
++    : "no open tool";
++  return safeTerminalText(
++    [
++      `state ${activity.state}`,
++      ...(activity.session ? [`session ${activity.session}`] : []),
++      `last activity ${activity.lastActivityAt ?? "none yet"}`,
++      tool,
++      `${activity.turnCount} turns`,
++      `${activity.toolCount} tools`,
++      formatRunActivityTokens(activity.tokens),
++    ].join(" · "),
++  );
++}
+diff -ruN -x .git a/src/runs/shared/session-turns.ts b/src/runs/shared/session-turns.ts
+--- a/src/runs/shared/session-turns.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/runs/shared/session-turns.ts	2026-12-23 15:34:27.577718891 +0000
+@@ -0,0 +1,428 @@
++/**
++ * The last turns of a child from its Pi session file: one parser for the terminal and
++ * PI WEB. A turn is one assistant message with its tool calls.
++ */
++import * as fs from "node:fs";
++import { safeTerminalText } from "../../shared/display-text.ts";
++import { WEB_CHILD_POLICY_TYPE } from "../../web/policy.ts";
++import {
++  TRUNCATED_MARK,
++  formatRunActivityTokens,
++  isoTime,
++  type RunActivityTokens,
++  type RunOpenToolCall,
++} from "./run-activity.ts";
++
++export const SESSION_TURNS_DEFAULT = 5;
++export const SESSION_TURNS_MAX = 50;
++const TEXT_MAX = 2000;
++const ARGS_MAX = 200;
++const TOOLS_MAX = 30;
++/**
++ * Pi writes the results of a parallel batch together once its slowest tool ends; results
++ * this close form one batch.
++ */
++const BATCH_GAP_MS = 1000;
++
++export interface SessionTurnTool {
++  id: string;
++  name: string;
++  args: string;
++  startedAt?: string;
++  endedAt?: string;
++  durationMs?: number;
++  /**
++   * One of a parallel batch: its result was written with the others, so the duration is
++   * an upper bound.
++   */
++  approximate?: true;
++  /**
++   * `running` – the call is open now; `pending` – no result in the file and not open: not
++   * started yet, or ended with its result waiting for the rest of a parallel batch.
++   */
++  outcome: "ok" | "error" | "running" | "pending";
++}
++
++export interface SessionTurn {
++  number: number;
++  runId?: string;
++  startedAt?: string;
++  endedAt?: string;
++  stopReason?: string;
++  text: string;
++  tokens: RunActivityTokens;
++  tools: SessionTurnTool[];
++  /** The turn called more tools than shown. */
++  toolsTruncated?: true;
++}
++
++export interface SessionTurns {
++  total: number;
++  items: SessionTurn[];
++}
++
++export interface SessionTurnsOptions {
++  limit?: number;
++  /**
++   * The run whose start and end tell its own turns where the file names no runs
++   * (terminal children); a run without an end takes every later turn.
++   */
++  run?: { runId: string; startedAt: number; endedAt?: number };
++  /**
++   * The runs the ledger of a PI WEB child took: a policy entry of another run, left by a
++   * resume whose ledger write failed, names no turns.
++   */
++  runIds?: readonly string[];
++  /**
++   * Set while the run works: the run and the tool calls its activity reports open, for
++   * its own last turn.
++   */
++  active?: { runId: string; openToolCalls: readonly RunOpenToolCall[] };
++}
++
++type SessionEntry = {
++  type?: unknown;
++  id?: unknown;
++  parentId?: unknown;
++  timestamp?: unknown;
++  customType?: unknown;
++  data?: unknown;
++  message?: Record<string, unknown>;
++};
++
++interface TurnRecord {
++  turn: SessionTurn;
++  /** When Pi wrote the assistant message: the end of its generation. */
++  messageEnd?: number;
++  calls: SessionTurnTool[];
++  results: Array<{ id: string; time?: number; isError: boolean }>;
++}
++
++/** The `turns` count of `status`: 5 by default, an integer from 1 to 50 otherwise. */
++export function sessionTurnsLimit(value: unknown): number {
++  if (value === undefined) return SESSION_TURNS_DEFAULT;
++  if (
++    typeof value !== "number" ||
++    !Number.isInteger(value) ||
++    value < 1 ||
++    value > SESSION_TURNS_MAX
++  ) {
++    throw new Error(`turns must be an integer from 1 to ${SESSION_TURNS_MAX}.`);
++  }
++  return value;
++}
++
++/** Keeps the cut text with its mark within `max` characters. */
++function clip(text: string, max: number): string {
++  if (text.length <= max) return text;
++  let end = max - TRUNCATED_MARK.length;
++  // A cut between the halves of a surrogate pair would leave half a character.
++  const code = text.charCodeAt(end - 1);
++  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
++  return `${text.slice(0, end)}${TRUNCATED_MARK}`;
++}
++
++/** The run of a turn where the file names none: the turn started within its bounds. */
++function runAt(
++  run: SessionTurnsOptions["run"],
++  startedAt: number | undefined,
++): string | undefined {
++  return run &&
++    startedAt !== undefined &&
++    startedAt >= run.startedAt &&
++    (run.endedAt === undefined || startedAt <= run.endedAt)
++    ? run.runId
++    : undefined;
++}
++
++function entryTime(entry: SessionEntry): number | undefined {
++  const value =
++    typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : Number.NaN;
++  return Number.isFinite(value) ? value : undefined;
++}
++
++function messageTime(message: Record<string, unknown>): number | undefined {
++  return typeof message.timestamp === "number" && Number.isFinite(message.timestamp)
++    ? message.timestamp
++    : undefined;
++}
++
++function count(value: unknown): number {
++  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
++}
++
++function stringifyArguments(value: unknown): string {
++  if (value === undefined) return "";
++  if (typeof value === "string") return value;
++  try {
++    return JSON.stringify(value) ?? "";
++  } catch {
++    return String(value);
++  }
++}
++
++/**
++ * The header and the active branch: from the last entry of the file back to the root by
++ * `parentId`.
++ */
++function readActiveBranch(sessionFile: string): {
++  header?: SessionEntry;
++  branch: SessionEntry[];
++} {
++  let raw: string;
++  try {
++    if (!fs.lstatSync(sessionFile).isFile())
++      throw new Error(
++        `Refusing to read a session file that is not a regular file: ${sessionFile}`,
++      );
++    raw = fs.readFileSync(sessionFile, "utf8");
++  } catch (error) {
++    // Pi writes the file with the first answer of the model: a child that has not
++    // answered has no turns.
++    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { branch: [] };
++    throw error;
++  }
++  let header: SessionEntry | undefined;
++  let leaf: SessionEntry | undefined;
++  const byId = new Map<string, SessionEntry>();
++  for (const line of raw.split("\n")) {
++    if (!line.trim()) continue;
++    let entry: SessionEntry;
++    try {
++      entry = JSON.parse(line) as SessionEntry;
++    } catch {
++      // The last line may be half written while the child works.
++      continue;
++    }
++    if (!entry || typeof entry !== "object") continue;
++    if (entry.type === "session") {
++      header ??= entry;
++      continue;
++    }
++    if (typeof entry.id !== "string") continue;
++    byId.set(entry.id, entry);
++    leaf = entry;
++  }
++  const branch: SessionEntry[] = [];
++  const seen = new Set<string>();
++  for (
++    let entry = leaf;
++    entry && typeof entry.id === "string" && !seen.has(entry.id);
++    entry = typeof entry.parentId === "string" ? byId.get(entry.parentId) : undefined
++  ) {
++    seen.add(entry.id);
++    branch.push(entry);
++  }
++  return { ...(header ? { header } : {}), branch: branch.reverse() };
++}
++
++function withinBatch(previous: number | undefined, next: number | undefined): boolean {
++  return previous !== undefined && next !== undefined && next - previous <= BATCH_GAP_MS;
++}
++
++function settleTurn(record: TurnRecord, active: SessionTurnsOptions["active"]): void {
++  const calls = new Map(record.calls.map((call) => [call.id, call]));
++  let previousEnd = record.messageEnd;
++  let lastEnd = record.messageEnd;
++  for (let index = 0; index < record.results.length;) {
++    let stop = index + 1;
++    while (
++      stop < record.results.length &&
++      withinBatch(record.results[stop - 1]!.time, record.results[stop]!.time)
++    )
++      stop += 1;
++    const batch = record.results.slice(index, stop);
++    const times = batch.flatMap((result) =>
++      result.time === undefined ? [] : [result.time],
++    );
++    // Pi starts the tools of a parallel batch with the assistant message and writes their
++    // results together.
++    const parallel = batch.length > 1;
++    const start = parallel ? record.messageEnd : previousEnd;
++    const batchEnd = times.length > 0 ? Math.max(...times) : undefined;
++    for (const result of batch) {
++      const call = calls.get(result.id);
++      if (!call) continue;
++      call.outcome = result.isError ? "error" : "ok";
++      const end = parallel ? batchEnd : result.time;
++      const startedAt = isoTime(start);
++      const endedAt = isoTime(end);
++      if (startedAt) call.startedAt = startedAt;
++      if (endedAt) call.endedAt = endedAt;
++      if (start !== undefined && end !== undefined)
++        call.durationMs = Math.max(0, end - start);
++      // The batch ends with its slowest tool: each duration is only an upper bound.
++      if (parallel) call.approximate = true;
++    }
++    if (batchEnd !== undefined) lastEnd = Math.max(lastEnd ?? batchEnd, batchEnd);
++    previousEnd = batchEnd ?? previousEnd;
++    index = stop;
++  }
++  const resolved = new Set(record.results.map((result) => result.id));
++  const open = record.calls.filter((call) => !resolved.has(call.id));
++  if (active && open.length > 0) {
++    const free = [...active.openToolCalls];
++    const take = (
++      match: (candidate: RunOpenToolCall) => boolean,
++    ): RunOpenToolCall | undefined => {
++      const index = free.findIndex(match);
++      return index < 0 ? undefined : free.splice(index, 1)[0];
++    };
++    for (const call of open) {
++      // A call is matched by its id; a call the events named without an id, by its name.
++      const running =
++        (call.id ? take((candidate) => candidate.id === call.id) : undefined) ??
++        take((candidate) => candidate.id === undefined && candidate.name === call.name);
++      call.outcome = running ? "running" : "pending";
++      const startedAt = isoTime(running?.startedAt);
++      if (startedAt) call.startedAt = startedAt;
++    }
++  } else {
++    // A call without a result in a run that no longer works never finished.
++    for (const call of open) call.outcome = "error";
++    const endedAt = isoTime(lastEnd);
++    if (endedAt) record.turn.endedAt = endedAt;
++  }
++  record.turn.tools = record.calls.slice(0, TOOLS_MAX);
++  if (record.calls.length > TOOLS_MAX) record.turn.toolsTruncated = true;
++}
++
++/**
++ * The last turns of the child's own history. The history starts at the file header: a
++ * fork copies the parent's entries with their older times. Policy entries of a PI WEB
++ * child name the run of the turns after them; `run` names the run of a terminal child
++ * by its start and end.
++ */
++export function readSessionTurns(
++  sessionFile: string,
++  options: SessionTurnsOptions = {},
++): SessionTurns {
++  const limit = sessionTurnsLimit(options.limit);
++  const { header, branch } = readActiveBranch(sessionFile);
++  const headerTime = header ? entryTime(header) : undefined;
++  const records: TurnRecord[] = [];
++  const callOwner = new Map<string, TurnRecord>();
++  let policyRunId: string | undefined;
++  const runIds = options.runIds ? new Set(options.runIds) : undefined;
++  for (const entry of branch) {
++    const time = entryTime(entry);
++    if (headerTime !== undefined && time !== undefined && time < headerTime) continue;
++    if (entry.type === "custom" && entry.customType === WEB_CHILD_POLICY_TYPE) {
++      const runId = (entry.data as { runId?: unknown } | null | undefined)?.runId;
++      if (typeof runId === "string" && runId && (!runIds || runIds.has(runId)))
++        policyRunId = runId;
++      continue;
++    }
++    const message =
++      entry.type === "message" && entry.message && typeof entry.message === "object"
++        ? entry.message
++        : undefined;
++    if (!message) continue;
++    if (message.role === "assistant") {
++      const startedAtMs = messageTime(message) ?? time;
++      const content = Array.isArray(message.content)
++        ? message.content.filter(
++            (part): part is Record<string, unknown> =>
++              Boolean(part) && typeof part === "object",
++          )
++        : [];
++      const text =
++        typeof message.content === "string"
++          ? message.content
++          : content
++              .flatMap((part) =>
++                part.type === "text" && typeof part.text === "string" ? [part.text] : [],
++              )
++              .join("\n");
++      const usage =
++        message.usage && typeof message.usage === "object"
++          ? (message.usage as Record<string, unknown>)
++          : {};
++      const runId = policyRunId ?? runAt(options.run, startedAtMs);
++      const startedAt = isoTime(startedAtMs);
++      const record: TurnRecord = {
++        turn: {
++          number: records.length + 1,
++          ...(runId ? { runId } : {}),
++          ...(startedAt ? { startedAt } : {}),
++          ...(typeof message.stopReason === "string"
++            ? { stopReason: message.stopReason }
++            : {}),
++          text: clip(text, TEXT_MAX),
++          tokens: {
++            input: count(usage.input),
++            output: count(usage.output),
++            cacheRead: count(usage.cacheRead),
++            cacheWrite: count(usage.cacheWrite),
++            total: count(usage.input) + count(usage.output),
++          },
++          tools: [],
++        },
++        ...(time !== undefined ? { messageEnd: time } : {}),
++        calls: content
++          .filter((part) => part.type === "toolCall")
++          .map((part): SessionTurnTool => ({
++            id: typeof part.id === "string" ? part.id : "",
++            name: typeof part.name === "string" ? part.name : "",
++            args: clip(stringifyArguments(part.arguments), ARGS_MAX),
++            outcome: "pending",
++          })),
++        results: [],
++      };
++      records.push(record);
++      for (const call of record.calls) if (call.id) callOwner.set(call.id, record);
++    } else if (message.role === "toolResult" && typeof message.toolCallId === "string") {
++      const record = callOwner.get(message.toolCallId);
++      const resultTime = messageTime(message) ?? time;
++      if (record)
++        record.results.push({
++          id: message.toolCallId,
++          ...(resultTime !== undefined ? { time: resultTime } : {}),
++          isError: message.isError === true,
++        });
++    }
++  }
++  // Until a resumed run answers, the last turn is one of the run before it: its calls
++  // without a result never finished.
++  const last = records[records.length - 1];
++  const active =
++    last && options.active?.runId === last.turn.runId ? options.active : undefined;
++  records.forEach((record) => settleTurn(record, record === last ? active : undefined));
++  return {
++    total: records.length,
++    items: records.slice(-limit).map((record) => record.turn),
++  };
++}
++
++/**
++ * Text of the turns view, with the same words in the terminal and in PI WEB; the child's
++ * text is escaped for a terminal.
++ */
++export function formatSessionTurns(turns: SessionTurns): string {
++  if (turns.total === 0) return "Turns: none yet.";
++  const lines = [`Turns: last ${turns.items.length} of ${turns.total}`];
++  for (const turn of turns.items) {
++    lines.push(
++      `Turn ${turn.number}${turn.runId ? ` (run ${turn.runId})` : ""}: ${turn.startedAt ?? "unknown"} – ${turn.endedAt ?? "not ended"}, stop ${turn.stopReason ?? "unknown"}, ${formatRunActivityTokens(turn.tokens)}`,
++    );
++    if (turn.text)
++      for (const line of turn.text.replace(/\r\n/g, "\n").split("\n"))
++        lines.push(`  ${line}`);
++    for (const tool of turn.tools) {
++      const duration =
++        tool.durationMs === undefined
++          ? ""
++          : `, ${tool.durationMs} ms${tool.approximate ? " at most (parallel batch)" : ""}`;
++      const end =
++        tool.endedAt ??
++        (tool.outcome === "running" || tool.outcome === "pending"
++          ? tool.outcome
++          : "unknown");
++      lines.push(
++        `  - ${tool.name}(${tool.args}) ${tool.outcome}: ${tool.startedAt ?? "unknown"} – ${end}${duration}`,
++      );
++    }
++    if (turn.toolsTruncated) lines.push(`  ${TRUNCATED_MARK}`);
++  }
++  return lines.map((line) => safeTerminalText(line)).join("\n");
++}
 diff -ruN -x .git a/src/shared/caller-owned.ts b/src/shared/caller-owned.ts
 --- a/src/shared/caller-owned.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/shared/caller-owned.ts	2026-12-22 15:34:47.472513367 +0000
++++ b/src/shared/caller-owned.ts	2026-12-23 07:00:37.828730985 +0000
 @@ -0,0 +1,25 @@
 +/**
 + * Runs whose completion the calling code takes (RPC `callerOwned`): their outcome,
@@ -866,9 +1831,28 @@ diff -ruN -x .git a/src/shared/caller-owned.ts b/src/shared/caller-owned.ts
 +	return `run ${runId} is owned by the calling code; resume it with callerOwned: true`;
 +}
 diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
---- a/src/shared/types.ts	2026-12-22 15:34:47.352510487 +0000
-+++ b/src/shared/types.ts	2026-12-22 15:34:47.472513367 +0000
-@@ -806,6 +806,8 @@
+--- a/src/shared/types.ts	2026-12-23 07:00:37.696727834 +0000
++++ b/src/shared/types.ts	2026-12-23 07:00:37.920733180 +0000
+@@ -12,6 +12,8 @@
+ import type { ResolvedSubagentCapabilityCeiling, SubagentCapabilityAudit } from "../runs/shared/capability-ceiling.ts";
+ import type { AuthorityPolicyConfig } from "../policy/authority.ts";
+ import type { ThinkingLevel } from "./model-info.ts";
++import type { RunActivity, RunOpenToolCall } from "../runs/shared/run-activity.ts";
++import type { SessionTurns } from "../runs/shared/session-turns.ts";
+ import type { GlobalMissionIndexRecord, MissionRecord, MissionStoreConfig } from "../missions/types.ts";
+ import type { ExtensionBindings } from "../runs/shared/extension-bindings.ts";
+ import type { WorkflowChildPermitContext } from "./workflow-child-permit.ts";
+@@ -314,6 +316,9 @@
+ 	window?: number;
+ 	/** Largest window observed in this usage scope. */
+ 	windowPeak?: number;
++	/** Cache tokens summed over the scope; absent while zero. */
++	cacheRead?: number;
++	cacheWrite?: number;
+ }
+ 
+ export type ActivityState = "active_long_running" | "needs_attention";
+@@ -806,6 +811,8 @@
  	/** Captured response identity authority; absence means no declared aliases on revival. */
  	modelResponseAliases?: Record<string, string[]>;
  	version: 1;
@@ -877,7 +1861,18 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
  	launchContractDigest?: string;
  	extensionBindings?: ExtensionBindings;
  	requiredExtensions?: RequiredChildExtensionSnapshot;
-@@ -1689,6 +1691,7 @@
+@@ -1415,6 +1422,10 @@
+ 	/** Run-level context summary. "mixed" when children resolved to different modes. */
+ 	context?: "fresh" | "fork" | "mixed";
+ 	results: SingleResult[];
++	/** Activity of the run `status` names, the same in the terminal and in PI WEB. */
++	activity?: RunActivity;
++	/** `status` with `view: "turns"`: the last turns of the child's own history. */
++	turns?: SessionTurns;
+ 	workflowChildren?: WorkflowChildSummary;
+ 	/**
+ 	 * Terminal completion payloads for runs this bg_wait call observed
+@@ -1689,6 +1700,7 @@
  	pid?: number;
  	sessionId?: string;
  	completionOwnerId?: string;
@@ -885,7 +1880,7 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
  	mode?: SubagentRunMode;
  	agent?: string;
  	agents?: string[];
-@@ -1853,6 +1856,8 @@
+@@ -1853,6 +1865,8 @@
  	runId: string;
  	/** Parent Pi process/window that owns local completion delivery. */
  	completionOwnerId?: string;
@@ -894,7 +1889,16 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
  	/** Host tool-call id retained when it differs from the internal run id. */
  	toolCallId?: string;
  	sessionId?: string;
-@@ -2028,6 +2033,7 @@
+@@ -1953,6 +1967,8 @@
+ 		currentTool?: string;
+ 		currentToolArgs?: string;
+ 		currentToolStartedAt?: number;
++		/** Tool calls open now, in start order; absent while none is. */
++		openToolCalls?: RunOpenToolCall[];
+ 		currentPath?: string;
+ 		recentTools?: Array<{ tool: string; args: string; endMs: number }>;
+ 		recentOutput?: string[];
+@@ -2028,6 +2044,7 @@
  	pid?: number;
  	sessionId?: string;
  	completionOwnerId?: string;
@@ -902,7 +1906,7 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
  	activityState?: ActivityState;
  	lastActivityAt?: number;
  	currentTool?: string;
-@@ -2244,6 +2250,8 @@
+@@ -2244,6 +2261,8 @@
  	requestedId: string;
  	createdAt: number;
  	expiresAt: number;
@@ -911,7 +1915,7 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
  }
  
  export interface ActiveAsyncCapacitySnapshot {
-@@ -2366,6 +2374,8 @@
+@@ -2366,6 +2385,8 @@
  export const INTERCOM_DETACH_RESPONSE_EVENT = "pi-intercom:detach-response";
  export const SUBAGENT_ASYNC_STARTED_EVENT = "subagent:async-started";
  export const SUBAGENT_ASYNC_COMPLETE_EVENT = "subagent:async-complete";
@@ -920,9 +1924,32 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
  export const SUBAGENT_PROCESS_TERMINAL_EVENT = "subagent:process-terminal";
  export const SUBAGENT_FOREGROUND_COMPLETE_EVENT = "subagent:foreground-complete";
  export const SUBAGENT_CONTROL_EVENT = "subagent:control-event";
+diff -ruN -x .git a/test/integration/async-execution.part-4.test.ts b/test/integration/async-execution.part-4.test.ts
+--- a/test/integration/async-execution.part-4.test.ts	2026-12-23 06:58:30.237687876 +0000
++++ b/test/integration/async-execution.part-4.test.ts	2026-12-23 18:35:23.755903152 +0000
+@@ -153,6 +153,9 @@
+ 		]);
+ 		assert.equal(report.samples[2].status.steps[1].turnCount, 1);
+ 		assert.equal(report.transitions[2].status.activityState, "needs_attention");
++		// Both children have the call open; the runner numbers the starts of all of them.
++		const orders = report.transitions[2].status.steps.map((step: { openToolCalls?: Array<{ order?: number }> }) => step.openToolCalls?.map((call) => call.order));
++		assert.deepEqual(orders, [[1], [2]]);
+ 		assert.equal(report.transitions[3].status.activityState, "needs_attention");
+ 		assert.equal(report.pendingWrites, 0);
+ 		assert.equal(report.terminal[0].state, "failed");
+@@ -1210,6 +1213,9 @@
+ 		assert.ok(statusDuringTool, "expected status.json to expose the active tool");
+ 		assert.equal(statusDuringTool?.activityState, undefined);
+ 		assert.equal(statusDuringTool?.steps?.[0]?.activityState, undefined);
++		// Status readers order the starts of one millisecond in different children by it.
++		const step = statusDuringTool?.steps?.[0] as { openToolCalls?: Array<{ name: string; order?: number }> } | undefined;
++		assert.deepEqual(step?.openToolCalls?.map((call) => [call.name, call.order]), [["bash", 1]]);
+ 		const eventText = fs.existsSync(eventsPath) ? fs.readFileSync(eventsPath, "utf-8") : "";
+ 		assert.doesNotMatch(eventText, /"type":"needs_attention"/);
+ 		await waitForAsyncResultFile(id);
 diff -ruN -x .git a/test/integration/async-job-tracker.test.ts b/test/integration/async-job-tracker.test.ts
---- a/test/integration/async-job-tracker.test.ts	2026-12-22 15:24:14.765387699 +0000
-+++ b/test/integration/async-job-tracker.test.ts	2026-12-22 15:34:51.024598599 +0000
+--- a/test/integration/async-job-tracker.test.ts	2026-12-23 06:58:30.241687972 +0000
++++ b/test/integration/async-job-tracker.test.ts	2026-12-23 07:00:37.828730985 +0000
 @@ -4,7 +4,7 @@
  import { afterEach, describe, it } from "node:test";
  import { registerExternalJobProvider } from "../../src/api/external-job-provider.ts";
@@ -984,8 +2011,8 @@ diff -ruN -x .git a/test/integration/async-job-tracker.test.ts b/test/integratio
  	it("coalesces close per-job status refreshes into one widget replacement", async () => {
  		const asyncRoot = createTempDir("pi-async-job-tracker-coalesce-");
 diff -ruN -x .git a/test/integration/intercom-result-delivery.test.ts b/test/integration/intercom-result-delivery.test.ts
---- a/test/integration/intercom-result-delivery.test.ts	2026-12-22 15:24:14.773387890 +0000
-+++ b/test/integration/intercom-result-delivery.test.ts	2026-12-22 15:57:53.913797873 +0000
+--- a/test/integration/intercom-result-delivery.test.ts	2026-12-23 06:58:30.245688067 +0000
++++ b/test/integration/intercom-result-delivery.test.ts	2026-12-23 07:00:37.832731080 +0000
 @@ -12,6 +12,7 @@
  import { waitForSubagents } from "../../src/runs/background/subagent-wait.ts";
  import { createRunFanoutBudget } from "../../src/runs/shared/run-fanout-budget.ts";
@@ -1063,7 +2090,7 @@ diff -ruN -x .git a/test/integration/intercom-result-delivery.test.ts b/test/int
  		const sourceAsyncDir = path.join(ASYNC_DIR, sourceRunId);
 diff -ruN -x .git a/test/unit/caller-owned-runs.test.ts b/test/unit/caller-owned-runs.test.ts
 --- a/test/unit/caller-owned-runs.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/caller-owned-runs.test.ts	2026-12-22 15:34:47.472513367 +0000
++++ b/test/unit/caller-owned-runs.test.ts	2026-12-23 07:00:37.832731080 +0000
 @@ -0,0 +1,442 @@
 +import assert from "node:assert/strict";
 +import { execFileSync } from "node:child_process";
@@ -1506,4 +2533,924 @@ diff -ruN -x .git a/test/unit/caller-owned-runs.test.ts b/test/unit/caller-owned
 +		delete env.PI_SUBAGENT_CHILD;
 +		execFileSync(process.execPath, ["--experimental-strip-types", "--import", "./test/support/register-loader.mjs", "--input-type=module", "--eval", script], { cwd: projectRoot, env, stdio: "pipe" });
 +	});
++});
+diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
+--- a/test/unit/rpc.test.ts	2026-12-23 06:58:30.305689497 +0000
++++ b/test/unit/rpc.test.ts	2026-12-23 07:00:37.996734995 +0000
+@@ -117,6 +117,14 @@
+ 			(reply as { data: { capabilities?: { statusProjection?: unknown } } }).data.capabilities?.statusProjection,
+ 			{ version: 1, untargeted: "in-memory-when-ready", targeted: "executor" },
+ 		);
++		assert.deepEqual(
++			(reply as { data: { capabilities?: { statusActivity?: unknown; statusTurns?: unknown } } }).data.capabilities?.statusActivity,
++			{ version: 1 },
++		);
++		assert.deepEqual(
++			(reply as { data: { capabilities?: { statusActivity?: unknown; statusTurns?: unknown } } }).data.capabilities?.statusTurns,
++			{ version: 1 },
++		);
+ 
+ 		bridge.dispose();
+ 	});
+@@ -260,6 +268,14 @@
+ 		assert.equal((invalid as { error: { code: string } }).error.code, "invalid_params");
+ 		assert.equal(executed.length, 1);
+ 
++		const turns = await request(events, "status-turns", "status", { id: "run-1", view: "turns", turns: 7 });
++		assert.equal(turns.success, true);
++		assert.deepEqual(executed[1], { action: "status", id: "run-1", view: "turns", turns: 7 });
++		const invalidTurns = await request(events, "status-invalid-turns", "status", { id: "run-1", view: "turns", turns: 51 });
++		assert.equal(invalidTurns.success, false);
++		assert.equal((invalidTurns as { error: { code: string } }).error.code, "invalid_params");
++		assert.equal(executed.length, 2);
++
+ 		bridge.dispose();
+ 	});
+ 
+diff -ruN -x .git a/test/unit/run-activity.test.ts b/test/unit/run-activity.test.ts
+--- a/test/unit/run-activity.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/test/unit/run-activity.test.ts	2026-12-23 18:35:23.743902862 +0000
+@@ -0,0 +1,114 @@
++import assert from "node:assert/strict";
++import { describe, it } from "node:test";
++import { asyncRunActivity, keepCacheTokens } from "../../src/runs/shared/run-activity.ts";
++import type { AsyncStatus } from "../../src/shared/types.ts";
++
++type Step = NonNullable<AsyncStatus["steps"]>[number];
++
++describe("run activity tokens", () => {
++  it("keeps the live cache counts when the totals of a step are replaced", () => {
++    const live = { input: 9, output: 4, total: 13, cacheRead: 30, cacheWrite: 7 };
++    const replaced = { input: 10, output: 5, total: 15, window: 40 };
++    assert.deepEqual(keepCacheTokens(replaced, live), {
++      input: 10,
++      output: 5,
++      total: 15,
++      window: 40,
++      cacheRead: 30,
++      cacheWrite: 7,
++    });
++  });
++
++  it("prefers the cache counts of the new totals and adds none unseen", () => {
++    const plain = { input: 1, output: 1, total: 2 };
++    assert.deepEqual(
++      keepCacheTokens(
++        { ...plain, cacheRead: 5 },
++        { input: 0, output: 0, total: 0, cacheRead: 3, cacheWrite: 2 },
++      ),
++      { ...plain, cacheRead: 5, cacheWrite: 2 },
++    );
++    assert.deepEqual(keepCacheTokens(plain, undefined), plain);
++    assert.deepEqual(keepCacheTokens(plain, { ...plain }), plain);
++  });
++});
++
++describe("async run activity", () => {
++  const T0 = Date.parse("2026-12-23T10:00:00.000Z");
++  const bash = { id: "c1", name: "bash", startedAt: T0 + 8000 };
++  /** The tool of a status whose top still names the tool of its last event. */
++  const tool = (state: AsyncStatus["state"], steps: Step[]) => {
++    const activity = asyncRunActivity({
++      runId: "run-1",
++      mode: "single",
++      state,
++      startedAt: T0,
++      currentTool: "bash",
++      currentToolStartedAt: T0 + 8000,
++      steps,
++    } as AsyncStatus);
++    return [activity.currentTool, activity.currentToolStartedAt, activity.openTools];
++  };
++
++  it("names the current tool only from the open calls of running steps", () => {
++    // A stale run check, a stop or a timeout fails the steps and leaves the tool on top.
++    assert.deepEqual(
++      tool("failed", [{ agent: "worker", status: "failed", openToolCalls: [bash] }]),
++      [undefined, undefined, 0],
++    );
++    // A step that ended leaves its tool on top until another step sends an event.
++    assert.deepEqual(
++      tool("running", [
++        { agent: "a", status: "complete" },
++        { agent: "b", status: "running", openToolCalls: [] },
++      ]),
++      [undefined, undefined, 0],
++    );
++    const read = { id: "c2", name: "read", startedAt: T0 + 9000 };
++    assert.deepEqual(
++      tool("running", [
++        { agent: "a", status: "complete", openToolCalls: [bash] },
++        { agent: "b", status: "running", openToolCalls: [read] },
++      ]),
++      ["read", new Date(T0 + 9000).toISOString(), 1],
++    );
++  });
++
++  it("of tools started in one millisecond names the one numbered later", () => {
++    // Parallel steps list their calls by step, not by start.
++    const call = (id: string, name: string, order?: number) => ({
++      id,
++      name,
++      startedAt: T0 + 9000,
++      ...(order === undefined ? {} : { order }),
++    });
++    const steps = (first: number, second: number): Step[] => [
++      { agent: "a", status: "running", openToolCalls: [call("a1", "read", first)] },
++      { agent: "b", status: "running", openToolCalls: [call("b1", "grep", second)] },
++    ];
++    const at = new Date(T0 + 9000).toISOString();
++    assert.deepEqual(tool("running", steps(2, 1)), ["read", at, 2]);
++    assert.deepEqual(tool("running", steps(1, 2)), ["grep", at, 2]);
++    // Without numbers, as PI WEB lists the calls of one child, the later in the list.
++    const web = [call("a1", "read"), call("a2", "grep")];
++    assert.deepEqual(
++      tool("running", [{ agent: "a", status: "running", openToolCalls: web }]),
++      ["grep", at, 2],
++    );
++  });
++
++  it("names the tool numbered later when the clock stepped back between starts", () => {
++    const call = (id: string, name: string, startedAt: number, order: number) =>
++      ({ id, name, startedAt, order });
++    const read = call("a1", "read", T0 + 9000, 1);
++    const grep = call("b1", "grep", T0 + 8000, 2);
++    const steps: Step[] = [
++      { agent: "a", status: "running", openToolCalls: [read] },
++      { agent: "b", status: "running", openToolCalls: [grep] },
++    ];
++    assert.deepEqual(
++      tool("running", steps),
++      ["grep", new Date(T0 + 8000).toISOString(), 2],
++    );
++  });
++});
+diff -ruN -x .git a/test/unit/run-status.test.ts b/test/unit/run-status.test.ts
+--- a/test/unit/run-status.test.ts	2026-12-23 06:58:30.309689592 +0000
++++ b/test/unit/run-status.test.ts	2026-12-23 17:33:13.357364618 +0000
+@@ -1739,3 +1739,132 @@
+ 		}
+ 	});
+ });
++
++describe("async run activity and turns in status", () => {
++	const T0 = Date.parse("2026-12-23T10:00:00.000Z");
++	const iso = (offset: number) => new Date(T0 + offset).toISOString();
++
++	function writeRun(root: string, status: Record<string, unknown>): string {
++		const asyncRoot = path.join(root, "runs");
++		const asyncDir = path.join(asyncRoot, String(status.runId));
++		fs.mkdirSync(asyncDir, { recursive: true });
++		fs.writeFileSync(path.join(asyncDir, "status.json"), JSON.stringify(status, null, 2), "utf-8");
++		return asyncRoot;
++	}
++
++	it("reports the activity of the run as a line and as details", () => {
++		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-run-status-activity-"));
++		try {
++			const asyncRoot = writeRun(root, {
++				runId: "run-act", mode: "single", state: "running", pid: 12345, startedAt: T0, lastUpdate: T0 + 9000,
++				lastActivityAt: T0 + 9000, currentTool: "bash", currentToolStartedAt: T0 + 8000, turnCount: 3, toolCount: 4,
++				totalTokens: { input: 100, output: 20, total: 120, cacheRead: 50, cacheWrite: 5 },
++				steps: [{ agent: "worker", status: "running", startedAt: T0, openToolCalls: [{ id: "c1", name: "read", startedAt: T0 + 7000 }, { id: "c2", name: "bash", startedAt: T0 + 8000 }], currentTool: "bash", currentToolStartedAt: T0 + 8000 }],
++			});
++			const result = inspectSubagentStatus({ id: "run-act" }, { asyncDirRoot: asyncRoot, resultsDir: path.join(root, "results"), kill: () => true, now: () => T0 + 10_000 });
++			assert.deepEqual(result.details.activity, {
++				state: "running", lastActivityAt: iso(9000), currentTool: "bash", currentToolStartedAt: iso(8000),
++				openTools: 2, turnCount: 3, toolCount: 4, tokens: { input: 100, output: 20, cacheRead: 50, cacheWrite: 5, total: 120 },
++			});
++			assert.match(textContent(result), /Run activity: state running · last activity 2026-12-23T10:00:09\.000Z · tool bash since 2026-12-23T10:00:08\.000Z \(2 open\) · 3 turns · 4 tools · 120 tokens \(input 100, output 20, cache read 50, cache write 5\)/);
++		} finally {
++			fs.rmSync(root, { recursive: true, force: true });
++		}
++	});
++
++	it("names the later started of the tools parallel steps started in one millisecond", () => {
++		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-run-status-activity-"));
++		try {
++			// The runner numbers the starts of all children: `read` started after `bash`.
++			const call = (id: string, name: string, order: number) => ({ id, name, startedAt: T0 + 8000, order });
++			const asyncRoot = writeRun(root, {
++				runId: "run-tie", mode: "parallel", state: "running", pid: 12345, startedAt: T0, lastUpdate: T0 + 9000,
++				parallelGroups: [{ start: 0, count: 2, stepIndex: 0 }],
++				steps: [
++					{ agent: "a", status: "running", startedAt: T0, openToolCalls: [call("a1", "read", 2)] },
++					{ agent: "b", status: "running", startedAt: T0, openToolCalls: [call("b1", "bash", 1)] },
++				],
++			});
++			const result = inspectSubagentStatus({ id: "run-tie" }, { asyncDirRoot: asyncRoot, resultsDir: path.join(root, "results"), kill: () => true, now: () => T0 + 10_000 });
++			const activity = result.details.activity;
++			assert.deepEqual([activity?.currentTool, activity?.currentToolStartedAt, activity?.openTools], ["read", iso(8000), 2]);
++			assert.match(textContent(result), /tool read since 2026-12-23T10:00:08\.000Z \(2 open\)/);
++		} finally {
++			fs.rmSync(root, { recursive: true, force: true });
++		}
++	});
++
++	it("shows the last turns of the only child from its recorded session file under a trusted root", () => {
++		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-run-status-turns-"));
++		try {
++			const sessionRoot = path.join(root, "sessions");
++			const sessionDir = path.join(sessionRoot, "async-run-turns");
++			fs.mkdirSync(sessionDir, { recursive: true });
++			fs.writeFileSync(path.join(sessionDir, "child.jsonl"), [
++				{ type: "session", version: 3, id: "child", timestamp: iso(0), cwd: "/repo" },
++				{ type: "message", id: "a1", parentId: null, timestamp: iso(2000), message: { role: "assistant", timestamp: T0 + 1000, stopReason: "toolUse", usage: { input: 3, output: 2 }, content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "ls" } }] } },
++				{ type: "message", id: "r1", parentId: "a1", timestamp: iso(5001), message: { role: "toolResult", toolCallId: "c1", toolName: "bash", isError: false, timestamp: T0 + 5000, content: [] } },
++				{ type: "message", id: "a2", parentId: "r1", timestamp: iso(7000), message: { role: "assistant", timestamp: T0 + 6000, stopReason: "stop", usage: { input: 4, output: 1 }, content: [{ type: "text", text: "done" }] } },
++			].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
++			const asyncRoot = writeRun(root, { runId: "run-turns", mode: "single", state: "complete", startedAt: T0, sessionDir, steps: [{ agent: "worker", status: "complete", startedAt: T0, sessionFile: path.join(sessionDir, "child.jsonl") }] });
++			const deps = { asyncDirRoot: asyncRoot, resultsDir: path.join(root, "results"), sessionRoots: [sessionRoot] };
++			const result = inspectSubagentStatus({ id: "run-turns", view: "turns", turns: 1 }, deps);
++			assert.equal(result.isError, undefined);
++			assert.deepEqual([result.details.turns?.total, result.details.turns?.items.map((turn) => [turn.number, turn.runId, turn.text])], [2, [[2, "run-turns", "done"]]]);
++			assert.match(textContent(result), /^Run: run-turns\nTurns: last 1 of 2\nTurn 2 \(run run-turns\)/);
++			const all = inspectSubagentStatus({ id: "run-turns", view: "turns" }, deps);
++			assert.deepEqual(all.details.turns?.items[0]?.tools, [{ id: "c1", name: "bash", args: "{\"command\":\"ls\"}", outcome: "ok", startedAt: iso(2000), endedAt: iso(5000), durationMs: 3000 }]);
++			const outside = inspectSubagentStatus({ id: "run-turns", view: "turns" }, { ...deps, sessionRoots: [path.join(root, "other")] });
++			assert.equal(outside.isError, true);
++			assert.match(textContent(outside), /outside trusted roots/);
++			// A directory symlinked inside the trusted root still leads out of it.
++			const linkedRoot = path.join(root, "linked-sessions");
++			fs.mkdirSync(linkedRoot);
++			fs.symlinkSync(sessionDir, path.join(linkedRoot, "link"));
++			writeRun(root, { runId: "run-linked", mode: "single", state: "complete", startedAt: T0, steps: [{ agent: "worker", status: "complete", startedAt: T0, sessionFile: path.join(linkedRoot, "link", "child.jsonl") }] });
++			const linked = inspectSubagentStatus({ id: "run-linked", view: "turns" }, { ...deps, sessionRoots: [linkedRoot] });
++			assert.equal(linked.isError, true);
++			assert.match(textContent(linked), /outside trusted roots/);
++		} finally {
++			fs.rmSync(root, { recursive: true, force: true });
++		}
++	});
++
++	it("asks for the child of a run with several children and names a child without a known session file", () => {
++		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-run-status-turns-index-"));
++		try {
++			const asyncRoot = writeRun(root, { runId: "run-two", mode: "parallel", state: "complete", startedAt: T0, steps: [{ agent: "a", status: "complete" }, { agent: "b", status: "complete" }] });
++			const deps = { asyncDirRoot: asyncRoot, resultsDir: path.join(root, "results"), sessionRoots: [root] };
++			assert.match(textContent(inspectSubagentStatus({ id: "run-two", view: "turns" }, deps)), /Turns view requires index when the run has 2 children\./);
++			assert.match(textContent(inspectSubagentStatus({ id: "run-two", view: "turns", index: 1 }, deps)), /The session file of child 1 is not known/);
++			assert.match(textContent(inspectSubagentStatus({ id: "run-two", view: "turns", index: 2 }, deps)), /Turns index 2 is out of range for 2 children\./);
++			assert.match(textContent(inspectSubagentStatus({ view: "turns" }, deps)), /Turns view requires an id\./);
++		} finally {
++			fs.rmSync(root, { recursive: true, force: true });
++		}
++	});
++
++	it("names the turns of a resumed child by the run that ended before them", () => {
++		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-run-status-turns-ended-"));
++		try {
++			const sessionRoot = path.join(root, "sessions");
++			fs.mkdirSync(sessionRoot, { recursive: true });
++			const sessionFile = path.join(sessionRoot, "child.jsonl");
++			const answer = (id: string, parentId: string | null, start: number, text: string) => ({ type: "message", id, parentId, timestamp: iso(start + 500), message: { role: "assistant", timestamp: T0 + start, stopReason: "stop", content: [{ type: "text", text }] } });
++			// The resumed run writes on in the same file after the first one ended.
++			fs.writeFileSync(sessionFile, [
++				{ type: "session", version: 3, id: "child", timestamp: iso(0), cwd: "/repo" },
++				answer("a1", null, 1000, "first run"),
++				answer("a2", "a1", 9000, "resumed run"),
++			].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
++			const deps = { asyncDirRoot: path.join(root, "runs"), resultsDir: path.join(root, "results"), sessionRoots: [sessionRoot] };
++			const runs = (runId: string) => inspectSubagentStatus({ id: runId, view: "turns" }, deps).details.turns?.items.map((turn) => turn.runId ?? null);
++			writeRun(root, { runId: "run-step-end", mode: "single", state: "complete", startedAt: T0, endedAt: T0 + 20_000, steps: [{ agent: "worker", status: "complete", startedAt: T0, endedAt: T0 + 5000, sessionFile }] });
++			assert.deepEqual(runs("run-step-end"), ["run-step-end", null], "the end of the child");
++			writeRun(root, { runId: "run-end", mode: "single", state: "complete", startedAt: T0, endedAt: T0 + 5000, steps: [{ agent: "worker", status: "complete", startedAt: T0, sessionFile }] });
++			assert.deepEqual(runs("run-end"), ["run-end", null], "the end of the run");
++		} finally {
++			fs.rmSync(root, { recursive: true, force: true });
++		}
++	});
++});
+diff -ruN -x .git a/test/unit/runner-cache-tokens.test.ts b/test/unit/runner-cache-tokens.test.ts
+--- a/test/unit/runner-cache-tokens.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/test/unit/runner-cache-tokens.test.ts	2026-12-23 12:43:38.528014551 +0000
+@@ -0,0 +1,166 @@
++import assert from "node:assert/strict";
++import * as fs from "node:fs";
++import * as os from "node:os";
++import * as path from "node:path";
++import { describe, it } from "node:test";
++import {
++  runSubagent,
++  type SubagentRunConfig,
++} from "../../src/runs/background/subagent-runner.ts";
++import type { RunnerStep } from "../../src/runs/shared/parallel-utils.ts";
++import { createFakeChildSessions } from "../support/fake-child-session.ts";
++
++interface Tokens {
++  input: number;
++  output: number;
++  cacheRead: number;
++  cacheWrite: number;
++}
++
++// One assistant message per child; the fake session ends the child after it.
++function answer(task: string, usage: Tokens) {
++  return {
++    matchArgIncludes: task,
++    jsonl: [
++      {
++        type: "message_end",
++        message: {
++          role: "assistant",
++          content: [{ type: "text", text: `${task} done` }],
++          model: "mock/test-model",
++          stopReason: "stop",
++          usage: { ...usage, cost: { total: 0 } },
++        },
++      },
++    ],
++  };
++}
++
++async function runStatus(
++  name: string,
++  steps: RunnerStep[],
++  answers: ReturnType<typeof answer>[],
++  resultMode: SubagentRunConfig["resultMode"],
++) {
++  const root = fs.mkdtempSync(path.join(os.tmpdir(), `pi-runner-cache-${name}-`));
++  try {
++    const queue = path.join(root, "queue");
++    const asyncDir = path.join(root, "run");
++    fs.mkdirSync(queue, { recursive: true });
++    fs.mkdirSync(asyncDir, { recursive: true });
++    answers.forEach((entry, index) => {
++      const file = `pending-${String(index + 1).padStart(6, "0")}.json`;
++      fs.writeFileSync(path.join(queue, file), JSON.stringify(entry));
++    });
++    // Without a session directory the step totals come from the final usage, which
++    // carries no cache counts.
++    const config: SubagentRunConfig = {
++      id: `cache-${name}`,
++      steps,
++      resultPath: path.join(asyncDir, "result.json"),
++      cwd: root,
++      placeholder: "{previous}",
++      asyncDir,
++      sessionId: `session-cache-${name}`,
++      artifactConfig: { enabled: false },
++      share: false,
++      resultMode,
++    };
++    await runSubagent(config, createFakeChildSessions(() => queue).factory);
++    return JSON.parse(fs.readFileSync(path.join(asyncDir, "status.json"), "utf8")) as {
++      state: string;
++      steps: Array<{ status: string; tokens?: Record<string, number> }>;
++      totalTokens?: Record<string, number>;
++    };
++  } finally {
++    fs.rmSync(root, { recursive: true, force: true });
++  }
++}
++
++describe("async runner cache tokens", () => {
++  it("keeps the cache counts of a step and of its run", async () => {
++    const status = await runStatus(
++      "single",
++      [{ agent: "worker", task: "CACHE-S", completionGuard: false }],
++      [answer("CACHE-S", { input: 10, output: 5, cacheRead: 31, cacheWrite: 7 })],
++      "single",
++    );
++    const tokens = {
++      input: 10,
++      output: 5,
++      total: 15,
++      window: 41,
++      windowPeak: 41,
++      cacheRead: 31,
++      cacheWrite: 7,
++    };
++    assert.deepEqual(
++      [status.state, status.steps.map((step) => step.status)],
++      ["complete", ["complete"]],
++    );
++    assert.deepEqual(status.steps[0]?.tokens, tokens, "the step");
++    assert.deepEqual(status.totalTokens, tokens, "the run");
++  });
++
++  it("keeps the cache counts of parallel tasks and of their run", async () => {
++    const status = await runStatus(
++      "parallel",
++      [
++        {
++          parallel: [
++            { agent: "worker-a", task: "CACHE-A", completionGuard: false },
++            { agent: "worker-b", task: "CACHE-B", completionGuard: false },
++          ],
++          concurrency: 2,
++        },
++      ],
++      [
++        answer("CACHE-A", { input: 10, output: 5, cacheRead: 31, cacheWrite: 7 }),
++        answer("CACHE-B", { input: 20, output: 8, cacheRead: 41, cacheWrite: 11 }),
++      ],
++      "parallel",
++    );
++    assert.deepEqual(
++      [status.state, status.steps.map((step) => step.status)],
++      ["complete", ["complete", "complete"]],
++    );
++    assert.deepEqual(
++      status.steps.map((step) => step.tokens),
++      [
++        {
++          input: 10,
++          output: 5,
++          total: 15,
++          window: 41,
++          windowPeak: 41,
++          cacheRead: 31,
++          cacheWrite: 7,
++        },
++        {
++          input: 20,
++          output: 8,
++          total: 28,
++          window: 61,
++          windowPeak: 61,
++          cacheRead: 41,
++          cacheWrite: 11,
++        },
++      ],
++      "the steps",
++    );
++    // The group totals take the window of its last task, whichever ended last.
++    assert.deepEqual(
++      status.totalTokens,
++      {
++        input: 30,
++        output: 13,
++        total: 43,
++        window: 61,
++        windowPeak: 61,
++        cacheRead: 72,
++        cacheWrite: 18,
++      },
++      "the run",
++    );
++  });
++});
+diff -ruN -x .git a/test/unit/schemas.test.ts b/test/unit/schemas.test.ts
+--- a/test/unit/schemas.test.ts	2026-12-23 06:58:30.309689592 +0000
++++ b/test/unit/schemas.test.ts	2026-12-23 07:49:08.479510261 +0000
+@@ -379,7 +379,7 @@
+ 		const viewSchema = SubagentParams?.properties?.view;
+ 		assert.ok(viewSchema, "view schema should exist");
+ 		assert.equal(viewSchema.type, "string");
+-		assert.deepEqual(viewSchema.enum, ["fleet", "transcript"]);
++		assert.deepEqual(viewSchema.enum, ["fleet", "transcript", "turns"]);
+ 		assert.match(String(viewSchema.description ?? ""), /status view/i);
+ 		assert.match(String(viewSchema.description ?? ""), /transcript/i);
+ 
+@@ -389,6 +389,12 @@
+ 		assert.equal(linesSchema.maximum, 500);
+ 		assert.match(String(linesSchema.description ?? ""), /transcript/i);
+ 
++		const turnsSchema = SubagentParams?.properties?.turns;
++		assert.ok(turnsSchema, "turns schema should exist");
++		assert.equal(turnsSchema.minimum, 1);
++		assert.equal(turnsSchema.maximum, 50);
++		assert.match(String(turnsSchema.description ?? ""), /turns/i);
++
+ 		const additionalSchema = SubagentParams?.properties?.additional;
+ 		assert.ok(additionalSchema, "additional schema should exist");
+ 		assert.equal(additionalSchema.minimum, 1);
+@@ -489,7 +495,8 @@
+ 		assert.ok(SubagentParams, "SubagentParams schema should exist");
+ 		const schema = SubagentParams as unknown as JsonSchemaNode;
+ 		const serialized = JSON.stringify(schema);
+-		assert.ok(serialized.length <= 13_000, `expected concise schema at or under 13k chars, got ${serialized.length}`);
++		// The turns view adds `view: "turns"` and the `turns` parameter on top of the 13k budget.
++		assert.ok(serialized.length <= 13_200, `expected concise schema at or under 13.2k chars, got ${serialized.length}`);
+ 		assert.equal(serialized.includes('"$ref"'), false);
+ 		assert.equal(serialized.includes('"$defs"'), false);
+ 		assert.equal(serialized.split("Evidence policy;").length - 1, 1);
+diff -ruN -x .git a/test/unit/session-turns.test.ts b/test/unit/session-turns.test.ts
+--- a/test/unit/session-turns.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/test/unit/session-turns.test.ts	2026-12-23 17:33:04.769149820 +0000
+@@ -0,0 +1,424 @@
++import assert from "node:assert/strict";
++import * as fs from "node:fs";
++import * as os from "node:os";
++import * as path from "node:path";
++import { after, describe, it } from "node:test";
++import { TRUNCATED_MARK } from "../../src/runs/shared/run-activity.ts";
++import {
++  formatSessionTurns,
++  readSessionTurns,
++  sessionTurnsLimit,
++  type SessionTurnsOptions,
++} from "../../src/runs/shared/session-turns.ts";
++
++const T0 = Date.parse("2026-12-23T10:00:00.000Z");
++const iso = (offset: number) => new Date(T0 + offset).toISOString();
++const roots: string[] = [];
++after(() => {
++  for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
++});
++
++type Entry = Record<string, unknown>;
++
++/**
++ * A Pi session file: a header, then the entries chained by `parentId` in the order given
++ * unless an entry sets its own.
++ */
++function sessionFile(entries: Entry[], headerOffset = 0): string {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-session-turns-"));
++  roots.push(dir);
++  const file = path.join(dir, "session.jsonl");
++  const lines = [
++    JSON.stringify({
++      type: "session",
++      version: 3,
++      id: "child",
++      timestamp: iso(headerOffset),
++      cwd: "/repo",
++    }),
++  ];
++  let parentId: string | null = null;
++  entries.forEach((entry, index) => {
++    const id = typeof entry.id === "string" ? entry.id : `e${index}`;
++    lines.push(JSON.stringify({ parentId, ...entry, id }));
++    parentId = id;
++  });
++  fs.writeFileSync(file, `${lines.join("\n")}\n`);
++  return file;
++}
++
++function assistant(
++  endOffset: number,
++  startOffset: number,
++  options: {
++    id?: string;
++    parentId?: string;
++    text?: string;
++    calls?: Array<{ id: string; name?: string; arguments?: unknown }>;
++  } = {},
++): Entry {
++  return {
++    ...(options.id ? { id: options.id } : {}),
++    ...(options.parentId ? { parentId: options.parentId } : {}),
++    type: "message",
++    timestamp: iso(endOffset),
++    message: {
++      role: "assistant",
++      timestamp: T0 + startOffset,
++      stopReason: options.calls?.length ? "toolUse" : "stop",
++      usage: { input: 10, output: 5, cacheRead: 2, cacheWrite: 1, totalTokens: 18 },
++      content: [
++        ...(options.text !== undefined ? [{ type: "text", text: options.text }] : []),
++        ...(options.calls ?? []).map((call) => ({
++          type: "toolCall",
++          id: call.id,
++          name: call.name ?? "bash",
++          arguments: call.arguments ?? { command: "true" },
++        })),
++      ],
++    },
++  };
++}
++
++function result(offset: number, toolCallId: string, isError = false): Entry {
++  return {
++    type: "message",
++    timestamp: iso(offset + 1),
++    message: {
++      role: "toolResult",
++      toolCallId,
++      toolName: "bash",
++      isError,
++      timestamp: T0 + offset,
++      content: [{ type: "text", text: "out" }],
++    },
++  };
++}
++
++function policy(offset: number, runId: string, overrides: Entry = {}): Entry {
++  return {
++    type: "custom",
++    customType: "pi-subagents.web-child-policy",
++    timestamp: iso(offset),
++    data: { runId },
++    ...overrides,
++  };
++}
++
++describe("session turns", () => {
++  it("times sequential tools exactly from the end of the assistant message and the previous result", () => {
++    const file = sessionFile([
++      assistant(2000, 1000, { calls: [{ id: "a" }, { id: "b" }] }),
++      result(5000, "a"),
++      result(9000, "b", true),
++    ]);
++    const [turn] = readSessionTurns(file).items;
++    assert.deepEqual(turn, {
++      number: 1,
++      startedAt: iso(1000),
++      endedAt: iso(9000),
++      stopReason: "toolUse",
++      text: "",
++      tokens: { input: 10, output: 5, cacheRead: 2, cacheWrite: 1, total: 15 },
++      tools: [
++        {
++          id: "a",
++          name: "bash",
++          args: '{"command":"true"}',
++          outcome: "ok",
++          startedAt: iso(2000),
++          endedAt: iso(5000),
++          durationMs: 3000,
++        },
++        {
++          id: "b",
++          name: "bash",
++          args: '{"command":"true"}',
++          outcome: "error",
++          startedAt: iso(5000),
++          endedAt: iso(9000),
++          durationMs: 4000,
++        },
++      ],
++    });
++  });
++
++  it("gives the tools of a parallel batch the start of the assistant message and the common end as an upper bound", () => {
++    const file = sessionFile([
++      assistant(2000, 1000, {
++        calls: [{ id: "a" }, { id: "b" }, { id: "c" }, { id: "d" }],
++      }),
++      result(3000, "a"),
++      result(8000, "b"),
++      result(8003, "c"),
++      result(8005, "d"),
++    ]);
++    const tools = readSessionTurns(file).items[0]!.tools;
++    assert.deepEqual(
++      tools.map((tool) => [
++        tool.id,
++        tool.startedAt,
++        tool.endedAt,
++        tool.durationMs,
++        tool.approximate,
++      ]),
++      [
++        ["a", iso(2000), iso(3000), 1000, undefined],
++        ["b", iso(2000), iso(8005), 6005, true],
++        ["c", iso(2000), iso(8005), 6005, true],
++        ["d", iso(2000), iso(8005), 6005, true],
++      ],
++    );
++  });
++
++  it("marks running only the open calls, with their own starts, and the other calls without a result pending", () => {
++    const file = sessionFile([
++      policy(100, "run-1"),
++      assistant(2000, 1000, {
++        calls: [
++          { id: "a" },
++          { id: "b", name: "read" },
++          { id: "c" },
++          { id: "d", name: "grep" },
++        ],
++      }),
++      result(4000, "a"),
++    ]);
++    const running = readSessionTurns(file, {
++      active: {
++        runId: "run-1",
++        openToolCalls: [
++          { id: "b", name: "read", startedAt: T0 + 4100 },
++          { name: "grep", startedAt: T0 + 4200 },
++        ],
++      },
++    }).items[0]!;
++    assert.deepEqual(
++      [
++        running.endedAt,
++        running.tools.map((tool) => [
++          tool.id,
++          tool.outcome,
++          tool.startedAt,
++          tool.endedAt,
++        ]),
++      ],
++      [
++        undefined,
++        [
++          ["a", "ok", iso(2000), iso(4000)],
++          ["b", "running", iso(4100), undefined],
++          ["c", "pending", undefined, undefined],
++          ["d", "running", iso(4200), undefined],
++        ],
++      ],
++    );
++    assert.match(
++      formatSessionTurns(
++        readSessionTurns(file, { active: { runId: "run-1", openToolCalls: [] } }),
++      ),
++      /- bash\(\{"command":"true"\}\) pending: unknown – pending/,
++    );
++    const ended = readSessionTurns(file).items[0]!;
++    assert.deepEqual(
++      [ended.endedAt, ended.tools.map((tool) => tool.outcome)],
++      [iso(4000), ["ok", "error", "error", "error"]],
++    );
++  });
++
++  it("cuts the text, the arguments and the tools of a turn with the mark within the limits", () => {
++    const calls = Array.from({ length: 31 }, (_, index) => ({
++      id: `c${index}`,
++      arguments: { command: "y".repeat(300) },
++    }));
++    const file = sessionFile([assistant(2000, 1000, { text: "x".repeat(2100), calls })]);
++    const turns = readSessionTurns(file);
++    const turn = turns.items[0]!;
++    assert.equal(
++      turn.text,
++      `${"x".repeat(2000 - TRUNCATED_MARK.length)}${TRUNCATED_MARK}`,
++    );
++    assert.equal(turn.text.length, 2000);
++    assert.equal(
++      turn.tools[0]!.args,
++      `${JSON.stringify({ command: "y".repeat(300) }).slice(0, 200 - TRUNCATED_MARK.length)}${TRUNCATED_MARK}`,
++    );
++    assert.equal(turn.tools[0]!.args.length, 200);
++    assert.deepEqual([turn.tools.length, turn.toolsTruncated], [30, true]);
++    assert.ok(formatSessionTurns(turns).endsWith(`\n  ${TRUNCATED_MARK}`));
++  });
++
++  it("escapes control characters of the child's text in the view text and keeps them in the turns", () => {
++    const text = "red \u001b[31mtext\u001b]0;title\u0007 done";
++    const file = sessionFile([
++      assistant(2000, 1000, {
++        text,
++        calls: [{ id: "a", arguments: { command: "printf '\u001b[2J'" } }],
++      }),
++      result(3000, "a"),
++    ]);
++    const turns = readSessionTurns(file);
++    assert.equal(turns.items[0]!.text, text);
++    const view = formatSessionTurns(turns);
++    assert.equal(view.includes("\u001b"), false);
++    assert.equal(view.includes("\u0007"), false);
++    assert.match(view, /\[U\+001B\]\[31mtext/);
++  });
++
++  it("counts only the child's own history on the active branch and names the runs of its turns", () => {
++    const file = sessionFile(
++      [
++        assistant(1000, 500, { text: "copied from the parent" }),
++        policy(10_100, "run-1"),
++        assistant(11_000, 10_500, { id: "a1", text: "first" }),
++        assistant(11_500, 11_200, {
++          id: "lost",
++          parentId: "a1",
++          text: "abandoned branch",
++        }),
++        policy(12_000, "run-2", { parentId: "a1" }),
++        assistant(13_000, 12_500, { text: "second" }),
++      ],
++      10_000,
++    );
++    const turns = readSessionTurns(file);
++    assert.deepEqual(
++      [turns.total, turns.items.map((turn) => [turn.number, turn.runId, turn.text])],
++      [
++        2,
++        [
++          [1, "run-1", "first"],
++          [2, "run-2", "second"],
++        ],
++      ],
++    );
++    const terminal = sessionFile([
++      assistant(1000, 500, { text: "earlier run" }),
++      assistant(5000, 4500, { text: "this run" }),
++      assistant(6000, 5500, { text: "later" }),
++    ]);
++    const own = readSessionTurns(terminal, {
++      run: { runId: "run-9", startedAt: T0 + 4000 },
++      limit: 2,
++    });
++    assert.deepEqual(
++      [own.total, own.items.map((turn) => [turn.number, turn.runId ?? null])],
++      [
++        3,
++        [
++          [2, "run-9"],
++          [3, "run-9"],
++        ],
++      ],
++    );
++    assert.equal(
++      readSessionTurns(terminal, { run: { runId: "run-9", startedAt: T0 + 4000 } })
++        .items[0]!.runId,
++      undefined,
++    );
++  });
++
++  it("names the run of a terminal child only from its start to its end", () => {
++    const file = sessionFile([
++      assistant(1000, 500, { text: "earlier run" }),
++      assistant(5000, 4500, { text: "this run" }),
++      assistant(9000, 8500, { text: "resumed run" }),
++    ]);
++    const runs = (endedAt: number) =>
++      readSessionTurns(file, {
++        run: { runId: "run-1", startedAt: T0 + 4000, endedAt: T0 + endedAt },
++      }).items.map((turn) => turn.runId ?? null);
++    assert.deepEqual(runs(6000), [null, "run-1", null]);
++    assert.deepEqual(runs(4500), [null, "run-1", null], "the end is inclusive");
++  });
++
++  it("applies the open calls of a run only to its own last turn", () => {
++    // Until the resumed run answers, the last turn is one of the run before it.
++    const web = sessionFile([
++      policy(100, "run-1"),
++      assistant(2000, 1000, { calls: [{ id: "a" }, { id: "b" }] }),
++      result(3000, "a"),
++      policy(4000, "run-2"),
++    ]);
++    const terminal = sessionFile([
++      assistant(2000, 1000, { calls: [{ id: "a" }, { id: "b" }] }),
++      result(3000, "a"),
++    ]);
++    const open = [{ id: "b", name: "bash", startedAt: T0 + 5000 }];
++    const settled = (file: string, options: SessionTurnsOptions) => {
++      const turn = readSessionTurns(file, options).items[0]!;
++      return [turn.endedAt, turn.tools.map((tool) => tool.outcome)];
++    };
++    const ended = [iso(3000), ["ok", "error"]];
++    assert.deepEqual(
++      settled(web, { active: { runId: "run-2", openToolCalls: open } }),
++      ended,
++    );
++    assert.deepEqual(
++      settled(terminal, {
++        run: { runId: "run-2", startedAt: T0 + 4000 },
++        active: { runId: "run-2", openToolCalls: open },
++      }),
++      ended,
++    );
++    assert.deepEqual(
++      settled(web, { active: { runId: "run-1", openToolCalls: open } }),
++      [undefined, ["ok", "running"]],
++    );
++  });
++
++  it("takes the runs of turns only from the policies of the runs given", () => {
++    // A resume whose ledger write failed left its policy; the child went on with run-1.
++    const file = sessionFile([
++      policy(100, "run-1"),
++      assistant(2000, 1000, { text: "first" }),
++      policy(3000, "run-2"),
++      assistant(5000, 4000, { text: "after the failed resume" }),
++    ]);
++    const runs = (runIds?: string[]) =>
++      readSessionTurns(file, runIds ? { runIds } : {}).items.map((turn) => turn.runId);
++    assert.deepEqual(runs(["run-1"]), ["run-1", "run-1"]);
++    assert.deepEqual(runs(["run-1", "run-2"]), ["run-1", "run-2"]);
++    assert.deepEqual(runs(), ["run-1", "run-2"]);
++  });
++
++  it("cuts the text and the arguments without splitting a surrogate pair", () => {
++    // A pair across the cut is dropped whole; a tail as long as the mark makes the cut.
++    const keep = (max: number, fill: string) =>
++      fill.repeat(max - TRUNCATED_MARK.length - 1);
++    const tail = "y".repeat(TRUNCATED_MARK.length);
++    const file = sessionFile([
++      assistant(2000, 1000, {
++        text: `${keep(2000, "x")}\u{1F600}${tail}`,
++        calls: [{ id: "a", arguments: `${keep(200, "z")}\u{1F600}${tail}` }],
++      }),
++    ]);
++    const turn = readSessionTurns(file).items[0]!;
++    assert.equal(turn.text, `${keep(2000, "x")}${TRUNCATED_MARK}`);
++    assert.equal(turn.tools[0]!.args, `${keep(200, "z")}${TRUNCATED_MARK}`);
++  });
++
++  it("validates the turns count", () => {
++    assert.equal(sessionTurnsLimit(undefined), 5);
++    assert.equal(sessionTurnsLimit(50), 50);
++    for (const value of [0, 51, 2.5, "5"])
++      assert.throws(
++        () => sessionTurnsLimit(value),
++        /turns must be an integer from 1 to 50/,
++      );
++  });
++
++  it("reads no turns before Pi writes the file and refuses a symlink", () => {
++    const missing = path.join(
++      os.tmpdir(),
++      `pi-session-turns-missing-${process.pid}.jsonl`,
++    );
++    const none = readSessionTurns(missing);
++    assert.deepEqual(none, { total: 0, items: [] });
++    assert.equal(formatSessionTurns(none), "Turns: none yet.");
++    const file = sessionFile([assistant(2000, 1000, { text: "done" })]);
++    const link = `${file}.link`;
++    fs.symlinkSync(file, link);
++    assert.throws(() => readSessionTurns(link), /not a regular file/);
++  });
 +});
