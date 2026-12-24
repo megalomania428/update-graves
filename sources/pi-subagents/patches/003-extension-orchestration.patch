@@ -1,6 +1,65 @@
+diff -ruN -x .git a/docs/configuration.md b/docs/configuration.md
+--- a/docs/configuration.md	2026-12-24 10:33:30.400030986 +0000
++++ b/docs/configuration.md	2026-12-24 12:32:03.841320799 +0000
+@@ -522,7 +522,8 @@
+     "stopRun": "auto",
+     "steerRun": "auto",
+     "inspectorOpen": "auto",
+-    "projectOpen": "confirm"
++    "projectOpen": "confirm",
++    "peerOpen": "auto"
+   }
+ }
+ ```
+@@ -531,6 +532,8 @@
+ 
+ `inspectorOpen` and `projectOpen` cover the `inspector.open` and `project.open` tool actions, which launch an external inspector host or a Herdr project pane. `inspector.open` only reaches a plugin that reports itself available, so it defaults to `"auto"`; `project.open` runs `herdr` (or `HERDR_BIN`) with no such check and opens a pane that hosts its own Pi session, so it defaults to `"confirm"`. Set `"projectOpen": "auto"` to restore the previous unprompted behavior. The policy applies to the tool actions; opening an inspector from the fleet TUI is already an explicit operator keypress and is unaffected.
+ 
++`peerOpen` covers the `peer.open` tool action and RPC `peerOpen`, which open a session of the PI WEB session daemon that hosts this session, visible in the browser like any other; it defaults to `"auto"`.
++
+ ## `artifactDir`
+ 
+ ```json
+diff -ruN -x .git a/docs/extension-api.md b/docs/extension-api.md
+--- a/docs/extension-api.md	2026-12-24 10:33:29.196001722 +0000
++++ b/docs/extension-api.md	2026-12-24 15:08:45.199724880 +0000
+@@ -114,7 +114,7 @@
+ });
+ ```
+ 
+-The RPC methods are `ping`, `status`, `manage`, `spawn`, `steer`, `interrupt`, `stop`, and `resume`. `status`, `manage`, `steer`, `interrupt`, and `resume` reuse normal package-owned actions.
++The RPC methods are `ping`, `status`, `manage`, `spawn`, `steer`, `interrupt`, `stop`, `resume`, `peerOpen`, and `peerOpener`. `status`, `manage`, `steer`, `interrupt`, and `resume` reuse normal package-owned actions.
+ 
+ Method notes:
+ 
+@@ -123,6 +123,7 @@
+ - `steer` requires an async run `id` (plus optional child `index`) and a non-empty `message`; its reply preserves the normal acknowledged-delivery result. Optional `mode` values are `steer` (default), `follow_up`, and `auto`, and receipts include `deliveryStatus: "delivered" | "queued"`. RPC steering disables the direct tool's pause-and-revive recovery in every mode so an extension keeps authority over the exact child it spawned; `ping.capabilities.nonRecoveringSteer` advertises this guarantee.
+ - `resume` requires a run target and non-empty `message`. It delegates to the existing revival path, which validates current-session ownership, persisted session/recovery metadata, stopped/live state, capability ceilings, and the exclusive session lease before returning the new async run details. Callers may request a `file-only` output path for the revived result without overriding its model, tools, or budgets. `ping.capabilities.resume` advertises this seam.
+ - `stop` targets current-session top-level async runs through the stop control channel and records a `stopped` lifecycle instead of reporting a timeout.
++- `peerOpen` (`message`, optional `cwd`) opens an independent top-level PI WEB session through the `peer.open` action and answers `text`, `sessionId`, `sessionFile`, and `cwd`; `peerOpener` answers `{ sessionId, sessionFile }` of the session that opened this one, or `null`. See [PI WEB peer sessions](tool-reference.md#pi-web-peer-sessions).
+ - `status` keeps targeted and rich requests on the executor-backed path. A request with no `id`, `runId`, `dir`, `index`, `view`, or `lines` may use the restored in-memory projections and a short summary; when the live state is missing, stale, session-mismatched, or not restored, it falls back to normal executor status. Status `view`, `lines`, and `index` are forwarded for targeted transcript/fleet requests. Successful replies retain `text`, `details`, `fleet`, and `asyncSnapshot`; the short summary intentionally omits canonical filesystem details, wait subscriptions, and budget annotations.
+ 
+ Capability advertisements on `ping`:
+@@ -136,6 +137,7 @@
+ - `resume` — the revival seam described above.
+ - `statusProjection: { version: 1, untargeted: "in-memory-when-ready", targeted: "executor" }` — untargeted status may use restored bounded projections; targeted or rich status remains executor-backed.
+ - `fleetStatus: { version: 1 }` — successful `status` replies additionally include `data.fleet`.
++- `peerOpen: { version: 1 }` — RPC `peerOpen` and `peerOpener` described above.
+ 
+ Structured delegation progress updates carry `runId` as soon as foreground execution allocates it, so a caller can retain the package-owned revival target even if its own tool turn is interrupted before the terminal response. Foreground `details.results[]` rows also include a numeric `index` that is unique within the run and stable across partial progress snapshots and the final result; use `(runId, index)` instead of row position to correlate single, counted parallel, and chain children.
+ 
 diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
---- a/docs/tool-reference.md	2026-12-23 07:00:37.680727452 +0000
-+++ b/docs/tool-reference.md	2026-12-23 07:00:37.992734899 +0000
+--- a/docs/tool-reference.md	2026-12-24 10:33:30.400030986 +0000
++++ b/docs/tool-reference.md	2026-12-24 15:08:45.195724781 +0000
+@@ -92,7 +92,7 @@
+ |-------|------|---------|-------------|
+ | `agent` | string | - | One direct child or agent-management target. Workflow child agents are set inside `runs.run` or `runs.all`. |
+ | `task` | string | agent default | Direct child's task; requires `agent`, excludes `action` and workflow inputs. `agent` may also select a management target. |
+-| `action` | string | - | Offline workflow `validate`, agent management (including `guide`, `children.list`, and `refine`/`refine.show`/`refine.rollback`), lane evidence (`lane.status`, `lane.recordMerge`, `lane.recordSupersession`), mission (`mission.create/list/show/update/resolve-decision/attach-run/close`), Inspect actions (`inspector.command/open/status/close`), Herdr project pane (`project.open/status/close`), status/control, plan-only `worktree.cleanup`, schedule, watchdog, or doctor action. |
++| `action` | string | - | Offline workflow `validate`, agent management (including `guide`, `children.list`, and `refine`/`refine.show`/`refine.rollback`), lane evidence (`lane.status`, `lane.recordMerge`, `lane.recordSupersession`), mission (`mission.create/list/show/update/resolve-decision/attach-run/close`), Inspect actions (`inspector.command/open/status/close`), Herdr project pane (`project.open/status/close`), PI WEB peer session (`peer.open`), status/control, plan-only `worktree.cleanup`, schedule, watchdog, or doctor action. |
+ | `topic` | `overview \| workflows \| agents \| missions \| observability \| tool-reference \| configuration \| models \| watchdog \| extension-api` | `overview` | Packaged guide topic for `action: "guide"`. |
+ | `config` | object/string | - | Agent config for management create/update. |
+ | `context` | `fresh \| fork \| profile` | global or per-agent default, else `fresh` | Explicit `fresh` or `fork` overrides every workflow child. `profile` requires the selected agent's declared `defaultContext` and ignores config `defaultSubagentContext`; missing agent defaults fail. When omitted, [`defaultSubagentContext`](configuration.md#defaultsubagentcontext) wins over each agent's `defaultContext`; implicit fork falls back to fresh without a persisted parent session and leaf. Explicit fork is strict. Packaged `worker`, `oracle`, and `advisor` default to `fork`. |
 @@ -107,8 +107,9 @@
  | `merge` | object | - | Attested merge evidence for `lane.recordMerge`; requires a positive PR number, full reviewed/merge SHAs, tree-equivalence and post-merge-check statuses, attestor, and timestamp. |
  | `supersession` | object | - | Attested replacement-lane evidence for `lane.recordSupersession`; requires a different replacement lane id, attestor, and timestamp. |
@@ -20,9 +79,34 @@ diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
  - Nested status shows the root/parent path, nested children, session/artifact paths when known, and nested control commands.
  - Inside child-safe fanout mode, bare `status` requires an id when no local foreground run is active, so children cannot enumerate unrelated top-level async runs.
  - Bare `interrupt` still targets only the visible top-level run; interrupting a nested run requires its explicit nested id.
+@@ -481,6 +483,24 @@
+ 
+ Inline status counts active current-session work and Herdr project panes. Use Herdr itself or the project-pane API to focus or close project panes.
+ 
++## PI WEB peer sessions
++
++Inside PI WEB, `peer.open` opens an independent top-level session of the session daemon that hosts this session:
++
++```ts
++subagent({ action: "peer.open", cwd: "/path/to/workspace", message: "/start-review" })
++```
++
++- `message` is the first prompt, without a task wrapper. A prompt starting with `/`, after any leading blanks, runs as a command of the new session; blanks after the command name become the one space Pi takes. A PI WEB built-in command that answers with text (`/name`, `/compact`, `/session`, `/reload` and the like) runs as typed in the browser, while one that opens a browser dialog, such as `/tree`, ends in an error saying it may have run, and one that needs earlier messages, such as `/fork`, is refused; an extension command runs without a model turn, a prompt template or skill starts one, an unknown command is refused.
++- `cwd` defaults to this session's cwd and resolves against it. It must be a workspace of a registered PI WEB project, the directories the browser lists sessions of.
++- The peer is not a child: it has no parent in the PI WEB tree, no claims and no launch limits, and this session cannot inspect, steer or stop it.
++- Right after its header, the peer's file holds the `custom` entry `pi-subagents.peer-opener` (`data: { version: 1, sessionId, sessionFile, peerSessionId }`) that names the session which opened it.
++  - An opener file Pi has not written yet, or one a failed write left without its header, is written out first.
++- The result has `details.peer` with `sessionId`, `sessionFile` and `cwd`. When the first prompt fails, the error names the peer, which stays open. Without an answer from PI WEB the error says the peer or its prompt may have gone through: check before trying again.
++- A PI WEB hosted child, its own or one of `spawn_subsession`, child-safe fanout and a terminal Pi refuse it with the reason before anything is created. So does a session with a parent before its first message: PI WEB marks its `spawn_subsession` child only after the child starts. `authorityPolicy.peerOpen`, `"auto"` by default, applies.
++
++Extensions open a peer with RPC `peerOpen` (`message`, optional `cwd`), which answers `text`, `sessionId`, `sessionFile` and `cwd`. Code in the peer reads its opener with RPC `peerOpener`: `{ sessionId, sessionFile }`, or `null` in a session the entry does not name, forks and copies of the peer included. `ping` announces both with `capabilities.peerOpen`.
++
+ ## Orca progress tabs (experimental observer)
+ 
+ Orca progress tabs are a global, opt-in observer, not an agent runner. Enable them in the extension config:
 diff -ruN -x .git a/src/extension/control-notices.ts b/src/extension/control-notices.ts
---- a/src/extension/control-notices.ts	2026-12-23 06:58:30.117685017 +0000
-+++ b/src/extension/control-notices.ts	2026-12-23 07:00:37.812730603 +0000
+--- a/src/extension/control-notices.ts	2026-12-24 10:33:29.216002208 +0000
++++ b/src/extension/control-notices.ts	2026-12-24 10:33:30.528034097 +0000
 @@ -10,6 +10,8 @@
  	asyncDir?: string;
  	childIntercomTarget?: string;
@@ -42,8 +126,8 @@ diff -ruN -x .git a/src/extension/control-notices.ts b/src/extension/control-not
  }
  
 diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
---- a/src/extension/index.ts	2026-12-23 07:00:37.684727547 +0000
-+++ b/src/extension/index.ts	2026-12-23 07:00:37.812730603 +0000
+--- a/src/extension/index.ts	2026-12-24 10:33:30.400030986 +0000
++++ b/src/extension/index.ts	2026-12-24 10:33:30.528034097 +0000
 @@ -768,6 +768,7 @@
  		getContext: () => state.lastUiContext,
  		execute: (id, params, signal, onUpdate, ctx) => executor.executePublic(id, params, signal, onUpdate, ctx),
@@ -63,8 +147,8 @@ diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
  		pi.sendMessage(
  			{
 diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
---- a/src/extension/rpc.ts	2026-12-23 06:58:30.117685017 +0000
-+++ b/src/extension/rpc.ts	2026-12-23 07:00:37.936733562 +0000
+--- a/src/extension/rpc.ts	2026-12-24 10:33:29.216002208 +0000
++++ b/src/extension/rpc.ts	2026-12-24 12:32:03.985323965 +0000
 @@ -7,6 +7,7 @@
  import { reconcileAsyncRun } from "../runs/background/stale-run-reconciler.ts";
  import type { SubagentParamsLike } from "../runs/foreground/subagent-executor.ts";
@@ -73,7 +157,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  import {
  	type AsyncJobStep,
  	type Details,
-@@ -16,6 +17,7 @@
+@@ -16,12 +17,14 @@
  	SUBAGENT_ASYNC_COMPLETE_EVENT,
  	SUBAGENT_CHILD_STATUS_EVENT,
  	SUBAGENT_PROCESS_TERMINAL_EVENT,
@@ -81,16 +165,23 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  	SUBAGENT_LIFECYCLE_ARTIFACT_VERSION,
  	type SubagentChildStatusEvent,
  } from "../shared/types.ts";
-@@ -31,7 +33,7 @@
+ import { sanitizeDisplayText, truncateDisplayText } from "../shared/display-text.ts";
+ import { readStatus } from "../shared/utils.ts";
+ import { SubagentParams } from "./schemas.ts";
++import { PEER_OPENER_TYPE } from "../web/peer-open.ts";
+ import { normalizePublicSubagentExecution } from "./public-execution.ts";
+ import { ASYNC_STATUS_SNAPSHOT_KIND, ASYNC_STATUS_SNAPSHOT_VERSION, buildAsyncStatusSnapshotForState } from "../runs/background/async-status-snapshot.ts";
+ import { isStoppableAsyncStatusStep, resolveAsyncStatusChild, stopStoppableAsyncStatusChildren, type ResolvedAsyncStatusChild } from "../runs/shared/child-identity.ts";
+@@ -31,7 +34,7 @@
  export const SUBAGENT_RPC_READY_EVENT = "subagents:rpc:v1:ready";
  export const SUBAGENT_RPC_REPLY_EVENT_PREFIX = "subagents:rpc:v1:reply:";
  
 -export const SUBAGENT_RPC_METHODS = ["ping", "status", "manage", "spawn", "steer", "interrupt", "stop", "resume"] as const;
-+export const SUBAGENT_RPC_METHODS = ["ping", "status", "manage", "spawn", "steer", "interrupt", "stop", "resume", "reply"] as const;
++export const SUBAGENT_RPC_METHODS = ["ping", "status", "manage", "spawn", "steer", "interrupt", "stop", "resume", "reply", "peerOpen", "peerOpener"] as const;
  export type SubagentRpcMethod = typeof SUBAGENT_RPC_METHODS[number];
  
  export interface SubagentRpcRequestEnvelope {
-@@ -172,7 +174,14 @@
+@@ -172,7 +175,14 @@
  	goal?: unknown;
  }
  
@@ -106,7 +197,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  
  function buildFleetStatus(
  	state: SubagentState | undefined,
-@@ -317,6 +326,8 @@
+@@ -317,6 +327,8 @@
  	now?: () => number;
  	/** Native live state, projected into the optional public fleet-status capability. */
  	state?: SubagentState;
@@ -115,7 +206,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
  class SubagentRpcError extends Error {
-@@ -400,6 +411,7 @@
+@@ -400,6 +412,7 @@
  	const output: StatusRpcParams = normalizeTargetParamsFromRecord(input);
  	if (input.view !== undefined) output.view = input.view as StatusRpcParams["view"];
  	if (input.lines !== undefined) output.lines = input.lines as number;
@@ -123,7 +214,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  	return output;
  }
  
-@@ -409,7 +421,8 @@
+@@ -409,7 +422,8 @@
  		|| params.dir !== undefined
  		|| params.index !== undefined
  		|| params.view !== undefined
@@ -133,7 +224,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
  function canUseInMemoryStatus(state: SubagentState | undefined, sessionId: string | undefined): state is SubagentState {
-@@ -456,6 +469,10 @@
+@@ -456,6 +470,11 @@
  			launchResolvedExtensions: { version: 1, source: "launch-resolved" },
  			runtimeAcknowledgedExtensions: { version: 1, source: "child-runtime", event: "subagent:acknowledge-extension" },
  			processTerminalProof: { version: 1, lifecycleArtifactVersion: SUBAGENT_LIFECYCLE_ARTIFACT_VERSION },
@@ -141,10 +232,11 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
 +			supervisorReply: true,
 +			statusActivity: { version: 1 },
 +			statusTurns: { version: 1 },
++			peerOpen: { version: 1 },
  		},
  		events: {
  			ready: SUBAGENT_RPC_READY_EVENT,
-@@ -464,6 +481,7 @@
+@@ -464,6 +483,7 @@
  			asyncComplete: SUBAGENT_ASYNC_COMPLETE_EVENT,
  			childStatus: SUBAGENT_CHILD_STATUS_EVENT,
  			processTerminal: SUBAGENT_PROCESS_TERMINAL_EVENT,
@@ -152,7 +244,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  		},
  		session: sessionData(ctx),
  	};
-@@ -511,8 +529,19 @@
+@@ -511,8 +531,19 @@
  	return output;
  }
  
@@ -173,7 +265,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  	const normalized = normalizePublicSubagentExecution(input);
  	if (!normalized.ok) throw new SubagentRpcError("invalid_params", normalized.error);
  	if (normalized.params.action !== undefined) {
-@@ -521,7 +550,8 @@
+@@ -521,7 +552,8 @@
  	if (input.async === false) {
  		throw new SubagentRpcError("invalid_params", "RPC spawn only supports detached async launches; omit async or set async: true.");
  	}
@@ -183,7 +275,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
  function steerParams(params: unknown): SubagentParamsLike {
-@@ -550,12 +580,32 @@
+@@ -550,12 +582,59 @@
  		throw new SubagentRpcError("invalid_params", "RPC resume output must be a non-empty path.");
  	if (input.outputMode !== undefined && input.outputMode !== "file-only")
  		throw new SubagentRpcError("invalid_params", "RPC resume supports only file-only output mode.");
@@ -196,6 +288,33 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  		...(typeof input.output === "string" ? { output: input.output.trim(), outputMode: "file-only" } : {}),
  	};
 +	return callerOwned ? markCallerOwnedRequest(output) : output;
++}
++
++function peerOpenParams(params: unknown): SubagentParamsLike {
++	const input = assertRecordParams(params, "peerOpen");
++	if (typeof input.message !== "string" || !input.message.trim()) {
++		throw new SubagentRpcError("invalid_params", "RPC peerOpen requires a non-empty message.");
++	}
++	if (input.cwd !== undefined && (typeof input.cwd !== "string" || !input.cwd.trim())) {
++		throw new SubagentRpcError("invalid_params", "RPC peerOpen cwd must be a non-empty string.");
++	}
++	const output: SubagentParamsLike = { action: "peer.open", message: input.message };
++	if (typeof input.cwd === "string") output.cwd = input.cwd;
++	return output;
++}
++
++/** The session that opened this one with `peer.open`, from its own entry; null in any other session, its forks and copies included. */
++function peerOpenerData(ctx: ExtensionContext): { sessionId: string; sessionFile: string } | null {
++	const ownId = ctx.sessionManager.getSessionId();
++	if (!ownId) return null;
++	let opener: { sessionId: string; sessionFile: string } | null = null;
++	for (const entry of ctx.sessionManager.getEntries() as unknown[]) {
++		if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== PEER_OPENER_TYPE || !isRecord(entry.data)) continue;
++		const data = entry.data;
++		if (data.version !== 1 || data.peerSessionId !== ownId || typeof data.sessionId !== "string" || typeof data.sessionFile !== "string") continue;
++		opener = { sessionId: data.sessionId, sessionFile: data.sessionFile };
++	}
++	return opener;
 +}
 +
 +function replyToSupervisor(params: unknown, options: RegisterSubagentRpcBridgeOptions): { replyTo: string; runId: string; agent: string } {
@@ -217,20 +336,27 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
  function stopAsyncRun(
-@@ -765,6 +815,9 @@
+@@ -765,6 +844,16 @@
  	if (request.method === "resume") {
  		return executeChecked(options, ctx, request.requestId, request.method, resumeParams(request.params));
  	}
 +	if (request.method === "reply") {
 +		return replyToSupervisor(request.params, options);
 +	}
++	if (request.method === "peerOpen") {
++		const opened = await executeChecked(options, ctx, request.requestId, request.method, peerOpenParams(request.params));
++		const peer = opened.details?.peer;
++		if (!peer) throw new SubagentRpcError("execution_failed", opened.text || "peer.open answered without the opened session.");
++		return { text: opened.text, ...peer };
++	}
++	if (request.method === "peerOpener") return peerOpenerData(ctx);
  	throw new SubagentRpcError("unsupported_method", `Unsupported subagent RPC method: ${String(request.method)}`);
  }
  
 diff -ruN -x .git a/src/extension/schemas.ts b/src/extension/schemas.ts
---- a/src/extension/schemas.ts	2026-12-23 07:00:37.684727547 +0000
-+++ b/src/extension/schemas.ts	2026-12-23 07:49:08.479510261 +0000
-@@ -304,10 +304,11 @@
+--- a/src/extension/schemas.ts	2026-12-24 10:33:30.400030986 +0000
++++ b/src/extension/schemas.ts	2026-12-24 12:32:15.605579822 +0000
+@@ -304,12 +304,13 @@
  	index: Type.Optional(Type.Integer({ minimum: 0, description: "Zero-based child/transcript index." })),
  	childId: Type.Optional(Type.String({ minLength: 1, maxLength: 256, description: "Child-scoped stop identity." })),
  	view: Type.Optional(Type.String({
@@ -242,11 +368,14 @@ diff -ruN -x .git a/src/extension/schemas.ts b/src/extension/schemas.ts
  	lines: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: "Transcript tail lines; default 80." })),
 +	turns: Type.Optional(Type.Integer({ minimum: 1, maximum: 50, description: "Turns view: count, default 5." })),
  	topic: Type.Optional(Type.String()),
- 	message: Type.Optional(Type.String({ description: "resume/steer guidance or project.open prompt." })),
+-	message: Type.Optional(Type.String({ description: "resume/steer guidance or project.open prompt." })),
++	message: Type.Optional(Type.String({ description: "resume/steer guidance or project.open/peer.open prompt." })),
  	mode: Type.Optional(Type.String({ enum: ["steer", "follow_up", "auto", "plan", "apply"], description: "steer delivery mode; worktree.cleanup supports plan only, no apply/removal." })),
+ 	steeringRecovery: Type.Optional(Type.Boolean({ description: "steer: pause/revive after missed acknowledgment; default true in direct steer mode, forced false by extension RPC for exact ownership." })),
+ 	additional: Type.Optional(Type.Integer({ minimum: 1, description: "grant-spawn-budget: root interactive parent + native user confirmation only; total grants capped at original configured cap." })),
 diff -ruN -x .git a/src/extension/steering-notices.ts b/src/extension/steering-notices.ts
---- a/src/extension/steering-notices.ts	2026-12-23 06:58:30.117685017 +0000
-+++ b/src/extension/steering-notices.ts	2026-12-23 07:00:37.812730603 +0000
+--- a/src/extension/steering-notices.ts	2026-12-24 10:33:29.216002208 +0000
++++ b/src/extension/steering-notices.ts	2026-12-24 10:33:30.528034097 +0000
 @@ -7,6 +7,8 @@
  	source?: "async";
  	asyncDir?: string;
@@ -264,8 +393,8 @@ diff -ruN -x .git a/src/extension/steering-notices.ts b/src/extension/steering-n
 +	}, { triggerTurn: input.details.callerOwned !== true });
  }
 diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/native-supervisor-channel.ts
---- a/src/intercom/native-supervisor-channel.ts	2026-12-23 07:00:37.684727547 +0000
-+++ b/src/intercom/native-supervisor-channel.ts	2026-12-23 07:00:37.812730603 +0000
+--- a/src/intercom/native-supervisor-channel.ts	2026-12-24 10:33:30.404031083 +0000
++++ b/src/intercom/native-supervisor-channel.ts	2026-12-24 10:33:30.528034097 +0000
 @@ -5,7 +5,7 @@
  import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
  import { Type } from "typebox";
@@ -356,9 +485,28 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  		activateTransport: () => {
  			if (!started) return;
  			poll();
+diff -ruN -x .git a/src/policy/authority.ts b/src/policy/authority.ts
+--- a/src/policy/authority.ts	2026-12-24 10:33:29.224002403 +0000
++++ b/src/policy/authority.ts	2026-12-24 12:32:15.605579822 +0000
+@@ -7,6 +7,7 @@
+ 	"steerRun",
+ 	"inspectorOpen",
+ 	"projectOpen",
++	"peerOpen",
+ ] as const;
+ 
+ export type AuthorityAction = typeof AUTHORITY_ACTIONS[number];
+@@ -22,6 +23,7 @@
+ 	steerRun: "auto",
+ 	inspectorOpen: "auto",
+ 	projectOpen: "confirm",
++	peerOpen: "auto",
+ };
+ 
+ export function resolveAuthorityDecision(input: {
 diff -ruN -x .git a/src/runs/background/async-execution.ts b/src/runs/background/async-execution.ts
---- a/src/runs/background/async-execution.ts	2026-12-23 06:58:30.129685303 +0000
-+++ b/src/runs/background/async-execution.ts	2026-12-23 07:00:37.816730698 +0000
+--- a/src/runs/background/async-execution.ts	2026-12-24 10:33:29.228002500 +0000
++++ b/src/runs/background/async-execution.ts	2026-12-24 10:33:30.532034194 +0000
 @@ -324,6 +324,8 @@
  	workflowKey?: string;
  	lane?: WorkflowLaneMetadata;
@@ -401,8 +549,8 @@ diff -ruN -x .git a/src/runs/background/async-execution.ts b/src/runs/background
  			agent,
  			task: task?.trim() ? PROMPT_REDACTED : undefined,
 diff -ruN -x .git a/src/runs/background/async-job-tracker.ts b/src/runs/background/async-job-tracker.ts
---- a/src/runs/background/async-job-tracker.ts	2026-12-23 06:58:30.129685303 +0000
-+++ b/src/runs/background/async-job-tracker.ts	2026-12-23 07:00:37.816730698 +0000
+--- a/src/runs/background/async-job-tracker.ts	2026-12-24 10:33:29.228002500 +0000
++++ b/src/runs/background/async-job-tracker.ts	2026-12-24 10:33:30.536034292 +0000
 @@ -165,6 +165,7 @@
  			toolCallId: run.toolCallId,
  			status: run.state,
@@ -452,8 +600,8 @@ diff -ruN -x .git a/src/runs/background/async-job-tracker.ts b/src/runs/backgrou
  			description: info.goal ?? info.task,
  			agents,
 diff -ruN -x .git a/src/runs/background/async-resume.ts b/src/runs/background/async-resume.ts
---- a/src/runs/background/async-resume.ts	2026-12-23 06:58:30.129685303 +0000
-+++ b/src/runs/background/async-resume.ts	2026-12-23 07:00:37.816730698 +0000
+--- a/src/runs/background/async-resume.ts	2026-12-24 10:33:29.228002500 +0000
++++ b/src/runs/background/async-resume.ts	2026-12-24 10:33:30.536034292 +0000
 @@ -60,6 +60,8 @@
  	launchContractDigest?: string;
  	runner?: NonNullable<AsyncStatus["steps"]>[number]["runner"];
@@ -521,8 +669,8 @@ diff -ruN -x .git a/src/runs/background/async-resume.ts b/src/runs/background/as
  }
  
 diff -ruN -x .git a/src/runs/background/async-status.ts b/src/runs/background/async-status.ts
---- a/src/runs/background/async-status.ts	2026-12-23 06:58:30.129685303 +0000
-+++ b/src/runs/background/async-status.ts	2026-12-23 07:00:37.816730698 +0000
+--- a/src/runs/background/async-status.ts	2026-12-24 10:33:29.228002500 +0000
++++ b/src/runs/background/async-status.ts	2026-12-24 10:33:30.536034292 +0000
 @@ -96,6 +96,7 @@
  	asyncDir: string;
  	toolCallId?: string;
@@ -540,8 +688,8 @@ diff -ruN -x .git a/src/runs/background/async-status.ts b/src/runs/background/as
  		...(status.error ? { error: status.error } : {}),
  		activityState,
 diff -ruN -x .git a/src/runs/background/notify.ts b/src/runs/background/notify.ts
---- a/src/runs/background/notify.ts	2026-12-23 06:58:30.133685398 +0000
-+++ b/src/runs/background/notify.ts	2026-12-23 07:00:37.816730698 +0000
+--- a/src/runs/background/notify.ts	2026-12-24 10:33:29.232002597 +0000
++++ b/src/runs/background/notify.ts	2026-12-24 10:33:30.536034292 +0000
 @@ -129,6 +129,8 @@
  	parallelHandoff?: ParallelHandoffReference;
  	scheduleOrigin?: ScheduleOrigin;
@@ -598,8 +746,8 @@ diff -ruN -x .git a/src/runs/background/notify.ts b/src/runs/background/notify.t
  			emit([item]);
  			return completion;
 diff -ruN -x .git a/src/runs/background/result-watcher.ts b/src/runs/background/result-watcher.ts
---- a/src/runs/background/result-watcher.ts	2026-12-23 06:58:30.137685493 +0000
-+++ b/src/runs/background/result-watcher.ts	2026-12-23 07:00:37.820730794 +0000
+--- a/src/runs/background/result-watcher.ts	2026-12-24 10:33:29.236002694 +0000
++++ b/src/runs/background/result-watcher.ts	2026-12-24 10:33:30.536034292 +0000
 @@ -532,7 +532,9 @@
  
  			const intercomTarget = data.intercomTarget?.trim();
@@ -630,8 +778,8 @@ diff -ruN -x .git a/src/runs/background/result-watcher.ts b/src/runs/background/
  					...(nestedChildren?.length ? { nestedChildren } : {}),
  					...(Array.isArray(data.results) ? {
 diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-status.ts
---- a/src/runs/background/run-status.ts	2026-12-23 06:58:30.137685493 +0000
-+++ b/src/runs/background/run-status.ts	2026-12-23 15:34:27.577718891 +0000
+--- a/src/runs/background/run-status.ts	2026-12-24 10:33:29.236002694 +0000
++++ b/src/runs/background/run-status.ts	2026-12-24 10:33:30.536034292 +0000
 @@ -9,9 +9,11 @@
  import { formatNestedRunStatusLines } from "../shared/nested-render.ts";
  import { formatModelThinking } from "../../shared/formatters.ts";
@@ -790,8 +938,8 @@ diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-
  				try {
  					return { content: [{ type: "text", text: formatAsyncResultTranscript(data, resultPath, { index: params.index, lines: params.lines }) }], details: { mode: "single", results: [] } };
 diff -ruN -x .git a/src/runs/background/stale-run-reconciler.ts b/src/runs/background/stale-run-reconciler.ts
---- a/src/runs/background/stale-run-reconciler.ts	2026-12-23 06:58:30.141685589 +0000
-+++ b/src/runs/background/stale-run-reconciler.ts	2026-12-23 07:00:37.820730794 +0000
+--- a/src/runs/background/stale-run-reconciler.ts	2026-12-24 10:33:29.240002791 +0000
++++ b/src/runs/background/stale-run-reconciler.ts	2026-12-24 10:33:30.540034389 +0000
 @@ -20,6 +20,7 @@
  	pid?: number;
  	sessionId?: string;
@@ -817,8 +965,8 @@ diff -ruN -x .git a/src/runs/background/stale-run-reconciler.ts b/src/runs/backg
  			state: "failed",
  			summary: message,
 diff -ruN -x .git a/src/runs/background/subagent-runner.ts b/src/runs/background/subagent-runner.ts
---- a/src/runs/background/subagent-runner.ts	2026-12-23 07:00:37.664727070 +0000
-+++ b/src/runs/background/subagent-runner.ts	2026-12-23 17:33:04.765149720 +0000
+--- a/src/runs/background/subagent-runner.ts	2026-12-24 10:33:30.384030597 +0000
++++ b/src/runs/background/subagent-runner.ts	2026-12-24 10:33:30.540034389 +0000
 @@ -118,6 +118,7 @@
  } from "../shared/long-running-guard.ts";
  import { parseSessionTokens } from "../../shared/session-tokens.ts";
@@ -989,8 +1137,8 @@ diff -ruN -x .git a/src/runs/background/subagent-runner.ts b/src/runs/background
  			intercomTarget: config.controlIntercomTarget,
  			shareUrl,
 diff -ruN -x .git a/src/runs/background/wait-subscriptions.ts b/src/runs/background/wait-subscriptions.ts
---- a/src/runs/background/wait-subscriptions.ts	2026-12-23 06:58:30.145685684 +0000
-+++ b/src/runs/background/wait-subscriptions.ts	2026-12-23 07:00:37.824730889 +0000
+--- a/src/runs/background/wait-subscriptions.ts	2026-12-24 10:33:29.244002888 +0000
++++ b/src/runs/background/wait-subscriptions.ts	2026-12-24 10:33:30.540034389 +0000
 @@ -58,6 +58,8 @@
  	now?: () => number;
  	pollIntervalMs?: number;
@@ -1052,9 +1200,19 @@ diff -ruN -x .git a/src/runs/background/wait-subscriptions.ts b/src/runs/backgro
  			fs.mkdirSync(subscriptionsDir, { recursive: true });
  			writeAtomicJson(subscriptionFile(subscriptionsDir, record.token), record);
 diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foreground/subagent-executor.ts
---- a/src/runs/foreground/subagent-executor.ts	2026-12-23 07:00:37.692727738 +0000
-+++ b/src/runs/foreground/subagent-executor.ts	2026-12-23 07:00:37.936733562 +0000
-@@ -80,6 +80,7 @@
+--- a/src/runs/foreground/subagent-executor.ts	2026-12-24 10:33:30.408031181 +0000
++++ b/src/runs/foreground/subagent-executor.ts	2026-12-24 15:08:45.191724683 +0000
+@@ -67,7 +67,8 @@
+ import { retainLiveForegroundNestedRoute } from "../../integrations/pi-web-session-liveness.ts";
+ import { hasWebChildCompanionForRun } from "../../web/registry.ts";
+ import { readCallerOwnedRuns } from "../../web/caller-completions.ts";
+-import { allocateWebChildSessionFileFor, findWebChildren, findWebChildStopAddresses, releaseWebChildClaim, stopWebChildByLedger, webChildSessionFactoryFor, webForegroundByDefault, webLaunchRefusal } from "../../web/host-integration.ts";
++import { allocateWebChildSessionFileFor, findWebChildren, findWebChildStopAddresses, releaseWebChildClaim, stopWebChildByLedger, openWebPeerSessionFor, piWebDaemonForLaunch, webChildSessionFactoryFor, webForegroundByDefault, webLaunchRefusal } from "../../web/host-integration.ts";
++import { isWebChildSession } from "../../web/companion.ts";
+ import { abortWebChildTurn, continueWebChild, resolveLedger, webChildResumeRefusal, webChildrenListText, webChildrenStatusLines, webChildStatus, webChildTurns } from "../../web/slash.ts";
+ import { listWebChildLedgers, matchWebChildLedgers, readWebChildPolicy, registerWebChildFork, releaseWebChildFork, removeWebForkFiles, takeWebFork, type WebChildFork } from "../../web/policy.ts";
+ import type { WebChildSessionFactory } from "../../web/child-session-factory.ts";
+@@ -80,6 +81,7 @@
  import { finalizeSingleOutput, injectSingleOutputInstruction, normalizeSingleOutputOverride, outputPathMappingFromTask, resolveSingleOutputPath, validateFileOnlyOutputMode } from "../shared/single-output.ts";
  import { assertJsonSchemaObject, cleanupStructuredOutputRuntime, createStructuredOutputRuntime } from "../shared/structured-output.ts";
  import { compactForegroundDetails, getSingleResultOutput, readStatus, resolveChildCwd, sumResultsCost, sumResultsUsage, toAgentToolUsage } from "../../shared/utils.ts";
@@ -1062,7 +1220,16 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  import { createTaskMutationArbiter } from "../shared/llm-intent-arbiter.ts";
  import { discardPreservedWorktrees, formatParallelHandoffError, formatParallelHandoffReference, formatStoredParallelHandoffCleanup, parallelHandoffPath, readParallelHandoffManifest, recordParallelHandoffMerge, recordParallelHandoffSupersession, writeParallelHandoffGroup, writeWorktreeSetupHandoff } from "../shared/parallel-handoff.ts";
  import { summarizeContextModes, type ContextMode, type ContextSummary } from "../shared/context-mode.ts";
-@@ -324,8 +325,9 @@
+@@ -216,7 +218,7 @@
+ } from "../../shared/types.ts";
+ import { deriveChildSessionName } from "../../shared/child-session-name.ts";
+ 
+-const MUTATING_MANAGEMENT_ACTIONS = new Set(["create", "update", "delete", "eject", "disable", "enable", "reset", "grant-spawn-budget", "watchdog.configure", "mission.create", "mission.update", "mission.resolve-decision", "mission.attach-run", "mission.close", "inspector.open", "inspector.close", "project.open", "project.close", "worktree.discard", "worktree.cleanup", "lane.recordMerge", "lane.recordSupersession", "refine", "refine.rollback", "dismiss", "schedule.create", "schedule.pause", "schedule.resume", "schedule.run", "schedule.run-due", "schedule.delete"]);
++const MUTATING_MANAGEMENT_ACTIONS = new Set(["create", "update", "delete", "eject", "disable", "enable", "reset", "grant-spawn-budget", "watchdog.configure", "mission.create", "mission.update", "mission.resolve-decision", "mission.attach-run", "mission.close", "inspector.open", "inspector.close", "project.open", "project.close", "peer.open", "worktree.discard", "worktree.cleanup", "lane.recordMerge", "lane.recordSupersession", "refine", "refine.rollback", "dismiss", "schedule.create", "schedule.pause", "schedule.resume", "schedule.run", "schedule.run-due", "schedule.delete"]);
+ const DESTRUCTIVE_MANAGEMENT_ACTIONS = new Set(["delete", "eject", "disable", "reset", "mission.close", "worktree.discard", "refine.rollback", "inspector.close", "project.close", "stop", "interrupt", "schedule.delete"]);
+ 
+ function resolveSteerDeliveryMode(mode: SubagentParamsLike["mode"]): SteerDeliveryMode | undefined {
+@@ -324,8 +326,9 @@
  	supersession?: unknown;
  	index?: number;
  	childId?: string;
@@ -1073,7 +1240,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  	topic?: string;
  	chainName?: string;
  	config?: unknown;
-@@ -539,6 +541,8 @@
+@@ -539,6 +542,8 @@
  	capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
  	runFanoutBudget: RunFanoutBudgetDescriptor;
  	topLevelAsyncCapacityEligible: boolean;
@@ -1082,7 +1249,84 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  	/** PI WEB: the single child starts as a tracked session of the daemon and its tool call returns at once. */
  	webAsync?: boolean;
  	/** The signal of the parent's tool call; a `workflowScript` step has its own `signal` as well. */
-@@ -1690,6 +1694,8 @@
+@@ -551,6 +556,76 @@
+ 	return requestedCwd ? path.resolve(runtimeCwd, requestedCwd) : runtimeCwd;
+ }
+ 
++/**
++ * A child PI WEB tracks, `spawn_subsession` included: its own spawn marker while its header names a parent.
++ * A fork keeps the marker of another id, a detached child loses `parentSession`, a failed read is no sign.
++ */
++function isWebTrackedChild(ctx: ExtensionContext): boolean {
++	try {
++		if (!ctx.sessionManager.getHeader()?.parentSession) return false;
++		const sessionId = ctx.sessionManager.getSessionId();
++		return ctx.sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === "pi-web.subsession.spawned"
++			&& (entry.data as { spawnedSessionId?: unknown } | undefined)?.spawnedSessionId === sessionId);
++	} catch {
++		return false;
++	}
++}
++
++/**
++ * PI WEB marks its `spawn_subsession` child only after the child's extensions start, so until
++ * the first message a session with a parent may be an unmarked child; an empty fork waits too.
++ */
++function isYoungSessionWithParent(ctx: ExtensionContext): boolean {
++	try {
++		if (!ctx.sessionManager.getHeader()?.parentSession) return false;
++		return !ctx.sessionManager.getEntries().some((entry) => entry.type === "message");
++	} catch {
++		return false;
++	}
++}
++
++/** Why this session cannot open a peer session, checked before the authority policy and before anything is created. */
++function peerOpenRefusal(ctx: ExtensionContext): string | undefined {
++	if (isWebChildSession(ctx) || isWebTrackedChild(ctx)) return "Action 'peer.open' is not available from a PI WEB hosted child.";
++	if (isYoungSessionWithParent(ctx)) {
++		return "Action 'peer.open' is not available before the first message of a session with a parent: it may be a PI WEB child PI WEB has not marked yet.";
++	}
++	try {
++		if (piWebDaemonForLaunch()) return undefined;
++	} catch (error) {
++		return `Action 'peer.open' cannot reach PI WEB: ${error instanceof Error ? error.message : String(error)}`;
++	}
++	return "Action 'peer.open' opens a session of the PI WEB session daemon and works only inside PI WEB; in a terminal start the other session by hand.";
++}
++
++/** What is wrong with the `peer.open` arguments, checked before the authority policy too. */
++function peerOpenInputRefusal(message: string | undefined, cwd: string): string | undefined {
++	if (typeof message !== "string" || !message.trim()) return "peer.open requires message, the first prompt of the new session.";
++	try {
++		if (fs.statSync(cwd).isDirectory()) return undefined;
++	} catch {
++		// A missing or unreadable cwd is refused like a file.
++	}
++	return `peer.open cwd is not a directory: ${cwd}`;
++}
++
++/** `peer.open`: an independent top-level PI WEB session in `cwd` with `message` as its first prompt. */
++async function openPeerSession(ctx: ExtensionContext, message: string | undefined, cwd: string): Promise<AgentToolResult<Details>> {
++	const failure = (text: string): AgentToolResult<Details> => ({ content: [{ type: "text", text }], isError: true, details: { mode: "management", results: [] } });
++	const invalid = peerOpenInputRefusal(message, cwd);
++	if (invalid !== undefined || message === undefined) return failure(invalid ?? "peer.open requires message.");
++	try {
++		const opened = await openWebPeerSessionFor(ctx, cwd, message);
++		if (!opened) return failure(peerOpenRefusal(ctx) ?? "Action 'peer.open' works only inside PI WEB.");
++		return {
++			content: [{ type: "text", text: `Opened peer session ${opened.sessionId} in ${opened.cwd}: ${opened.sessionFile}` }],
++			details: { mode: "management", results: [], peer: opened },
++		};
++	} catch (error) {
++		return failure(error instanceof Error ? error.message : String(error));
++	}
++}
++
+ function loadWorkflowScriptPath(params: SubagentParamsLike, runtimeCwd: string): { params?: SubagentParamsLike; error?: string } {
+ 	if (params.workflowScriptPath === undefined) return { params };
+ 	const scriptPath = path.resolve(resolveRequestedCwd(runtimeCwd, params.cwd), params.workflowScriptPath);
+@@ -1690,6 +1765,8 @@
  	intercomBridge: IntercomBridgeState;
  	parentSessionFile: string | null;
  	absoluteDeadlineAt?: number;
@@ -1091,7 +1335,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  }): Promise<AgentToolResult<Details>> {
  	if (input.target.kind === "live" || input.target.state === "running" || input.target.state === "queued") {
  		return { content: [{ type: "text", text: `External-job run '${input.target.runId}' is still running. Wait for completion, then use subagent({ action: "resume", id: "${input.target.runId}", message: "..." }).` }], isError: true, details: { mode: "management", results: [] } };
-@@ -1783,6 +1789,7 @@
+@@ -1783,6 +1860,7 @@
  		capabilityCeiling: resolveCurrentSubagentCapabilityCeiling(currentSessionId),
  		runFanoutBudget: createRunFanoutBudget(runId, resolveMaxSubagentSpawnsPerRun(input.deps.config.maxSubagentSpawnsPerRun)),
  		activeAsyncCapacity,
@@ -1099,7 +1343,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		externalJobFollowUp: { sourceRunId: input.target.runId, sourceStepIndex: input.target.index, parentProviderJobId: externalJob.providerJobId, requestId, requestDigest },
  	}));
  	if (result.isError) {
-@@ -1899,6 +1906,8 @@
+@@ -1899,6 +1977,8 @@
  	parentModel?: ParentModel;
  	absoluteDeadlineAt?: number;
  	signal?: AbortSignal;
@@ -1108,7 +1352,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  }): Promise<AgentToolResult<Details>> {
  	const followUp = (input.params.message ?? input.params.task ?? "").trim();
  	const attachChain = (input.params.chain?.length ?? 0) > 0 ? input.params.chain as ChainStep[] : undefined;
-@@ -1937,6 +1946,12 @@
+@@ -1937,6 +2017,12 @@
  		return { content: [{ type: "text", text: message }], isError: true, details: { mode: "management", results: [] } };
  	}
  
@@ -1121,7 +1365,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  	if (target.kind === "live" && !attachChain) {
  		return {
  			content: [{
-@@ -2021,6 +2036,7 @@
+@@ -2021,6 +2107,7 @@
  			intercomBridge,
  			parentSessionFile,
  			absoluteDeadlineAt: input.absoluteDeadlineAt,
@@ -1129,7 +1373,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		});
  	}
  
-@@ -2225,6 +2241,7 @@
+@@ -2225,6 +2312,7 @@
  		sessionRoot: input.deps.getSubagentSessionRoot(parentSessionFile ?? revivalSessionFile),
  		...(recoveryDescriptor?.sessionDir ? { sessionDir: recoveryDescriptor.sessionDir } : {}),
  		sessionFile: revivalSessionFile,
@@ -1137,7 +1381,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		revivalLease: {
  			sessionFile: revivalSessionFile,
  			runId,
-@@ -3522,6 +3539,7 @@
+@@ -3522,6 +3610,7 @@
  			workflowKey: params.workflowKey,
  			lane: params.lane,
  			workflowAwaitAsync: params.workflowAwaitAsync,
@@ -1145,7 +1389,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		}));
  		return waitForWorkflowAsyncSingleResult(params, asyncResult, { runId: id, task: params.task ?? "", signal: data.signal, state: deps.state, kill: deps.kill });
  	}
-@@ -5153,6 +5171,8 @@
+@@ -5153,6 +5242,8 @@
  	const delegatedZeroToolBudgets = new WeakSet<object>();
  	const delegatedExecutions = new WeakSet<object>();
  	const publicExecutions = new WeakSet<object>();
@@ -1154,7 +1398,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  	const workflowResourcePermits = new WeakMap<object, WorkflowResourcePermit>();
  	const workflowPermitContexts = new WeakMap<object, { root: WorkflowChildPermit } | { child: WorkflowChildPermitContext }>();
  	const warnedArtifactPackageDirs = new Set<string>();
-@@ -5173,6 +5193,7 @@
+@@ -5173,6 +5264,7 @@
  		const allowZeroToolBudget = delegatedZeroToolBudgets.has(params);
  		const delegatedExecution = delegatedExecutions.has(params);
  		const publicExecution = publicExecutions.has(params);
@@ -1162,7 +1406,28 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		const workflowResourcePermit = workflowResourcePermits.get(params);
  		const workflowPermitContext = workflowPermitContexts.get(params);
  		const webResumeSessionFile = webResumeSessionFiles.get(params);
-@@ -6724,7 +6745,7 @@
+@@ -6468,7 +6560,11 @@
+ 					return { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true, details: { mode: "management", results: [] } };
+ 				}
+ 			}
+-			const policyAction = action === "stop" ? "stopRun" : action === "steer" ? "steerRun" : action === "schedule.create" ? "scheduleCreate" : action === "inspector.open" ? "inspectorOpen" : action === "project.open" ? "projectOpen" : undefined;
++			if (action === "peer.open" && deps.allowMutatingManagementActions !== false) {
++				const refusal = peerOpenRefusal(ctx) ?? peerOpenInputRefusal(paramsWithResolvedCwd.message, requestCwd);
++				if (refusal) return { content: [{ type: "text", text: refusal }], isError: true, details: { mode: "management", results: [] } };
++			}
++			const policyAction = action === "stop" ? "stopRun" : action === "steer" ? "steerRun" : action === "schedule.create" ? "scheduleCreate" : action === "inspector.open" ? "inspectorOpen" : action === "project.open" ? "projectOpen" : action === "peer.open" ? "peerOpen" : undefined;
+ 			if (policyAction) {
+ 				// Child-safe mode is a hard capability boundary; the policy is an operator
+ 				// preference. Refuse first, so the gate never prompts for an action that is
+@@ -6486,6 +6582,7 @@
+ 					if (!confirmed) return { content: [{ type: "text", text: `Action '${action}' canceled; authority was not granted.` }], details: { mode: "management", results: [] } };
+ 				}
+ 			}
++			if (action === "peer.open") return openPeerSession(ctx, paramsWithResolvedCwd.message, requestCwd);
+ 			if ((HERDR_PROJECT_PANE_ACTIONS as readonly string[]).includes(action)) {
+ 				if (deps.allowMutatingManagementActions === false && MUTATING_MANAGEMENT_ACTIONS.has(action)) {
+ 					return { content: [{ type: "text", text: `Action '${action}' is not available from child-safe subagent fanout mode.` }], isError: true, details: { mode: "management", results: [] } };
+@@ -6724,7 +6821,7 @@
  						return withBudget({ content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true, details: { mode: "management", results: [] } });
  					}
  				}
@@ -1171,7 +1436,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  					return withBudget(inspectSubagentStatus(paramsWithResolvedCwd, omitUndefinedProperties({ state: deps.state, nested: nestedScope, sessionRoots, abandonedSlotReleaseAfterMs: resolveAbandonedSlotReleaseAfterMs(deps.config.capacity?.abandonedSlotReleaseAfterMs) })));
  				}
  				const inPiWebParent = webForegroundByDefault(ctx);
-@@ -6792,7 +6813,7 @@
+@@ -6792,7 +6889,7 @@
  					if (workflowPermitContext) workflowPermitContexts.set(next, workflowPermitContext);
  					return execute(_id, next, signal, onUpdate, ctx, preserveActiveSession, parentModelOverride);
  				}
@@ -1180,7 +1445,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  			}
  			if (action === "steer") {
  				if (paramsWithResolvedCwd.mode !== undefined && resolveSteerDeliveryMode(paramsWithResolvedCwd.mode) === undefined) {
-@@ -7632,6 +7653,7 @@
+@@ -7632,6 +7729,7 @@
  			effectiveAsync: effectiveAsync && !webAsync,
  			...(webAsync ? { webAsync } : {}),
  			parentSignal: workflowParentSignal ?? signal,
@@ -1188,7 +1453,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  			asyncRunId,
  			controlConfig,
  			...(delegatedExecution ? { suppressUnchangedDelegationUpdates: true } : {}),
-@@ -7876,6 +7898,7 @@
+@@ -7876,6 +7974,7 @@
  	): Promise<AgentToolResult<Details>> => {
  		const normalizedAction = typeof params.action === "string" ? params.action.trim() : params.action;
  		let requestParams = normalizedAction ? { ...params, action: normalizedAction } : params;
@@ -1196,7 +1461,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		if (normalizedAction) return execute(id, requestParams, signal, onUpdate, ctx).then(withAggregatedToolUsage);
  		// Same PI WEB default as in execute, decided before the foreground guard.
  		if (isWebForegroundWorkflowCall(requestParams) && webForegroundByDefault(ctx)) requestParams = { ...requestParams, async: false };
-@@ -7899,6 +7922,8 @@
+@@ -7899,6 +7998,8 @@
  		onUpdate: ((r: AgentToolResult<Details>) => void) | undefined,
  		ctx: ExtensionContext,
  	): Promise<AgentToolResult<Details>> => {
@@ -1205,7 +1470,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		const normalized = normalizePublicSubagentExecution(params);
  		if (!normalized.ok) {
  			return Promise.resolve({ content: [{ type: "text", text: normalized.error }], isError: true, details: { mode: normalized.mode, results: [] } });
-@@ -7920,6 +7945,7 @@
+@@ -7920,6 +8021,7 @@
  			return Promise.resolve({ content: [{ type: "text", text: loaded.error }], isError: true, details: { mode: publicParams.action ? "management" : "workflow", results: [] } });
  		}
  		publicExecutions.add(loaded.params!);
@@ -1215,7 +1480,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  
 diff -ruN -x .git a/src/runs/shared/run-activity.ts b/src/runs/shared/run-activity.ts
 --- a/src/runs/shared/run-activity.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/runs/shared/run-activity.ts	2026-12-23 18:35:23.743902862 +0000
++++ b/src/runs/shared/run-activity.ts	2026-12-24 10:33:30.544034486 +0000
 @@ -0,0 +1,152 @@
 +import { safeTerminalText } from "../../shared/display-text.ts";
 +import type { AsyncStatus, TokenUsage } from "../../shared/types.ts";
@@ -1371,7 +1636,7 @@ diff -ruN -x .git a/src/runs/shared/run-activity.ts b/src/runs/shared/run-activi
 +}
 diff -ruN -x .git a/src/runs/shared/session-turns.ts b/src/runs/shared/session-turns.ts
 --- a/src/runs/shared/session-turns.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/runs/shared/session-turns.ts	2026-12-23 15:34:27.577718891 +0000
++++ b/src/runs/shared/session-turns.ts	2026-12-24 10:33:30.548034583 +0000
 @@ -0,0 +1,428 @@
 +/**
 + * The last turns of a child from its Pi session file: one parser for the terminal and
@@ -1803,7 +2068,7 @@ diff -ruN -x .git a/src/runs/shared/session-turns.ts b/src/runs/shared/session-t
 +}
 diff -ruN -x .git a/src/shared/caller-owned.ts b/src/shared/caller-owned.ts
 --- a/src/shared/caller-owned.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/shared/caller-owned.ts	2026-12-23 07:00:37.828730985 +0000
++++ b/src/shared/caller-owned.ts	2026-12-24 10:33:30.548034583 +0000
 @@ -0,0 +1,25 @@
 +/**
 + * Runs whose completion the calling code takes (RPC `callerOwned`): their outcome,
@@ -1831,8 +2096,8 @@ diff -ruN -x .git a/src/shared/caller-owned.ts b/src/shared/caller-owned.ts
 +	return `run ${runId} is owned by the calling code; resume it with callerOwned: true`;
 +}
 diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
---- a/src/shared/types.ts	2026-12-23 07:00:37.696727834 +0000
-+++ b/src/shared/types.ts	2026-12-23 07:00:37.920733180 +0000
+--- a/src/shared/types.ts	2026-12-24 10:33:30.416031375 +0000
++++ b/src/shared/types.ts	2026-12-24 12:32:15.601579734 +0000
 @@ -12,6 +12,8 @@
  import type { ResolvedSubagentCapabilityCeiling, SubagentCapabilityAudit } from "../runs/shared/capability-ceiling.ts";
  import type { AuthorityPolicyConfig } from "../policy/authority.ts";
@@ -1861,7 +2126,7 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
  	launchContractDigest?: string;
  	extensionBindings?: ExtensionBindings;
  	requiredExtensions?: RequiredChildExtensionSnapshot;
-@@ -1415,6 +1422,10 @@
+@@ -1415,6 +1422,12 @@
  	/** Run-level context summary. "mixed" when children resolved to different modes. */
  	context?: "fresh" | "fork" | "mixed";
  	results: SingleResult[];
@@ -1869,10 +2134,12 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
 +	activity?: RunActivity;
 +	/** `status` with `view: "turns"`: the last turns of the child's own history. */
 +	turns?: SessionTurns;
++	/** `peer.open`: the independent top-level PI WEB session it opened. */
++	peer?: { sessionId: string; sessionFile: string; cwd: string };
  	workflowChildren?: WorkflowChildSummary;
  	/**
  	 * Terminal completion payloads for runs this bg_wait call observed
-@@ -1689,6 +1700,7 @@
+@@ -1689,6 +1702,7 @@
  	pid?: number;
  	sessionId?: string;
  	completionOwnerId?: string;
@@ -1880,7 +2147,7 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
  	mode?: SubagentRunMode;
  	agent?: string;
  	agents?: string[];
-@@ -1853,6 +1865,8 @@
+@@ -1853,6 +1867,8 @@
  	runId: string;
  	/** Parent Pi process/window that owns local completion delivery. */
  	completionOwnerId?: string;
@@ -1889,7 +2156,7 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
  	/** Host tool-call id retained when it differs from the internal run id. */
  	toolCallId?: string;
  	sessionId?: string;
-@@ -1953,6 +1967,8 @@
+@@ -1953,6 +1969,8 @@
  		currentTool?: string;
  		currentToolArgs?: string;
  		currentToolStartedAt?: number;
@@ -1898,7 +2165,7 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
  		currentPath?: string;
  		recentTools?: Array<{ tool: string; args: string; endMs: number }>;
  		recentOutput?: string[];
-@@ -2028,6 +2044,7 @@
+@@ -2028,6 +2046,7 @@
  	pid?: number;
  	sessionId?: string;
  	completionOwnerId?: string;
@@ -1906,7 +2173,7 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
  	activityState?: ActivityState;
  	lastActivityAt?: number;
  	currentTool?: string;
-@@ -2244,6 +2261,8 @@
+@@ -2244,6 +2263,8 @@
  	requestedId: string;
  	createdAt: number;
  	expiresAt: number;
@@ -1915,7 +2182,7 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
  }
  
  export interface ActiveAsyncCapacitySnapshot {
-@@ -2366,6 +2385,8 @@
+@@ -2366,6 +2387,8 @@
  export const INTERCOM_DETACH_RESPONSE_EVENT = "pi-intercom:detach-response";
  export const SUBAGENT_ASYNC_STARTED_EVENT = "subagent:async-started";
  export const SUBAGENT_ASYNC_COMPLETE_EVENT = "subagent:async-complete";
@@ -1924,9 +2191,68 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
  export const SUBAGENT_PROCESS_TERMINAL_EVENT = "subagent:process-terminal";
  export const SUBAGENT_FOREGROUND_COMPLETE_EVENT = "subagent:foreground-complete";
  export const SUBAGENT_CONTROL_EVENT = "subagent:control-event";
+@@ -2821,7 +2844,7 @@
+ export const WIDGET_ANIMATION_INTERVAL_MS = 1000;
+ export const MAX_WIDGET_JOBS = 4;
+ export const DEFAULT_SUBAGENT_MAX_DEPTH = 2;
+-export const SUBAGENT_ACTIONS = ["list", "get", "models", "children.list", "guide", "validate", "create", "update", "delete", "eject", "disable", "enable", "reset", "mission.create", "mission.list", "mission.show", "mission.update", "mission.resolve-decision", "mission.attach-run", "mission.close", "worktree.discard", "worktree.cleanup", "lane.status", "lane.recordMerge", "lane.recordSupersession", "refine", "refine.show", "refine.rollback", "inspector.open", "inspector.command", "inspector.status", "inspector.close", "project.open", "project.status", "project.close", "status", "debug.run", "grant-spawn-budget", "interrupt", "resume", "steer", "stop", "dismiss", "doctor", "watchdog.status", "watchdog.check", "watchdog.configure", "watchdog.recommend-model", "schedule.create", "schedule.list", "schedule.show", "schedule.history", "schedule.pause", "schedule.resume", "schedule.run", "schedule.run-due", "schedule.delete"] as const;
++export const SUBAGENT_ACTIONS = ["list", "get", "models", "children.list", "guide", "validate", "create", "update", "delete", "eject", "disable", "enable", "reset", "mission.create", "mission.list", "mission.show", "mission.update", "mission.resolve-decision", "mission.attach-run", "mission.close", "worktree.discard", "worktree.cleanup", "lane.status", "lane.recordMerge", "lane.recordSupersession", "refine", "refine.show", "refine.rollback", "inspector.open", "inspector.command", "inspector.status", "inspector.close", "project.open", "project.status", "project.close", "peer.open", "status", "debug.run", "grant-spawn-budget", "interrupt", "resume", "steer", "stop", "dismiss", "doctor", "watchdog.status", "watchdog.check", "watchdog.configure", "watchdog.recommend-model", "schedule.create", "schedule.list", "schedule.show", "schedule.history", "schedule.pause", "schedule.resume", "schedule.run", "schedule.run-due", "schedule.delete"] as const;
+ 
+ export const DEFAULT_FORK_PREAMBLE =
+ 	"You are a delegated subagent running from a fork of the parent session. " +
+diff -ruN -x .git a/src/web/peer-open.ts b/src/web/peer-open.ts
+--- a/src/web/peer-open.ts	2026-12-24 12:29:09.117549702 +0000
++++ b/src/web/peer-open.ts	2026-12-24 15:08:45.195724781 +0000
+@@ -26,7 +26,7 @@
+ export interface PeerOpener {
+   sessionId: string;
+   sessionFile: string;
+-  /** Writes the opener's session file out when Pi has not written it yet. */
++  /** Writes the opener's file out when Pi has not, or when a failed write cut it. */
+   persist(): void;
+ }
+ 
+@@ -95,6 +95,26 @@
+ }
+ 
+ /**
++ * Whether the opener's file starts with its own header. A write that failed half way, as on
++ * ENOSPC, leaves an empty or cut file that Pi never writes again.
++ */
++function startsWithOwnHeader(opener: PeerOpener): boolean {
++  let fd: number | undefined;
++  try {
++    fd = fs.openSync(opener.sessionFile, "r");
++    const head = Buffer.alloc(65536);
++    const size = fs.readSync(fd, head, 0, head.length, 0);
++    const line = head.subarray(0, size).toString("utf8").split("\n", 1)[0] ?? "";
++    const header = JSON.parse(line) as { type?: unknown; id?: unknown } | null;
++    return header?.type === "session" && header.id === opener.sessionId;
++  } catch {
++    return false;
++  } finally {
++    if (fd !== undefined) fs.closeSync(fd);
++  }
++}
++
++/**
+  * Opens a top-level session of the daemon in `cwd` with `message` as its first prompt,
+  * without a wrapper. A `/` prompt goes to the command route, which refuses an unknown
+  * command.
+@@ -114,8 +134,8 @@
+         + "lists sessions of such workspaces only; no peer session was opened.",
+     );
+   }
+-  if (!fs.existsSync(opener.sessionFile)) opener.persist();
+-  if (!fs.existsSync(opener.sessionFile)) {
++  if (!startsWithOwnHeader(opener)) opener.persist();
++  if (!startsWithOwnHeader(opener)) {
+     throw new Error(
+       `The session file of this session could not be written out (${opener.sessionFile});`
+         + " no peer session was opened.",
 diff -ruN -x .git a/test/integration/async-execution.part-4.test.ts b/test/integration/async-execution.part-4.test.ts
---- a/test/integration/async-execution.part-4.test.ts	2026-12-23 06:58:30.237687876 +0000
-+++ b/test/integration/async-execution.part-4.test.ts	2026-12-23 18:35:23.755903152 +0000
+--- a/test/integration/async-execution.part-4.test.ts	2026-12-24 10:33:29.340005222 +0000
++++ b/test/integration/async-execution.part-4.test.ts	2026-12-24 10:33:30.548034583 +0000
 @@ -153,6 +153,9 @@
  		]);
  		assert.equal(report.samples[2].status.steps[1].turnCount, 1);
@@ -1948,8 +2274,8 @@ diff -ruN -x .git a/test/integration/async-execution.part-4.test.ts b/test/integ
  		assert.doesNotMatch(eventText, /"type":"needs_attention"/);
  		await waitForAsyncResultFile(id);
 diff -ruN -x .git a/test/integration/async-job-tracker.test.ts b/test/integration/async-job-tracker.test.ts
---- a/test/integration/async-job-tracker.test.ts	2026-12-23 06:58:30.241687972 +0000
-+++ b/test/integration/async-job-tracker.test.ts	2026-12-23 07:00:37.828730985 +0000
+--- a/test/integration/async-job-tracker.test.ts	2026-12-24 10:33:29.340005222 +0000
++++ b/test/integration/async-job-tracker.test.ts	2026-12-24 10:33:30.548034583 +0000
 @@ -4,7 +4,7 @@
  import { afterEach, describe, it } from "node:test";
  import { registerExternalJobProvider } from "../../src/api/external-job-provider.ts";
@@ -2011,8 +2337,8 @@ diff -ruN -x .git a/test/integration/async-job-tracker.test.ts b/test/integratio
  	it("coalesces close per-job status refreshes into one widget replacement", async () => {
  		const asyncRoot = createTempDir("pi-async-job-tracker-coalesce-");
 diff -ruN -x .git a/test/integration/intercom-result-delivery.test.ts b/test/integration/intercom-result-delivery.test.ts
---- a/test/integration/intercom-result-delivery.test.ts	2026-12-23 06:58:30.245688067 +0000
-+++ b/test/integration/intercom-result-delivery.test.ts	2026-12-23 07:00:37.832731080 +0000
+--- a/test/integration/intercom-result-delivery.test.ts	2026-12-24 10:33:29.344005319 +0000
++++ b/test/integration/intercom-result-delivery.test.ts	2026-12-24 10:33:30.552034681 +0000
 @@ -12,6 +12,7 @@
  import { waitForSubagents } from "../../src/runs/background/subagent-wait.ts";
  import { createRunFanoutBudget } from "../../src/runs/shared/run-fanout-budget.ts";
@@ -2090,7 +2416,7 @@ diff -ruN -x .git a/test/integration/intercom-result-delivery.test.ts b/test/int
  		const sourceAsyncDir = path.join(ASYNC_DIR, sourceRunId);
 diff -ruN -x .git a/test/unit/caller-owned-runs.test.ts b/test/unit/caller-owned-runs.test.ts
 --- a/test/unit/caller-owned-runs.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/caller-owned-runs.test.ts	2026-12-23 07:00:37.832731080 +0000
++++ b/test/unit/caller-owned-runs.test.ts	2026-12-24 10:33:30.552034681 +0000
 @@ -0,0 +1,442 @@
 +import assert from "node:assert/strict";
 +import { execFileSync } from "node:child_process";
@@ -2534,10 +2860,135 @@ diff -ruN -x .git a/test/unit/caller-owned-runs.test.ts b/test/unit/caller-owned
 +		execFileSync(process.execPath, ["--experimental-strip-types", "--import", "./test/support/register-loader.mjs", "--input-type=module", "--eval", script], { cwd: projectRoot, env, stdio: "pipe" });
 +	});
 +});
+diff -ruN -x .git a/test/unit/inspector-authority-policy.test.ts b/test/unit/inspector-authority-policy.test.ts
+--- a/test/unit/inspector-authority-policy.test.ts	2026-12-24 10:33:29.396006583 +0000
++++ b/test/unit/inspector-authority-policy.test.ts	2026-12-24 15:08:45.191724683 +0000
+@@ -1,9 +1,12 @@
+ import assert from "node:assert/strict";
++import * as fs from "node:fs";
+ import * as os from "node:os";
+ import * as path from "node:path";
+ import { describe, it } from "node:test";
+ import { createSubagentExecutor } from "../../src/runs/foreground/subagent-executor.ts";
+ import type { AuthorityPolicyConfig, SubagentState } from "../../src/shared/types.ts";
++import { readProcessStartTime, resetPiWebDaemonDetection } from "../../src/web/daemon.ts";
++import { WEB_CHILD_POLICY_TYPE } from "../../src/web/policy.ts";
+ 
+ function createState(): SubagentState {
+ 	return {
+@@ -66,6 +69,41 @@
+ 	}
+ }
+ 
++// Inside PI WEB an owner marker naming this process makes the session daemon detected; outside, no PI WEB variable is set.
++async function withPiWeb<T>(inside: boolean, body: () => Promise<T>): Promise<T> {
++	const keys = ["PI_WEB_SESSION", "PI_WEB_DATA_DIR", "PI_WEB_SESSIOND_SOCKET", "PI_WEB_SESSIOND_PORT"] as const;
++	const previous = keys.map((key) => process.env[key]);
++	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-peer-web-"));
++	for (const key of keys) delete process.env[key];
++	if (inside) {
++		const endpoint = path.join(dir, "d.sock");
++		process.env.PI_WEB_SESSION = "1";
++		process.env.PI_WEB_DATA_DIR = dir;
++		process.env.PI_WEB_SESSIOND_SOCKET = endpoint;
++		fs.writeFileSync(path.join(dir, "sessiond-owner.json"), JSON.stringify({ pid: process.pid, processStartTime: readProcessStartTime(process.pid), endpoint }));
++	}
++	resetPiWebDaemonDetection();
++	try {
++		return await body();
++	} finally {
++		keys.forEach((key, index) => {
++			const value = previous[index];
++			if (value === undefined) delete process.env[key];
++			else process.env[key] = value;
++		});
++		resetPiWebDaemonDetection();
++		fs.rmSync(dir, { recursive: true, force: true });
++	}
++}
++
++// `peer.open` under a policy that would ask, so `asked` tells whether a refusal came before the policy.
++async function peerOpen(params: Record<string, unknown>, sessionManager: Record<string, unknown>, options: { childSafe?: boolean; cwd?: string; allow?: boolean } = {}): Promise<{ text: string; isError?: boolean; asked: number }> {
++	let asked = 0;
++	const context = { ...ctx({ confirm: async () => { asked += 1; return options.allow ?? true; } }), cwd: options.cwd ?? os.tmpdir(), sessionManager: { getSessionId() { return "session"; }, getSessionFile() { return null; }, ...sessionManager } };
++	const result = await createExecutor({ peerOpen: "confirm" }, options.childSafe).execute("peer.open", { action: "peer.open", message: "/probe", ...params }, new AbortController().signal, undefined, context);
++	return { text: result.content.find((entry) => entry.type === "text")?.text ?? "", ...(result.isError === undefined ? {} : { isError: result.isError }), asked };
++}
++
+ describe("inspector and project pane authority policy", () => {
+ 	it("requires confirmation for project.open and fails closed without an interactive UI", async () => {
+ 		const { text, isError } = await run("project.open");
+@@ -141,4 +179,66 @@
+ 		assert.equal(isError, true);
+ 		assert.match(text, /Action 'schedule\.create' is not available from child-safe subagent fanout mode\./);
+ 	});
++
++	it("refuses peer.open in child-safe fanout mode without prompting for authority", async () => {
++		const { text, isError, asked } = await withPiWeb(true, () => peerOpen({}, { getEntries() { return []; } }, { childSafe: true }));
++
++		assert.equal(asked, 0);
++		assert.equal(isError, true);
++		assert.match(text, /Action 'peer\.open' is not available from child-safe subagent fanout mode\./);
++	});
++
++	it("refuses peer.open from a PI WEB hosted child and in a terminal before the authority policy", async () => {
++		const child = { getEntries() { return [{ type: "custom", customType: WEB_CHILD_POLICY_TYPE, data: {} }]; } };
++		const hosted = await withPiWeb(true, () => peerOpen({}, child));
++		const terminal = await withPiWeb(false, () => peerOpen({}, { getEntries() { return []; } }));
++
++		assert.deepEqual([hosted.asked, hosted.isError], [0, true]);
++		assert.match(hosted.text, /Action 'peer\.open' is not available from a PI WEB hosted child\./);
++		assert.deepEqual([terminal.asked, terminal.isError], [0, true]);
++		assert.match(terminal.text, /works only inside PI WEB/);
++	});
++
++	it("refuses peer.open from a spawn_subsession child before the authority policy, but not from a fork or a detached child", async () => {
++		const spawned = (id: string) => ({ type: "custom", customType: "pi-web.subsession.spawned", data: { version: 1, spawnedBySessionId: "parent", spawnedSessionId: id } });
++		const message = { type: "message", message: { role: "user", content: "hi" } };
++		const session = (entries: unknown[], parentSession?: string) => ({ getHeader() { return { type: "session", id: "session", parentSession }; }, getEntries() { return entries; } });
++		const child = await withPiWeb(true, () => peerOpen({}, session([message, spawned("session")], "/sessions/parent.jsonl")));
++		const unmarked = await withPiWeb(true, () => peerOpen({}, session([{ type: "thinking_level_change", thinkingLevel: "off" }], "/sessions/parent.jsonl")));
++		const opened = await withPiWeb(true, async () => [
++			await peerOpen({}, session([message], "/sessions/top.jsonl"), { allow: false }),
++			await peerOpen({}, session([message, spawned("child")], "/sessions/child.jsonl"), { allow: false }),
++			await peerOpen({}, session([spawned("session")]), { allow: false }),
++		]);
++
++		assert.deepEqual([child.asked, child.isError], [0, true]);
++		assert.match(child.text, /Action 'peer\.open' is not available from a PI WEB hosted child\./);
++		assert.deepEqual([unmarked.asked, unmarked.isError], [0, true]);
++		assert.match(unmarked.text, /not available before the first message of a session with a parent/);
++		for (const result of opened) {
++			assert.equal(result.asked, 1);
++			assert.match(result.text, /Action 'peer\.open' canceled; authority was not granted\./);
++		}
++	});
++
++	it("refuses an empty peer.open message before the authority policy", async () => {
++		const { text, isError, asked } = await withPiWeb(true, () => peerOpen({ message: " \n" }, { getEntries() { return []; } }));
++
++		assert.deepEqual([asked, isError], [0, true]);
++		assert.equal(text, "peer.open requires message, the first prompt of the new session.");
++	});
++
++	it("resolves a relative peer.open cwd against the cwd of the opening session", async () => {
++		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-peer-cwd-"));
++		const from = path.join(root, "from");
++		fs.mkdirSync(from);
++		try {
++			const { text, isError, asked } = await withPiWeb(true, () => peerOpen({ cwd: "../missing" }, { getEntries() { return []; } }, { cwd: from }));
++
++			assert.deepEqual([asked, isError], [0, true]);
++			assert.equal(text, `peer.open cwd is not a directory: ${path.join(root, "missing")}`);
++		} finally {
++			fs.rmSync(root, { recursive: true, force: true });
++		}
++	});
+ });
 diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
---- a/test/unit/rpc.test.ts	2026-12-23 06:58:30.305689497 +0000
-+++ b/test/unit/rpc.test.ts	2026-12-23 07:00:37.996734995 +0000
-@@ -117,6 +117,14 @@
+--- a/test/unit/rpc.test.ts	2026-12-24 10:33:29.412006972 +0000
++++ b/test/unit/rpc.test.ts	2026-12-24 12:32:04.341331796 +0000
+@@ -117,6 +117,62 @@
  			(reply as { data: { capabilities?: { statusProjection?: unknown } } }).data.capabilities?.statusProjection,
  			{ version: 1, untargeted: "in-memory-when-ready", targeted: "executor" },
  		);
@@ -2549,10 +3000,58 @@ diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
 +			(reply as { data: { capabilities?: { statusActivity?: unknown; statusTurns?: unknown } } }).data.capabilities?.statusTurns,
 +			{ version: 1 },
 +		);
++
++		bridge.dispose();
++	});
++
++	it("opens a peer session through the peer.open action and answers its id, file and cwd", async () => {
++		const events = new FakeEvents();
++		const calls: unknown[] = [];
++		const bridge = registerSubagentRpcBridge({
++			events,
++			getContext: () => ctx(),
++			execute: async (_id, params) => {
++				calls.push(params);
++				return {
++					content: [{ type: "text", text: "Opened peer session peer-1" }],
++					details: { mode: "management", results: [], peer: { sessionId: "peer-1", sessionFile: "/sessions/peer.jsonl", cwd: "/repo" } },
++				} as AgentToolResult<Details>;
++			},
++		});
++
++		const reply = await request(events, "peer-open-1", "peerOpen", { message: "/probe one" });
++		assert.equal(reply.success, true);
++		assert.deepEqual((reply as { data: unknown }).data, { text: "Opened peer session peer-1", sessionId: "peer-1", sessionFile: "/sessions/peer.jsonl", cwd: "/repo" });
++		assert.deepEqual(calls, [{ action: "peer.open", message: "/probe one" }]);
++		const blank = await request(events, "peer-open-2", "peerOpen", { message: " " });
++		assert.equal(blank.success, false);
++		assert.equal((blank as { error: { code: string } }).error.code, "invalid_params");
++		assert.equal(calls.length, 1);
++
++		bridge.dispose();
++	});
++
++	it("answers peerOpener with the opener only in the session its entry names", async () => {
++		const events = new FakeEvents();
++		let sessionId = "peer-1";
++		const entries = [{ type: "custom", customType: "pi-subagents.peer-opener", data: { version: 1, sessionId: "opener-1", sessionFile: "/sessions/opener.jsonl", peerSessionId: "peer-1" } }];
++		const bridge = registerSubagentRpcBridge({
++			events,
++			getContext: () => ({ cwd: "/repo", sessionManager: { getSessionId: () => sessionId, getSessionFile: () => "/sessions/peer.jsonl", getEntries: () => entries } }) as any,
++			execute: async () => assert.fail("peerOpener should not call executor"),
++		});
++
++		const own = await request(events, "peer-opener-1", "peerOpener");
++		assert.equal(own.success, true);
++		assert.deepEqual((own as { data: unknown }).data, { sessionId: "opener-1", sessionFile: "/sessions/opener.jsonl" });
++		sessionId = "fork-of-peer-1";
++		const fork = await request(events, "peer-opener-2", "peerOpener");
++		assert.equal(fork.success, true);
++		assert.equal((fork as { data: unknown }).data, null);
  
  		bridge.dispose();
  	});
-@@ -260,6 +268,14 @@
+@@ -260,6 +316,14 @@
  		assert.equal((invalid as { error: { code: string } }).error.code, "invalid_params");
  		assert.equal(executed.length, 1);
  
@@ -2569,7 +3068,7 @@ diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
  
 diff -ruN -x .git a/test/unit/run-activity.test.ts b/test/unit/run-activity.test.ts
 --- a/test/unit/run-activity.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/run-activity.test.ts	2026-12-23 18:35:23.743902862 +0000
++++ b/test/unit/run-activity.test.ts	2026-12-24 10:33:30.556034778 +0000
 @@ -0,0 +1,114 @@
 +import assert from "node:assert/strict";
 +import { describe, it } from "node:test";
@@ -2686,8 +3185,8 @@ diff -ruN -x .git a/test/unit/run-activity.test.ts b/test/unit/run-activity.test
 +  });
 +});
 diff -ruN -x .git a/test/unit/run-status.test.ts b/test/unit/run-status.test.ts
---- a/test/unit/run-status.test.ts	2026-12-23 06:58:30.309689592 +0000
-+++ b/test/unit/run-status.test.ts	2026-12-23 17:33:13.357364618 +0000
+--- a/test/unit/run-status.test.ts	2026-12-24 10:33:29.412006972 +0000
++++ b/test/unit/run-status.test.ts	2026-12-24 10:33:30.556034778 +0000
 @@ -1739,3 +1739,132 @@
  		}
  	});
@@ -2823,7 +3322,7 @@ diff -ruN -x .git a/test/unit/run-status.test.ts b/test/unit/run-status.test.ts
 +});
 diff -ruN -x .git a/test/unit/runner-cache-tokens.test.ts b/test/unit/runner-cache-tokens.test.ts
 --- a/test/unit/runner-cache-tokens.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/runner-cache-tokens.test.ts	2026-12-23 12:43:38.528014551 +0000
++++ b/test/unit/runner-cache-tokens.test.ts	2026-12-24 10:33:30.556034778 +0000
 @@ -0,0 +1,166 @@
 +import assert from "node:assert/strict";
 +import * as fs from "node:fs";
@@ -2992,8 +3491,8 @@ diff -ruN -x .git a/test/unit/runner-cache-tokens.test.ts b/test/unit/runner-cac
 +  });
 +});
 diff -ruN -x .git a/test/unit/schemas.test.ts b/test/unit/schemas.test.ts
---- a/test/unit/schemas.test.ts	2026-12-23 06:58:30.309689592 +0000
-+++ b/test/unit/schemas.test.ts	2026-12-23 07:49:08.479510261 +0000
+--- a/test/unit/schemas.test.ts	2026-12-24 10:33:29.412006972 +0000
++++ b/test/unit/schemas.test.ts	2026-12-24 10:33:30.556034778 +0000
 @@ -379,7 +379,7 @@
  		const viewSchema = SubagentParams?.properties?.view;
  		assert.ok(viewSchema, "view schema should exist");
@@ -3028,7 +3527,7 @@ diff -ruN -x .git a/test/unit/schemas.test.ts b/test/unit/schemas.test.ts
  		assert.equal(serialized.split("Evidence policy;").length - 1, 1);
 diff -ruN -x .git a/test/unit/session-turns.test.ts b/test/unit/session-turns.test.ts
 --- a/test/unit/session-turns.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/session-turns.test.ts	2026-12-23 17:33:04.769149820 +0000
++++ b/test/unit/session-turns.test.ts	2026-12-24 10:33:30.556034778 +0000
 @@ -0,0 +1,424 @@
 +import assert from "node:assert/strict";
 +import * as fs from "node:fs";
@@ -3454,3 +3953,44 @@ diff -ruN -x .git a/test/unit/session-turns.test.ts b/test/unit/session-turns.te
 +    assert.throws(() => readSessionTurns(link), /not a regular file/);
 +  });
 +});
+diff -ruN -x .git a/test/unit/web-peer-open.test.ts b/test/unit/web-peer-open.test.ts
+--- a/test/unit/web-peer-open.test.ts	2026-12-24 12:29:09.125549870 +0000
++++ b/test/unit/web-peer-open.test.ts	2026-12-24 15:08:45.195724781 +0000
+@@ -112,7 +112,7 @@
+     let persisted = 0;
+     const persist = () => {
+       persisted += 1;
+-      fs.writeFileSync(later, "{}\n");
++      fs.writeFileSync(later, `${JSON.stringify({ type: "session", id: "opener-1" })}\n`);
+     };
+     const { daemon, calls } = fakeDaemon(s);
+     const from = { sessionId: "opener-1", sessionFile: later, persist };
+@@ -136,6 +136,28 @@
+     assert.deepEqual(sessionFiles(s), []);
+   });
+ 
++  it("writes out again an opener file a failed write left empty, cut or foreign", async () => {
++    const s = stand();
++    const header = `${JSON.stringify({ type: "session", id: "opener-1" })}\n`;
++    for (const left of ["", "{\"type\":\"sess", `${JSON.stringify({ type: "session", id: "other" })}\n`]) {
++      fs.writeFileSync(s.openerFile, left);
++      let persisted = 0;
++      const persist = () => {
++        persisted += 1;
++        fs.writeFileSync(s.openerFile, header);
++      };
++      await openIn(s, fakeDaemon(s).daemon, "/p", { sessionId: "opener-1", sessionFile: s.openerFile, persist });
++      assert.equal(persisted, 1);
++    }
++    fs.writeFileSync(s.openerFile, "");
++    const failed = fakeDaemon(s);
++    const before = sessionFiles(s).length;
++    const stuck = { sessionId: "opener-1", sessionFile: s.openerFile, persist() {} };
++    await assert.rejects(openIn(s, failed.daemon, "/p", stuck), /could not be written out/);
++    assert.equal(failed.calls.length, 1);
++    assert.equal(sessionFiles(s).length, before);
++  });
++
+   it("removes a refused file and keeps a peer whose command is unknown", async () => {
+     const s = stand();
+     const error = { error: "sessionFile belongs to another cwd" };

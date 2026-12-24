@@ -1,6 +1,6 @@
 diff -ruN -x .git a/src/client/src/components/PiWebApp.ts b/src/client/src/components/PiWebApp.ts
---- a/src/client/src/components/PiWebApp.ts	2026-12-22 12:14:40.396258545 +0000
-+++ b/src/client/src/components/PiWebApp.ts	2026-12-22 15:34:51.112600711 +0000
+--- a/src/client/src/components/PiWebApp.ts	2026-12-24 10:33:30.992045375 +0000
++++ b/src/client/src/components/PiWebApp.ts	2026-12-24 10:33:31.444056361 +0000
 @@ -2478,7 +2478,7 @@
            <div class="mobile-navigation-panel">${this.appShell.isMobileNavigationLayout ? this.renderNavigationPanel() : null}</div>
            ${state.selectedSession ? html`
@@ -10,9 +10,68 @@ diff -ruN -x .git a/src/client/src/components/PiWebApp.ts b/src/client/src/compo
              ${this.renderStatusBar(state)}
              ${state.commandDialog !== undefined ? html`<command-picker .title=${state.commandDialog.title} .options=${state.commandDialog.options} .onPick=${(value: string) => this.sessions.respondToCommand(state.commandDialog?.requestId ?? "", value)} .onCancel=${() => { this.sessions.cancelCommand(); }}></command-picker>` : null}
              ${state.modelDialog !== undefined ? html`<model-picker title=${state.modelDialog.title} .options=${state.modelDialog.options} .catalog=${state.modelDialog.catalog} .selectedValue=${state.modelDialog.selectedValue} .onPick=${(value: string) => { void this.pickModel(value); }} .onToggleEnabled=${this.handleToggleModelEnabled} .onSetScope=${this.handleSetModelScope} .onCancel=${() => { this.setState({ modelDialog: undefined }); }}></model-picker>` : null}
+diff -ruN -x .git a/src/server/sessiond/sessionServiceDependencies.test.ts b/src/server/sessiond/sessionServiceDependencies.test.ts
+--- a/src/server/sessiond/sessionServiceDependencies.test.ts	2026-12-24 10:33:30.996045473 +0000
++++ b/src/server/sessiond/sessionServiceDependencies.test.ts	2026-12-24 12:32:04.481334876 +0000
+@@ -32,6 +32,7 @@
+     askUserEnabled: true,
+     appendSystemPromptSections: [],
+     extensionDialogsTimeoutMs: 300_000,
++    sessionTargets: { resolveSpawnTarget: () => Promise.reject(new Error("not used")) },
+     ...patch,
+   };
+ }
+@@ -95,6 +96,15 @@
+     expect(withSpawnTargets.subsessionsEnabled).toBe(true);
+   });
+ 
++  it("passes the session target resolver through without turning spawning on", () => {
++    const sessionTargets = { resolveSpawnTarget: () => Promise.reject(new Error("not used")) };
++    const dependencies = sessionServiceDependencies(daemonCollaborators({ spawnSessionsEnabled: true, subsessionsEnabled: true, sessionTargets }));
++
++    expect(dependencies.sessionTargets).toBe(sessionTargets);
++    expect(dependencies.spawnTargets).toBeUndefined();
++    expect([dependencies.spawnSessionsEnabled, dependencies.subsessionsEnabled]).toEqual([false, false]);
++  });
++
+   it("passes the ask-user preference through to the session service", () => {
+     expect(sessionServiceDependencies(daemonCollaborators({ askUserEnabled: true })).askUserEnabled).toBe(true);
+     expect(sessionServiceDependencies(daemonCollaborators({ askUserEnabled: false })).askUserEnabled).toBe(false);
+diff -ruN -x .git a/src/server/sessiond/sessionServiceDependencies.ts b/src/server/sessiond/sessionServiceDependencies.ts
+--- a/src/server/sessiond/sessionServiceDependencies.ts	2026-12-24 10:33:30.996045473 +0000
++++ b/src/server/sessiond/sessionServiceDependencies.ts	2026-12-24 12:32:15.609579911 +0000
+@@ -27,6 +27,8 @@
+   config: NonNullable<PiSessionServiceDependencies["config"]>;
+   /** Omitted when the operator has enabled neither session spawning nor subsessions. */
+   spawnTargets?: NonNullable<PiSessionServiceDependencies["spawnTargets"]>;
++  /** Required, so sessiond cannot drop the resolver behind `GET /sessions/target`. */
++  sessionTargets: NonNullable<PiSessionServiceDependencies["sessionTargets"]>;
+   /** The operator's spawn_session preference, independent of subsessions. */
+   spawnSessionsEnabled: boolean;
+   /** The operator's subsessions preference, independent of spawn_session. */
+@@ -58,6 +60,7 @@
+     workspaceAttribution: input.workspaceAttribution,
+     logger: input.logger,
+     ...(input.spawnTargets === undefined ? {} : { spawnTargets: input.spawnTargets }),
++    sessionTargets: input.sessionTargets,
+     // spawn_session and tracked subsessions share the project-scope resolver but
+     // are switched independently, so each stays off without the resolver.
+     spawnSessionsEnabled: input.spawnTargets !== undefined && input.spawnSessionsEnabled,
+diff -ruN -x .git a/src/server/sessiond.ts b/src/server/sessiond.ts
+--- a/src/server/sessiond.ts	2026-12-24 10:33:30.996045473 +0000
++++ b/src/server/sessiond.ts	2026-12-24 12:32:15.613579999 +0000
+@@ -277,6 +277,8 @@
+       workspaceAttribution: statusAttribution,
+       logger: app.log,
+       ...(spawnTargets === undefined ? {} : { spawnTargets }),
++      // `GET /sessions/target` tells registered workspaces even with spawning off.
++      sessionTargets: spawnTargets ?? new ProjectScopedSpawnTargetResolver(projectWorkspaceDeps),
+       spawnSessionsEnabled: config.spawnSessions,
+       subsessionsEnabled: config.subsessions,
+       askUserEnabled: config.askUser,
 diff -ruN -x .git a/src/server/sessions/piSessionManagerGateway.test.ts b/src/server/sessions/piSessionManagerGateway.test.ts
---- a/src/server/sessions/piSessionManagerGateway.test.ts	2026-12-22 12:11:50.136028819 +0000
-+++ b/src/server/sessions/piSessionManagerGateway.test.ts	2026-12-22 12:14:40.800268568 +0000
+--- a/src/server/sessions/piSessionManagerGateway.test.ts	2026-12-24 10:33:27.891970027 +0000
++++ b/src/server/sessions/piSessionManagerGateway.test.ts	2026-12-24 10:33:31.448056458 +0000
 @@ -1,4 +1,4 @@
 -import { appendFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 +import { appendFile, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
@@ -89,8 +148,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionManagerGateway.test.ts b/src/se
    it("matches cwds that differ only by trailing separator or redundant segments", () => {
      const sessions = [sessionEntry("a", cwd)];
 diff -ruN -x .git a/src/server/sessions/piSessionManagerGateway.ts b/src/server/sessions/piSessionManagerGateway.ts
---- a/src/server/sessions/piSessionManagerGateway.ts	2026-12-22 12:11:50.136028819 +0000
-+++ b/src/server/sessions/piSessionManagerGateway.ts	2026-12-22 12:14:40.800268568 +0000
+--- a/src/server/sessions/piSessionManagerGateway.ts	2026-12-24 10:33:27.891970027 +0000
++++ b/src/server/sessions/piSessionManagerGateway.ts	2026-12-24 10:33:31.448056458 +0000
 @@ -1,4 +1,5 @@
 -import type { Dirent, Stats } from "node:fs";
 +import { createReadStream, type Dirent, type Stats } from "node:fs";
@@ -182,8 +241,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionManagerGateway.ts b/src/server/
    try {
      const names = await readdir(sessionDir);
 diff -ruN -x .git a/src/server/sessions/piSessionService.askUser.test.ts b/src/server/sessions/piSessionService.askUser.test.ts
---- a/src/server/sessions/piSessionService.askUser.test.ts	2026-12-22 12:14:40.404258744 +0000
-+++ b/src/server/sessions/piSessionService.askUser.test.ts	2026-12-22 12:14:40.800268568 +0000
+--- a/src/server/sessions/piSessionService.askUser.test.ts	2026-12-24 10:33:31.000045569 +0000
++++ b/src/server/sessions/piSessionService.askUser.test.ts	2026-12-24 10:33:31.448056458 +0000
 @@ -15,7 +15,7 @@
   * test needs a live runtime to deliver answers into, and `branch` for the
   * session file entries that runtime opens with.
@@ -233,8 +292,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.askUser.test.ts b/src/s
        await service.dispose();
      }
 diff -ruN -x .git a/src/server/sessions/piSessionService.forkRebind.acceptance.test.ts b/src/server/sessions/piSessionService.forkRebind.acceptance.test.ts
---- a/src/server/sessions/piSessionService.forkRebind.acceptance.test.ts	2026-12-22 12:14:40.284255767 +0000
-+++ b/src/server/sessions/piSessionService.forkRebind.acceptance.test.ts	2026-12-22 12:14:40.800268568 +0000
+--- a/src/server/sessions/piSessionService.forkRebind.acceptance.test.ts	2026-12-24 10:33:30.880042653 +0000
++++ b/src/server/sessions/piSessionService.forkRebind.acceptance.test.ts	2026-12-24 10:33:31.448056458 +0000
 @@ -160,6 +160,7 @@
      pendingExtensionDialogStore: dialogs,
      workspaceActivity,
@@ -244,8 +303,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.forkRebind.acceptance.t
      ...(options.subsessions === true ? { spawnTargets: { resolveSpawnTarget: () => Promise.resolve({ allowed: true as const, cwd }) } } : {}),
      logger,
 diff -ruN -x .git a/src/server/sessions/piSessionService.promptQueue.test.ts b/src/server/sessions/piSessionService.promptQueue.test.ts
---- a/src/server/sessions/piSessionService.promptQueue.test.ts	2026-12-22 12:14:40.272255469 +0000
-+++ b/src/server/sessions/piSessionService.promptQueue.test.ts	2026-12-22 12:14:40.800268568 +0000
+--- a/src/server/sessions/piSessionService.promptQueue.test.ts	2026-12-24 10:33:30.864042264 +0000
++++ b/src/server/sessions/piSessionService.promptQueue.test.ts	2026-12-24 10:33:31.448056458 +0000
 @@ -6,6 +6,7 @@
  import { ModelRuntime } from "@earendil-works/pi-coding-agent";
  import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -292,8 +351,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.promptQueue.test.ts b/s
      const fake = fakeRuntime("dedupe-session", {
        isStreaming: true,
 diff -ruN -x .git a/src/server/sessions/piSessionService.spawnSubsession.test.ts b/src/server/sessions/piSessionService.spawnSubsession.test.ts
---- a/src/server/sessions/piSessionService.spawnSubsession.test.ts	2026-12-22 12:14:40.284255767 +0000
-+++ b/src/server/sessions/piSessionService.spawnSubsession.test.ts	2026-12-22 18:37:50.054765236 +0000
+--- a/src/server/sessions/piSessionService.spawnSubsession.test.ts	2026-12-24 10:33:30.880042653 +0000
++++ b/src/server/sessions/piSessionService.spawnSubsession.test.ts	2026-12-24 10:33:31.468056945 +0000
 @@ -1,11 +1,17 @@
 -import { mkdtemp, rm, writeFile } from "node:fs/promises";
 +import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
@@ -2839,8 +2898,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.spawnSubsession.test.ts
 +  });
  });
 diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/sessions/piSessionService.ts
---- a/src/server/sessions/piSessionService.ts	2026-12-22 12:14:40.412258942 +0000
-+++ b/src/server/sessions/piSessionService.ts	2026-12-22 18:07:04.928688153 +0000
+--- a/src/server/sessions/piSessionService.ts	2026-12-24 10:33:31.004045667 +0000
++++ b/src/server/sessions/piSessionService.ts	2026-12-24 12:32:04.561336635 +0000
 @@ -1,7 +1,7 @@
  import { randomUUID } from "node:crypto";
  import { statSync } from "node:fs";
@@ -2856,7 +2915,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    SessionWarning,
  } from "../../shared/apiTypes.js";
 -import type { SessionRouteRef, SessionRouteService } from "./sessionService.js";
-+import { SESSION_BUSY_MESSAGE, type SessionRouteRef, type SessionRouteService, type StartSessionRequest } from "./sessionService.js";
++import { SESSION_BUSY_MESSAGE, type SessionRouteRef, type SessionRouteService, type SessionTarget, type StartSessionRequest } from "./sessionService.js";
  
  import { type AuthChange } from "./authService.js";
  import { canonicalizeStoredCwd, cwdPathsEqual } from "../workingDirectory.js";
@@ -2962,7 +3021,16 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    workspaceActivity?: Pick<WorkspaceActivityService, "applySessionStatus" | "applySessionActivity" | "removeSession" | "reconcileSessionActivity">;
    /**
     * Resolves session cwds to the projects and workspaces that own them, so the
-@@ -1238,6 +1279,10 @@
+@@ -1133,6 +1174,8 @@
+    * registered project. Omit to keep both capabilities disabled.
+    */
+   spawnTargets?: SpawnTargetResolver;
++  /** Answers `GET /sessions/target` whether or not spawning is on; `spawnTargets` when omitted. */
++  sessionTargets?: SpawnTargetResolver;
+   /**
+    * When true or omitted (and `spawnTargets` is provided), `spawn_session` is
+    * available to sessions whose creation provenance permits delegation. False
+@@ -1238,6 +1281,10 @@
    private readonly treeExclusiveRuntimeOperationCounts = new WeakMap<PiSessionRuntime, number>();
    private readonly treeExclusiveSessionOperationCounts = new Map<string, number>();
    private readonly deferredSubsessionNotifications = new WeakMap<PiAgentSession, DeferredSubsessionNotification[]>();
@@ -2973,7 +3041,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    private readonly compactionPromptQueues = new Map<string, QueuedPrompt[]>();
    private readonly compactionDrainTimers = new Map<string, NodeJS.Timeout>();
    private readonly authLossWarnings = new Set<string>();
-@@ -1255,6 +1300,21 @@
+@@ -1255,6 +1302,21 @@
     * child that works again (and stops again) notifies the parent each time.
     */
    private readonly subsessionNotifyArmed = new Map<string, boolean>();
@@ -2995,7 +3063,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    private readonly archiveStore: SessionArchiveRepository;
    private readonly agentDir: string;
    private readonly sessionManager: PiSessionManagerGateway;
-@@ -1275,6 +1335,8 @@
+@@ -1275,9 +1337,12 @@
    private readonly retainedNotificationSessions = new Set<string>();
    /** Prompts accepted for a session whose agent run has not started yet; the run's first event ends the wait. */
    private readonly promptsAwaitingStart = new WeakMap<PiAgentSession, Set<AcceptedPrompt>>();
@@ -3004,7 +3072,11 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    /** Sessions whose runtime `closeActive` took down; their late status or activity must not reach the workspace activity. */
    private readonly closedSessions = new WeakSet<PiAgentSession>();
    private readonly spawnTargets: SpawnTargetResolver | undefined;
-@@ -1305,6 +1367,7 @@
++  private readonly sessionTargets: SpawnTargetResolver | undefined;
+   private readonly spawnSessionsActive: boolean;
+   private readonly logger: PiSessionLogger;
+   private readonly now: () => Date;
+@@ -1305,6 +1370,7 @@
    private readonly pendingExtensionDialogStore: PendingExtensionDialogStore;
    private readonly extensionDialogsTimeoutMs: number;
    private readonly sessionReplacementWaitMs: number;
@@ -3012,7 +3084,15 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    /** The parked extension Promise resolvers behind the store's open dialogs. */
    private readonly dialogWaiters = new ExtensionDialogWaiters();
    private readonly catalogRefreshStatus: CatalogRefreshStatus | undefined;
-@@ -1335,6 +1398,7 @@
+@@ -1325,6 +1391,7 @@
+     this.sessionManager = deps.sessionManager;
+     this.modelRuntime = deps.modelRuntime;
+     this.spawnTargets = deps.spawnTargets;
++    this.sessionTargets = deps.sessionTargets ?? deps.spawnTargets;
+     this.spawnSessionsActive = this.spawnTargets !== undefined && deps.spawnSessionsEnabled !== false;
+     this.logger = deps.logger ?? noopLogger;
+     this.now = deps.now ?? (() => new Date());
+@@ -1335,6 +1402,7 @@
      this.pendingExtensionDialogStore = deps.pendingExtensionDialogStore ?? new PendingExtensionDialogStore();
      this.extensionDialogsTimeoutMs = deps.extensionDialogsTimeoutMs ?? DEFAULT_EXTENSION_DIALOGS_TIMEOUT_MS;
      this.sessionReplacementWaitMs = deps.sessionReplacementWaitMs ?? DEFAULT_SESSION_REPLACEMENT_WAIT_MS;
@@ -3020,7 +3100,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      this.catalogRefreshStatus = deps.catalogRefreshStatus;
      this.config = deps.config;
      this.unreadPublicationRetryInitialMs = Math.max(
-@@ -1541,7 +1605,7 @@
+@@ -1541,7 +1609,7 @@
          skippedBusySessionIds.add(input.sessionId);
          continue;
        }
@@ -3029,7 +3109,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
        readyArchiveInputs.push(input);
      }
      await this.archiveStoreArchiveMany(readyArchiveInputs);
-@@ -1585,6 +1649,7 @@
+@@ -1585,6 +1653,7 @@
      const activeSessions = Array.from(new Set(this.active.values()));
      for (const active of activeSessions) {
        this.forgetUnreadActivity(active.runtime.session);
@@ -3037,7 +3117,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
        this.pendingAskStore.forgetSession(active.runtime.session.sessionId);
        this.endSessionExtensionDialogs(active.runtime.session.sessionId);
      }
-@@ -1599,6 +1664,10 @@
+@@ -1599,6 +1668,10 @@
      this.subsessionLinks.clear();
      this.subsessionHydratedParents.clear();
      this.subsessionNotifyArmed.clear();
@@ -3048,7 +3128,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      this.notificationStore.clearAll("service-dispose");
      await Promise.all(activeSessions.map(async (active) => {
        active.unsubscribe();
-@@ -1632,8 +1701,235 @@
+@@ -1632,8 +1705,245 @@
      return [...unarchivedSessions, ...archivedSessions];
    }
  
@@ -3066,6 +3146,16 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
 +      });
 +    }
 +    return this.startSession(cwd, startOptions);
++  }
++
++  /** The rule of spawned sessions decides `registered`, so a registered target is visible in the browser. */
++  async target(cwd: string): Promise<SessionTarget> {
++    const sessionDirOf = this.sessionManager.sessionDir?.bind(this.sessionManager);
++    if (sessionDirOf === undefined) throw new Error("Session targets are not supported by this session store");
++    if (this.sessionTargets === undefined) throw new Error("Session targets need the registry of project workspaces");
++    const decision = await this.sessionTargets.resolveSpawnTarget(cwd, undefined);
++    const target = decision.allowed ? decision.cwd : cwd;
++    return { cwd: target, sessionDir: sessionDirOf(target), registered: decision.allowed };
 +  }
 +
 +  /**
@@ -3286,7 +3376,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    }
  
    private async startSession(cwd: string, options: InternalStartSessionOptions): Promise<ClientSession> {
-@@ -2203,7 +2499,7 @@
+@@ -2203,7 +2513,7 @@
    private restorePendingAsk(session: PiAgentSession, closesMissing = false): void {
      if (!this.askUserEnabled) return;
      try {
@@ -3295,7 +3385,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
        if (ask !== undefined) this.pendingAskStore.restore(session.sessionId, ask);
        else if (closesMissing) this.pendingAskStore.forgetSession(session.sessionId);
      } catch (error: unknown) {
-@@ -2221,19 +2517,24 @@
+@@ -2221,19 +2531,24 @@
      const childIds = this.subsessionChildren.get(parentSessionId);
      if (childIds === undefined) return [];
      const authorizedChildIds = [...childIds].filter((childId) => this.subsessionLinkBelongsToParent(parentSessionId, parentFile, childId));
@@ -3322,7 +3412,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      };
    }
  
-@@ -2299,7 +2600,11 @@
+@@ -2299,7 +2614,11 @@
      children.add(childSessionId);
      this.subsessionChildren.set(parentSessionId, children);
  
@@ -3335,7 +3425,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      if (!this.subsessionNotifyArmed.has(childSessionId)) this.subsessionNotifyArmed.set(childSessionId, false);
  
      const cwd = this.cwdForVerifiedSubsession(link);
-@@ -2326,13 +2631,139 @@
+@@ -2326,13 +2645,139 @@
      const parentSessionId = this.subsessionParents.get(childSessionId);
      this.subsessionParents.delete(childSessionId);
      this.subsessionLinks.delete(childSessionId);
@@ -3476,7 +3566,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    private persistSubsessionLink(link: TrackedSubsessionLink): void {
      const parent = this.activeParentForSubsessionLink(link)?.runtime.session;
      if (parent === undefined) return;
-@@ -2395,6 +2826,8 @@
+@@ -2395,6 +2840,8 @@
      // exact live child file/header before tracking. Do not negatively cache a
      // scan while a candidate child is temporarily unavailable.
      const entries = parentManager.getEntries?.() ?? parentManager.getBranch();
@@ -3485,7 +3575,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      let complete = true;
      for (const entry of entries) {
        const link = parsePersistedParentSubsessionLink(entry);
-@@ -2404,7 +2837,12 @@
+@@ -2404,7 +2851,12 @@
          complete = false;
          continue;
        }
@@ -3499,7 +3589,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      }
      return complete;
    }
-@@ -2475,6 +2913,8 @@
+@@ -2475,6 +2927,8 @@
  
    private subsessionStatus(session: PiAgentSession): SubsessionStatus {
      if (this.hasActiveWork(session)) return "working";
@@ -3508,7 +3598,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      if (this.activities.get(session.sessionId)?.phase === "error") return "error";
      return "idle";
    }
-@@ -2485,35 +2925,115 @@
+@@ -2485,35 +2939,115 @@
      return [...childIds].filter((childId) => {
        const link = this.subsessionLinks.get(childId);
        const active = link === undefined ? undefined : this.activeChildForSubsessionLink(link);
@@ -3635,7 +3725,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    }
  
    private async getOrOpenParentForSubsession(parentSessionId: string, childSessionId: string): Promise<PiAgentSession> {
-@@ -2552,29 +3072,118 @@
+@@ -2552,29 +3086,118 @@
     * queues behind in-flight work (`deliverAs: "followUp"`), preserving the
     * established "queue if busy, send and act if idle" behavior.
     */
@@ -3759,7 +3849,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    private logSubsessionNotificationFailure(parentId: string, childId: string, error: unknown): void {
      this.logger.info(
        { parentSessionId: parentId, sessionId: childId, error: error instanceof Error ? error.message : String(error) },
-@@ -2818,8 +3427,9 @@
+@@ -2818,8 +3441,9 @@
      return commands.sort((a, b) => a.name.localeCompare(b.name));
    }
  
@@ -3770,7 +3860,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      // Command-forwarded prompts (e.g. /skill:*) are expanded by the agent, which
      // streams the canonical message back. The client doesn't render the raw
      // command text, so the server must not echo it either, or it would show up
-@@ -2831,6 +3441,9 @@
+@@ -2831,6 +3455,9 @@
      await this.assertWritable(ref);
      const session = await this.getOrOpen(ref);
      this.assertTreeNavigationInactive(session, "send a prompt");
@@ -3780,7 +3870,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      const isQueued = session.isStreaming || session.isCompacting;
      const behavior = isQueued ? requestedBehavior ?? "followUp" : undefined;
      if (isQueued && images.length === 0 && this.hasQueuedMessageText(session, promptText)) {
-@@ -2838,11 +3451,18 @@
+@@ -2838,11 +3465,18 @@
        this.publishStatus(session);
        return;
      }
@@ -3799,7 +3889,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      if (session.isCompacting) {
        this.enqueuePromptDuringCompaction(session, promptText, behavior ?? "followUp", images, echoUserMessage);
        return;
-@@ -3222,7 +3842,7 @@
+@@ -3222,7 +3856,7 @@
        "Stop current session activity before archiving",
        async () => {
          const archiveInput = await this.archiveInputForSession(session);
@@ -3808,7 +3898,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
          await this.archiveStore.archive(archiveInput);
          await this.forgetUnreadSessions([archiveInput]);
        },
-@@ -3291,7 +3911,7 @@
+@@ -3291,7 +3925,7 @@
        async () => {
          for (const item of readyPlanItems) {
            try {
@@ -3817,7 +3907,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
              readyInputs.push(item.input);
            } catch (error: unknown) {
              failures.push({ sessionId: item.input.sessionId, error: errorMessage(error) });
-@@ -3336,7 +3956,7 @@
+@@ -3336,7 +3970,7 @@
          for (const target of plan.targets) {
            if (target.archived) this.publishNotificationMutations(this.notificationStore.clearSession(target.id, "archive"));
          }
@@ -3826,7 +3916,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
          await this.archiveStoreArchiveMany(archiveInputs);
        },
      );
-@@ -3486,6 +4106,7 @@
+@@ -3486,6 +4120,7 @@
      const session = await this.getOrOpen(ref);
      this.clearCompactionPromptQueue(session.sessionId);
      clearSessionQueue(session);
@@ -3834,7 +3924,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      this.publishStatus(session);
      return this.statusFromSession(session);
    }
-@@ -3503,12 +4124,14 @@
+@@ -3503,12 +4138,14 @@
      const sessionId = active.runtime.session.sessionId;
      this.clearCompactionPromptQueue(sessionId);
      clearSessionQueue(active.runtime.session);
@@ -3849,7 +3939,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      try {
        await this.abortSessionOperations(active.runtime.session);
        this.publishActivity(active.runtime.session, "stopped", "idle");
-@@ -3521,10 +4144,69 @@
+@@ -3521,10 +4158,69 @@
      }
    }
  
@@ -3920,7 +4010,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
        return;
      }
      // A session whose open is parked (e.g. on a session_start dialog) is not
-@@ -3535,6 +4217,13 @@
+@@ -3535,6 +4231,13 @@
        await this.closeActive(startup.sessionId);
        return;
      }
@@ -3934,7 +4024,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      this.publishNotificationMutations(this.notificationStore.clearSessionIdentity(ref.id, canonicalizeStoredCwd(ref.cwd), "runtime-close"));
    }
  
-@@ -3664,7 +4353,14 @@
+@@ -3664,7 +4367,14 @@
      return [...names];
    }
  
@@ -3950,7 +4040,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      // A session whose open is parked on a `session_start` dialog holds its
      // pending open until the dialog settles; settle it first so closing cannot
      // block behind the dialog timeout (which `0` makes infinite).
-@@ -3681,6 +4377,20 @@
+@@ -3681,6 +4391,20 @@
      }
      if (!active) return;
      this.forgetUnreadActivity(active.runtime.session);
@@ -3971,7 +4061,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      // An open ask is meaningful only while the runtime that posted it exists: no
      // one is left to receive the answers, so it is dropped without an outcome.
      this.pendingAskStore.forgetSession(sessionId);
-@@ -3696,14 +4406,18 @@
+@@ -3696,14 +4420,18 @@
      // Disarm subsession notification before teardown so the abort below cannot
      // emit a "stopped working" event that notifies the parent (e.g. on archive).
      // The parent/children link is kept so the parent can still see the child.
@@ -3993,7 +4083,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      }
    }
  
-@@ -3824,6 +4538,17 @@
+@@ -3824,6 +4552,17 @@
      target: SessionOpenTarget = {},
      waitForSwitch = true,
    ): Promise<ActiveSession<PiSessionRuntime>> {
@@ -4011,7 +4101,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      const { sessionFile, verified = false } = target;
      const active = this.activeForRef({ id: sessionId, cwd });
      const activeFile = verified ? sessionFile : undefined;
-@@ -4012,6 +4737,7 @@
+@@ -4012,6 +4751,7 @@
        } else {
          await this.recoverSubsessionTrackingForOpenedSession(runtime.session);
        }
@@ -4019,7 +4109,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
        startup.report(STARTUP_PHASE_EXTENSIONS);
        // Before the extensions bind: a `session_start` dialog already publishes
        // the status. An archived session opens read-only and takes no answers.
-@@ -4462,18 +5188,32 @@
+@@ -4462,18 +5202,32 @@
          if (tools?.size === 0) this.runningTools.delete(session);
        }
        if (eventType === "agent_end") this.abortRunScopedExtensionDialogs(session.sessionId);
@@ -4052,7 +4142,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    }
  
    /**
-@@ -4655,7 +5395,7 @@
+@@ -4655,7 +5409,7 @@
      const notifications = this.deferredSubsessionNotifications.get(session) ?? [];
      this.deferredSubsessionNotifications.delete(session);
      for (const notification of notifications) {
@@ -4061,7 +4151,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
          this.logSubsessionNotificationFailure(notification.parentId, notification.childId, error);
        });
      }
-@@ -4947,6 +5687,14 @@
+@@ -4947,6 +5701,14 @@
    }
  
    private publishStatus(session: PiAgentSession): ClientSessionStatus {
@@ -4076,7 +4166,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      const status = this.statusFromSession(session);
      this.clearStaleActiveActivity(session);
      // `closeActive` clears the queue of a runtime it is closing, which still
-@@ -4969,7 +5717,10 @@
+@@ -4969,7 +5731,10 @@
          dropped = true;
        }
      }
@@ -4088,7 +4178,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
      return dropped;
    }
  
-@@ -5001,6 +5752,7 @@
+@@ -5001,6 +5766,7 @@
        isCompacting: session.isCompacting,
        isBashRunning: session.isBashRunning,
        pendingMessageCount: this.pendingMessageCount(session),
@@ -4096,7 +4186,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
        queuedMessages: queuedMessagesFromSession(session, this.compactionQueuedMessages(session.sessionId)),
        messageCount,
        tokens: withReasoningTokens(stats.tokens, session.sessionManager),
-@@ -5325,6 +6077,8 @@
+@@ -5325,6 +6091,8 @@
      childSessionFile,
      parentSessionFile,
      cwd: parentLink.cwd ?? session.cwd,
@@ -4105,7 +4195,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    };
  }
  
-@@ -5347,11 +6101,68 @@
+@@ -5347,11 +6115,68 @@
      if (link === undefined) continue;
      if (link.spawnedBySessionId !== parentSessionId || link.spawnedSessionId !== childSessionId) continue;
      if (link.spawnedSessionFile === undefined || !sessionPathsEqual(link.spawnedSessionFile, childSessionFile)) continue;
@@ -4175,7 +4265,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  function trackedSubsessionLinkFromParentLink(parentSessionId: string, link: PersistedParentSubsessionLink, parentSessionFile: string): TrackedSubsessionLink {
    return {
      parentSessionId,
-@@ -5359,6 +6170,8 @@
+@@ -5359,6 +6184,8 @@
      ...(link.spawnedSessionFile === undefined ? {} : { childSessionFile: link.spawnedSessionFile }),
      parentSessionFile,
      ...(link.cwd === undefined ? {} : { cwd: link.cwd }),
@@ -4184,7 +4274,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    };
  }
  
-@@ -5369,6 +6182,8 @@
+@@ -5369,6 +6196,8 @@
      spawnedSessionId: link.childSessionId,
      ...(link.childSessionFile === undefined ? {} : { spawnedSessionFile: link.childSessionFile }),
      ...(link.cwd === undefined ? {} : { cwd: link.cwd }),
@@ -4193,7 +4283,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    };
  }
  
-@@ -5389,11 +6204,14 @@
+@@ -5389,11 +6218,14 @@
    if (spawnedBySessionId === undefined || spawnedBySessionId === "" || spawnedSessionId === undefined || spawnedSessionId === "") return undefined;
    const spawnedSessionFile = getString(data, "spawnedSessionFile");
    const cwd = getString(data, "cwd");
@@ -4208,7 +4298,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
    };
  }
  
-@@ -5407,6 +6225,26 @@
+@@ -5407,6 +6239,26 @@
    return { spawnedBySessionId, spawnedSessionId };
  }
  
@@ -4235,7 +4325,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  function nonEmptyString(value: string | undefined): string | undefined {
    return value === undefined || value === "" ? undefined : value;
  }
-@@ -5461,14 +6299,24 @@
+@@ -5461,14 +6313,24 @@
  
  async function clearParentSession(sessionFile: string): Promise<void> {
    const content = await readFile(sessionFile, "utf8");
@@ -4268,7 +4358,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  }
  
  function clearParentSessionHeader(sessionManager: PiSessionManager): void {
-@@ -5676,6 +6524,41 @@
+@@ -5676,6 +6538,41 @@
  
  const SUBSESSION_NOTIFICATION_MAX_OUTPUT_CHARS = 2000;
  
@@ -4310,7 +4400,7 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  /** Avoid duplicating a partial result in context when deliberate inspection can return the full output. */
  function formatSubsessionNotificationOutput(childSessionId: string, text: string): string {
    if (text.length > SUBSESSION_NOTIFICATION_MAX_OUTPUT_CHARS) {
-@@ -5684,6 +6567,54 @@
+@@ -5684,6 +6581,54 @@
    return `--- SUBSESSION OUTPUT: ${childSessionId} ---\n${text === "" ? "(no output)" : text}`;
  }
  
@@ -4366,8 +4456,8 @@ diff -ruN -x .git a/src/server/sessions/piSessionService.ts b/src/server/session
  function finalAssistantText(messages: readonly unknown[]): string {
    for (let i = messages.length - 1; i >= 0; i--) {
 diff -ruN -x .git a/src/server/sessions/sessionRoutes.test.ts b/src/server/sessions/sessionRoutes.test.ts
---- a/src/server/sessions/sessionRoutes.test.ts	2026-12-22 12:14:40.412258942 +0000
-+++ b/src/server/sessions/sessionRoutes.test.ts	2026-12-22 12:14:41.220278987 +0000
+--- a/src/server/sessions/sessionRoutes.test.ts	2026-12-24 10:33:31.004045667 +0000
++++ b/src/server/sessions/sessionRoutes.test.ts	2026-12-24 12:40:21.708654497 +0000
 @@ -34,7 +34,7 @@
  import { PiSessionService, type PiSessionManagerGateway } from "./piSessionService.js";
  import { testModelRuntime } from "./piSessionService.testSupport.js";
@@ -4377,7 +4467,51 @@ diff -ruN -x .git a/src/server/sessions/sessionRoutes.test.ts b/src/server/sessi
  import type { ClientSession } from "../types.js";
  import { registerSessionRoutes } from "./sessionRoutes.js";
  import type { NormalizedSessionCleanupRequest } from "./sessionCleanup.js";
-@@ -878,6 +878,27 @@
+@@ -670,6 +670,43 @@
+     }
+   });
+ 
++  it("answers the target of a cwd and requires the cwd", async () => {
++    const routeApp = Fastify({ logger: false });
++    await routeApp.register(fastifyWebsocket);
++    const routeService = new CapturingRouteSessionService();
++    registerSessionRoutes(routeApp, routeService, new SessionEventHub());
++
++    try {
++      const target = await routeApp.inject({ method: "GET", url: "/sessions/target?cwd=%2Frepo" });
++      const missing = await routeApp.inject({ method: "GET", url: "/sessions/target" });
++
++      expect(target.statusCode).toBe(200);
++      expect(target.json()).toEqual({ cwd: "/repo", sessionDir: "/tmp/sessions", registered: true });
++      expect(missing.statusCode).toBe(400);
++      expect(missing.json()).toEqual({ error: "cwd query parameter is required" });
++    } finally {
++      await routeService.dispose();
++      await routeApp.close();
++    }
++  });
++
++  it("names the target of a cwd by the session target resolver, whether or not spawning is on", async () => {
++    const targetManager = Object.assign(new RejectingSessionManager(), { sessionDir: (cwd: string) => `/sessions${cwd}` });
++    const sessionTargets = { resolveSpawnTarget: (cwd: string) => Promise.resolve(cwd === "/repo/" ? { allowed: true as const, cwd: "/repo" } : { allowed: false as const, reason: "not-registered" as const }) };
++    const dependencies = { agentDir: TEST_AGENT_DIR, modelRuntime: testModelRuntime, sessionManager: targetManager, heartbeatIntervalMs: 60_000 };
++    const targetService = new PiSessionService(new SessionEventHub(), { ...dependencies, sessionTargets });
++    const noTargets = new PiSessionService(new SessionEventHub(), dependencies);
++
++    try {
++      await expect(targetService.target("/repo/")).resolves.toEqual({ cwd: "/repo", sessionDir: "/sessions/repo", registered: true });
++      await expect(targetService.target("/elsewhere")).resolves.toEqual({ cwd: "/elsewhere", sessionDir: "/sessions/elsewhere", registered: false });
++      await expect(noTargets.target("/repo/")).rejects.toThrow("Session targets need the registry of project workspaces");
++    } finally {
++      await targetService.dispose();
++      await noTargets.dispose();
++    }
++  });
++
+   it("serves the full model catalog with per-model enabled state, forwarding workspace context", async () => {
+     const routeApp = Fastify({ logger: false });
+     await routeApp.register(fastifyWebsocket);
+@@ -878,6 +915,27 @@
      }
    });
  
@@ -4405,7 +4539,7 @@ diff -ruN -x .git a/src/server/sessions/sessionRoutes.test.ts b/src/server/sessi
    it("forwards prompt attachments and supports the save-attachments route", async () => {
      const routeApp = Fastify({ logger: false });
      await routeApp.register(fastifyWebsocket);
-@@ -1183,6 +1204,58 @@
+@@ -1183,6 +1241,58 @@
      }
    });
  
@@ -4464,7 +4598,7 @@ diff -ruN -x .git a/src/server/sessions/sessionRoutes.test.ts b/src/server/sessi
    it("rejects malformed bulk mutation bodies before calling the service", async () => {
      const routeApp = Fastify({ logger: false });
      await routeApp.register(fastifyWebsocket);
-@@ -1229,7 +1302,7 @@
+@@ -1229,7 +1339,7 @@
    readonly cancelAskCalls: { lookup: SessionRouteRef; askId: string }[] = [];
    readonly answerDialogCalls: { lookup: SessionRouteRef; dialogId: string; value: ExtensionDialogAnswer }[] = [];
    readonly cancelDialogCalls: { lookup: SessionRouteRef; dialogId: string }[] = [];
@@ -4473,7 +4607,7 @@ diff -ruN -x .git a/src/server/sessions/sessionRoutes.test.ts b/src/server/sessi
    askError: Error | undefined;
    dialogError: Error | undefined;
    reloadError: Error | undefined;
-@@ -1327,8 +1400,8 @@
+@@ -1327,11 +1437,15 @@
  
    list(): never { throw unusedRouteMethod("list"); }
  
@@ -4484,7 +4618,14 @@ diff -ruN -x .git a/src/server/sessions/sessionRoutes.test.ts b/src/server/sessi
      return Promise.resolve({ id: "session-1", path: "/tmp/session-1.jsonl", cwd, created: "2026-06-25T00:00:00.000Z", modified: "2026-06-25T00:00:00.000Z", messageCount: 0, firstMessage: "" });
    }
  
-@@ -1417,8 +1490,9 @@
++  target(cwd: string): Promise<{ cwd: string; sessionDir: string; registered: boolean }> {
++    return Promise.resolve({ cwd, sessionDir: "/tmp/sessions", registered: true });
++  }
++
+   dismissWarning(lookup: SessionRouteRef, dismissId: string): Promise<SessionStatus> {
+     this.dismissWarningCalls.push({ lookup, dismissId });
+     if (this.dismissWarningError !== undefined) return Promise.reject(this.dismissWarningError);
+@@ -1417,8 +1531,9 @@
    cycleThinkingLevel(): never { throw unusedRouteMethod("cycleThinkingLevel"); }
    commands(): Promise<[]> { return Promise.resolve([]); }
  
@@ -4497,8 +4638,8 @@ diff -ruN -x .git a/src/server/sessions/sessionRoutes.test.ts b/src/server/sessi
    }
  
 diff -ruN -x .git a/src/server/sessions/sessionRoutes.ts b/src/server/sessions/sessionRoutes.ts
---- a/src/server/sessions/sessionRoutes.ts	2026-12-22 12:14:40.412258942 +0000
-+++ b/src/server/sessions/sessionRoutes.ts	2026-12-22 12:14:41.004273628 +0000
+--- a/src/server/sessions/sessionRoutes.ts	2026-12-24 10:33:31.004045667 +0000
++++ b/src/server/sessions/sessionRoutes.ts	2026-12-24 12:32:04.685339363 +0000
 @@ -1,9 +1,10 @@
  import type { FastifyInstance, FastifyReply } from "fastify";
 +import { isAbsolute } from "node:path";
@@ -4519,7 +4660,7 @@ diff -ruN -x .git a/src/server/sessions/sessionRoutes.ts b/src/server/sessions/s
  }
  
  interface AttachmentsRequestBody {
-@@ -43,14 +45,18 @@
+@@ -43,14 +45,27 @@
      }
    });
  
@@ -4537,10 +4678,19 @@ diff -ruN -x .git a/src/server/sessions/sessionRoutes.ts b/src/server/sessions/s
 +        ...optionalField("startupToken", startupToken),
 +        ...adoption,
 +      });
++    } catch (error) {
++      return reply.code(400).send({ error: errorMessage(error) });
++    }
++  });
++
++  app.get<{ Querystring: SessionQuery }>(`${prefix}/sessions/target`, async (request, reply) => {
++    if (request.query.cwd === undefined || request.query.cwd === "") return reply.code(400).send({ error: "cwd query parameter is required" });
++    try {
++      return await sessions.target(normalizeRequestCwd(request.query.cwd));
      } catch (error) {
        return reply.code(400).send({ error: errorMessage(error) });
      }
-@@ -303,7 +309,7 @@
+@@ -303,7 +318,7 @@
    app.post<{ Params: { sessionId: string }; Body: PromptRequestBody | undefined }>(`${prefix}/sessions/:sessionId/prompt`, async (request, reply) => {
      try {
        const body = optionalRecord(request.body);
@@ -4549,7 +4699,7 @@ diff -ruN -x .git a/src/server/sessions/sessionRoutes.ts b/src/server/sessions/s
        return { accepted: true };
      } catch (error) {
        return reply.code(mutationErrorStatus(error)).send({ error: errorMessage(error) });
-@@ -697,6 +703,57 @@
+@@ -697,6 +712,57 @@
    return value;
  }
  
@@ -4607,7 +4757,7 @@ diff -ruN -x .git a/src/server/sessions/sessionRoutes.ts b/src/server/sessions/s
  function requireNullableString(record: Record<string, unknown>, field: string): string | null {
    if (!Object.hasOwn(record, field)) throw new Error(`${field} field is required`);
    const value = record[field];
-@@ -749,7 +806,8 @@
+@@ -749,7 +815,8 @@
    return error instanceof Error ? error.message : String(error);
  }
  
@@ -4618,9 +4768,9 @@ diff -ruN -x .git a/src/server/sessions/sessionRoutes.ts b/src/server/sessions/s
  }
  
 diff -ruN -x .git a/src/server/sessions/sessionService.ts b/src/server/sessions/sessionService.ts
---- a/src/server/sessions/sessionService.ts	2026-12-22 12:14:40.416259041 +0000
-+++ b/src/server/sessions/sessionService.ts	2026-12-22 12:14:40.980273033 +0000
-@@ -40,6 +40,18 @@
+--- a/src/server/sessions/sessionService.ts	2026-12-24 10:33:31.004045667 +0000
++++ b/src/server/sessions/sessionService.ts	2026-12-24 12:32:04.757340947 +0000
+@@ -40,6 +40,28 @@
  
  export type SessionRouteRef = ClientSessionRef;
  
@@ -4636,10 +4786,20 @@ diff -ruN -x .git a/src/server/sessions/sessionService.ts b/src/server/sessions/
 +  quiet?: boolean;
 +}
 +
++/**
++ * Where `POST /sessions` accepts a ready file of `cwd`, and whether `cwd` is a workspace of a registered
++ * project, which the browser lists sessions of; `cwd` is then that workspace's path.
++ */
++export interface SessionTarget {
++  cwd: string;
++  sessionDir: string;
++  registered: boolean;
++}
++
  /**
   * Route-facing session contract for PI WEB's HTTP/WebSocket API.
   *
-@@ -52,9 +64,11 @@
+@@ -52,9 +74,13 @@
    /**
     * Create a session. `startupToken` is an opaque label the caller supplies so
     * it can recognise this construction's startup progress reports; the service
@@ -4650,10 +4810,12 @@ diff -ruN -x .git a/src/server/sessions/sessionService.ts b/src/server/sessions/
     */
 -  start(cwd: string, options?: { startupToken?: string }): Promise<ClientSession>;
 +  start(cwd: string, options?: StartSessionRequest): Promise<ClientSession>;
++  /** The session target of `cwd`; creates nothing. */
++  target(cwd: string): Promise<SessionTarget>;
    messages(ref: SessionRouteRef, page?: { before?: number; limit?: number }): Promise<ClientMessagePage>;
    status(ref: SessionRouteRef): Promise<ClientSessionStatus>;
    streamSnapshot(ref: SessionRouteRef): Promise<SessionStreamSnapshot>;
-@@ -85,7 +99,8 @@
+@@ -85,7 +111,8 @@
    setThinkingLevel(ref: SessionRouteRef, level: string): Promise<ClientSessionStatus>;
    cycleThinkingLevel(ref: SessionRouteRef): Promise<ClientSessionStatus>;
    commands(ref: SessionRouteRef): Promise<ClientCommand[]>;
@@ -4664,8 +4826,8 @@ diff -ruN -x .git a/src/server/sessions/sessionService.ts b/src/server/sessions/
    cleanupPreview(request: NormalizedSessionCleanupRequest): Promise<ClientSessionCleanupPreviewResponse>;
    cleanup(request: NormalizedSessionCleanupRequest): Promise<ClientSessionCleanupExecuteResponse>;
 diff -ruN -x .git a/src/server/sessions/spawnSubsessionTool.test.ts b/src/server/sessions/spawnSubsessionTool.test.ts
---- a/src/server/sessions/spawnSubsessionTool.test.ts	2026-12-22 12:11:50.160029417 +0000
-+++ b/src/server/sessions/spawnSubsessionTool.test.ts	2026-12-22 12:14:40.820269064 +0000
+--- a/src/server/sessions/spawnSubsessionTool.test.ts	2026-12-24 10:33:27.911970513 +0000
++++ b/src/server/sessions/spawnSubsessionTool.test.ts	2026-12-24 10:33:31.484057333 +0000
 @@ -222,6 +222,28 @@
      expect(result.terminate).toBeUndefined();
    });
@@ -4696,8 +4858,8 @@ diff -ruN -x .git a/src/server/sessions/spawnSubsessionTool.test.ts b/src/server
      const partial = { sessionId: "child-1", cwd: "/repos/a", status: "working" as const, finalText: "SECRET PARTIAL OUTPUT", messageCount: 4 };
      const check = vi.fn(() => Promise.resolve(partial));
 diff -ruN -x .git a/src/server/sessions/spawnSubsessionTool.ts b/src/server/sessions/spawnSubsessionTool.ts
---- a/src/server/sessions/spawnSubsessionTool.ts	2026-12-22 12:14:40.120251699 +0000
-+++ b/src/server/sessions/spawnSubsessionTool.ts	2026-12-22 12:14:40.820269064 +0000
+--- a/src/server/sessions/spawnSubsessionTool.ts	2026-12-24 10:33:30.680037792 +0000
++++ b/src/server/sessions/spawnSubsessionTool.ts	2026-12-24 10:33:31.484057333 +0000
 @@ -59,6 +59,7 @@
    sessionId: string;
    cwd: string;
@@ -4740,9 +4902,9 @@ diff -ruN -x .git a/src/server/sessions/spawnSubsessionTool.ts b/src/server/sess
          content: [{ type: "text", text }],
          details: result,
 diff -ruN -x .git a/src/shared/apiTypes.ts b/src/shared/apiTypes.ts
---- a/src/shared/apiTypes.ts	2026-12-22 12:14:40.416259041 +0000
-+++ b/src/shared/apiTypes.ts	2026-12-22 15:34:51.112600711 +0000
-@@ -81,6 +81,40 @@
+--- a/src/shared/apiTypes.ts	2026-12-24 10:33:31.008045764 +0000
++++ b/src/shared/apiTypes.ts	2026-12-24 12:32:15.605579822 +0000
+@@ -81,6 +81,45 @@
   */
  export const PI_WEB_CAPABILITIES = {
    pluginLifecycle: "plugins.lifecycle",
@@ -4780,10 +4942,15 @@ diff -ruN -x .git a/src/shared/apiTypes.ts b/src/shared/apiTypes.ts
 +   * a close of the parent and a restart of the daemon.
 +   */
 +  subsessionsQuiet: "subsessions.quiet",
++  /**
++   * `GET /sessions/target?cwd=` names where `POST /sessions` accepts a ready file of `cwd` and whether the
++   * browser lists its sessions, as `{ cwd, sessionDir, registered }`, and creates nothing.
++   */
++  sessionsTarget: "sessions.target",
  } as const;
  
  export type PiWebCapability = typeof PI_WEB_CAPABILITIES[keyof typeof PI_WEB_CAPABILITIES];
-@@ -1152,6 +1186,8 @@
+@@ -1152,6 +1191,8 @@
    isCompacting: boolean;
    isBashRunning: boolean;
    pendingMessageCount: number;
@@ -4793,9 +4960,9 @@ diff -ruN -x .git a/src/shared/apiTypes.ts b/src/shared/apiTypes.ts
    messageCount?: number;
    /** Session totals over every entry of the session file; `reasoning` is absent when no provider reported a breakdown. */
 diff -ruN -x .git a/src/shared/capabilities.ts b/src/shared/capabilities.ts
---- a/src/shared/capabilities.ts	2026-12-22 12:11:50.176029815 +0000
-+++ b/src/shared/capabilities.ts	2026-12-22 12:14:40.976272934 +0000
-@@ -13,12 +13,25 @@
+--- a/src/shared/capabilities.ts	2026-12-24 10:33:27.931970999 +0000
++++ b/src/shared/capabilities.ts	2026-12-24 12:32:15.609579911 +0000
+@@ -13,12 +13,27 @@
    PI_WEB_CAPABILITIES.pluginLifecycle,
  ] as const satisfies readonly PiWebCapability[];
  
@@ -4807,6 +4974,7 @@ diff -ruN -x .git a/src/shared/capabilities.ts b/src/shared/capabilities.ts
 +  PI_WEB_CAPABILITIES.sessionsPromptIdleOnly,
 +  PI_WEB_CAPABILITIES.subsessionsLabel,
 +  PI_WEB_CAPABILITIES.subsessionsQuiet,
++  PI_WEB_CAPABILITIES.sessionsTarget,
 +] as const satisfies readonly PiWebCapability[];
  
  // Populated entries map each capability to the components that must both
@@ -4819,6 +4987,7 @@ diff -ruN -x .git a/src/shared/capabilities.ts b/src/shared/capabilities.ts
 +  [PI_WEB_CAPABILITIES.sessionsPromptIdleOnly]: ["sessiond"],
 +  [PI_WEB_CAPABILITIES.subsessionsLabel]: ["sessiond"],
 +  [PI_WEB_CAPABILITIES.subsessionsQuiet]: ["sessiond"],
++  [PI_WEB_CAPABILITIES.sessionsTarget]: ["sessiond"],
  } as const satisfies Record<PiWebCapability, readonly PiWebServiceComponent[]>;
  
  export function isPiWebCapability(value: unknown): value is PiWebCapability {
