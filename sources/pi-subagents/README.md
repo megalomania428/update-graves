@@ -10,13 +10,13 @@ Patched build of [pi-subagents](https://github.com/nicobailon/pi-subagents), dis
 The versions of this recipe and the releases it requires are listed only here; the rest of this README refers to this section. They come from `upstream.ref`, `upstream.patch` and `upstream.patch_width` of `build.yaml`, and the `TAG4REL` command of the root `README.md` names the same tag.
 
 - Upstream: `v0.69.0`.
-- Release: package version `0.69.0-p008`, tag `pi-subagents-v0.69.0p008`, asset `pi-subagents-0_69_0-p008.tgz`.
-- Pull requests and manual builds: `0.69.0-p008.dev.<run>.<attempt>` in the shared `v999` draft.
+- Release: package version `0.69.0-p009`, tag `pi-subagents-v0.69.0p009`, asset `pi-subagents-0_69_0-p009.tgz`.
+- Pull requests and manual builds: `0.69.0-p009.dev.<run>.<attempt>` in the shared `v999` draft.
 - Requires Pi `0.85.1`; PI WEB hosting needs `@raven428/pi-web` `1.202609.0-p025` or later of the [`pi-web` recipe](../pi-web/README.md#versions), running on Pi of the [`pi` recipe](../pi/README.md#versions) `p003` or later.
 - Asset URL for the commands of this README:
 
 ```bash
-PI_SUBAGENTS_URL='https://github.com/megalomania428/update-graves/releases/download/pi-subagents-v0.69.0p008/pi-subagents-0_69_0-p008.tgz'
+PI_SUBAGENTS_URL='https://github.com/megalomania428/update-graves/releases/download/pi-subagents-v0.69.0p009/pi-subagents-0_69_0-p009.tgz'
 ```
 
 ## Installation
@@ -116,6 +116,13 @@ Then add the absolute path `<npm root -g>/@raven428/pi-subagents` to `packages` 
     - A terminal Pi, a PI WEB hosted child, its own or one of `spawn_subsession`, a session with a parent before its first message, and child-safe fanout refuse it with the reason before anything is created; `authorityPolicy.peerOpen` applies, `"auto"` by default.
     - The peer names its opener in the `custom` entry `pi-subagents.peer-opener` (`data: { version: 1, sessionId, sessionFile, peerSessionId }`).
     - RPC `peerOpener` in the peer answers `{ sessionId, sessionFile }` of the opener, and `null` in a session the entry does not name, forks and copies of the peer included.
+  - Peer requests: a supervisor channel request with `sender: { sessionFile }` in the channel `peer-<receiver session id>`, without `runId`, `agent` and `childIndex`, is taken only by the session whose id is its `orchestratorSessionId`.
+    - The receiver reads the sender only from session file headers: id and cwd from the header of `sender.sessionFile`, then the `parentSession` chain up to a session without a parent, nearest first. What the request says of its sender, run or child is never read or shown.
+    - A chain cut by a missing or unreadable file, a cycle or 32 links ends with `rootReached: false` and `chainBreak` (`missing`, `unreadable`, `cycle`, `limit`); the request is still taken.
+    - A request whose sender file is not an absolute `.jsonl` path of a regular file starting with a session header is removed; one waiting for a reply gets `Request refused: the sender session could not be verified: <reason>`.
+    - A taken request waiting for a reply is the card `subagent_peer_request` with a model turn, naming the sender, its file, cwd and parent sessions; `subagent_supervisor` `reply` answers it into the same channel. Every taken request, progress updates without a card included, is emitted as `subagent:peer-request` (`events.peerRequest` and `capabilities.peerRequests` of `ping`) with `requestId`, `reason`, `message`, `interview`, `expectsReply`, `expiresAt` and `sender: { sessionId, sessionFile, cwd, parents, rootReached, chainBreak }`.
+    - Child-safe fanout does not take them, and on macOS a session takes them only while its channel polls, so an idle session there may not take one until it polls again.
+    - The sender is the session whose file the request names: the check proves that the file exists and starts with a session header, not that the writer is that session, so any process of the same user can name any session file it knows.
 
 ## Tests
 

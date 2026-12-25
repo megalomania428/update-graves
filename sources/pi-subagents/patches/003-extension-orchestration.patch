@@ -1,6 +1,6 @@
 diff -ruN -x .git a/docs/configuration.md b/docs/configuration.md
---- a/docs/configuration.md	2026-12-24 10:33:30.400030986 +0000
-+++ b/docs/configuration.md	2026-12-24 12:32:03.841320799 +0000
+--- a/docs/configuration.md	2026-12-24 16:46:40.990607372 +0000
++++ b/docs/configuration.md	2026-12-24 16:46:41.110610226 +0000
 @@ -522,7 +522,8 @@
      "stopRun": "auto",
      "steerRun": "auto",
@@ -21,8 +21,8 @@ diff -ruN -x .git a/docs/configuration.md b/docs/configuration.md
  
  ```json
 diff -ruN -x .git a/docs/extension-api.md b/docs/extension-api.md
---- a/docs/extension-api.md	2026-12-24 10:33:29.196001722 +0000
-+++ b/docs/extension-api.md	2026-12-24 15:08:45.199724880 +0000
+--- a/docs/extension-api.md	2026-12-24 16:46:40.002583875 +0000
++++ b/docs/extension-api.md	2026-12-24 17:22:49.489562643 +0000
 @@ -114,7 +114,7 @@
  });
  ```
@@ -40,17 +40,18 @@ diff -ruN -x .git a/docs/extension-api.md b/docs/extension-api.md
  - `status` keeps targeted and rich requests on the executor-backed path. A request with no `id`, `runId`, `dir`, `index`, `view`, or `lines` may use the restored in-memory projections and a short summary; when the live state is missing, stale, session-mismatched, or not restored, it falls back to normal executor status. Status `view`, `lines`, and `index` are forwarded for targeted transcript/fleet requests. Successful replies retain `text`, `details`, `fleet`, and `asyncSnapshot`; the short summary intentionally omits canonical filesystem details, wait subscriptions, and budget annotations.
  
  Capability advertisements on `ping`:
-@@ -136,6 +137,7 @@
+@@ -136,6 +137,8 @@
  - `resume` — the revival seam described above.
  - `statusProjection: { version: 1, untargeted: "in-memory-when-ready", targeted: "executor" }` — untargeted status may use restored bounded projections; targeted or rich status remains executor-backed.
  - `fleetStatus: { version: 1 }` — successful `status` replies additionally include `data.fleet`.
 +- `peerOpen: { version: 1 }` — RPC `peerOpen` and `peerOpener` described above.
++- `peerRequests: { version: 1 }` — the receiver takes peer requests with a sender verified from session file headers and emits them as `events.peerRequest`. See [Peer requests](tool-reference.md#peer-requests).
  
  Structured delegation progress updates carry `runId` as soon as foreground execution allocates it, so a caller can retain the package-owned revival target even if its own tool turn is interrupted before the terminal response. Foreground `details.results[]` rows also include a numeric `index` that is unique within the run and stable across partial progress snapshots and the final result; use `(runId, index)` instead of row position to correlate single, counted parallel, and chain children.
  
 diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
---- a/docs/tool-reference.md	2026-12-24 10:33:30.400030986 +0000
-+++ b/docs/tool-reference.md	2026-12-24 15:08:45.195724781 +0000
+--- a/docs/tool-reference.md	2026-12-24 16:46:40.994607467 +0000
++++ b/docs/tool-reference.md	2026-12-24 17:22:49.485562544 +0000
 @@ -92,7 +92,7 @@
  |-------|------|---------|-------------|
  | `agent` | string | - | One direct child or agent-management target. Workflow child agents are set inside `runs.run` or `runs.all`. |
@@ -79,7 +80,7 @@ diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
  - Nested status shows the root/parent path, nested children, session/artifact paths when known, and nested control commands.
  - Inside child-safe fanout mode, bare `status` requires an id when no local foreground run is active, so children cannot enumerate unrelated top-level async runs.
  - Bare `interrupt` still targets only the visible top-level run; interrupting a nested run requires its explicit nested id.
-@@ -481,6 +483,24 @@
+@@ -481,6 +483,37 @@
  
  Inline status counts active current-session work and Herdr project panes. Use Herdr itself or the project-pane API to focus or close project panes.
  
@@ -101,12 +102,25 @@ diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
 +
 +Extensions open a peer with RPC `peerOpen` (`message`, optional `cwd`), which answers `text`, `sessionId`, `sessionFile` and `cwd`. Code in the peer reads its opener with RPC `peerOpener`: `{ sessionId, sessionFile }`, or `null` in a session the entry does not name, forks and copies of the peer included. `ping` announces both with `capabilities.peerOpen`.
 +
++## Peer requests
++
++A session takes a request of another session of the same user through the supervisor channel. The request is the usual `subagent.supervisor.request` file in `requests/` of the channel `peer-<receiver session id>` under the channel root, with `orchestratorSessionId` set to the receiver's session id and `sender: { sessionFile }` naming the sender's session file; it needs no `runId`, `agent` or `childIndex`.
++
++- Only the session whose id is `orchestratorSessionId` takes it; others leave the file alone.
++- The receiver reads the sender from session file headers only: id and cwd from the header of `sender.sessionFile`, then the `parentSession` chain up to a session without a parent, nearest first. Whatever else the request says of its sender, run or child is neither read nor shown.
++- A chain cut by a missing or unreadable file, a cycle or 32 links ends with `rootReached: false` and `chainBreak` (`missing`, `unreadable`, `cycle` or `limit`); the request is still taken.
++- A request whose `sender.sessionFile` is not an absolute `.jsonl` path of a regular file starting with a session header is removed, and one waiting for a reply gets `Request refused: the sender session could not be verified: <reason>`.
++- A taken request waiting for a reply is a visible card with a model turn that names the sender, its file, cwd and parent sessions; `subagent_supervisor({ action: "reply", replyTo })` answers it into `replies/` of the same channel, and `to` also takes the sender's session id. A progress update gets no card.
++- Every taken request is emitted on `pi.events` as `subagent:peer-request` (`ping` `events.peerRequest`, `capabilities.peerRequests`) with `requestId`, `reason`, `message`, `interview`, `expectsReply`, `expiresAt` for a request waiting for a reply, and `sender: { sessionId, sessionFile, cwd, parents, rootReached, chainBreak }`.
++- Sessions that watch the whole channel root take peer requests: not child-safe fanout, and on macOS only while the channel polls, so an idle session there may not take a request until its channel polls again.
++- The sender is the session whose file the request names: the check proves that this file exists and starts with a session header, not that the writer of the request is that session. Any process of the same user can name any session file it knows; what the check stops is a request naming its sender, run or child in other fields.
++
  ## Orca progress tabs (experimental observer)
  
  Orca progress tabs are a global, opt-in observer, not an agent runner. Enable them in the extension config:
 diff -ruN -x .git a/src/extension/control-notices.ts b/src/extension/control-notices.ts
---- a/src/extension/control-notices.ts	2026-12-24 10:33:29.216002208 +0000
-+++ b/src/extension/control-notices.ts	2026-12-24 10:33:30.528034097 +0000
+--- a/src/extension/control-notices.ts	2026-12-24 16:46:40.026584446 +0000
++++ b/src/extension/control-notices.ts	2026-12-24 16:46:41.118610416 +0000
 @@ -10,6 +10,8 @@
  	asyncDir?: string;
  	childIntercomTarget?: string;
@@ -126,9 +140,25 @@ diff -ruN -x .git a/src/extension/control-notices.ts b/src/extension/control-not
  }
  
 diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
---- a/src/extension/index.ts	2026-12-24 10:33:30.400030986 +0000
-+++ b/src/extension/index.ts	2026-12-24 10:33:30.528034097 +0000
-@@ -768,6 +768,7 @@
+--- a/src/extension/index.ts	2026-12-24 16:46:40.994607467 +0000
++++ b/src/extension/index.ts	2026-12-24 17:22:49.493562742 +0000
+@@ -50,6 +50,7 @@
+ import { createNativeSupervisorChannel } from "../intercom/native-supervisor-channel.ts";
+ import {
+ 	renderSupervisorReply,
++	PEER_REQUEST_MESSAGE_TYPE,
+ 	renderSupervisorRequest,
+ 	SUPERVISOR_REPLY_ENTRY_TYPE,
+ 	SUPERVISOR_REQUEST_MESSAGE_TYPE,
+@@ -657,6 +658,7 @@
+ 	executorScheduled = executor.executeScheduled;
+ 
+ 	pi.registerMessageRenderer<SupervisorRequestMessageDetails>(SUPERVISOR_REQUEST_MESSAGE_TYPE, renderSupervisorRequest);
++	pi.registerMessageRenderer<SupervisorRequestMessageDetails>(PEER_REQUEST_MESSAGE_TYPE, renderSupervisorRequest);
+ 	const registerEntryRenderer = (pi as unknown as {
+ 		registerEntryRenderer?: (customType: string, renderer: (entry: { data?: unknown }, options: { expanded: boolean }, theme: ExtensionContext["ui"]["theme"]) => Component | undefined) => void;
+ 	}).registerEntryRenderer;
+@@ -768,6 +770,7 @@
  		getContext: () => state.lastUiContext,
  		execute: (id, params, signal, onUpdate, ctx) => executor.executePublic(id, params, signal, onUpdate, ctx),
  		state,
@@ -136,7 +166,7 @@ diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
  	});
  
  
-@@ -1155,7 +1156,8 @@
+@@ -1155,7 +1158,8 @@
  
  	pi.on("session_compact", (event) => {
  		if (event.reason !== "manual") return;
@@ -147,8 +177,8 @@ diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
  		pi.sendMessage(
  			{
 diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
---- a/src/extension/rpc.ts	2026-12-24 10:33:29.216002208 +0000
-+++ b/src/extension/rpc.ts	2026-12-24 12:32:03.985323965 +0000
+--- a/src/extension/rpc.ts	2026-12-24 16:46:40.030584541 +0000
++++ b/src/extension/rpc.ts	2026-12-24 17:22:49.493562742 +0000
 @@ -7,6 +7,7 @@
  import { reconcileAsyncRun } from "../runs/background/stale-run-reconciler.ts";
  import type { SubagentParamsLike } from "../runs/foreground/subagent-executor.ts";
@@ -157,9 +187,11 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  import {
  	type AsyncJobStep,
  	type Details,
-@@ -16,12 +17,14 @@
+@@ -15,13 +16,16 @@
+ 	DIRS,
  	SUBAGENT_ASYNC_COMPLETE_EVENT,
  	SUBAGENT_CHILD_STATUS_EVENT,
++	SUBAGENT_PEER_REQUEST_EVENT,
  	SUBAGENT_PROCESS_TERMINAL_EVENT,
 +	SUBAGENT_SUPERVISOR_REQUEST_EVENT,
  	SUBAGENT_LIFECYCLE_ARTIFACT_VERSION,
@@ -172,7 +204,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  import { normalizePublicSubagentExecution } from "./public-execution.ts";
  import { ASYNC_STATUS_SNAPSHOT_KIND, ASYNC_STATUS_SNAPSHOT_VERSION, buildAsyncStatusSnapshotForState } from "../runs/background/async-status-snapshot.ts";
  import { isStoppableAsyncStatusStep, resolveAsyncStatusChild, stopStoppableAsyncStatusChildren, type ResolvedAsyncStatusChild } from "../runs/shared/child-identity.ts";
-@@ -31,7 +34,7 @@
+@@ -31,7 +35,7 @@
  export const SUBAGENT_RPC_READY_EVENT = "subagents:rpc:v1:ready";
  export const SUBAGENT_RPC_REPLY_EVENT_PREFIX = "subagents:rpc:v1:reply:";
  
@@ -181,7 +213,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  export type SubagentRpcMethod = typeof SUBAGENT_RPC_METHODS[number];
  
  export interface SubagentRpcRequestEnvelope {
-@@ -172,7 +175,14 @@
+@@ -172,7 +176,14 @@
  	goal?: unknown;
  }
  
@@ -197,7 +229,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  
  function buildFleetStatus(
  	state: SubagentState | undefined,
-@@ -317,6 +327,8 @@
+@@ -317,6 +328,8 @@
  	now?: () => number;
  	/** Native live state, projected into the optional public fleet-status capability. */
  	state?: SubagentState;
@@ -206,7 +238,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
  class SubagentRpcError extends Error {
-@@ -400,6 +412,7 @@
+@@ -400,6 +413,7 @@
  	const output: StatusRpcParams = normalizeTargetParamsFromRecord(input);
  	if (input.view !== undefined) output.view = input.view as StatusRpcParams["view"];
  	if (input.lines !== undefined) output.lines = input.lines as number;
@@ -214,7 +246,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  	return output;
  }
  
-@@ -409,7 +422,8 @@
+@@ -409,7 +423,8 @@
  		|| params.dir !== undefined
  		|| params.index !== undefined
  		|| params.view !== undefined
@@ -224,7 +256,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
  function canUseInMemoryStatus(state: SubagentState | undefined, sessionId: string | undefined): state is SubagentState {
-@@ -456,6 +470,11 @@
+@@ -456,6 +471,12 @@
  			launchResolvedExtensions: { version: 1, source: "launch-resolved" },
  			runtimeAcknowledgedExtensions: { version: 1, source: "child-runtime", event: "subagent:acknowledge-extension" },
  			processTerminalProof: { version: 1, lifecycleArtifactVersion: SUBAGENT_LIFECYCLE_ARTIFACT_VERSION },
@@ -233,18 +265,20 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
 +			statusActivity: { version: 1 },
 +			statusTurns: { version: 1 },
 +			peerOpen: { version: 1 },
++			peerRequests: { version: 1 },
  		},
  		events: {
  			ready: SUBAGENT_RPC_READY_EVENT,
-@@ -464,6 +483,7 @@
+@@ -464,6 +485,8 @@
  			asyncComplete: SUBAGENT_ASYNC_COMPLETE_EVENT,
  			childStatus: SUBAGENT_CHILD_STATUS_EVENT,
  			processTerminal: SUBAGENT_PROCESS_TERMINAL_EVENT,
 +			supervisorRequest: SUBAGENT_SUPERVISOR_REQUEST_EVENT,
++			peerRequest: SUBAGENT_PEER_REQUEST_EVENT,
  		},
  		session: sessionData(ctx),
  	};
-@@ -511,8 +531,19 @@
+@@ -511,8 +534,19 @@
  	return output;
  }
  
@@ -265,7 +299,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  	const normalized = normalizePublicSubagentExecution(input);
  	if (!normalized.ok) throw new SubagentRpcError("invalid_params", normalized.error);
  	if (normalized.params.action !== undefined) {
-@@ -521,7 +552,8 @@
+@@ -521,7 +555,8 @@
  	if (input.async === false) {
  		throw new SubagentRpcError("invalid_params", "RPC spawn only supports detached async launches; omit async or set async: true.");
  	}
@@ -275,7 +309,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
  function steerParams(params: unknown): SubagentParamsLike {
-@@ -550,12 +582,59 @@
+@@ -550,12 +585,59 @@
  		throw new SubagentRpcError("invalid_params", "RPC resume output must be a non-empty path.");
  	if (input.outputMode !== undefined && input.outputMode !== "file-only")
  		throw new SubagentRpcError("invalid_params", "RPC resume supports only file-only output mode.");
@@ -336,7 +370,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
  function stopAsyncRun(
-@@ -765,6 +844,16 @@
+@@ -765,6 +847,16 @@
  	if (request.method === "resume") {
  		return executeChecked(options, ctx, request.requestId, request.method, resumeParams(request.params));
  	}
@@ -354,8 +388,8 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
 diff -ruN -x .git a/src/extension/schemas.ts b/src/extension/schemas.ts
---- a/src/extension/schemas.ts	2026-12-24 10:33:30.400030986 +0000
-+++ b/src/extension/schemas.ts	2026-12-24 12:32:15.605579822 +0000
+--- a/src/extension/schemas.ts	2026-12-24 16:46:40.994607467 +0000
++++ b/src/extension/schemas.ts	2026-12-24 16:46:41.122610511 +0000
 @@ -304,12 +304,13 @@
  	index: Type.Optional(Type.Integer({ minimum: 0, description: "Zero-based child/transcript index." })),
  	childId: Type.Optional(Type.String({ minLength: 1, maxLength: 256, description: "Child-scoped stop identity." })),
@@ -374,8 +408,8 @@ diff -ruN -x .git a/src/extension/schemas.ts b/src/extension/schemas.ts
  	steeringRecovery: Type.Optional(Type.Boolean({ description: "steer: pause/revive after missed acknowledgment; default true in direct steer mode, forced false by extension RPC for exact ownership." })),
  	additional: Type.Optional(Type.Integer({ minimum: 1, description: "grant-spawn-budget: root interactive parent + native user confirmation only; total grants capped at original configured cap." })),
 diff -ruN -x .git a/src/extension/steering-notices.ts b/src/extension/steering-notices.ts
---- a/src/extension/steering-notices.ts	2026-12-24 10:33:29.216002208 +0000
-+++ b/src/extension/steering-notices.ts	2026-12-24 10:33:30.528034097 +0000
+--- a/src/extension/steering-notices.ts	2026-12-24 16:46:40.030584541 +0000
++++ b/src/extension/steering-notices.ts	2026-12-24 16:46:41.122610511 +0000
 @@ -7,6 +7,8 @@
  	source?: "async";
  	asyncDir?: string;
@@ -393,18 +427,34 @@ diff -ruN -x .git a/src/extension/steering-notices.ts b/src/extension/steering-n
 +	}, { triggerTurn: input.details.callerOwned !== true });
  }
 diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/native-supervisor-channel.ts
---- a/src/intercom/native-supervisor-channel.ts	2026-12-24 10:33:30.404031083 +0000
-+++ b/src/intercom/native-supervisor-channel.ts	2026-12-24 10:33:30.528034097 +0000
-@@ -5,7 +5,7 @@
+--- a/src/intercom/native-supervisor-channel.ts	2026-12-24 16:46:40.994607467 +0000
++++ b/src/intercom/native-supervisor-channel.ts	2026-12-24 19:20:33.306196005 +0000
+@@ -5,10 +5,12 @@
  import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
  import { Type } from "typebox";
  import type { ChildSupervisorMetadata } from "../runs/shared/child-runtime-config.ts";
 -import { INTERCOM_DETACH_REQUEST_EVENT, POLL_INTERVAL_MS, TEMP_ROOT_DIR, type ControlEvent, type IntercomEventBus, type SubagentState } from "../shared/types.ts";
-+import { INTERCOM_DETACH_REQUEST_EVENT, POLL_INTERVAL_MS, SUBAGENT_SUPERVISOR_REQUEST_EVENT, TEMP_ROOT_DIR, type ControlEvent, type IntercomEventBus, type SubagentState } from "../shared/types.ts";
++import { INTERCOM_DETACH_REQUEST_EVENT, POLL_INTERVAL_MS, SUBAGENT_PEER_REQUEST_EVENT, SUBAGENT_SUPERVISOR_REQUEST_EVENT, TEMP_ROOT_DIR, type ControlEvent, type IntercomEventBus, type SubagentState } from "../shared/types.ts";
  import { writeAtomicJson } from "../shared/atomic-json.ts";
  import { shouldUseNativeFsWatch } from "../shared/watch-strategy.ts";
++import { peerSenderLines, verifyPeerSender, type PeerSender } from "./peer-sender.ts";
  import {
-@@ -98,6 +98,8 @@
++	PEER_REQUEST_MESSAGE_TYPE,
+ 	SUPERVISOR_REQUEST_MESSAGE_TYPE,
+ 	SUPERVISOR_REPLY_ENTRY_TYPE,
+ 	supervisorReplyHint,
+@@ -57,6 +59,10 @@
+ 	toolCallId?: string;
+ 	childTarget?: string;
+ 	interview?: unknown;
++	/** A peer request names its sender's session file here; nothing else it says of its sender is read. */
++	sender?: unknown;
++	/** The sender the receiver read from session file headers. */
++	peer?: PeerSender;
+ }
+ 
+ interface PendingSupervisorRequest extends SupervisorRequest {
+@@ -98,6 +104,8 @@
  	/** Retained scheduled states for the current runtime owner, never foreign owners. */
  	getCurrentOwnerStates?: () => Iterable<SubagentState>;
  	platform?: NodeJS.Platform;
@@ -413,7 +463,138 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	watch?: SupervisorWatch;
  	timers?: Pick<typeof globalThis, "setInterval" | "clearInterval" | "setImmediate" | "clearImmediate">;
  }
-@@ -633,6 +635,8 @@
+@@ -128,6 +136,11 @@
+ 	fs.mkdirSync(path.join(channelDir, REPLIES_DIR), { recursive: true, mode: 0o700 });
+ }
+ 
++/** The channel of peer requests addressed to one session, under the common root. */
++export function resolvePeerChannelDir(receiverSessionId: string): string {
++	return path.join(SUPERVISOR_CHANNEL_ROOT, `peer-${safeSegment(receiverSessionId)}`);
++}
++
+ function requestPath(channelDir: string, requestId: string): string {
+ 	return path.join(channelDir, REQUESTS_DIR, `${safeSegment(requestId)}.json`);
+ }
+@@ -293,10 +306,33 @@
+ 		if (typeof parsed.id !== "string" || !parsed.id) return undefined;
+ 		if (parsed.reason !== "need_decision" && parsed.reason !== "interview_request" && parsed.reason !== "progress_update") return undefined;
+ 		if (typeof parsed.message !== "string" || (!parsed.message.trim() && parsed.reason !== "interview_request")) return undefined;
++		if (parsed.sender !== undefined) {
++			// A peer request: what it says of its sender, run or child is never read; the poll verifies `sender`.
++			return {
++				type: parsed.type,
++				id: parsed.id,
++				createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : Number.NaN,
++				...(typeof parsed.expiresAt === "number" ? { expiresAt: parsed.expiresAt } : {}),
++				reason: parsed.reason,
++				message: parsed.message,
++				expectsReply: parsed.reason !== "progress_update" && parsed.expectsReply === true,
++				...(typeof parsed.orchestratorSessionId === "string" ? { orchestratorSessionId: parsed.orchestratorSessionId } : {}),
++				runId: "",
++				agent: "",
++				childIndex: -1,
++				toolCallId: undefined,
++				...(parsed.interview !== undefined ? { interview: parsed.interview } : {}),
++				sender: parsed.sender,
++				channelDir,
++				requestFile: file,
++			};
++		}
+ 		if (typeof parsed.runId !== "string" || typeof parsed.agent !== "string" || typeof parsed.childIndex !== "number") return undefined;
+ 		return {
+ 			...parsed as SupervisorRequest,
+ 			...(typeof parsed.toolCallId === "string" && parsed.toolCallId.length > 0 ? { toolCallId: parsed.toolCallId } : { toolCallId: undefined }),
++			// Only the poll sets `peer`, from a verified `sender`; a child request never names one.
++			peer: undefined,
+ 			channelDir,
+ 			requestFile: file,
+ 		};
+@@ -499,10 +535,33 @@
+ 
+ function formatPendingLine(request: PendingSupervisorRequest): string {
+ 	const replyHint = request.expectsReply ? ` Reply: ${supervisorReplyHint(request.id)}` : "";
+-	return `- ${request.id}: ${request.agent} [${request.runId}#${request.childIndex}] ${request.reason}.${replyHint}`;
++	const from = request.peer ? `peer session ${request.peer.sessionId}` : `${request.agent} [${request.runId}#${request.childIndex}]`;
++	return `- ${request.id}: ${from} ${request.reason}.${replyHint}`;
++}
++
++function peerReasonHeading(reason: SupervisorReason): string {
++	if (reason === "interview_request") return "A peer session requests a structured interview.";
++	if (reason === "progress_update") return "Peer session progress update.";
++	return "A peer session needs a decision.";
++}
++
++/** The sender lines come from session headers the receiver read, never from the request. */
++function peerRequestVisibleText(request: PendingSupervisorRequest, sender: PeerSender): string {
++	const lines = [peerReasonHeading(request.reason), ...peerSenderLines(sender), ""];
++	if (request.message) lines.push(request.message);
++	if (request.reason === "interview_request") {
++		lines.push(
++			"",
++			"Structured response requested. Reply with JSON, optionally fenced in ```json, matching the requested interview shape.",
++		);
++		if (request.interview !== undefined) lines.push(JSON.stringify(request.interview, null, "\t"));
++	}
++	if (request.expectsReply) lines.push("", `Reply with: ${supervisorReplyHint(request.id)}`);
++	return lines.join("\n").trimEnd();
+ }
+ 
+ function requestVisibleText(request: PendingSupervisorRequest): string {
++	if (request.peer) return peerRequestVisibleText(request, request.peer);
+ 	const lines = [
+ 		reasonHeading(request.reason),
+ 		`Run: ${request.runId}`,
+@@ -536,6 +595,20 @@
+ 	return reply;
+ }
+ 
++/** A peer request whose sender is not verified reaches neither the model nor the code; a waiting sender gets the refusal. */
++function refusePeerRequest(request: PendingSupervisorRequest, reason: string): void {
++	if (!request.expectsReply) {
++		removeRequestFile(request.requestFile);
++		return;
++	}
++	try {
++		writeReply(request, `Request refused: the sender session could not be verified: ${reason}`);
++	} catch (error) {
++		console.error(`Failed to refuse peer request ${request.id}:`, error);
++		removeRequestFile(request.requestFile);
++	}
++}
++
+ function appendSupervisorReplyEntry(pi: ExtensionAPI, request: PendingSupervisorRequest, reply: SupervisorReply): void {
+ 	const appendEntry = (pi as unknown as {
+ 		appendEntry?: (customType: string, data?: SupervisorReplyEntryData) => void;
+@@ -549,6 +622,7 @@
+ 			agent: request.agent,
+ 			childIndex: request.childIndex,
+ 			...(request.childTarget ? { childTarget: request.childTarget } : {}),
++			...(request.peer ? { peer: { sessionId: request.peer.sessionId, sessionFile: request.peer.sessionFile } } : {}),
+ 			message: reply.message,
+ 			createdAt: reply.createdAt,
+ 		});
+@@ -570,7 +644,8 @@
+ 		const matches = requests.filter((request) =>
+ 			request.id.toLowerCase().startsWith(normalizedTo)
+ 			|| request.agent.toLowerCase() === normalizedTo
+-			|| request.childTarget?.toLowerCase() === normalizedTo,
++			|| request.childTarget?.toLowerCase() === normalizedTo
++			|| request.peer?.sessionId.toLowerCase() === normalizedTo,
+ 		);
+ 		if (matches.length === 1) return matches[0]!;
+ 		if (matches.length > 1) throw new Error(`Multiple pending supervisor requests match '${params.to}'. Use replyTo.`);
+@@ -584,9 +659,7 @@
+ function publicPendingRequests(pending: Map<string, PendingSupervisorRequest>): Array<Record<string, unknown>> {
+ 	return [...pending.values()].map((request) => ({
+ 		id: request.id,
+-		runId: request.runId,
+-		agent: request.agent,
+-		childIndex: request.childIndex,
++		...(request.peer ? { peer: request.peer } : { runId: request.runId, agent: request.agent, childIndex: request.childIndex }),
+ 		reason: request.reason,
+ 		expectsReply: request.expectsReply,
+ 	}));
+@@ -633,6 +706,8 @@
  	dispose: () => void;
  	pending: Map<string, PendingSupervisorRequest>;
  	getSupervisorRequestState: (event: ControlEvent) => SupervisorRequestState;
@@ -422,25 +603,71 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  } {
  	const watch = deps.watch ?? fs.watch;
  	const timers = deps.timers ?? globalThis;
-@@ -642,6 +646,9 @@
+@@ -642,6 +717,21 @@
  		}
  		return state;
  	};
 +	/** A request of a caller-owned run goes to the calling code: a visible record without a turn and an event. */
 +	const callerOwnedRun = (request: SupervisorRequest): boolean =>
 +		runState(request).asyncJobs.get(request.runId)?.callerOwned === true || deps.isCallerOwnedRun?.(request.runId) === true;
++	/** Every taken peer request goes to the code with its verified sender. */
++	const emitPeerRequest = (request: PendingSupervisorRequest, sender: PeerSender): void => {
++		(pi as { events?: IntercomEventBus }).events?.emit(SUBAGENT_PEER_REQUEST_EVENT, {
++			requestId: request.id,
++			reason: request.reason,
++			message: request.message,
++			...(request.interview !== undefined ? { interview: request.interview } : {}),
++			expectsReply: request.expectsReply,
++			...(request.expectsReply ? { expiresAt: requestExpiresAt(request, Date.now()) } : {}),
++			sender,
++		});
++	};
  	const pending = new Map<string, PendingSupervisorRequest>();
  	const requestCorrelations = new Map<string, SupervisorRequestCorrelation>();
  	const correlationKey = (request: { runId: string; agent: string; childIndex: number; toolCallId?: string }): string | undefined => {
-@@ -759,6 +766,7 @@
+@@ -750,20 +840,30 @@
+ 				continue;
+ 			}
+ 			seenFiles.add(file);
++			if (request.sender !== undefined) {
++				const verified = verifyPeerSender(request.sender);
++				if ("error" in verified) {
++					refusePeerRequest(request, verified.error);
++					continue;
++				}
++				request.peer = verified.sender;
++			}
+ 			if (!request.expectsReply) {
+ 				// Progress is already visible through child activity; do not inject a
+-				// parent message or trigger a parent model turn.
++				// parent message or trigger a parent model turn. A peer's goes to the code only.
++				if (request.peer) emitPeerRequest(request, request.peer);
+ 				removeRequestFile(request.requestFile);
+ 				continue;
+ 			}
  			rememberPendingRequest(request);
  			pending.set(request.id, request);
  			markForegroundSupervisorAttention(request, state);
-+			const callerOwned = callerOwnedRun(request);
++			const callerOwned = !request.peer && callerOwnedRun(request);
  			// The ask is already queued above. A sendMessage failure (no UI, stale context) must not
  			// lose it, and must not abort the loop before the remaining asks register.
  			try {
-@@ -779,10 +787,24 @@
+ 				pi.sendMessage({
+-					customType: SUPERVISOR_REQUEST_MESSAGE_TYPE,
++					customType: request.peer ? PEER_REQUEST_MESSAGE_TYPE : SUPERVISOR_REQUEST_MESSAGE_TYPE,
+ 					content: requestVisibleText(request),
+ 					display: true,
+ 					details: {
+@@ -771,19 +871,32 @@
+ 						requestId: request.id,
+ 						reason: request.reason,
+ 						expectsReply: request.expectsReply,
+-						runId: request.runId,
+-						agent: request.agent,
+-						childIndex: request.childIndex,
++						...(request.peer ? { peer: request.peer } : { runId: request.runId, agent: request.agent, childIndex: request.childIndex }),
+ 						...(request.childTarget ? { childTarget: request.childTarget } : {}),
+ 						...(request.interview !== undefined ? { interview: request.interview } : {}),
  						requestBody: request.message,
  						replyHint: supervisorReplyHint(request.id),
  					},
@@ -449,6 +676,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  			} catch (error) {
  				console.error(`Failed to surface supervisor request ${request.id} as a user turn:`, error);
  			}
+-			(pi as { events?: IntercomEventBus }).events?.emit(INTERCOM_DETACH_REQUEST_EVENT, {
 +			if (callerOwned) {
 +				(pi as { events?: IntercomEventBus }).events?.emit(SUBAGENT_SUPERVISOR_REQUEST_EVENT, {
 +					requestId: request.id,
@@ -463,10 +691,12 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +					expiresAt: requestExpiresAt(request, Date.now()),
 +				});
 +			}
- 			(pi as { events?: IntercomEventBus }).events?.emit(INTERCOM_DETACH_REQUEST_EVENT, {
++			if (request.peer) emitPeerRequest(request, request.peer);
++			else (pi as { events?: IntercomEventBus }).events?.emit(INTERCOM_DETACH_REQUEST_EVENT, {
  				requestId: request.id,
  				runId: request.runId,
-@@ -854,6 +876,18 @@
+ 				agent: request.agent,
+@@ -854,6 +967,19 @@
  
  	return {
  		registerTools: registerParentTools,
@@ -474,6 +704,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +			poll();
 +			const request = pending.get(input.replyTo);
 +			if (!request || !request.expectsReply) throw new Error(`No pending supervisor request found for replyTo '${input.replyTo}'.`);
++			if (request.peer) throw new Error(`Supervisor request ${input.replyTo} is a peer request; answer it with subagent_supervisor reply.`);
 +			if (request.runId !== input.runId) throw new Error(`Supervisor request ${input.replyTo} belongs to run ${request.runId}, not ${input.runId}.`);
 +			const reply = writeReply(request, input.message);
 +			appendSupervisorReplyEntry(pi, request, reply);
@@ -485,9 +716,298 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  		activateTransport: () => {
  			if (!started) return;
  			poll();
+diff -ruN -x .git a/src/intercom/peer-sender.ts b/src/intercom/peer-sender.ts
+--- a/src/intercom/peer-sender.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/intercom/peer-sender.ts	2026-12-24 19:20:33.366197195 +0000
+@@ -0,0 +1,164 @@
++import * as fs from "node:fs";
++import * as path from "node:path";
++
++/** A session as its Pi session file header names it. */
++export interface PeerSessionLink {
++	sessionId: string;
++	sessionFile: string;
++	cwd: string;
++}
++
++/** Why the `parentSession` chain stops before a session without a parent. */
++export type PeerChainBreak = "missing" | "unreadable" | "cycle" | "limit";
++
++/**
++ * The sender of a peer request as the receiver reads it from session file
++ * headers, never from what the request says about its sender.
++ */
++export interface PeerSender extends PeerSessionLink {
++	/** Sessions up the `parentSession` chain, nearest first. */
++	parents: PeerSessionLink[];
++	/** The chain ends at a session without `parentSession`. */
++	rootReached: boolean;
++	chainBreak?: PeerChainBreak;
++}
++
++export const MAX_PEER_PARENT_LINKS = 32;
++const MAX_HEADER_BYTES = 64 * 1024;
++/** Keeps the model's text bounded however long the header fields are; Linux paths fit (PATH_MAX). */
++const MAX_SENDER_FIELD_CHARS = 4096;
++
++interface SessionHeader {
++	id: string;
++	cwd: string;
++	/** Absent for a session without a parent; `null` when the header's `parentSession` is not a path. */
++	parentSession?: string | null;
++}
++
++type HeaderRead = { header: SessionHeader } | { error: "missing" | "unreadable"; detail: string };
++
++function errorCode(error: unknown): string {
++	return (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error));
++}
++
++function readSessionHeader(file: string): HeaderRead {
++	let fd: number;
++	try {
++		// Non-blocking, so a FIFO named like a session file cannot hang the poll.
++		fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
++	} catch (error) {
++		const code = errorCode(error);
++		if (code === "ENOENT" || code === "ENOTDIR") return { error: "missing", detail: "does not exist" };
++		return { error: "unreadable", detail: `cannot be opened (${code})` };
++	}
++	try {
++		if (!fs.fstatSync(fd).isFile()) return { error: "unreadable", detail: "is not a regular file" };
++		const buffer = Buffer.alloc(MAX_HEADER_BYTES);
++		const length = fs.readSync(fd, buffer, 0, MAX_HEADER_BYTES, 0);
++		const text = buffer.subarray(0, length).toString("utf-8");
++		const end = text.indexOf("\n");
++		if (end < 0 && length === MAX_HEADER_BYTES) return { error: "unreadable", detail: "does not start with a session header" };
++		const parsed = JSON.parse((end < 0 ? text : text.slice(0, end)).replace(/\r$/, "")) as Record<string, unknown> | null;
++		if (!parsed || typeof parsed !== "object" || parsed.type !== "session" || typeof parsed.id !== "string" || !parsed.id || typeof parsed.cwd !== "string") {
++			return { error: "unreadable", detail: "does not start with a session header" };
++		}
++		const parentSession = parsed.parentSession === undefined
++			? undefined
++			: typeof parsed.parentSession === "string" && parsed.parentSession ? parsed.parentSession : null;
++		return { header: { id: parsed.id, cwd: parsed.cwd, ...(parentSession !== undefined ? { parentSession } : {}) } };
++	} catch (error) {
++		if (error instanceof SyntaxError) return { error: "unreadable", detail: "does not start with a session header" };
++		return { error: "unreadable", detail: `cannot be read (${errorCode(error)})` };
++	} finally {
++		fs.closeSync(fd);
++	}
++}
++
++/**
++ * Read the sender a peer request names in `sender.sessionFile`: id and cwd from
++ * that file's header, then the `parentSession` chain from the headers of the
++ * parent files. Any other field of the claim is ignored.
++ */
++export function verifyPeerSender(claim: unknown): { sender: PeerSender } | { error: string } {
++	const sessionFile = claim && typeof claim === "object" ? (claim as { sessionFile?: unknown }).sessionFile : undefined;
++	if (typeof sessionFile !== "string" || !sessionFile) return { error: "sender.sessionFile is missing" };
++	if (!path.isAbsolute(sessionFile) || !sessionFile.endsWith(".jsonl")) return { error: "sender.sessionFile is not an absolute path of a .jsonl file" };
++	// Opened as named: lexical normalization would resolve `..` past a symbolic link differently from the OS.
++	const file = sessionFile;
++	const own = readSessionHeader(file);
++	if ("error" in own) return { error: `the sender session file ${own.detail}` };
++
++	const parents: PeerSessionLink[] = [];
++	const visited = new Set([file]);
++	let chainBreak: PeerChainBreak | undefined;
++	let next = own.header.parentSession;
++	while (next !== undefined) {
++		if (next === null || !path.isAbsolute(next)) {
++			chainBreak = "unreadable";
++			break;
++		}
++		if (parents.length >= MAX_PEER_PARENT_LINKS) {
++			chainBreak = "limit";
++			break;
++		}
++		const parentFile = next;
++		if (visited.has(parentFile)) {
++			chainBreak = "cycle";
++			break;
++		}
++		visited.add(parentFile);
++		const parent = readSessionHeader(parentFile);
++		if ("error" in parent) {
++			chainBreak = parent.error;
++			break;
++		}
++		parents.push({ sessionId: parent.header.id, sessionFile: parentFile, cwd: parent.header.cwd });
++		next = parent.header.parentSession;
++	}
++	return {
++		sender: {
++			sessionId: own.header.id,
++			sessionFile: file,
++			cwd: own.header.cwd,
++			parents,
++			rootReached: chainBreak === undefined,
++			...(chainBreak ? { chainBreak } : {}),
++		},
++	};
++}
++
++function isSessionLink(value: unknown): value is PeerSessionLink {
++	if (!value || typeof value !== "object") return false;
++	const link = value as Record<string, unknown>;
++	return typeof link.sessionId === "string" && typeof link.sessionFile === "string" && typeof link.cwd === "string";
++}
++
++export function isPeerSender(value: unknown): value is PeerSender {
++	if (!isSessionLink(value)) return false;
++	const sender = value as unknown as Record<string, unknown>;
++	return Array.isArray(sender.parents) && sender.parents.every(isSessionLink) && typeof sender.rootReached === "boolean";
++}
++
++function field(value: string): string {
++	if (value.length <= MAX_SENDER_FIELD_CHARS) return value;
++	// Count code points, not UTF-16 units, so a value of up to 4096 characters stays whole.
++	const chars = Array.from(value);
++	return chars.length > MAX_SENDER_FIELD_CHARS ? `${chars.slice(0, MAX_SENDER_FIELD_CHARS).join("")}…` : value;
++}
++
++/** Lines naming a verified sender, for the model's text and the card. */
++export function peerSenderLines(sender: PeerSender): string[] {
++	const lines = [
++		`Sender session: ${field(sender.sessionId)}`,
++		`Sender file: ${field(sender.sessionFile)}`,
++		`Sender cwd: ${field(sender.cwd)}`,
++	];
++	if (sender.parents.length === 0 && sender.rootReached) {
++		lines.push("Parent sessions: none");
++		return lines;
++	}
++	lines.push("Parent sessions, nearest first:");
++	for (const parent of sender.parents) lines.push(`- ${field(parent.sessionId)} (file ${field(parent.sessionFile)}, cwd ${field(parent.cwd)})`);
++	if (!sender.rootReached) lines.push(`- chain cut: ${sender.chainBreak ?? "unknown"}`);
++	return lines;
++}
+diff -ruN -x .git a/src/intercom/supervisor-ui.ts b/src/intercom/supervisor-ui.ts
+--- a/src/intercom/supervisor-ui.ts	2026-12-24 16:46:40.038584730 +0000
++++ b/src/intercom/supervisor-ui.ts	2026-12-24 18:27:10.849762852 +0000
+@@ -1,9 +1,12 @@
+ import type { EntryRenderOptions, MessageRenderOptions, Theme } from "@earendil-works/pi-coding-agent";
+ import { truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
+ import { safeTerminalText } from "../shared/display-text.ts";
++import { isPeerSender, peerSenderLines, type PeerSender } from "./peer-sender.ts";
+ 
+ export const SUPERVISOR_REQUEST_MESSAGE_TYPE = "subagent_supervisor_request";
+ export const SUPERVISOR_REPLY_ENTRY_TYPE = "subagent_supervisor_reply";
++/** The card of a peer request whose sender the receiver verified. */
++export const PEER_REQUEST_MESSAGE_TYPE = "subagent_peer_request";
+ 
+ export type SupervisorReason = "need_decision" | "interview_request" | "progress_update";
+ 
+@@ -16,6 +19,7 @@
+ 	agent?: string;
+ 	childIndex?: number;
+ 	childTarget?: string;
++	peer?: PeerSender;
+ 	interview?: unknown;
+ 	requestBody?: string;
+ 	replyHint?: string;
+@@ -28,6 +32,8 @@
+ 	agent: string;
+ 	childIndex: number;
+ 	childTarget?: string;
++	/** The verified sender of a peer request the reply answers. */
++	peer?: { sessionId: string; sessionFile: string };
+ 	message: string;
+ 	createdAt: number;
+ }
+@@ -112,6 +118,7 @@
+ 	if (value.reason !== undefined && !isSupervisorReason(value.reason)) return undefined;
+ 	if (value.expectsReply !== undefined && typeof value.expectsReply !== "boolean") return undefined;
+ 	if (value.childIndex !== undefined && (typeof value.childIndex !== "number" || !Number.isFinite(value.childIndex))) return undefined;
++	if (value.peer !== undefined && !isPeerSender(value.peer)) return undefined;
+ 	return value;
+ }
+ 
+@@ -120,6 +127,10 @@
+ 	if (typeof value.requestId !== "string" || typeof value.runId !== "string" || typeof value.agent !== "string" || typeof value.message !== "string") return undefined;
+ 	if (value.reason !== undefined && !isSupervisorReason(value.reason)) return undefined;
+ 	if (value.childTarget !== undefined && typeof value.childTarget !== "string") return undefined;
++	const peer = isRecord(value.peer) && typeof value.peer.sessionId === "string" && typeof value.peer.sessionFile === "string"
++		? { sessionId: value.peer.sessionId, sessionFile: value.peer.sessionFile }
++		: undefined;
++	if (value.peer !== undefined && !peer) return undefined;
+ 	if (typeof value.childIndex !== "number" || !Number.isFinite(value.childIndex) || typeof value.createdAt !== "number" || !Number.isFinite(value.createdAt)) return undefined;
+ 	return {
+ 		requestId: value.requestId,
+@@ -128,6 +139,7 @@
+ 		agent: value.agent,
+ 		childIndex: value.childIndex,
+ 		...(value.childTarget === undefined ? {} : { childTarget: value.childTarget }),
++		...(peer ? { peer } : {}),
+ 		message: value.message,
+ 		createdAt: value.createdAt,
+ 	};
+@@ -137,7 +149,8 @@
+ 	return boundedField(details.requestId ?? details.id);
+ }
+ 
+-function requestHeading(reason: SupervisorReason | undefined): string {
++function requestHeading(reason: SupervisorReason | undefined, peer = false): string {
++	if (peer) return reason === "interview_request" ? "⚠ Peer session interview request" : reason === "progress_update" ? "ℹ Peer session progress update" : "⚠ Peer session decision request";
+ 	if (reason === "interview_request") return "⚠ Supervisor interview request";
+ 	if (reason === "progress_update") return "ℹ Supervisor progress update";
+ 	return "⚠ Supervisor decision request";
+@@ -145,12 +158,13 @@
+ 
+ function requestLines(message: SupervisorMessageLike, details: SupervisorRequestMessageDetails, expanded: boolean): string[] {
+ 	const requestId = withRequestId(details);
+-	const lines = [
+-		`Reason: ${boundedField(details.reason)}`,
++	const lines = [`Reason: ${boundedField(details.reason)}`];
++	if (details.peer) lines.push(...peerSenderLines(details.peer).map((line) => displayText(line, MAX_FIELD_CHARS, expanded)));
++	else lines.push(
+ 		`Run: ${boundedField(details.runId)}`,
+ 		`Agent: ${boundedField(details.agent)}`,
+ 		`Child index: ${boundedField(details.childIndex)}`,
+-	];
++	);
+ 	if (details.childTarget) lines.push(`Child target: ${boundedField(details.childTarget)}`);
+ 	lines.push(`Request ID: ${requestId}`);
+ 	if (details.expectsReply) lines.push(`Reply with: ${displayText(details.replyHint ?? supervisorReplyHint(requestId), MAX_BODY_CHARS, expanded)}`);
+@@ -163,9 +177,14 @@
+ 	const requestId = boundedField(data.requestId);
+ 	const lines = [
+ 		...(data.reason ? [`Reason: ${boundedField(data.reason)}`] : []),
+-		`Run: ${boundedField(data.runId)}`,
+-		`Agent: ${boundedField(data.agent)}`,
+-		`Child index: ${boundedField(data.childIndex)}`,
++		...(data.peer ? [
++			`Peer session: ${displayText(data.peer.sessionId, MAX_FIELD_CHARS, expanded)}`,
++			`Peer file: ${displayText(data.peer.sessionFile, MAX_FIELD_CHARS, expanded)}`,
++		] : [
++			`Run: ${boundedField(data.runId)}`,
++			`Agent: ${boundedField(data.agent)}`,
++			`Child index: ${boundedField(data.childIndex)}`,
++		]),
+ 	];
+ 	if (data.childTarget) lines.push(`Child target: ${boundedField(data.childTarget)}`);
+ 	lines.push(`Reply to: ${requestId}`, "", "Reply:", displayText(data.message || "(empty reply)", MAX_BODY_CHARS, expanded));
+@@ -230,7 +249,7 @@
+ ): Component | undefined {
+ 	const details = requestDetails(message.details);
+ 	if (!details) return undefined;
+-	return new SupervisorCardComponent(requestHeading(details.reason), requestLines(message, details, options.expanded), theme, options.expanded);
++	return new SupervisorCardComponent(requestHeading(details.reason, details.peer !== undefined), requestLines(message, details, options.expanded), theme, options.expanded);
+ }
+ 
+ export function renderSupervisorReply(
+@@ -240,5 +259,5 @@
+ ): Component | undefined {
+ 	const data = replyData(entry.data);
+ 	if (!data) return undefined;
+-	return new SupervisorCardComponent("↩ Supervisor reply to child", replyLines(data, options.expanded), theme, options.expanded);
++	return new SupervisorCardComponent(data.peer ? "↩ Supervisor reply to peer session" : "↩ Supervisor reply to child", replyLines(data, options.expanded), theme, options.expanded);
+ }
 diff -ruN -x .git a/src/policy/authority.ts b/src/policy/authority.ts
---- a/src/policy/authority.ts	2026-12-24 10:33:29.224002403 +0000
-+++ b/src/policy/authority.ts	2026-12-24 12:32:15.605579822 +0000
+--- a/src/policy/authority.ts	2026-12-24 16:46:40.038584730 +0000
++++ b/src/policy/authority.ts	2026-12-24 16:46:41.122610511 +0000
 @@ -7,6 +7,7 @@
  	"steerRun",
  	"inspectorOpen",
@@ -505,8 +1025,8 @@ diff -ruN -x .git a/src/policy/authority.ts b/src/policy/authority.ts
  
  export function resolveAuthorityDecision(input: {
 diff -ruN -x .git a/src/runs/background/async-execution.ts b/src/runs/background/async-execution.ts
---- a/src/runs/background/async-execution.ts	2026-12-24 10:33:29.228002500 +0000
-+++ b/src/runs/background/async-execution.ts	2026-12-24 10:33:30.532034194 +0000
+--- a/src/runs/background/async-execution.ts	2026-12-24 16:46:40.042584826 +0000
++++ b/src/runs/background/async-execution.ts	2026-12-24 16:46:41.122610511 +0000
 @@ -324,6 +324,8 @@
  	workflowKey?: string;
  	lane?: WorkflowLaneMetadata;
@@ -549,8 +1069,8 @@ diff -ruN -x .git a/src/runs/background/async-execution.ts b/src/runs/background
  			agent,
  			task: task?.trim() ? PROMPT_REDACTED : undefined,
 diff -ruN -x .git a/src/runs/background/async-job-tracker.ts b/src/runs/background/async-job-tracker.ts
---- a/src/runs/background/async-job-tracker.ts	2026-12-24 10:33:29.228002500 +0000
-+++ b/src/runs/background/async-job-tracker.ts	2026-12-24 10:33:30.536034292 +0000
+--- a/src/runs/background/async-job-tracker.ts	2026-12-24 16:46:40.042584826 +0000
++++ b/src/runs/background/async-job-tracker.ts	2026-12-24 16:46:41.126610607 +0000
 @@ -165,6 +165,7 @@
  			toolCallId: run.toolCallId,
  			status: run.state,
@@ -600,8 +1120,8 @@ diff -ruN -x .git a/src/runs/background/async-job-tracker.ts b/src/runs/backgrou
  			description: info.goal ?? info.task,
  			agents,
 diff -ruN -x .git a/src/runs/background/async-resume.ts b/src/runs/background/async-resume.ts
---- a/src/runs/background/async-resume.ts	2026-12-24 10:33:29.228002500 +0000
-+++ b/src/runs/background/async-resume.ts	2026-12-24 10:33:30.536034292 +0000
+--- a/src/runs/background/async-resume.ts	2026-12-24 16:46:40.046584921 +0000
++++ b/src/runs/background/async-resume.ts	2026-12-24 16:46:41.126610607 +0000
 @@ -60,6 +60,8 @@
  	launchContractDigest?: string;
  	runner?: NonNullable<AsyncStatus["steps"]>[number]["runner"];
@@ -669,8 +1189,8 @@ diff -ruN -x .git a/src/runs/background/async-resume.ts b/src/runs/background/as
  }
  
 diff -ruN -x .git a/src/runs/background/async-status.ts b/src/runs/background/async-status.ts
---- a/src/runs/background/async-status.ts	2026-12-24 10:33:29.228002500 +0000
-+++ b/src/runs/background/async-status.ts	2026-12-24 10:33:30.536034292 +0000
+--- a/src/runs/background/async-status.ts	2026-12-24 16:46:40.046584921 +0000
++++ b/src/runs/background/async-status.ts	2026-12-24 16:46:41.126610607 +0000
 @@ -96,6 +96,7 @@
  	asyncDir: string;
  	toolCallId?: string;
@@ -688,8 +1208,8 @@ diff -ruN -x .git a/src/runs/background/async-status.ts b/src/runs/background/as
  		...(status.error ? { error: status.error } : {}),
  		activityState,
 diff -ruN -x .git a/src/runs/background/notify.ts b/src/runs/background/notify.ts
---- a/src/runs/background/notify.ts	2026-12-24 10:33:29.232002597 +0000
-+++ b/src/runs/background/notify.ts	2026-12-24 10:33:30.536034292 +0000
+--- a/src/runs/background/notify.ts	2026-12-24 16:46:40.050585017 +0000
++++ b/src/runs/background/notify.ts	2026-12-24 16:46:41.126610607 +0000
 @@ -129,6 +129,8 @@
  	parallelHandoff?: ParallelHandoffReference;
  	scheduleOrigin?: ScheduleOrigin;
@@ -746,8 +1266,8 @@ diff -ruN -x .git a/src/runs/background/notify.ts b/src/runs/background/notify.t
  			emit([item]);
  			return completion;
 diff -ruN -x .git a/src/runs/background/result-watcher.ts b/src/runs/background/result-watcher.ts
---- a/src/runs/background/result-watcher.ts	2026-12-24 10:33:29.236002694 +0000
-+++ b/src/runs/background/result-watcher.ts	2026-12-24 10:33:30.536034292 +0000
+--- a/src/runs/background/result-watcher.ts	2026-12-24 16:46:40.050585017 +0000
++++ b/src/runs/background/result-watcher.ts	2026-12-24 16:46:41.126610607 +0000
 @@ -532,7 +532,9 @@
  
  			const intercomTarget = data.intercomTarget?.trim();
@@ -778,8 +1298,8 @@ diff -ruN -x .git a/src/runs/background/result-watcher.ts b/src/runs/background/
  					...(nestedChildren?.length ? { nestedChildren } : {}),
  					...(Array.isArray(data.results) ? {
 diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-status.ts
---- a/src/runs/background/run-status.ts	2026-12-24 10:33:29.236002694 +0000
-+++ b/src/runs/background/run-status.ts	2026-12-24 10:33:30.536034292 +0000
+--- a/src/runs/background/run-status.ts	2026-12-24 16:46:40.054585112 +0000
++++ b/src/runs/background/run-status.ts	2026-12-24 16:46:41.126610607 +0000
 @@ -9,9 +9,11 @@
  import { formatNestedRunStatusLines } from "../shared/nested-render.ts";
  import { formatModelThinking } from "../../shared/formatters.ts";
@@ -938,8 +1458,8 @@ diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-
  				try {
  					return { content: [{ type: "text", text: formatAsyncResultTranscript(data, resultPath, { index: params.index, lines: params.lines }) }], details: { mode: "single", results: [] } };
 diff -ruN -x .git a/src/runs/background/stale-run-reconciler.ts b/src/runs/background/stale-run-reconciler.ts
---- a/src/runs/background/stale-run-reconciler.ts	2026-12-24 10:33:29.240002791 +0000
-+++ b/src/runs/background/stale-run-reconciler.ts	2026-12-24 10:33:30.540034389 +0000
+--- a/src/runs/background/stale-run-reconciler.ts	2026-12-24 16:46:40.054585112 +0000
++++ b/src/runs/background/stale-run-reconciler.ts	2026-12-24 16:46:41.126610607 +0000
 @@ -20,6 +20,7 @@
  	pid?: number;
  	sessionId?: string;
@@ -965,8 +1485,8 @@ diff -ruN -x .git a/src/runs/background/stale-run-reconciler.ts b/src/runs/backg
  			state: "failed",
  			summary: message,
 diff -ruN -x .git a/src/runs/background/subagent-runner.ts b/src/runs/background/subagent-runner.ts
---- a/src/runs/background/subagent-runner.ts	2026-12-24 10:33:30.384030597 +0000
-+++ b/src/runs/background/subagent-runner.ts	2026-12-24 10:33:30.540034389 +0000
+--- a/src/runs/background/subagent-runner.ts	2026-12-24 16:46:40.974606991 +0000
++++ b/src/runs/background/subagent-runner.ts	2026-12-24 16:46:41.130610702 +0000
 @@ -118,6 +118,7 @@
  } from "../shared/long-running-guard.ts";
  import { parseSessionTokens } from "../../shared/session-tokens.ts";
@@ -1137,8 +1657,8 @@ diff -ruN -x .git a/src/runs/background/subagent-runner.ts b/src/runs/background
  			intercomTarget: config.controlIntercomTarget,
  			shareUrl,
 diff -ruN -x .git a/src/runs/background/wait-subscriptions.ts b/src/runs/background/wait-subscriptions.ts
---- a/src/runs/background/wait-subscriptions.ts	2026-12-24 10:33:29.244002888 +0000
-+++ b/src/runs/background/wait-subscriptions.ts	2026-12-24 10:33:30.540034389 +0000
+--- a/src/runs/background/wait-subscriptions.ts	2026-12-24 16:46:40.062585301 +0000
++++ b/src/runs/background/wait-subscriptions.ts	2026-12-24 16:46:41.130610702 +0000
 @@ -58,6 +58,8 @@
  	now?: () => number;
  	pollIntervalMs?: number;
@@ -1200,8 +1720,8 @@ diff -ruN -x .git a/src/runs/background/wait-subscriptions.ts b/src/runs/backgro
  			fs.mkdirSync(subscriptionsDir, { recursive: true });
  			writeAtomicJson(subscriptionFile(subscriptionsDir, record.token), record);
 diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foreground/subagent-executor.ts
---- a/src/runs/foreground/subagent-executor.ts	2026-12-24 10:33:30.408031181 +0000
-+++ b/src/runs/foreground/subagent-executor.ts	2026-12-24 15:08:45.191724683 +0000
+--- a/src/runs/foreground/subagent-executor.ts	2026-12-24 16:46:41.002607657 +0000
++++ b/src/runs/foreground/subagent-executor.ts	2026-12-24 16:46:41.134610796 +0000
 @@ -67,7 +67,8 @@
  import { retainLiveForegroundNestedRoute } from "../../integrations/pi-web-session-liveness.ts";
  import { hasWebChildCompanionForRun } from "../../web/registry.ts";
@@ -1480,7 +2000,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  
 diff -ruN -x .git a/src/runs/shared/run-activity.ts b/src/runs/shared/run-activity.ts
 --- a/src/runs/shared/run-activity.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/runs/shared/run-activity.ts	2026-12-24 10:33:30.544034486 +0000
++++ b/src/runs/shared/run-activity.ts	2026-12-24 16:46:41.138610892 +0000
 @@ -0,0 +1,152 @@
 +import { safeTerminalText } from "../../shared/display-text.ts";
 +import type { AsyncStatus, TokenUsage } from "../../shared/types.ts";
@@ -1636,7 +2156,7 @@ diff -ruN -x .git a/src/runs/shared/run-activity.ts b/src/runs/shared/run-activi
 +}
 diff -ruN -x .git a/src/runs/shared/session-turns.ts b/src/runs/shared/session-turns.ts
 --- a/src/runs/shared/session-turns.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/runs/shared/session-turns.ts	2026-12-24 10:33:30.548034583 +0000
++++ b/src/runs/shared/session-turns.ts	2026-12-24 16:46:41.138610892 +0000
 @@ -0,0 +1,428 @@
 +/**
 + * The last turns of a child from its Pi session file: one parser for the terminal and
@@ -2068,7 +2588,7 @@ diff -ruN -x .git a/src/runs/shared/session-turns.ts b/src/runs/shared/session-t
 +}
 diff -ruN -x .git a/src/shared/caller-owned.ts b/src/shared/caller-owned.ts
 --- a/src/shared/caller-owned.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/shared/caller-owned.ts	2026-12-24 10:33:30.548034583 +0000
++++ b/src/shared/caller-owned.ts	2026-12-24 16:46:41.138610892 +0000
 @@ -0,0 +1,25 @@
 +/**
 + * Runs whose completion the calling code takes (RPC `callerOwned`): their outcome,
@@ -2096,8 +2616,8 @@ diff -ruN -x .git a/src/shared/caller-owned.ts b/src/shared/caller-owned.ts
 +	return `run ${runId} is owned by the calling code; resume it with callerOwned: true`;
 +}
 diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
---- a/src/shared/types.ts	2026-12-24 10:33:30.416031375 +0000
-+++ b/src/shared/types.ts	2026-12-24 12:32:15.601579734 +0000
+--- a/src/shared/types.ts	2026-12-24 16:46:41.006607752 +0000
++++ b/src/shared/types.ts	2026-12-24 17:22:49.489562643 +0000
 @@ -12,6 +12,8 @@
  import type { ResolvedSubagentCapabilityCeiling, SubagentCapabilityAudit } from "../runs/shared/capability-ceiling.ts";
  import type { AuthorityPolicyConfig } from "../policy/authority.ts";
@@ -2182,16 +2702,18 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
  }
  
  export interface ActiveAsyncCapacitySnapshot {
-@@ -2366,6 +2387,8 @@
+@@ -2366,6 +2387,10 @@
  export const INTERCOM_DETACH_RESPONSE_EVENT = "pi-intercom:detach-response";
  export const SUBAGENT_ASYNC_STARTED_EVENT = "subagent:async-started";
  export const SUBAGENT_ASYNC_COMPLETE_EVENT = "subagent:async-complete";
 +/** A supervisor request of a caller-owned run that waits for a reply, for the calling code (RPC `reply` answers it). */
 +export const SUBAGENT_SUPERVISOR_REQUEST_EVENT = "subagent:supervisor-request";
++/** A peer request taken with its sender read from session file headers. */
++export const SUBAGENT_PEER_REQUEST_EVENT = "subagent:peer-request";
  export const SUBAGENT_PROCESS_TERMINAL_EVENT = "subagent:process-terminal";
  export const SUBAGENT_FOREGROUND_COMPLETE_EVENT = "subagent:foreground-complete";
  export const SUBAGENT_CONTROL_EVENT = "subagent:control-event";
-@@ -2821,7 +2844,7 @@
+@@ -2821,7 +2846,7 @@
  export const WIDGET_ANIMATION_INTERVAL_MS = 1000;
  export const MAX_WIDGET_JOBS = 4;
  export const DEFAULT_SUBAGENT_MAX_DEPTH = 2;
@@ -2201,8 +2723,8 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
  export const DEFAULT_FORK_PREAMBLE =
  	"You are a delegated subagent running from a fork of the parent session. " +
 diff -ruN -x .git a/src/web/peer-open.ts b/src/web/peer-open.ts
---- a/src/web/peer-open.ts	2026-12-24 12:29:09.117549702 +0000
-+++ b/src/web/peer-open.ts	2026-12-24 15:08:45.195724781 +0000
+--- a/src/web/peer-open.ts	2026-12-24 16:46:41.018608038 +0000
++++ b/src/web/peer-open.ts	2026-12-24 16:46:41.138610892 +0000
 @@ -26,7 +26,7 @@
  export interface PeerOpener {
    sessionId: string;
@@ -2251,8 +2773,8 @@ diff -ruN -x .git a/src/web/peer-open.ts b/src/web/peer-open.ts
        `The session file of this session could not be written out (${opener.sessionFile});`
          + " no peer session was opened.",
 diff -ruN -x .git a/test/integration/async-execution.part-4.test.ts b/test/integration/async-execution.part-4.test.ts
---- a/test/integration/async-execution.part-4.test.ts	2026-12-24 10:33:29.340005222 +0000
-+++ b/test/integration/async-execution.part-4.test.ts	2026-12-24 10:33:30.548034583 +0000
+--- a/test/integration/async-execution.part-4.test.ts	2026-12-24 16:46:40.162587680 +0000
++++ b/test/integration/async-execution.part-4.test.ts	2026-12-24 16:46:41.138610892 +0000
 @@ -153,6 +153,9 @@
  		]);
  		assert.equal(report.samples[2].status.steps[1].turnCount, 1);
@@ -2274,8 +2796,8 @@ diff -ruN -x .git a/test/integration/async-execution.part-4.test.ts b/test/integ
  		assert.doesNotMatch(eventText, /"type":"needs_attention"/);
  		await waitForAsyncResultFile(id);
 diff -ruN -x .git a/test/integration/async-job-tracker.test.ts b/test/integration/async-job-tracker.test.ts
---- a/test/integration/async-job-tracker.test.ts	2026-12-24 10:33:29.340005222 +0000
-+++ b/test/integration/async-job-tracker.test.ts	2026-12-24 10:33:30.548034583 +0000
+--- a/test/integration/async-job-tracker.test.ts	2026-12-24 16:46:40.166587775 +0000
++++ b/test/integration/async-job-tracker.test.ts	2026-12-24 16:46:41.142610987 +0000
 @@ -4,7 +4,7 @@
  import { afterEach, describe, it } from "node:test";
  import { registerExternalJobProvider } from "../../src/api/external-job-provider.ts";
@@ -2337,8 +2859,8 @@ diff -ruN -x .git a/test/integration/async-job-tracker.test.ts b/test/integratio
  	it("coalesces close per-job status refreshes into one widget replacement", async () => {
  		const asyncRoot = createTempDir("pi-async-job-tracker-coalesce-");
 diff -ruN -x .git a/test/integration/intercom-result-delivery.test.ts b/test/integration/intercom-result-delivery.test.ts
---- a/test/integration/intercom-result-delivery.test.ts	2026-12-24 10:33:29.344005319 +0000
-+++ b/test/integration/intercom-result-delivery.test.ts	2026-12-24 10:33:30.552034681 +0000
+--- a/test/integration/intercom-result-delivery.test.ts	2026-12-24 16:46:40.170587870 +0000
++++ b/test/integration/intercom-result-delivery.test.ts	2026-12-24 16:46:41.142610987 +0000
 @@ -12,6 +12,7 @@
  import { waitForSubagents } from "../../src/runs/background/subagent-wait.ts";
  import { createRunFanoutBudget } from "../../src/runs/shared/run-fanout-budget.ts";
@@ -2416,8 +2938,8 @@ diff -ruN -x .git a/test/integration/intercom-result-delivery.test.ts b/test/int
  		const sourceAsyncDir = path.join(ASYNC_DIR, sourceRunId);
 diff -ruN -x .git a/test/unit/caller-owned-runs.test.ts b/test/unit/caller-owned-runs.test.ts
 --- a/test/unit/caller-owned-runs.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/caller-owned-runs.test.ts	2026-12-24 10:33:30.552034681 +0000
-@@ -0,0 +1,442 @@
++++ b/test/unit/caller-owned-runs.test.ts	2026-12-24 18:27:10.853762952 +0000
+@@ -0,0 +1,444 @@
 +import assert from "node:assert/strict";
 +import { execFileSync } from "node:child_process";
 +import { randomUUID } from "node:crypto";
@@ -2556,6 +3078,8 @@ diff -ruN -x .git a/test/unit/caller-owned-runs.test.ts b/test/unit/caller-owned
 +			assert.equal(ping.data.capabilities.callerOwnedRuns, true);
 +			assert.equal(ping.data.capabilities.supervisorReply, true);
 +			assert.equal(ping.data.events.supervisorRequest, SUBAGENT_SUPERVISOR_REQUEST_EVENT);
++			assert.equal(ping.data.events.peerRequest, "subagent:peer-request");
++			assert.deepEqual(ping.data.capabilities.peerRequests, { version: 1 });
 +
 +			const reply = await rpc(events, "reply", "reply", { runId: "run-1", replyTo: "request-1", message: " Proceed " }) as { success: true; data: unknown };
 +			assert.deepEqual(reply.data, { replyTo: "request-1", runId: "run-1", agent: "worker" });
@@ -2861,8 +3385,8 @@ diff -ruN -x .git a/test/unit/caller-owned-runs.test.ts b/test/unit/caller-owned
 +	});
 +});
 diff -ruN -x .git a/test/unit/inspector-authority-policy.test.ts b/test/unit/inspector-authority-policy.test.ts
---- a/test/unit/inspector-authority-policy.test.ts	2026-12-24 10:33:29.396006583 +0000
-+++ b/test/unit/inspector-authority-policy.test.ts	2026-12-24 15:08:45.191724683 +0000
+--- a/test/unit/inspector-authority-policy.test.ts	2026-12-24 16:46:40.222589107 +0000
++++ b/test/unit/inspector-authority-policy.test.ts	2026-12-24 16:46:41.142610987 +0000
 @@ -1,9 +1,12 @@
  import assert from "node:assert/strict";
 +import * as fs from "node:fs";
@@ -2985,9 +3509,358 @@ diff -ruN -x .git a/test/unit/inspector-authority-policy.test.ts b/test/unit/ins
 +		}
 +	});
  });
+diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.test.ts
+--- a/test/unit/peer-requests.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/test/unit/peer-requests.test.ts	2026-12-24 19:26:08.936877758 +0000
+@@ -0,0 +1,345 @@
++import assert from "node:assert/strict";
++import * as fs from "node:fs";
++import * as os from "node:os";
++import * as path from "node:path";
++import { randomUUID } from "node:crypto";
++import { afterEach, describe, it } from "node:test";
++import { createNativeSupervisorChannel, ensureSupervisorChannelDir, resolvePeerChannelDir } from "../../src/intercom/native-supervisor-channel.ts";
++import { MAX_PEER_PARENT_LINKS, peerSenderLines, verifyPeerSender, type PeerSender } from "../../src/intercom/peer-sender.ts";
++import { PEER_REQUEST_MESSAGE_TYPE, SUPERVISOR_REPLY_ENTRY_TYPE } from "../../src/intercom/supervisor-ui.ts";
++import { SUBAGENT_PEER_REQUEST_EVENT, type SubagentState } from "../../src/shared/types.ts";
++
++const cleanup: string[] = [];
++
++afterEach(() => {
++	for (const dir of cleanup.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
++});
++
++function tempDir(): string {
++	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "peer-sender-"));
++	cleanup.push(dir);
++	return dir;
++}
++
++function writeSession(dir: string, input: { parentSession?: string; header?: string } = {}): { file: string; id: string } {
++	const id = randomUUID();
++	const file = path.join(dir, `${id}.jsonl`);
++	const header = input.header ?? JSON.stringify({
++		type: "session",
++		version: 3,
++		id,
++		timestamp: new Date().toISOString(),
++		cwd: dir,
++		...(input.parentSession ? { parentSession: input.parentSession } : {}),
++	});
++	fs.writeFileSync(file, `${header}\n${JSON.stringify({ type: "custom", customType: "test", data: {}, id: "e1", parentId: null })}\n`);
++	return { file, id };
++}
++
++function verified(claim: unknown): PeerSender {
++	const result = verifyPeerSender(claim);
++	if ("error" in result) assert.fail(result.error);
++	return result.sender;
++}
++
++function refusal(claim: unknown): string {
++	const result = verifyPeerSender(claim);
++	if (!("error" in result)) assert.fail("expected a refusal");
++	return result.error;
++}
++
++function makeState(sessionId: string, ctx: unknown): SubagentState {
++	return {
++		baseCwd: process.cwd(),
++		currentSessionId: sessionId,
++		supervisorOwnerSessionId: sessionId,
++		asyncJobs: new Map(),
++		foregroundControls: new Map(),
++		lastForegroundControlId: null,
++		cleanupTimers: new Map(),
++		lastUiContext: ctx as SubagentState["lastUiContext"],
++		poller: null,
++		completionSeen: new Map(),
++		watcher: null,
++		watcherRestartTimer: null,
++		resultFileCoalescer: { schedule: () => false, clear: () => {} },
++	};
++}
++
++interface Tool {
++	name: string;
++	execute: (id: string, params: unknown) => Promise<{ details?: Record<string, unknown> }>;
++}
++
++function receiver() {
++	const sessionId = `session-${randomUUID()}`;
++	const sent: Array<{ message: { customType?: string; content?: string; details?: Record<string, unknown> }; options?: { triggerTurn?: boolean } }> = [];
++	const events: Array<{ channel: string; data: Record<string, unknown> }> = [];
++	const entries: Array<{ customType: string; data: Record<string, unknown> }> = [];
++	const tools: Tool[] = [];
++	const ctx = { cwd: process.cwd(), hasUI: false, sessionManager: { getSessionId: () => sessionId, getSessionFile: () => null, getEntries: () => [] } };
++	const pi = {
++		getAllTools: () => tools,
++		registerTool: (tool: Tool) => { tools.push(tool); },
++		sendMessage: (message: typeof sent[number]["message"], options?: { triggerTurn?: boolean }) => { sent.push({ message, options }); },
++		appendEntry: (customType: string, data: Record<string, unknown>) => { entries.push({ customType, data }); },
++		events: {
++			emit: (channel: string, data: Record<string, unknown>) => { events.push({ channel, data }); },
++			on: () => () => {},
++		},
++	};
++	const channel = createNativeSupervisorChannel(pi as never, makeState(sessionId, ctx), { platform: "darwin" });
++	return { sessionId, channel, sent, events, entries, tools };
++}
++
++function writePeerRequest(input: { to: string; channelOf?: string; sender?: unknown; reason?: "need_decision" | "interview_request" | "progress_update"; extra?: Record<string, unknown> }): { id: string; requestFile: string; replyFile: string } {
++	const channelDir = resolvePeerChannelDir(input.channelOf ?? input.to);
++	cleanup.push(channelDir);
++	ensureSupervisorChannelDir(channelDir);
++	const id = randomUUID();
++	const reason = input.reason ?? "need_decision";
++	const requestFile = path.join(channelDir, "requests", `${id}.json`);
++	fs.writeFileSync(requestFile, JSON.stringify({
++		type: "subagent.supervisor.request",
++		id,
++		createdAt: Date.now(),
++		reason,
++		message: "Please decide",
++		expectsReply: reason !== "progress_update",
++		orchestratorSessionId: input.to,
++		...(input.sender !== undefined ? { sender: input.sender } : {}),
++		...input.extra,
++	}));
++	return { id, requestFile, replyFile: path.join(channelDir, "replies", `${id}.json`) };
++}
++
++describe("peer sender verification", () => {
++	it("reads the sender and its parent chain from session headers only", () => {
++		const dir = tempDir();
++		const root = writeSession(dir);
++		const parent = writeSession(dir, { parentSession: root.file });
++		const fork = writeSession(dir, { parentSession: parent.file });
++
++		const plain = verified({ sessionFile: root.file, sessionId: "claimed-id", cwd: "/claimed" });
++		assert.equal(plain.sessionId, root.id);
++		assert.equal(plain.cwd, dir);
++		assert.deepEqual(plain.parents, []);
++		assert.equal(plain.rootReached, true);
++		assert.equal(plain.chainBreak, undefined);
++
++		const chained = verified({ sessionFile: fork.file });
++		assert.equal(chained.sessionId, fork.id);
++		assert.deepEqual(chained.parents, [
++			{ sessionId: parent.id, sessionFile: parent.file, cwd: dir },
++			{ sessionId: root.id, sessionFile: root.file, cwd: dir },
++		]);
++		assert.equal(chained.rootReached, true);
++	});
++
++	it("keeps a verified sender with a cut chain and names the cut", () => {
++		const dir = tempDir();
++		const orphan = verified({ sessionFile: writeSession(dir, { parentSession: path.join(dir, "gone.jsonl") }).file });
++		assert.deepEqual(orphan.parents, []);
++		assert.equal(orphan.rootReached, false);
++		assert.equal(orphan.chainBreak, "missing");
++
++		const broken = writeSession(dir, { header: "not json" });
++		assert.equal(verified({ sessionFile: writeSession(dir, { parentSession: broken.file }).file }).chainBreak, "unreadable");
++		assert.equal(verified({ sessionFile: writeSession(dir, { parentSession: "relative.jsonl" }).file }).chainBreak, "unreadable");
++		const badParent = writeSession(dir, { header: JSON.stringify({ type: "session", version: 3, id: "bad-parent", timestamp: "t", cwd: dir, parentSession: 42 }) });
++		const badLink = verified({ sessionFile: badParent.file });
++		assert.deepEqual([badLink.parents.length, badLink.rootReached, badLink.chainBreak], [0, false, "unreadable"]);
++
++		const a = path.join(dir, "a.jsonl");
++		const b = path.join(dir, "b.jsonl");
++		fs.writeFileSync(a, `${JSON.stringify({ type: "session", version: 3, id: "a", timestamp: "t", cwd: dir, parentSession: b })}\n`);
++		fs.writeFileSync(b, `${JSON.stringify({ type: "session", version: 3, id: "b", timestamp: "t", cwd: dir, parentSession: a })}\n`);
++		const cycle = verified({ sessionFile: a });
++		assert.deepEqual(cycle.parents.map((link) => link.sessionId), ["b"]);
++		assert.equal(cycle.chainBreak, "cycle");
++
++		let last = writeSession(dir);
++		for (let i = 0; i < MAX_PEER_PARENT_LINKS + 1; i++) last = writeSession(dir, { parentSession: last.file });
++		const long = verified({ sessionFile: writeSession(dir, { parentSession: last.file }).file });
++		assert.equal(long.parents.length, MAX_PEER_PARENT_LINKS);
++		assert.equal(long.chainBreak, "limit");
++		assert.equal(long.rootReached, false);
++		let atLimit = writeSession(dir, { header: JSON.stringify({ type: "session", version: 3, id: "bad-tail", timestamp: "t", cwd: dir, parentSession: 42 }) });
++		for (let i = 0; i < MAX_PEER_PARENT_LINKS - 1; i++) atLimit = writeSession(dir, { parentSession: atLimit.file });
++		const badTail = verified({ sessionFile: writeSession(dir, { parentSession: atLimit.file }).file });
++		assert.deepEqual([badTail.parents.length, badTail.rootReached, badTail.chainBreak], [MAX_PEER_PARENT_LINKS, false, "unreadable"]);
++	});
++
++	it("reads the files a path with .. after a symbolic link names, as the OS resolves it", () => {
++		const dir = tempDir();
++		const real = path.join(dir, "archive");
++		fs.mkdirSync(path.join(real, "sub"), { recursive: true });
++		fs.symlinkSync(path.join(real, "sub"), path.join(dir, "link"));
++		// Built by hand: path.join would normalize `link/..` away.
++		const viaLink = (file: string) => `${dir}/link/../${path.basename(file)}`;
++		const root = writeSession(real);
++		const sender = writeSession(real, { parentSession: viaLink(root.file) });
++
++		const named = verified({ sessionFile: viaLink(sender.file) });
++		assert.equal(named.sessionId, sender.id);
++		assert.equal(named.sessionFile, viaLink(sender.file));
++		assert.deepEqual(named.parents, [{ sessionId: root.id, sessionFile: viaLink(root.file), cwd: real }]);
++		assert.equal(named.rootReached, true);
++	});
++
++	it("bounds every sender field to 4096 characters, counted in code points", () => {
++		const exact = "\u{1F600}".repeat(4096);
++		const long = `${exact}tail`;
++		const sender: PeerSender = { sessionId: long, sessionFile: exact, cwd: long, parents: [{ sessionId: "p", sessionFile: long, cwd: exact }], rootReached: true };
++		const lines = peerSenderLines(sender);
++		assert.equal(lines[0], `Sender session: ${exact}…`);
++		assert.equal(lines[1], `Sender file: ${exact}`);
++		assert.equal(lines[2], `Sender cwd: ${exact}…`);
++		assert.equal(lines[lines.length - 1], `- p (file ${exact}…, cwd ${exact})`);
++	});
++
++	it("refuses a sender without a readable session file header", () => {
++		const dir = tempDir();
++		const session = writeSession(dir);
++		assert.match(refusal(undefined), /sender\.sessionFile is missing/);
++		assert.match(refusal("/a/b.jsonl"), /sender\.sessionFile is missing/);
++		assert.match(refusal({ sessionId: session.id }), /sender\.sessionFile is missing/);
++		assert.match(refusal({ sessionFile: path.relative(process.cwd(), session.file) }), /not an absolute path/);
++		assert.match(refusal({ sessionFile: session.file.replace(/\.jsonl$/, ".json") }), /not an absolute path/);
++		assert.match(refusal({ sessionFile: path.join(dir, "gone.jsonl") }), /does not exist/);
++		const subdir = path.join(dir, "dir.jsonl");
++		fs.mkdirSync(subdir);
++		assert.match(refusal({ sessionFile: subdir }), /not a regular file/);
++		assert.match(refusal({ sessionFile: writeSession(dir, { header: JSON.stringify({ type: "message", id: "x", cwd: dir }) }).file }), /session header/);
++		const empty = path.join(dir, "empty.jsonl");
++		fs.writeFileSync(empty, "");
++		assert.match(refusal({ sessionFile: empty }), /session header/);
++	});
++});
++
++describe("peer requests on the supervisor channel", () => {
++	it("takes a request with a verified sender as a card with a turn and an event, ignoring its own words", async () => {
++		const dir = tempDir();
++		const origin = writeSession(dir);
++		const fork = writeSession(dir, { parentSession: origin.file });
++		const { sessionId, channel, sent, events, entries, tools } = receiver();
++		const request = writePeerRequest({
++			to: sessionId,
++			sender: { sessionFile: fork.file, sessionId: "coordinator-claimed" },
++			extra: { runId: "run-claimed", agent: "coordinator-claimed", childIndex: 0, childTarget: "coordinator-claimed" },
++		});
++		try {
++			channel.start();
++			assert.equal(sent.length, 1);
++			const card = sent[0]!;
++			assert.equal(card.message.customType, PEER_REQUEST_MESSAGE_TYPE);
++			assert.deepEqual(card.options, { triggerTurn: true });
++			assert.match(card.message.content ?? "", new RegExp(`Sender session: ${fork.id}`));
++			assert.ok((card.message.content ?? "").includes(`- ${origin.id} (file ${origin.file}, cwd ${dir})`));
++			assert.doesNotMatch(card.message.content ?? "", /claimed/);
++			const peer = card.message.details?.peer as PeerSender;
++			assert.equal(peer.sessionId, fork.id);
++			assert.deepEqual(peer.parents.map((link) => link.sessionId), [origin.id]);
++			assert.equal(card.message.details?.runId, undefined);
++			assert.equal(card.message.details?.childTarget, undefined);
++
++			const event = events.find((candidate) => candidate.channel === SUBAGENT_PEER_REQUEST_EVENT);
++			assert.ok(event, "the code gets the peer request");
++			assert.equal(event.data.requestId, request.id);
++			assert.equal(event.data.message, "Please decide");
++			assert.equal(event.data.reason, "need_decision");
++			assert.equal(event.data.expectsReply, true);
++			assert.equal((event.data.sender as PeerSender).sessionId, fork.id);
++			assert.equal(events.some((candidate) => candidate.channel !== SUBAGENT_PEER_REQUEST_EVENT), false);
++			assert.equal(channel.pending.has(request.id), true);
++
++			await tools.find((tool) => tool.name === "subagent_supervisor")!.execute("call", { action: "reply", to: fork.id, message: "Go ahead" });
++			const reply = JSON.parse(fs.readFileSync(request.replyFile, "utf-8")) as { requestId?: string; message?: string };
++			assert.deepEqual([reply.requestId, reply.message], [request.id, "Go ahead"]);
++			assert.equal(fs.existsSync(request.requestFile), false);
++			const entry = entries.find((candidate) => candidate.customType === SUPERVISOR_REPLY_ENTRY_TYPE);
++			assert.deepEqual(entry?.data.peer, { sessionId: fork.id, sessionFile: fork.file });
++			assert.throws(() => channel.reply({ runId: "run-claimed", replyTo: request.id, message: "x" }), /No pending supervisor request/);
++		} finally {
++			channel.dispose();
++		}
++	});
++
++	it("never takes a peer from a child request, whatever it says", () => {
++		const { sessionId, channel, sent, events } = receiver();
++		const claimed = { sessionId: "claimed-peer", sessionFile: "/claimed/peer.jsonl", cwd: "/claimed", parents: [], rootReached: true };
++		const child = { runId: `run-${randomUUID()}`, agent: "worker", childIndex: 0, peer: claimed };
++		const waiting = writePeerRequest({ to: sessionId, extra: child });
++		const progress = writePeerRequest({ to: sessionId, reason: "progress_update", extra: child });
++		try {
++			channel.start();
++			assert.equal(events.some((candidate) => candidate.channel === SUBAGENT_PEER_REQUEST_EVENT), false);
++			assert.equal(sent.length, 1);
++			const card = sent[0]!;
++			assert.notEqual(card.message.customType, PEER_REQUEST_MESSAGE_TYPE);
++			assert.equal(card.message.details?.peer, undefined);
++			assert.equal(card.message.details?.agent, "worker");
++			assert.doesNotMatch(card.message.content ?? "", /claimed/);
++			assert.equal(channel.pending.get(waiting.id)?.peer, undefined);
++			assert.equal(fs.existsSync(progress.requestFile), false);
++		} finally {
++			channel.dispose();
++		}
++	});
++
++	it("leaves a request addressed to another session untouched", () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const { sessionId, channel, sent, events } = receiver();
++		const foreign = writePeerRequest({ to: `session-${randomUUID()}`, channelOf: sessionId, sender: { sessionFile: sender.file } });
++		try {
++			channel.start();
++			assert.equal(sent.length, 0);
++			assert.equal(events.length, 0);
++			assert.equal(fs.existsSync(foreign.requestFile), true);
++			assert.equal(fs.existsSync(foreign.replyFile), false);
++			assert.equal(channel.hasPendingRequests(), false);
++		} finally {
++			channel.dispose();
++		}
++	});
++
++	it("refuses a request whose sender is not verified without showing it to the model or the code", () => {
++		const dir = tempDir();
++		const { sessionId, channel, sent, events } = receiver();
++		const waiting = writePeerRequest({ to: sessionId, sender: { sessionFile: path.join(dir, "gone.jsonl") } });
++		const progress = writePeerRequest({ to: sessionId, sender: {}, reason: "progress_update" });
++		try {
++			channel.start();
++			assert.equal(sent.length, 0);
++			assert.equal(events.length, 0);
++			assert.equal(fs.existsSync(waiting.requestFile), false);
++			const reply = JSON.parse(fs.readFileSync(waiting.replyFile, "utf-8")) as { message?: string };
++			assert.match(reply.message ?? "", /^Request refused: the sender session could not be verified: the sender session file does not exist/);
++			assert.equal(fs.existsSync(progress.requestFile), false);
++			assert.equal(fs.existsSync(progress.replyFile), false);
++			assert.equal(channel.hasPendingRequests(), false);
++		} finally {
++			channel.dispose();
++		}
++	});
++
++	it("gives a verified progress update to the code only", () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const { sessionId, channel, sent, events } = receiver();
++		const progress = writePeerRequest({ to: sessionId, sender: { sessionFile: sender.file }, reason: "progress_update" });
++		try {
++			channel.start();
++			assert.equal(sent.length, 0);
++			assert.equal(events.length, 1);
++			assert.equal(events[0]!.channel, SUBAGENT_PEER_REQUEST_EVENT);
++			assert.equal(events[0]!.data.expectsReply, false);
++			assert.equal(events[0]!.data.expiresAt, undefined);
++			assert.equal((events[0]!.data.sender as PeerSender).sessionId, sender.id);
++			assert.equal(fs.existsSync(progress.requestFile), false);
++		} finally {
++			channel.dispose();
++		}
++	});
++});
 diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
---- a/test/unit/rpc.test.ts	2026-12-24 10:33:29.412006972 +0000
-+++ b/test/unit/rpc.test.ts	2026-12-24 12:32:04.341331796 +0000
+--- a/test/unit/rpc.test.ts	2026-12-24 16:46:40.238589487 +0000
++++ b/test/unit/rpc.test.ts	2026-12-24 16:46:41.142610987 +0000
 @@ -117,6 +117,62 @@
  			(reply as { data: { capabilities?: { statusProjection?: unknown } } }).data.capabilities?.statusProjection,
  			{ version: 1, untargeted: "in-memory-when-ready", targeted: "executor" },
@@ -3068,7 +3941,7 @@ diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
  
 diff -ruN -x .git a/test/unit/run-activity.test.ts b/test/unit/run-activity.test.ts
 --- a/test/unit/run-activity.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/run-activity.test.ts	2026-12-24 10:33:30.556034778 +0000
++++ b/test/unit/run-activity.test.ts	2026-12-24 16:46:41.146611082 +0000
 @@ -0,0 +1,114 @@
 +import assert from "node:assert/strict";
 +import { describe, it } from "node:test";
@@ -3185,8 +4058,8 @@ diff -ruN -x .git a/test/unit/run-activity.test.ts b/test/unit/run-activity.test
 +  });
 +});
 diff -ruN -x .git a/test/unit/run-status.test.ts b/test/unit/run-status.test.ts
---- a/test/unit/run-status.test.ts	2026-12-24 10:33:29.412006972 +0000
-+++ b/test/unit/run-status.test.ts	2026-12-24 10:33:30.556034778 +0000
+--- a/test/unit/run-status.test.ts	2026-12-24 16:46:40.242589583 +0000
++++ b/test/unit/run-status.test.ts	2026-12-24 16:46:41.146611082 +0000
 @@ -1739,3 +1739,132 @@
  		}
  	});
@@ -3322,7 +4195,7 @@ diff -ruN -x .git a/test/unit/run-status.test.ts b/test/unit/run-status.test.ts
 +});
 diff -ruN -x .git a/test/unit/runner-cache-tokens.test.ts b/test/unit/runner-cache-tokens.test.ts
 --- a/test/unit/runner-cache-tokens.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/runner-cache-tokens.test.ts	2026-12-24 10:33:30.556034778 +0000
++++ b/test/unit/runner-cache-tokens.test.ts	2026-12-24 16:46:41.146611082 +0000
 @@ -0,0 +1,166 @@
 +import assert from "node:assert/strict";
 +import * as fs from "node:fs";
@@ -3491,8 +4364,8 @@ diff -ruN -x .git a/test/unit/runner-cache-tokens.test.ts b/test/unit/runner-cac
 +  });
 +});
 diff -ruN -x .git a/test/unit/schemas.test.ts b/test/unit/schemas.test.ts
---- a/test/unit/schemas.test.ts	2026-12-24 10:33:29.412006972 +0000
-+++ b/test/unit/schemas.test.ts	2026-12-24 10:33:30.556034778 +0000
+--- a/test/unit/schemas.test.ts	2026-12-24 16:46:40.242589583 +0000
++++ b/test/unit/schemas.test.ts	2026-12-24 16:46:41.146611082 +0000
 @@ -379,7 +379,7 @@
  		const viewSchema = SubagentParams?.properties?.view;
  		assert.ok(viewSchema, "view schema should exist");
@@ -3527,7 +4400,7 @@ diff -ruN -x .git a/test/unit/schemas.test.ts b/test/unit/schemas.test.ts
  		assert.equal(serialized.split("Evidence policy;").length - 1, 1);
 diff -ruN -x .git a/test/unit/session-turns.test.ts b/test/unit/session-turns.test.ts
 --- a/test/unit/session-turns.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/session-turns.test.ts	2026-12-24 10:33:30.556034778 +0000
++++ b/test/unit/session-turns.test.ts	2026-12-24 16:46:41.146611082 +0000
 @@ -0,0 +1,424 @@
 +import assert from "node:assert/strict";
 +import * as fs from "node:fs";
@@ -3953,9 +4826,57 @@ diff -ruN -x .git a/test/unit/session-turns.test.ts b/test/unit/session-turns.te
 +    assert.throws(() => readSessionTurns(link), /not a regular file/);
 +  });
 +});
+diff -ruN -x .git a/test/unit/supervisor-ui.test.ts b/test/unit/supervisor-ui.test.ts
+--- a/test/unit/supervisor-ui.test.ts	2026-12-24 16:46:40.250589772 +0000
++++ b/test/unit/supervisor-ui.test.ts	2026-12-24 19:20:33.494199733 +0000
+@@ -134,4 +134,44 @@
+ 		assert.match(text, /END_INTERVIEW/);
+ 		assert.doesNotMatch(text, /\[truncated\]/);
+ 	});
++
++	it("keeps every peer sender field whole when expanded", () => {
++		const long = (name: string) => `/tmp/${"dir ".repeat(150)}END_${name}`;
++		const peer = {
++			sessionId: "peer-sender",
++			sessionFile: long("SENDER_FILE"),
++			cwd: long("SENDER_CWD"),
++			parents: [
++				{ sessionId: "parent-near", sessionFile: long("NEAR_FILE"), cwd: long("NEAR_CWD") },
++				{ sessionId: "parent-root", sessionFile: long("ROOT_FILE"), cwd: long("ROOT_CWD") },
++			],
++			rootReached: true,
++		};
++		const request = renderRequest({ id: "request-peer", reason: "need_decision", expectsReply: true, peer }, "Please decide", 120, true).join("\n");
++		for (const marker of ["SENDER_FILE", "SENDER_CWD", "NEAR_FILE", "NEAR_CWD", "ROOT_FILE", "ROOT_CWD"]) assert.match(request, new RegExp(`END_${marker}`));
++		assert.match(request, /parent-near/);
++		assert.match(request, /parent-root/);
++		assert.doesNotMatch(request, /\[truncated\]/);
++
++		const reply = renderReply({
++			requestId: "request-peer",
++			runId: "",
++			agent: "",
++			childIndex: -1,
++			peer: { sessionId: long("REPLY_ID"), sessionFile: long("REPLY_FILE") },
++			message: "Go ahead",
++			createdAt: 1,
++		}).join("\n");
++		assert.match(reply, /END_REPLY_ID/);
++		assert.match(reply, /END_REPLY_FILE/);
++		assert.doesNotMatch(reply, /\[truncated\]/);
++	});
++
++	it("bounds peer sender fields in a collapsed card", () => {
++		const peer = { sessionId: "peer-sender", sessionFile: `/tmp/${"x".repeat(600)}END_FILE`, cwd: "/tmp", parents: [], rootReached: true };
++		const text = renderRequest({ id: "request-peer-collapsed", reason: "need_decision", expectsReply: true, peer }, "Please decide", 120, false).join("\n");
++		assert.match(text, /peer-sender/);
++		assert.match(text, /\[truncated\]/);
++		assert.doesNotMatch(text, /END_FILE/);
++	});
+ });
 diff -ruN -x .git a/test/unit/web-peer-open.test.ts b/test/unit/web-peer-open.test.ts
---- a/test/unit/web-peer-open.test.ts	2026-12-24 12:29:09.125549870 +0000
-+++ b/test/unit/web-peer-open.test.ts	2026-12-24 15:08:45.195724781 +0000
+--- a/test/unit/web-peer-open.test.ts	2026-12-24 16:46:41.038608513 +0000
++++ b/test/unit/web-peer-open.test.ts	2026-12-24 16:46:41.146611082 +0000
 @@ -112,7 +112,7 @@
      let persisted = 0;
      const persist = () => {
