@@ -10,13 +10,13 @@ Patched build of [pi-subagents](https://github.com/nicobailon/pi-subagents), dis
 The versions of this recipe and the releases it requires are listed only here; the rest of this README refers to this section. They come from `upstream.ref`, `upstream.patch` and `upstream.patch_width` of `build.yaml`, and the `TAG4REL` command of the root `README.md` names the same tag.
 
 - Upstream: `v0.69.0`.
-- Release: package version `0.69.0-p009`, tag `pi-subagents-v0.69.0p009`, asset `pi-subagents-0_69_0-p009.tgz`.
-- Pull requests and manual builds: `0.69.0-p009.dev.<run>.<attempt>` in the shared `v999` draft.
+- Release: package version `0.69.0-p010`, tag `pi-subagents-v0.69.0p010`, asset `pi-subagents-0_69_0-p010.tgz`.
+- Pull requests and manual builds: `0.69.0-p010.dev.<run>.<attempt>` in the shared `v999` draft.
 - Requires Pi `0.85.1`; PI WEB hosting needs `@raven428/pi-web` `1.202609.0-p025` or later of the [`pi-web` recipe](../pi-web/README.md#versions), running on Pi of the [`pi` recipe](../pi/README.md#versions) `p003` or later.
 - Asset URL for the commands of this README:
 
 ```bash
-PI_SUBAGENTS_URL='https://github.com/megalomania428/update-graves/releases/download/pi-subagents-v0.69.0p009/pi-subagents-0_69_0-p009.tgz'
+PI_SUBAGENTS_URL='https://github.com/megalomania428/update-graves/releases/download/pi-subagents-v0.69.0p010/pi-subagents-0_69_0-p010.tgz'
 ```
 
 ## Installation
@@ -120,9 +120,18 @@ Then add the absolute path `<npm root -g>/@raven428/pi-subagents` to `packages` 
     - The receiver reads the sender only from session file headers: id and cwd from the header of `sender.sessionFile`, then the `parentSession` chain up to a session without a parent, nearest first. What the request says of its sender, run or child is never read or shown.
     - A chain cut by a missing or unreadable file, a cycle or 32 links ends with `rootReached: false` and `chainBreak` (`missing`, `unreadable`, `cycle`, `limit`); the request is still taken.
     - A request whose sender file is not an absolute `.jsonl` path of a regular file starting with a session header is removed; one waiting for a reply gets `Request refused: the sender session could not be verified: <reason>`.
-    - A taken request waiting for a reply is the card `subagent_peer_request` with a model turn, naming the sender, its file, cwd and parent sessions; `subagent_supervisor` `reply` answers it into the same channel. Every taken request, progress updates without a card included, is emitted as `subagent:peer-request` (`events.peerRequest` and `capabilities.peerRequests` of `ping`) with `requestId`, `reason`, `message`, `interview`, `expectsReply`, `expiresAt` and `sender: { sessionId, sessionFile, cwd, parents, rootReached, chainBreak }`.
+    - A taken request waiting for a reply is the card `subagent_peer_request` with a model turn, naming the sender, its file, cwd and parent sessions; `subagent_supervisor` `reply` answers it into the same channel.
+    - Every taken request but code messages and notes, progress updates without a card included, is emitted as `subagent:peer-request` (`events.peerRequest`, `capabilities.peerRequests` of `ping`).
+      - It has `requestId`, `reason`, `message`, `interview`, `expectsReply`, `expiresAt` and `sender: { sessionId, sessionFile, cwd, parents, rootReached, chainBreak }`.
     - Child-safe fanout does not take them, and on macOS a session takes them only while its channel polls, so an idle session there may not take one until it polls again.
     - The sender is the session whose file the request names: the check proves that the file exists and starts with a session header, not that the writer is that session, so any process of the same user can name any session file it knows.
+  - Peer code messages: RPC `peerMessage` and `peerNote` queue a peer request for the session `to` and answer `{ requestId }` without waiting; models have no tool for them (`capabilities.peerMessages`).
+    - The sender's session file is written out first if Pi has not written it; a session without one is refused. A request is at most 64 KiB, and a closed session takes it when it opens again.
+    - A session closed before Pi wrote its file never opens again, so a request to it stays queued.
+    - A queued request is lost if the sender's file is gone when it is taken, as after archiving or deleting that session, or if the temp root of the channels is cleaned.
+    - A message (`message`, optional JSON `data`) is only the event `subagent:peer-message` (`events.peerMessage`) with `kind: "message"`, the text, `data` and the verified `sender`: no card, no turn.
+    - A note (`text`, `level` `info`, `warning` or `error`, `details`) is the `custom` entry `pi-subagents.peer-note` with `data.notice`, never sent to the model; the terminal draws it, PI WEB shows a notice card.
+    - The note's `details` start with the verified sender, the receiver writes out its own session file first when it can, and the event comes with `kind: "note"` and `entryId`.
 
 ## Tests
 
