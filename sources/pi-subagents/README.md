@@ -121,8 +121,10 @@ Then add the absolute path `<npm root -g>/@raven428/pi-subagents` to `packages` 
     - A chain cut by a missing or unreadable file, a cycle or 32 links ends with `rootReached: false` and `chainBreak` (`missing`, `unreadable`, `cycle`, `limit`); the request is still taken.
     - A request whose sender file is not an absolute `.jsonl` path of a regular file starting with a session header is removed; one waiting for a reply gets `Request refused: the sender session could not be verified: <reason>`.
     - A taken request waiting for a reply is the card `subagent_peer_request` with a model turn, naming the sender, its file, cwd and parent sessions; `subagent_supervisor` `reply` answers it into the same channel.
+      - A busy receiver gets the card as a follow-up once the work under way ends, and a request without `expiresAt` waits for its reply however long that takes.
+      - A card that Stop dropped from Pi's queue goes into the history without a turn once the session settles; the model sees it with the next prompt.
     - Every taken request but code messages and notes, progress updates without a card included, is emitted as `subagent:peer-request` (`events.peerRequest`, `capabilities.peerRequests` of `ping`).
-      - It has `requestId`, `reason`, `message`, `interview`, `expectsReply`, `expiresAt` and `sender: { sessionId, sessionFile, cwd, parents, rootReached, chainBreak }`.
+      - It has `requestId`, `reason`, `message`, `interview`, `expectsReply`, `expiresAt` when the request has one and `sender: { sessionId, sessionFile, cwd, parents, rootReached, chainBreak }`.
     - Child-safe fanout does not take them, and on macOS a session takes them only while its channel polls, so an idle session there may not take one until it polls again.
     - The sender is the session whose file the request names: the check proves that the file exists and starts with a session header, not that the writer is that session, so any process of the same user can name any session file it knows.
   - Peer code messages: RPC `peerMessage` and `peerNote` queue a peer request for the session `to` and answer `{ requestId }` without waiting; models have no tool for them (`capabilities.peerMessages`).
@@ -132,6 +134,13 @@ Then add the absolute path `<npm root -g>/@raven428/pi-subagents` to `packages` 
     - A message (`message`, optional JSON `data`) is only the event `subagent:peer-message` (`events.peerMessage`) with `kind: "message"`, the text, `data` and the verified `sender`: no card, no turn.
     - A note (`text`, `level` `info`, `warning` or `error`, `details`) is the `custom` entry `pi-subagents.peer-note` with `data.notice`, never sent to the model; the terminal draws it, PI WEB shows a notice card.
     - The note's `details` start with the verified sender, the receiver writes out its own session file first when it can, and the event comes with `kind: "note"` and `entryId`.
+  - Peer questions: RPC `peerAsk` (`to`, `reason`, `message`, optional `interview`) asks the model of the session `to` and answers `{ requestId }` without waiting (`capabilities.peerAsks`).
+    - `reason` is `need_decision` or `interview_request`; only an interview may leave out `message`.
+    - It is a peer request waiting for a reply, without `expiresAt`, with the checks and limits of code messages; models have no tool for asking and answer with `subagent_supervisor` `reply`.
+    - The asking runtime checks for the reply every 250 ms, emits `subagent:peer-reply` (`events.peerReply`) once and removes the file.
+      - The event has `requestId`, `to`, `reason`, `status` (`replied` or `refused`), `message` and, unless refused, an interview's `structuredReply` or `structuredReplyParseError`.
+    - A reply that comes after the asking runtime reloaded or closed stays in the channel without an event; a PI WEB hosted child and child-safe fanout never reply.
+    - On macOS an idle peer takes a question only while its channel is polled; while a question waits, the end-of-turn drain of a peer without UI does not wait for background work.
 
 ## Tests
 

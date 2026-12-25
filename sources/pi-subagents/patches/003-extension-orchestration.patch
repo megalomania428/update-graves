@@ -1,6 +1,6 @@
 diff -ruN -x .git a/docs/configuration.md b/docs/configuration.md
---- a/docs/configuration.md	2026-12-25 04:19:30.025999229 +0000
-+++ b/docs/configuration.md	2026-12-25 04:19:30.126001616 +0000
+--- a/docs/configuration.md	2026-12-25 07:41:01.239758017 +0000
++++ b/docs/configuration.md	2026-12-25 07:41:01.355760827 +0000
 @@ -522,7 +522,8 @@
      "stopRun": "auto",
      "steerRun": "auto",
@@ -21,39 +21,41 @@ diff -ruN -x .git a/docs/configuration.md b/docs/configuration.md
  
  ```json
 diff -ruN -x .git a/docs/extension-api.md b/docs/extension-api.md
---- a/docs/extension-api.md	2026-12-25 04:19:29.093976986 +0000
-+++ b/docs/extension-api.md	2026-12-25 05:19:57.143169502 +0000
+--- a/docs/extension-api.md	2026-12-25 07:41:00.335736111 +0000
++++ b/docs/extension-api.md	2026-12-25 09:02:26.775862038 +0000
 @@ -114,7 +114,7 @@
  });
  ```
  
 -The RPC methods are `ping`, `status`, `manage`, `spawn`, `steer`, `interrupt`, `stop`, and `resume`. `status`, `manage`, `steer`, `interrupt`, and `resume` reuse normal package-owned actions.
-+The RPC methods are `ping`, `status`, `manage`, `spawn`, `steer`, `interrupt`, `stop`, `resume`, `peerOpen`, `peerOpener`, `peerMessage`, and `peerNote`. `status`, `manage`, `steer`, `interrupt`, and `resume` reuse normal package-owned actions.
++The RPC methods are `ping`, `status`, `manage`, `spawn`, `steer`, `interrupt`, `stop`, `resume`, `peerOpen`, `peerOpener`, `peerMessage`, `peerNote`, and `peerAsk`. `status`, `manage`, `steer`, `interrupt`, and `resume` reuse normal package-owned actions.
  
  Method notes:
  
-@@ -123,6 +123,8 @@
+@@ -123,6 +123,9 @@
  - `steer` requires an async run `id` (plus optional child `index`) and a non-empty `message`; its reply preserves the normal acknowledged-delivery result. Optional `mode` values are `steer` (default), `follow_up`, and `auto`, and receipts include `deliveryStatus: "delivered" | "queued"`. RPC steering disables the direct tool's pause-and-revive recovery in every mode so an extension keeps authority over the exact child it spawned; `ping.capabilities.nonRecoveringSteer` advertises this guarantee.
  - `resume` requires a run target and non-empty `message`. It delegates to the existing revival path, which validates current-session ownership, persisted session/recovery metadata, stopped/live state, capability ceilings, and the exclusive session lease before returning the new async run details. Callers may request a `file-only` output path for the revived result without overriding its model, tools, or budgets. `ping.capabilities.resume` advertises this seam.
  - `stop` targets current-session top-level async runs through the stop control channel and records a `stopped` lifecycle instead of reporting a timeout.
 +- `peerOpen` (`message`, optional `cwd`) opens an independent top-level PI WEB session through the `peer.open` action and answers `text`, `sessionId`, `sessionFile`, and `cwd`; `peerOpener` answers `{ sessionId, sessionFile }` of the session that opened this one, or `null`. See [PI WEB peer sessions](tool-reference.md#pi-web-peer-sessions).
 +- `peerMessage` and `peerNote` queue a request of the code for the peer session `to` and answer `{ requestId }`. See [Peer code messages](tool-reference.md#peer-code-messages).
++- `peerAsk` (`to`, `reason`, `message`, optional `interview`) queues a question for the model of the peer session `to` and answers `{ requestId }`; the reply comes as `events.peerReply`. See [Peer questions](tool-reference.md#peer-questions).
  - `status` keeps targeted and rich requests on the executor-backed path. A request with no `id`, `runId`, `dir`, `index`, `view`, or `lines` may use the restored in-memory projections and a short summary; when the live state is missing, stale, session-mismatched, or not restored, it falls back to normal executor status. Status `view`, `lines`, and `index` are forwarded for targeted transcript/fleet requests. Successful replies retain `text`, `details`, `fleet`, and `asyncSnapshot`; the short summary intentionally omits canonical filesystem details, wait subscriptions, and budget annotations.
  
  Capability advertisements on `ping`:
-@@ -136,6 +138,9 @@
+@@ -136,6 +139,10 @@
  - `resume` — the revival seam described above.
  - `statusProjection: { version: 1, untargeted: "in-memory-when-ready", targeted: "executor" }` — untargeted status may use restored bounded projections; targeted or rich status remains executor-backed.
  - `fleetStatus: { version: 1 }` — successful `status` replies additionally include `data.fleet`.
 +- `peerOpen: { version: 1 }` — RPC `peerOpen` and `peerOpener` described above.
 +- `peerRequests: { version: 1 }` — the receiver takes peer requests with a sender verified from session file headers and emits them as `events.peerRequest`. See [Peer requests](tool-reference.md#peer-requests).
 +- `peerMessages: { version: 1 }` — RPC `peerMessage` and `peerNote`; the receiver emits both as `events.peerMessage`.
++- `peerAsks: { version: 1 }` — RPC `peerAsk`; the asking runtime emits the reply as `events.peerReply`.
  
  Structured delegation progress updates carry `runId` as soon as foreground execution allocates it, so a caller can retain the package-owned revival target even if its own tool turn is interrupted before the terminal response. Foreground `details.results[]` rows also include a numeric `index` that is unique within the run and stable across partial progress snapshots and the final result; use `(runId, index)` instead of row position to correlate single, counted parallel, and chain children.
  
 diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
---- a/docs/tool-reference.md	2026-12-25 04:19:30.029999325 +0000
-+++ b/docs/tool-reference.md	2026-12-25 06:49:15.292407612 +0000
+--- a/docs/tool-reference.md	2026-12-25 07:41:01.243758113 +0000
++++ b/docs/tool-reference.md	2026-12-25 10:07:46.835020413 +0000
 @@ -92,7 +92,7 @@
  |-------|------|---------|-------------|
  | `agent` | string | - | One direct child or agent-management target. Workflow child agents are set inside `runs.run` or `runs.all`. |
@@ -82,7 +84,7 @@ diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
  - Nested status shows the root/parent path, nested children, session/artifact paths when known, and nested control commands.
  - Inside child-safe fanout mode, bare `status` requires an id when no local foreground run is active, so children cannot enumerate unrelated top-level async runs.
  - Bare `interrupt` still targets only the visible top-level run; interrupting a nested run requires its explicit nested id.
-@@ -481,6 +483,61 @@
+@@ -481,6 +483,79 @@
  
  Inline status counts active current-session work and Herdr project panes. Use Herdr itself or the project-pane API to focus or close project panes.
  
@@ -113,8 +115,11 @@ diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
 +- A chain cut by a missing or unreadable file, a cycle or 32 links ends with `rootReached: false` and `chainBreak` (`missing`, `unreadable`, `cycle` or `limit`); the request is still taken.
 +- A request whose `sender.sessionFile` is not an absolute `.jsonl` path of a regular file starting with a session header is removed, and one waiting for a reply gets `Request refused: the sender session could not be verified: <reason>`.
 +- A taken request waiting for a reply is a visible card with a model turn that names the sender, its file, cwd and parent sessions; `subagent_supervisor({ action: "reply", replyTo })` answers it into `replies/` of the same channel, and `to` also takes the sender's session id. A progress update gets no card.
++  - A busy receiver gets the card once the work under way ends: it is queued as a follow-up and steers nothing.
++    - Stop of that work drops the queued card in Pi; once the session settles, the card goes into the history without a turn, and the model sees it with the next prompt.
++  - A request without `expiresAt` waits for its reply however long the receiver stays busy.
 +- Every taken request but the [code messages and notes](#peer-code-messages) is emitted on `pi.events` as `subagent:peer-request` (`ping` `events.peerRequest`, `capabilities.peerRequests`).
-+  - It has `requestId`, `reason`, `message`, `interview`, `expectsReply`, `expiresAt` when waiting for a reply and `sender: { sessionId, sessionFile, cwd, parents, rootReached, chainBreak }`.
++  - It has `requestId`, `reason`, `message`, `interview`, `expectsReply`, `expiresAt` when the request waits for a reply and has one, and `sender: { sessionId, sessionFile, cwd, parents, rootReached, chainBreak }`.
 +- Sessions that watch the whole channel root take peer requests: not child-safe fanout, and on macOS only while the channel polls, so an idle session there may not take a request until its channel polls again.
 +- The sender is the session whose file the request names: the check proves that this file exists and starts with a session header, not that the writer of the request is that session. Any process of the same user can name any session file it knows; what the check stops is a request naming its sender, run or child in other fields.
 +
@@ -141,12 +146,27 @@ diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
 +  - The receiver emits a note as `subagent:peer-message` too, with `kind: "note"`, the text as `message` and `entryId` of the entry when known.
 +- A receiver without this feature takes either as a plain progress update of a peer, emitted as `subagent:peer-request`.
 +
++## Peer questions
++
++The code of a session asks the model of a peer through RPC `peerAsk` (`ping` `capabilities.peerAsks`) and gets the reply as an event. Models have no tool for asking; the peer's model answers with `subagent_supervisor` `reply`.
++
++- `peerAsk` takes `to`, `reason` – `need_decision` or `interview_request` – a `message`, which only an interview may leave out, and an optional JSON object `interview`.
++- It queues a [peer request](#peer-requests) waiting for a reply and answers `{ requestId }` once the file is written, with the checks of `to`, of the caller's session file and of 64 KiB of [code messages](#peer-code-messages).
++- The request has no `expiresAt`: a busy peer takes it once the work under way ends, a closed one when it opens again.
++- The asking runtime checks for the reply every 250 ms, emits `subagent:peer-reply` (`ping` `events.peerReply`) once and removes the reply file.
++  - The event has `requestId`, `to`, `reason`, `status`, `message` and, for an interview that was not refused, `structuredReply` or `structuredReplyParseError` parsed as for `contact_supervisor`.
++  - `status` is `refused` when the peer could not verify the sender and answered `Request refused: …`, otherwise `replied`.
++- Only the runtime that asked watches for the reply: a reply that comes after it reloaded or closed stays in the channel without an event.
++- On macOS an idle peer takes the question only while its channel is polled, as any [peer request](#peer-requests).
++- While a question waits for its reply, the end-of-turn drain of a peer without UI (print mode) does not wait for its background work, as with any pending request.
++- A PI WEB hosted child has no `subagent_supervisor` tool and child-safe fanout takes no peer requests, so a question to either never gets a reply.
++
  ## Orca progress tabs (experimental observer)
  
  Orca progress tabs are a global, opt-in observer, not an agent runner. Enable them in the extension config:
 diff -ruN -x .git a/src/extension/control-notices.ts b/src/extension/control-notices.ts
---- a/src/extension/control-notices.ts	2026-12-25 04:19:29.121977655 +0000
-+++ b/src/extension/control-notices.ts	2026-12-25 04:19:30.126001616 +0000
+--- a/src/extension/control-notices.ts	2026-12-25 07:41:00.359736693 +0000
++++ b/src/extension/control-notices.ts	2026-12-25 07:41:01.359760924 +0000
 @@ -10,6 +10,8 @@
  	asyncDir?: string;
  	childIntercomTarget?: string;
@@ -166,8 +186,8 @@ diff -ruN -x .git a/src/extension/control-notices.ts b/src/extension/control-not
  }
  
 diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
---- a/src/extension/index.ts	2026-12-25 04:19:30.029999325 +0000
-+++ b/src/extension/index.ts	2026-12-25 05:20:03.699329419 +0000
+--- a/src/extension/index.ts	2026-12-25 07:41:01.243758113 +0000
++++ b/src/extension/index.ts	2026-12-25 09:02:31.399972275 +0000
 @@ -49,7 +49,10 @@
  import { registerSlashSubagentBridge } from "../slash/slash-bridge.ts";
  import { createNativeSupervisorChannel } from "../intercom/native-supervisor-channel.ts";
@@ -193,15 +213,29 @@ diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
  	}
  
  	pi.registerMessageRenderer<SlashMessageDetails>(SLASH_RESULT_TYPE, (message, options, theme) => {
-@@ -768,6 +773,7 @@
+@@ -768,6 +773,8 @@
  		getContext: () => state.lastUiContext,
  		execute: (id, params, signal, onUpdate, ctx) => executor.executePublic(id, params, signal, onUpdate, ctx),
  		state,
 +		supervisorReply: (input) => supervisorChannel.reply(input),
++		peerAsk: (input) => supervisorChannel.askPeer(input),
  	});
  
  
-@@ -1155,7 +1161,8 @@
+@@ -1145,8 +1152,12 @@
+ 		herdrStatusBridge.agentStarted();
+ 	});
+ 
++	pi.on("message_end", (event) => {
++		supervisorChannel.peerCardShown(event.message);
++	});
+ 	pi.on("agent_settled", () => {
+ 		resumeWidgetsAfterCompaction();
++		supervisorChannel.resendLostPeerCards();
+ 	});
+ 
+ 	pi.on("session_before_compact", (event) => {
+@@ -1155,7 +1166,8 @@
  
  	pi.on("session_compact", (event) => {
  		if (event.reason !== "manual") return;
@@ -212,8 +246,8 @@ diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
  		pi.sendMessage(
  			{
 diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
---- a/src/extension/rpc.ts	2026-12-25 04:19:29.121977655 +0000
-+++ b/src/extension/rpc.ts	2026-12-25 05:19:56.887163258 +0000
+--- a/src/extension/rpc.ts	2026-12-25 07:41:00.363736790 +0000
++++ b/src/extension/rpc.ts	2026-12-25 09:02:26.959866424 +0000
 @@ -7,6 +7,7 @@
  import { reconcileAsyncRun } from "../runs/background/stale-run-reconciler.ts";
  import type { SubagentParamsLike } from "../runs/foreground/subagent-executor.ts";
@@ -222,11 +256,12 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  import {
  	type AsyncJobStep,
  	type Details,
-@@ -15,13 +16,20 @@
+@@ -15,13 +16,21 @@
  	DIRS,
  	SUBAGENT_ASYNC_COMPLETE_EVENT,
  	SUBAGENT_CHILD_STATUS_EVENT,
 +	SUBAGENT_PEER_MESSAGE_EVENT,
++	SUBAGENT_PEER_REPLY_EVENT,
 +	SUBAGENT_PEER_REQUEST_EVENT,
  	SUBAGENT_PROCESS_TERMINAL_EVENT,
 +	SUBAGENT_SUPERVISOR_REQUEST_EVENT,
@@ -237,22 +272,22 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  import { readStatus } from "../shared/utils.ts";
  import { SubagentParams } from "./schemas.ts";
 +import { PEER_OPENER_TYPE } from "../web/peer-open.ts";
-+import { sendPeerRequest, type PeerDelivery } from "../intercom/native-supervisor-channel.ts";
++import { sendPeerRequest, type PeerRequestInput } from "../intercom/native-supervisor-channel.ts";
 +import { ensureSessionFileWritten } from "../intercom/peer-sender.ts";
 +import { isPeerNoteLevel } from "../intercom/supervisor-ui.ts";
  import { normalizePublicSubagentExecution } from "./public-execution.ts";
  import { ASYNC_STATUS_SNAPSHOT_KIND, ASYNC_STATUS_SNAPSHOT_VERSION, buildAsyncStatusSnapshotForState } from "../runs/background/async-status-snapshot.ts";
  import { isStoppableAsyncStatusStep, resolveAsyncStatusChild, stopStoppableAsyncStatusChildren, type ResolvedAsyncStatusChild } from "../runs/shared/child-identity.ts";
-@@ -31,7 +39,7 @@
+@@ -31,7 +40,7 @@
  export const SUBAGENT_RPC_READY_EVENT = "subagents:rpc:v1:ready";
  export const SUBAGENT_RPC_REPLY_EVENT_PREFIX = "subagents:rpc:v1:reply:";
  
 -export const SUBAGENT_RPC_METHODS = ["ping", "status", "manage", "spawn", "steer", "interrupt", "stop", "resume"] as const;
-+export const SUBAGENT_RPC_METHODS = ["ping", "status", "manage", "spawn", "steer", "interrupt", "stop", "resume", "reply", "peerOpen", "peerOpener", "peerMessage", "peerNote"] as const;
++export const SUBAGENT_RPC_METHODS = ["ping", "status", "manage", "spawn", "steer", "interrupt", "stop", "resume", "reply", "peerOpen", "peerOpener", "peerMessage", "peerNote", "peerAsk"] as const;
  export type SubagentRpcMethod = typeof SUBAGENT_RPC_METHODS[number];
  
  export interface SubagentRpcRequestEnvelope {
-@@ -172,7 +180,14 @@
+@@ -172,7 +181,14 @@
  	goal?: unknown;
  }
  
@@ -268,16 +303,18 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  
  function buildFleetStatus(
  	state: SubagentState | undefined,
-@@ -317,6 +332,8 @@
+@@ -317,6 +333,10 @@
  	now?: () => number;
  	/** Native live state, projected into the optional public fleet-status capability. */
  	state?: SubagentState;
 +	/** Answers a pending supervisor request (RPC `reply`); throws when there is no such request. */
 +	supervisorReply?: (input: SupervisorReplyInput) => { replyTo: string; runId: string; agent: string };
++	/** Queues a question of this session's code for a peer's model and watches for its reply (RPC `peerAsk`). */
++	peerAsk?: (input: PeerRequestInput & { senderFile: string }) => string;
  }
  
  class SubagentRpcError extends Error {
-@@ -400,6 +417,7 @@
+@@ -400,6 +420,7 @@
  	const output: StatusRpcParams = normalizeTargetParamsFromRecord(input);
  	if (input.view !== undefined) output.view = input.view as StatusRpcParams["view"];
  	if (input.lines !== undefined) output.lines = input.lines as number;
@@ -285,7 +322,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  	return output;
  }
  
-@@ -409,7 +427,8 @@
+@@ -409,7 +430,8 @@
  		|| params.dir !== undefined
  		|| params.index !== undefined
  		|| params.view !== undefined
@@ -295,7 +332,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
  function canUseInMemoryStatus(state: SubagentState | undefined, sessionId: string | undefined): state is SubagentState {
-@@ -456,6 +475,13 @@
+@@ -456,6 +478,14 @@
  			launchResolvedExtensions: { version: 1, source: "launch-resolved" },
  			runtimeAcknowledgedExtensions: { version: 1, source: "child-runtime", event: "subagent:acknowledge-extension" },
  			processTerminalProof: { version: 1, lifecycleArtifactVersion: SUBAGENT_LIFECYCLE_ARTIFACT_VERSION },
@@ -306,20 +343,22 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
 +			peerOpen: { version: 1 },
 +			peerRequests: { version: 1 },
 +			peerMessages: { version: 1 },
++			peerAsks: { version: 1 },
  		},
  		events: {
  			ready: SUBAGENT_RPC_READY_EVENT,
-@@ -464,6 +490,9 @@
+@@ -464,6 +494,10 @@
  			asyncComplete: SUBAGENT_ASYNC_COMPLETE_EVENT,
  			childStatus: SUBAGENT_CHILD_STATUS_EVENT,
  			processTerminal: SUBAGENT_PROCESS_TERMINAL_EVENT,
 +			supervisorRequest: SUBAGENT_SUPERVISOR_REQUEST_EVENT,
 +			peerRequest: SUBAGENT_PEER_REQUEST_EVENT,
 +			peerMessage: SUBAGENT_PEER_MESSAGE_EVENT,
++			peerReply: SUBAGENT_PEER_REPLY_EVENT,
  		},
  		session: sessionData(ctx),
  	};
-@@ -511,8 +540,19 @@
+@@ -511,8 +545,19 @@
  	return output;
  }
  
@@ -340,7 +379,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  	const normalized = normalizePublicSubagentExecution(input);
  	if (!normalized.ok) throw new SubagentRpcError("invalid_params", normalized.error);
  	if (normalized.params.action !== undefined) {
-@@ -521,7 +561,8 @@
+@@ -521,7 +566,8 @@
  	if (input.async === false) {
  		throw new SubagentRpcError("invalid_params", "RPC spawn only supports detached async launches; omit async or set async: true.");
  	}
@@ -350,7 +389,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
  function steerParams(params: unknown): SubagentParamsLike {
-@@ -550,12 +591,141 @@
+@@ -550,12 +596,162 @@
  		throw new SubagentRpcError("invalid_params", "RPC resume output must be a non-empty path.");
  	if (input.outputMode !== undefined && input.outputMode !== "file-only")
  		throw new SubagentRpcError("invalid_params", "RPC resume supports only file-only output mode.");
@@ -392,12 +431,6 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
 +	return opener;
 +}
 +
-+interface PeerRequestInput {
-+	to: string;
-+	message: string;
-+	delivery: PeerDelivery;
-+}
-+
 +function peerTarget(input: Record<string, unknown>, method: SubagentRpcMethod): string {
 +	if (typeof input.to !== "string" || !input.to.trim()) {
 +		throw new SubagentRpcError("invalid_params", `RPC ${method} requires a non-empty to.`);
@@ -409,22 +442,22 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
 +	return input.to;
 +}
 +
++function serializesAsJson(value: unknown): boolean {
++	try {
++		return JSON.stringify(value) !== undefined;
++	} catch {
++		return false;
++	}
++}
++
 +function peerMessageParams(params: unknown): PeerRequestInput {
 +	const input = assertRecordParams(params, "peerMessage");
 +	const to = peerTarget(input, "peerMessage");
 +	if (typeof input.message !== "string" || !input.message.trim()) {
 +		throw new SubagentRpcError("invalid_params", "RPC peerMessage requires a non-empty message.");
 +	}
-+	if (input.data !== undefined) {
-+		let serialized: string | undefined;
-+		try {
-+			serialized = JSON.stringify(input.data);
-+		} catch {
-+			serialized = undefined;
-+		}
-+		if (serialized === undefined) {
-+			throw new SubagentRpcError("invalid_params", "RPC peerMessage data must be serializable as JSON.");
-+		}
++	if (input.data !== undefined && !serializesAsJson(input.data)) {
++		throw new SubagentRpcError("invalid_params", "RPC peerMessage data must be serializable as JSON.");
 +	}
 +	const data = input.data !== undefined ? { data: input.data } : {};
 +	return { to, message: input.message, delivery: { kind: "message", ...data } };
@@ -447,11 +480,38 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
 +	return { to, message: input.text, delivery: { kind: "note", level, ...details } };
 +}
 +
++function peerAskParams(params: unknown): PeerRequestInput {
++	const input = assertRecordParams(params, "peerAsk");
++	const to = peerTarget(input, "peerAsk");
++	const reason = input.reason;
++	if (reason !== "need_decision" && reason !== "interview_request") {
++		throw new SubagentRpcError("invalid_params", "RPC peerAsk reason must be need_decision or interview_request.");
++	}
++	if (input.message !== undefined && typeof input.message !== "string") {
++		throw new SubagentRpcError("invalid_params", "RPC peerAsk message must be a string.");
++	}
++	const message = typeof input.message === "string" ? input.message.trim() : "";
++	// As for a child, only an interview may come without a text.
++	if (!message && reason !== "interview_request") {
++		throw new SubagentRpcError("invalid_params", "RPC peerAsk requires a non-empty message for need_decision.");
++	}
++	if (input.interview !== undefined && (!isRecord(input.interview) || !serializesAsJson(input.interview))) {
++		throw new SubagentRpcError("invalid_params", "RPC peerAsk interview must be an object serializable as JSON.");
++	}
++	const interview = input.interview !== undefined ? { interview: input.interview } : {};
++	return { to, message, ask: { reason, ...interview } };
++}
++
 +/**
 + * Queue a request of this session's code for a peer. The receiver reads the sender from the header of
 + * its session file, which Pi writes only with the first assistant message, so it is written out first.
 + */
-+function queuePeerRequest(ctx: ExtensionContext, method: SubagentRpcMethod, input: PeerRequestInput): { requestId: string } {
++function queuePeerRequest(
++	ctx: ExtensionContext,
++	method: SubagentRpcMethod,
++	input: PeerRequestInput,
++	send: (request: PeerRequestInput & { senderFile: string }) => string = sendPeerRequest,
++): { requestId: string } {
 +	const sessionFile = ctx.sessionManager.getSessionFile();
 +	if (!sessionFile) {
 +		throw new SubagentRpcError("no_active_session", `RPC ${method} needs a session with a session file; this one has none.`);
@@ -467,7 +527,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
 +		throw new SubagentRpcError("execution_failed", `The session file of this session could not be written out: ${sessionFile}`);
 +	}
 +	try {
-+		return { requestId: sendPeerRequest({ ...input, senderFile: sessionFile }) };
++		return { requestId: send({ ...input, senderFile: sessionFile }) };
 +	} catch (error) {
 +		const message = error instanceof Error ? error.message : String(error);
 +		throw new SubagentRpcError(/^Peer request is too large/.test(message) ? "invalid_params" : "execution_failed", message);
@@ -493,7 +553,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
  function stopAsyncRun(
-@@ -765,6 +935,18 @@
+@@ -765,6 +961,23 @@
  	if (request.method === "resume") {
  		return executeChecked(options, ctx, request.requestId, request.method, resumeParams(request.params));
  	}
@@ -509,12 +569,17 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
 +	if (request.method === "peerOpener") return peerOpenerData(ctx);
 +	if (request.method === "peerMessage") return queuePeerRequest(ctx, request.method, peerMessageParams(request.params));
 +	if (request.method === "peerNote") return queuePeerRequest(ctx, request.method, peerNoteParams(request.params));
++	if (request.method === "peerAsk") {
++		const input = peerAskParams(request.params);
++		if (!options.peerAsk) throw new SubagentRpcError("unsupported_method", "RPC peerAsk is not available in this runtime.");
++		return queuePeerRequest(ctx, request.method, input, options.peerAsk);
++	}
  	throw new SubagentRpcError("unsupported_method", `Unsupported subagent RPC method: ${String(request.method)}`);
  }
  
 diff -ruN -x .git a/src/extension/schemas.ts b/src/extension/schemas.ts
---- a/src/extension/schemas.ts	2026-12-25 04:19:30.029999325 +0000
-+++ b/src/extension/schemas.ts	2026-12-25 04:19:30.130001711 +0000
+--- a/src/extension/schemas.ts	2026-12-25 07:41:01.243758113 +0000
++++ b/src/extension/schemas.ts	2026-12-25 07:41:01.359760924 +0000
 @@ -304,12 +304,13 @@
  	index: Type.Optional(Type.Integer({ minimum: 0, description: "Zero-based child/transcript index." })),
  	childId: Type.Optional(Type.String({ minLength: 1, maxLength: 256, description: "Child-scoped stop identity." })),
@@ -533,8 +598,8 @@ diff -ruN -x .git a/src/extension/schemas.ts b/src/extension/schemas.ts
  	steeringRecovery: Type.Optional(Type.Boolean({ description: "steer: pause/revive after missed acknowledgment; default true in direct steer mode, forced false by extension RPC for exact ownership." })),
  	additional: Type.Optional(Type.Integer({ minimum: 1, description: "grant-spawn-budget: root interactive parent + native user confirmation only; total grants capped at original configured cap." })),
 diff -ruN -x .git a/src/extension/steering-notices.ts b/src/extension/steering-notices.ts
---- a/src/extension/steering-notices.ts	2026-12-25 04:19:29.121977655 +0000
-+++ b/src/extension/steering-notices.ts	2026-12-25 04:19:30.130001711 +0000
+--- a/src/extension/steering-notices.ts	2026-12-25 07:41:00.363736790 +0000
++++ b/src/extension/steering-notices.ts	2026-12-25 07:41:01.359760924 +0000
 @@ -7,6 +7,8 @@
  	source?: "async";
  	asyncDir?: string;
@@ -552,8 +617,8 @@ diff -ruN -x .git a/src/extension/steering-notices.ts b/src/extension/steering-n
 +	}, { triggerTurn: input.details.callerOwned !== true });
  }
 diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/native-supervisor-channel.ts
---- a/src/intercom/native-supervisor-channel.ts	2026-12-25 04:19:30.029999325 +0000
-+++ b/src/intercom/native-supervisor-channel.ts	2026-12-25 06:49:15.288407514 +0000
+--- a/src/intercom/native-supervisor-channel.ts	2026-12-25 07:41:01.243758113 +0000
++++ b/src/intercom/native-supervisor-channel.ts	2026-12-25 09:02:27.055868713 +0000
 @@ -2,13 +2,19 @@
  import * as fs from "node:fs";
  import * as path from "node:path";
@@ -563,7 +628,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  import { Type } from "typebox";
  import type { ChildSupervisorMetadata } from "../runs/shared/child-runtime-config.ts";
 -import { INTERCOM_DETACH_REQUEST_EVENT, POLL_INTERVAL_MS, TEMP_ROOT_DIR, type ControlEvent, type IntercomEventBus, type SubagentState } from "../shared/types.ts";
-+import { INTERCOM_DETACH_REQUEST_EVENT, POLL_INTERVAL_MS, SUBAGENT_PEER_MESSAGE_EVENT, SUBAGENT_PEER_REQUEST_EVENT, SUBAGENT_SUPERVISOR_REQUEST_EVENT, TEMP_ROOT_DIR, type ControlEvent, type IntercomEventBus, type SubagentState } from "../shared/types.ts";
++import { INTERCOM_DETACH_REQUEST_EVENT, POLL_INTERVAL_MS, SUBAGENT_PEER_MESSAGE_EVENT, SUBAGENT_PEER_REPLY_EVENT, SUBAGENT_PEER_REQUEST_EVENT, SUBAGENT_SUPERVISOR_REQUEST_EVENT, TEMP_ROOT_DIR, type ControlEvent, type IntercomEventBus, type SubagentState } from "../shared/types.ts";
  import { writeAtomicJson } from "../shared/atomic-json.ts";
  import { shouldUseNativeFsWatch } from "../shared/watch-strategy.ts";
 +import { ensureSessionFileWritten, peerSenderLines, verifyPeerSender, type PeerSender } from "./peer-sender.ts";
@@ -576,7 +641,16 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	SUPERVISOR_REQUEST_MESSAGE_TYPE,
  	SUPERVISOR_REPLY_ENTRY_TYPE,
  	supervisorReplyHint,
-@@ -35,6 +41,7 @@
+@@ -24,6 +30,8 @@
+ const DEFAULT_ASK_TIMEOUT_MS = 10 * 60 * 1000;
+ const CHANNEL_POLL_MS = Math.min(POLL_INTERVAL_MS, 500);
+ const CHANNEL_SAFETY_POLL_MS = 5000;
++// As often as a child waiting for its supervisor's reply looks.
++const PEER_REPLY_POLL_MS = 250;
+ const STALE_EMPTY_CHANNEL_AGE_MS = 60 * 1000;
+ const STALE_EMPTY_CHANNEL_CLEANUP_INTERVAL_MS = 60 * 1000;
+ const MAX_SUPERVISOR_REQUEST_CORRELATIONS = 256;
+@@ -35,6 +43,7 @@
  export type SupervisorRequestObserver = (request: { id: string; reason: SupervisorReason }) => void;
  
  let supervisorRequestObserver: SupervisorRequestObserver | undefined;
@@ -584,7 +658,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  
  /** The host of this child session wants to learn of its waiting requests; `undefined` removes the observer. */
  export function setSupervisorRequestObserver(observer: SupervisorRequestObserver | undefined): void {
-@@ -57,6 +64,12 @@
+@@ -57,6 +66,12 @@
  	toolCallId?: string;
  	childTarget?: string;
  	interview?: unknown;
@@ -597,7 +671,16 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  }
  
  interface PendingSupervisorRequest extends SupervisorRequest {
-@@ -98,6 +111,8 @@
+@@ -75,6 +90,8 @@
+ 	requestId: string;
+ 	createdAt: number;
+ 	message: string;
++	/** Set on the refusal of a peer request whose sender could not be verified. */
++	refused?: true;
+ }
+ 
+ interface ContactSupervisorParams {
+@@ -98,6 +115,8 @@
  	/** Retained scheduled states for the current runtime owner, never foreign owners. */
  	getCurrentOwnerStates?: () => Iterable<SubagentState>;
  	platform?: NodeJS.Platform;
@@ -606,7 +689,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	watch?: SupervisorWatch;
  	timers?: Pick<typeof globalThis, "setInterval" | "clearInterval" | "setImmediate" | "clearImmediate">;
  }
-@@ -128,6 +143,63 @@
+@@ -128,6 +147,69 @@
  	fs.mkdirSync(path.join(channelDir, REPLIES_DIR), { recursive: true, mode: 0o700 });
  }
  
@@ -620,16 +703,20 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +	| { kind: "message"; data?: unknown }
 +	| { kind: "note"; level: PeerNoteLevel; details?: string };
 +
++/** A question of a peer's code to the receiver's model, which answers it with `subagent_supervisor` `reply`. */
++interface PeerAsk {
++	reason: "need_decision" | "interview_request";
++	interview?: unknown;
++}
++
++/** A request of this session's code for a peer: a message or note without a reply, or a question to its model. */
++export type PeerRequestInput = { to: string; message: string } & ({ delivery: PeerDelivery } | { ask: PeerAsk });
++
 +/**
 + * Queue a request of this session's code in the channel of the peer session `to` and answer its id.
 + * Nothing waits: a closed session takes it when it opens again, unless it closed before Pi wrote its file.
 + */
-+export function sendPeerRequest(input: {
-+	to: string;
-+	senderFile: string;
-+	message: string;
-+	delivery: PeerDelivery;
-+}): string {
++export function sendPeerRequest(input: PeerRequestInput & { senderFile: string }): string {
 +	const requestId = randomUUID();
 +	// Strictly increasing, so that a receiver taking several at once keeps the order they were sent in.
 +	lastPeerRequestCreatedAt = Math.max(Date.now(), lastPeerRequestCreatedAt + 1);
@@ -637,12 +724,14 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +		type: "subagent.supervisor.request",
 +		id: requestId,
 +		createdAt: lastPeerRequestCreatedAt,
-+		reason: "progress_update",
++		reason: "ask" in input ? input.ask.reason : "progress_update",
 +		message: input.message,
-+		expectsReply: false,
++		// A question has no `expiresAt`: it waits for its reply however long the receiver stays busy.
++		expectsReply: "ask" in input,
 +		orchestratorSessionId: input.to,
 +		sender: { sessionFile: input.senderFile },
-+		peerDelivery: input.delivery,
++		...("ask" in input && input.ask.interview !== undefined ? { interview: input.ask.interview } : {}),
++		...("delivery" in input ? { peerDelivery: input.delivery } : {}),
 +	};
 +	// Measured as `writeAtomicJson` writes the file.
 +	const serialized = JSON.stringify(request, null, 2);
@@ -670,7 +759,27 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  function requestPath(channelDir: string, requestId: string): string {
  	return path.join(channelDir, REQUESTS_DIR, `${safeSegment(requestId)}.json`);
  }
-@@ -293,10 +365,35 @@
+@@ -136,6 +218,19 @@
+ 	return path.join(channelDir, REPLIES_DIR, `${safeSegment(requestId)}.json`);
+ }
+ 
++/** The reply in `file` to the request `requestId`; nothing while there is no such reply. */
++function readPeerReply(file: string, requestId: string): SupervisorReply | undefined {
++	// A stat while the reply is not there yet; the file is read only once it exists.
++	if (!fs.existsSync(file)) return undefined;
++	try {
++		const parsed = JSON.parse(fs.readFileSync(file, "utf-8")) as Partial<SupervisorReply>;
++		if (parsed.type !== "subagent.supervisor.reply" || parsed.requestId !== requestId || typeof parsed.message !== "string") return undefined;
++		return parsed as SupervisorReply;
++	} catch {
++		return undefined;
++	}
++}
++
+ function reasonHeading(reason: SupervisorReason): string {
+ 	if (reason === "interview_request") return "Subagent requests a structured supervisor interview.";
+ 	if (reason === "progress_update") return "Subagent progress update.";
+@@ -293,10 +388,35 @@
  		if (typeof parsed.id !== "string" || !parsed.id) return undefined;
  		if (parsed.reason !== "need_decision" && parsed.reason !== "interview_request" && parsed.reason !== "progress_update") return undefined;
  		if (typeof parsed.message !== "string" || (!parsed.message.trim() && parsed.reason !== "interview_request")) return undefined;
@@ -706,7 +815,16 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  			channelDir,
  			requestFile: file,
  		};
-@@ -499,10 +596,33 @@
+@@ -458,6 +578,8 @@
+ function requestExpiresAt(request: SupervisorRequest, now: number): number {
+ 	const expiresAt = (request as { expiresAt?: unknown }).expiresAt;
+ 	if (typeof expiresAt === "number" && Number.isFinite(expiresAt)) return expiresAt;
++	// A peer's question waits for its reply however long the receiver stays busy.
++	if (request.sender !== undefined) return Number.POSITIVE_INFINITY;
+ 	return Number.isFinite(request.createdAt) ? request.createdAt + askTimeoutMs() : now;
+ }
+ 
+@@ -499,10 +621,33 @@
  
  function formatPendingLine(request: PendingSupervisorRequest): string {
  	const replyHint = request.expectsReply ? ` Reply: ${supervisorReplyHint(request.id)}` : "";
@@ -741,7 +859,22 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	const lines = [
  		reasonHeading(request.reason),
  		`Run: ${request.runId}`,
-@@ -536,6 +656,20 @@
+@@ -523,19 +668,34 @@
+ 	return lines.join("\n").trimEnd();
+ }
+ 
+-function writeReply(request: PendingSupervisorRequest, message: string): SupervisorReply {
++function writeReply(request: PendingSupervisorRequest, message: string, refused = false): SupervisorReply {
+ 	if (!message.trim()) throw new Error("message is required for supervisor replies.");
+ 	const reply: SupervisorReply = {
+ 		type: "subagent.supervisor.reply",
+ 		requestId: request.id,
+ 		createdAt: Date.now(),
+ 		message: message.trim(),
++		...(refused ? { refused: true as const } : {}),
+ 	};
+ 	writeAtomicJson(replyPath(request.channelDir, request.id), reply);
+ 	removeRequestFile(request.requestFile);
  	return reply;
  }
  
@@ -752,7 +885,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +		return;
 +	}
 +	try {
-+		writeReply(request, `Request refused: the sender session could not be verified: ${reason}`);
++		writeReply(request, `Request refused: the sender session could not be verified: ${reason}`, true);
 +	} catch (error) {
 +		console.error(`Failed to refuse peer request ${request.id}:`, error);
 +		removeRequestFile(request.requestFile);
@@ -762,7 +895,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  function appendSupervisorReplyEntry(pi: ExtensionAPI, request: PendingSupervisorRequest, reply: SupervisorReply): void {
  	const appendEntry = (pi as unknown as {
  		appendEntry?: (customType: string, data?: SupervisorReplyEntryData) => void;
-@@ -549,6 +683,7 @@
+@@ -549,6 +709,7 @@
  			agent: request.agent,
  			childIndex: request.childIndex,
  			...(request.childTarget ? { childTarget: request.childTarget } : {}),
@@ -770,7 +903,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  			message: reply.message,
  			createdAt: reply.createdAt,
  		});
-@@ -570,7 +705,8 @@
+@@ -570,7 +731,8 @@
  		const matches = requests.filter((request) =>
  			request.id.toLowerCase().startsWith(normalizedTo)
  			|| request.agent.toLowerCase() === normalizedTo
@@ -780,7 +913,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  		);
  		if (matches.length === 1) return matches[0]!;
  		if (matches.length > 1) throw new Error(`Multiple pending supervisor requests match '${params.to}'. Use replyTo.`);
-@@ -584,9 +720,7 @@
+@@ -584,9 +746,7 @@
  function publicPendingRequests(pending: Map<string, PendingSupervisorRequest>): Array<Record<string, unknown>> {
  	return [...pending.values()].map((request) => ({
  		id: request.id,
@@ -791,7 +924,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  		reason: request.reason,
  		expectsReply: request.expectsReply,
  	}));
-@@ -624,6 +758,63 @@
+@@ -624,6 +784,63 @@
  	};
  }
  
@@ -855,16 +988,25 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentState, deps: NativeSupervisorChannelDeps = {}): {
  	registerTools: () => void;
  	start: () => void;
-@@ -633,6 +824,8 @@
+@@ -633,6 +850,17 @@
  	dispose: () => void;
  	pending: Map<string, PendingSupervisorRequest>;
  	getSupervisorRequestState: (event: ControlEvent) => SupervisorRequestState;
 +	/** The calling code answers a pending request (RPC `reply`); throws when there is no such request. */
 +	reply: (input: { runId: string; replyTo: string; message: string }) => { replyTo: string; runId: string; agent: string };
++	/**
++	 * Queue a request of this session's code for a peer as `sendPeerRequest` does. While this runtime lives,
++	 * the reply to a question goes to this session's code once as `subagent:peer-reply`.
++	 */
++	askPeer: (input: PeerRequestInput & { senderFile: string }) => string;
++	/** Pi put a message into the history (`message_end`): a peer's question card there is shown. */
++	peerCardShown: (message: { role?: string; customType?: string; details?: unknown }) => void;
++	/** The session settled (`agent_settled`): cards of peers' questions Pi dropped from its queue go once into the history without a turn. */
++	resendLostPeerCards: () => void;
  } {
  	const watch = deps.watch ?? fs.watch;
  	const timers = deps.timers ?? globalThis;
-@@ -642,6 +835,33 @@
+@@ -642,7 +870,71 @@
  		}
  		return state;
  	};
@@ -873,13 +1015,14 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +		runState(request).asyncJobs.get(request.runId)?.callerOwned === true || deps.isCallerOwnedRun?.(request.runId) === true;
 +	/** Every taken peer request goes to the code with its verified sender. */
 +	const emitPeerRequest = (request: PendingSupervisorRequest, sender: PeerSender): void => {
++		const expiresAt = requestExpiresAt(request, Date.now());
 +		(pi as { events?: IntercomEventBus }).events?.emit(SUBAGENT_PEER_REQUEST_EVENT, {
 +			requestId: request.id,
 +			reason: request.reason,
 +			message: request.message,
 +			...(request.interview !== undefined ? { interview: request.interview } : {}),
 +			expectsReply: request.expectsReply,
-+			...(request.expectsReply ? { expiresAt: requestExpiresAt(request, Date.now()) } : {}),
++			...(request.expectsReply && Number.isFinite(expiresAt) ? { expiresAt } : {}),
 +			sender,
 +		});
 +	};
@@ -896,9 +1039,46 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +		});
 +	};
  	const pending = new Map<string, PendingSupervisorRequest>();
++	/** Cards of peers' questions sent to Pi and not yet in the history: Stop drops queued messages without a word. */
++	const peerCardsInQueue = new Map<string, Parameters<ExtensionAPI["sendMessage"]>[0]>();
++	/** Questions of this session's code to peers' models by request id, until their replies come. */
++	const outgoingAsks = new Map<string, { to: string; reason: PeerAsk["reason"]; replyFile: string }>();
++	let askPoller: ReturnType<typeof setInterval> | undefined;
++	/** Only the asking session reads a peer's reply, so its file goes once the code has it. */
++	const deliverPeerReplies = (): void => {
++		for (const [requestId, ask] of outgoingAsks) {
++			const reply = readPeerReply(ask.replyFile, requestId);
++			if (!reply) continue;
++			outgoingAsks.delete(requestId);
++			const refused = reply.refused === true;
++			const structured = ask.reason === "interview_request" && !refused ? parseStructuredReply(reply.message) : undefined;
++			try {
++				(pi as { events?: IntercomEventBus }).events?.emit(SUBAGENT_PEER_REPLY_EVENT, {
++					requestId,
++					to: ask.to,
++					reason: ask.reason,
++					status: refused ? "refused" : "replied",
++					message: reply.message,
++					...(structured ? (structured.error ? { structuredReplyParseError: structured.error } : { structuredReply: structured.value }) : {}),
++				});
++			} catch (error) {
++				console.error(`Failed to deliver the peer reply to request ${requestId}:`, error);
++			}
++			try {
++				fs.rmSync(ask.replyFile, { force: true });
++			} catch (error) {
++				console.error(`Failed to remove the peer reply file ${ask.replyFile}:`, error);
++			}
++		}
++		if (outgoingAsks.size === 0 && askPoller) {
++			timers.clearInterval(askPoller);
++			askPoller = undefined;
++		}
++	};
  	const requestCorrelations = new Map<string, SupervisorRequestCorrelation>();
  	const correlationKey = (request: { runId: string; agent: string; childIndex: number; toolCallId?: string }): string | undefined => {
-@@ -738,10 +958,17 @@
+ 		if (!request.toolCallId) return undefined;
+@@ -738,10 +1030,17 @@
  		refreshPendingRequests(pending, state, observeRequestLifecycle, runState);
  		const now = Date.now();
  		const channels = deps.getChannelDirs?.();
@@ -917,7 +1097,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  			const lifecycle = requestLifecycle(request, state, now, runState(request));
  			if (lifecycle !== "pending") {
  				seenFiles.add(file);
-@@ -750,20 +977,31 @@
+@@ -750,20 +1049,33 @@
  				continue;
  			}
  			seenFiles.add(file);
@@ -942,16 +1122,19 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  			pending.set(request.id, request);
  			markForegroundSupervisorAttention(request, state);
 +			const callerOwned = !request.peer && callerOwnedRun(request);
++			// A peer's question waits until the work under way ends instead of steering that work.
++			const turn = request.peer ? { triggerTurn: true, deliverAs: "followUp" as const } : { triggerTurn: !callerOwned };
  			// The ask is already queued above. A sendMessage failure (no UI, stale context) must not
  			// lose it, and must not abort the loop before the remaining asks register.
  			try {
- 				pi.sendMessage({
+-				pi.sendMessage({
 -					customType: SUPERVISOR_REQUEST_MESSAGE_TYPE,
++				const card = {
 +					customType: request.peer ? PEER_REQUEST_MESSAGE_TYPE : SUPERVISOR_REQUEST_MESSAGE_TYPE,
  					content: requestVisibleText(request),
  					display: true,
  					details: {
-@@ -771,19 +1009,32 @@
+@@ -771,19 +1083,35 @@
  						requestId: request.id,
  						reason: request.reason,
  						expectsReply: request.expectsReply,
@@ -965,7 +1148,10 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  						replyHint: supervisorReplyHint(request.id),
  					},
 -				}, { triggerTurn: true });
-+				}, { triggerTurn: !callerOwned });
++				};
++				// Before sending: an idle session puts the card into the history while sendMessage runs.
++				if (request.peer) peerCardsInQueue.set(request.id, card);
++				pi.sendMessage(card, turn);
  			} catch (error) {
  				console.error(`Failed to surface supervisor request ${request.id} as a user turn:`, error);
  			}
@@ -989,10 +1175,41 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  				requestId: request.id,
  				runId: request.runId,
  				agent: request.agent,
-@@ -854,6 +1105,19 @@
+@@ -854,6 +1182,50 @@
  
  	return {
  		registerTools: registerParentTools,
++		askPeer: (input) => {
++			const requestId = sendPeerRequest(input);
++			if (!("ask" in input)) return requestId;
++			outgoingAsks.set(requestId, { to: input.to, reason: input.ask.reason, replyFile: replyPath(resolvePeerChannelDir(input.to), requestId) });
++			if (!askPoller) {
++				askPoller = timers.setInterval(deliverPeerReplies, PEER_REPLY_POLL_MS);
++				askPoller.unref?.();
++			}
++			return requestId;
++		},
++		peerCardShown: (message) => {
++			if (message.role !== "custom" || message.customType !== PEER_REQUEST_MESSAGE_TYPE) return;
++			const requestId = (message.details as { requestId?: unknown } | undefined)?.requestId;
++			if (typeof requestId === "string") peerCardsInQueue.delete(requestId);
++		},
++		resendLostPeerCards: () => {
++			for (const [requestId, card] of peerCardsInQueue) {
++				if (!pending.has(requestId)) {
++					peerCardsInQueue.delete(requestId);
++					continue;
++				}
++				// Stop is respected: the card is shown, and the model answers it with the next prompt. Pi tells
++				// extensions nothing of a message appended outside a run, so the card comes again only once.
++				peerCardsInQueue.delete(requestId);
++				try {
++					pi.sendMessage(card, { triggerTurn: false });
++				} catch (error) {
++					console.error(`Failed to show peer request ${requestId} again:`, error);
++				}
++			}
++		},
 +		reply: (input) => {
 +			poll();
 +			const request = pending.get(input.replyTo);
@@ -1009,9 +1226,20 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  		activateTransport: () => {
  			if (!started) return;
  			poll();
+@@ -924,6 +1296,10 @@
+ 			safetyPoller = undefined;
+ 			if (deferredWatcherRefresh) timers.clearImmediate(deferredWatcherRefresh);
+ 			deferredWatcherRefresh = undefined;
++			if (askPoller) timers.clearInterval(askPoller);
++			askPoller = undefined;
++			outgoingAsks.clear();
++			peerCardsInQueue.clear();
+ 			pending.clear();
+ 			requestCorrelations.clear();
+ 			seenFiles.clear();
 diff -ruN -x .git a/src/intercom/peer-sender.ts b/src/intercom/peer-sender.ts
 --- a/src/intercom/peer-sender.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/intercom/peer-sender.ts	2026-12-25 06:10:53.680505962 +0000
++++ b/src/intercom/peer-sender.ts	2026-12-25 07:41:01.363761021 +0000
 @@ -0,0 +1,204 @@
 +import * as fs from "node:fs";
 +import * as path from "node:path";
@@ -1218,8 +1446,8 @@ diff -ruN -x .git a/src/intercom/peer-sender.ts b/src/intercom/peer-sender.ts
 +	return lines;
 +}
 diff -ruN -x .git a/src/intercom/supervisor-ui.ts b/src/intercom/supervisor-ui.ts
---- a/src/intercom/supervisor-ui.ts	2026-12-25 04:19:29.129977845 +0000
-+++ b/src/intercom/supervisor-ui.ts	2026-12-25 05:19:57.083168038 +0000
+--- a/src/intercom/supervisor-ui.ts	2026-12-25 07:41:00.367736886 +0000
++++ b/src/intercom/supervisor-ui.ts	2026-12-25 07:41:01.363761021 +0000
 @@ -1,9 +1,16 @@
  import type { EntryRenderOptions, MessageRenderOptions, Theme } from "@earendil-works/pi-coding-agent";
  import { truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
@@ -1399,8 +1627,8 @@ diff -ruN -x .git a/src/intercom/supervisor-ui.ts b/src/intercom/supervisor-ui.t
 +	return new SupervisorCardComponent("✉ Note from peer session", lines, theme, options.expanded);
  }
 diff -ruN -x .git a/src/policy/authority.ts b/src/policy/authority.ts
---- a/src/policy/authority.ts	2026-12-25 04:19:29.133977941 +0000
-+++ b/src/policy/authority.ts	2026-12-25 04:19:30.130001711 +0000
+--- a/src/policy/authority.ts	2026-12-25 07:41:00.371736984 +0000
++++ b/src/policy/authority.ts	2026-12-25 07:41:01.363761021 +0000
 @@ -7,6 +7,7 @@
  	"steerRun",
  	"inspectorOpen",
@@ -1418,8 +1646,8 @@ diff -ruN -x .git a/src/policy/authority.ts b/src/policy/authority.ts
  
  export function resolveAuthorityDecision(input: {
 diff -ruN -x .git a/src/runs/background/async-execution.ts b/src/runs/background/async-execution.ts
---- a/src/runs/background/async-execution.ts	2026-12-25 04:19:29.133977941 +0000
-+++ b/src/runs/background/async-execution.ts	2026-12-25 04:19:30.130001711 +0000
+--- a/src/runs/background/async-execution.ts	2026-12-25 07:41:00.375737081 +0000
++++ b/src/runs/background/async-execution.ts	2026-12-25 07:41:01.363761021 +0000
 @@ -324,6 +324,8 @@
  	workflowKey?: string;
  	lane?: WorkflowLaneMetadata;
@@ -1462,8 +1690,8 @@ diff -ruN -x .git a/src/runs/background/async-execution.ts b/src/runs/background
  			agent,
  			task: task?.trim() ? PROMPT_REDACTED : undefined,
 diff -ruN -x .git a/src/runs/background/async-job-tracker.ts b/src/runs/background/async-job-tracker.ts
---- a/src/runs/background/async-job-tracker.ts	2026-12-25 04:19:29.133977941 +0000
-+++ b/src/runs/background/async-job-tracker.ts	2026-12-25 04:19:30.134001807 +0000
+--- a/src/runs/background/async-job-tracker.ts	2026-12-25 07:41:00.375737081 +0000
++++ b/src/runs/background/async-job-tracker.ts	2026-12-25 07:41:01.363761021 +0000
 @@ -165,6 +165,7 @@
  			toolCallId: run.toolCallId,
  			status: run.state,
@@ -1513,8 +1741,8 @@ diff -ruN -x .git a/src/runs/background/async-job-tracker.ts b/src/runs/backgrou
  			description: info.goal ?? info.task,
  			agents,
 diff -ruN -x .git a/src/runs/background/async-resume.ts b/src/runs/background/async-resume.ts
---- a/src/runs/background/async-resume.ts	2026-12-25 04:19:29.133977941 +0000
-+++ b/src/runs/background/async-resume.ts	2026-12-25 04:19:30.134001807 +0000
+--- a/src/runs/background/async-resume.ts	2026-12-25 07:41:00.375737081 +0000
++++ b/src/runs/background/async-resume.ts	2026-12-25 07:41:01.363761021 +0000
 @@ -60,6 +60,8 @@
  	launchContractDigest?: string;
  	runner?: NonNullable<AsyncStatus["steps"]>[number]["runner"];
@@ -1582,8 +1810,8 @@ diff -ruN -x .git a/src/runs/background/async-resume.ts b/src/runs/background/as
  }
  
 diff -ruN -x .git a/src/runs/background/async-status.ts b/src/runs/background/async-status.ts
---- a/src/runs/background/async-status.ts	2026-12-25 04:19:29.137978036 +0000
-+++ b/src/runs/background/async-status.ts	2026-12-25 04:19:30.134001807 +0000
+--- a/src/runs/background/async-status.ts	2026-12-25 07:41:00.375737081 +0000
++++ b/src/runs/background/async-status.ts	2026-12-25 07:41:01.363761021 +0000
 @@ -96,6 +96,7 @@
  	asyncDir: string;
  	toolCallId?: string;
@@ -1601,8 +1829,8 @@ diff -ruN -x .git a/src/runs/background/async-status.ts b/src/runs/background/as
  		...(status.error ? { error: status.error } : {}),
  		activityState,
 diff -ruN -x .git a/src/runs/background/notify.ts b/src/runs/background/notify.ts
---- a/src/runs/background/notify.ts	2026-12-25 04:19:29.141978131 +0000
-+++ b/src/runs/background/notify.ts	2026-12-25 04:19:30.134001807 +0000
+--- a/src/runs/background/notify.ts	2026-12-25 07:41:00.379737177 +0000
++++ b/src/runs/background/notify.ts	2026-12-25 07:41:01.367761118 +0000
 @@ -129,6 +129,8 @@
  	parallelHandoff?: ParallelHandoffReference;
  	scheduleOrigin?: ScheduleOrigin;
@@ -1659,8 +1887,8 @@ diff -ruN -x .git a/src/runs/background/notify.ts b/src/runs/background/notify.t
  			emit([item]);
  			return completion;
 diff -ruN -x .git a/src/runs/background/result-watcher.ts b/src/runs/background/result-watcher.ts
---- a/src/runs/background/result-watcher.ts	2026-12-25 04:19:29.141978131 +0000
-+++ b/src/runs/background/result-watcher.ts	2026-12-25 04:19:30.134001807 +0000
+--- a/src/runs/background/result-watcher.ts	2026-12-25 07:41:00.383737274 +0000
++++ b/src/runs/background/result-watcher.ts	2026-12-25 07:41:01.367761118 +0000
 @@ -532,7 +532,9 @@
  
  			const intercomTarget = data.intercomTarget?.trim();
@@ -1691,8 +1919,8 @@ diff -ruN -x .git a/src/runs/background/result-watcher.ts b/src/runs/background/
  					...(nestedChildren?.length ? { nestedChildren } : {}),
  					...(Array.isArray(data.results) ? {
 diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-status.ts
---- a/src/runs/background/run-status.ts	2026-12-25 04:19:29.145978227 +0000
-+++ b/src/runs/background/run-status.ts	2026-12-25 04:19:30.134001807 +0000
+--- a/src/runs/background/run-status.ts	2026-12-25 07:41:00.383737274 +0000
++++ b/src/runs/background/run-status.ts	2026-12-25 07:41:01.367761118 +0000
 @@ -9,9 +9,11 @@
  import { formatNestedRunStatusLines } from "../shared/nested-render.ts";
  import { formatModelThinking } from "../../shared/formatters.ts";
@@ -1851,8 +2079,8 @@ diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-
  				try {
  					return { content: [{ type: "text", text: formatAsyncResultTranscript(data, resultPath, { index: params.index, lines: params.lines }) }], details: { mode: "single", results: [] } };
 diff -ruN -x .git a/src/runs/background/stale-run-reconciler.ts b/src/runs/background/stale-run-reconciler.ts
---- a/src/runs/background/stale-run-reconciler.ts	2026-12-25 04:19:29.145978227 +0000
-+++ b/src/runs/background/stale-run-reconciler.ts	2026-12-25 04:19:30.138001902 +0000
+--- a/src/runs/background/stale-run-reconciler.ts	2026-12-25 07:41:00.383737274 +0000
++++ b/src/runs/background/stale-run-reconciler.ts	2026-12-25 07:41:01.367761118 +0000
 @@ -20,6 +20,7 @@
  	pid?: number;
  	sessionId?: string;
@@ -1878,8 +2106,8 @@ diff -ruN -x .git a/src/runs/background/stale-run-reconciler.ts b/src/runs/backg
  			state: "failed",
  			summary: message,
 diff -ruN -x .git a/src/runs/background/subagent-runner.ts b/src/runs/background/subagent-runner.ts
---- a/src/runs/background/subagent-runner.ts	2026-12-25 04:19:30.017999038 +0000
-+++ b/src/runs/background/subagent-runner.ts	2026-12-25 04:19:30.138001902 +0000
+--- a/src/runs/background/subagent-runner.ts	2026-12-25 07:41:01.231757822 +0000
++++ b/src/runs/background/subagent-runner.ts	2026-12-25 07:41:01.371761215 +0000
 @@ -118,6 +118,7 @@
  } from "../shared/long-running-guard.ts";
  import { parseSessionTokens } from "../../shared/session-tokens.ts";
@@ -2050,8 +2278,8 @@ diff -ruN -x .git a/src/runs/background/subagent-runner.ts b/src/runs/background
  			intercomTarget: config.controlIntercomTarget,
  			shareUrl,
 diff -ruN -x .git a/src/runs/background/wait-subscriptions.ts b/src/runs/background/wait-subscriptions.ts
---- a/src/runs/background/wait-subscriptions.ts	2026-12-25 04:19:29.153978419 +0000
-+++ b/src/runs/background/wait-subscriptions.ts	2026-12-25 04:19:30.138001902 +0000
+--- a/src/runs/background/wait-subscriptions.ts	2026-12-25 07:41:00.395737565 +0000
++++ b/src/runs/background/wait-subscriptions.ts	2026-12-25 07:41:01.371761215 +0000
 @@ -58,6 +58,8 @@
  	now?: () => number;
  	pollIntervalMs?: number;
@@ -2113,8 +2341,8 @@ diff -ruN -x .git a/src/runs/background/wait-subscriptions.ts b/src/runs/backgro
  			fs.mkdirSync(subscriptionsDir, { recursive: true });
  			writeAtomicJson(subscriptionFile(subscriptionsDir, record.token), record);
 diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foreground/subagent-executor.ts
---- a/src/runs/foreground/subagent-executor.ts	2026-12-25 04:19:30.037999516 +0000
-+++ b/src/runs/foreground/subagent-executor.ts	2026-12-25 04:19:30.142001997 +0000
+--- a/src/runs/foreground/subagent-executor.ts	2026-12-25 07:41:01.251758307 +0000
++++ b/src/runs/foreground/subagent-executor.ts	2026-12-25 07:41:01.375761312 +0000
 @@ -67,7 +67,8 @@
  import { retainLiveForegroundNestedRoute } from "../../integrations/pi-web-session-liveness.ts";
  import { hasWebChildCompanionForRun } from "../../web/registry.ts";
@@ -2393,7 +2621,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  
 diff -ruN -x .git a/src/runs/shared/run-activity.ts b/src/runs/shared/run-activity.ts
 --- a/src/runs/shared/run-activity.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/runs/shared/run-activity.ts	2026-12-25 04:19:30.142001997 +0000
++++ b/src/runs/shared/run-activity.ts	2026-12-25 07:41:01.375761312 +0000
 @@ -0,0 +1,152 @@
 +import { safeTerminalText } from "../../shared/display-text.ts";
 +import type { AsyncStatus, TokenUsage } from "../../shared/types.ts";
@@ -2549,7 +2777,7 @@ diff -ruN -x .git a/src/runs/shared/run-activity.ts b/src/runs/shared/run-activi
 +}
 diff -ruN -x .git a/src/runs/shared/session-turns.ts b/src/runs/shared/session-turns.ts
 --- a/src/runs/shared/session-turns.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/runs/shared/session-turns.ts	2026-12-25 04:19:30.146002093 +0000
++++ b/src/runs/shared/session-turns.ts	2026-12-25 07:41:01.375761312 +0000
 @@ -0,0 +1,428 @@
 +/**
 + * The last turns of a child from its Pi session file: one parser for the terminal and
@@ -2981,7 +3209,7 @@ diff -ruN -x .git a/src/runs/shared/session-turns.ts b/src/runs/shared/session-t
 +}
 diff -ruN -x .git a/src/shared/caller-owned.ts b/src/shared/caller-owned.ts
 --- a/src/shared/caller-owned.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/shared/caller-owned.ts	2026-12-25 04:19:30.146002093 +0000
++++ b/src/shared/caller-owned.ts	2026-12-25 07:41:01.375761312 +0000
 @@ -0,0 +1,25 @@
 +/**
 + * Runs whose completion the calling code takes (RPC `callerOwned`): their outcome,
@@ -3009,8 +3237,8 @@ diff -ruN -x .git a/src/shared/caller-owned.ts b/src/shared/caller-owned.ts
 +	return `run ${runId} is owned by the calling code; resume it with callerOwned: true`;
 +}
 diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
---- a/src/shared/types.ts	2026-12-25 04:19:30.041999611 +0000
-+++ b/src/shared/types.ts	2026-12-25 05:20:03.695329321 +0000
+--- a/src/shared/types.ts	2026-12-25 07:41:01.255758404 +0000
++++ b/src/shared/types.ts	2026-12-25 09:02:31.399972275 +0000
 @@ -12,6 +12,8 @@
  import type { ResolvedSubagentCapabilityCeiling, SubagentCapabilityAudit } from "../runs/shared/capability-ceiling.ts";
  import type { AuthorityPolicyConfig } from "../policy/authority.ts";
@@ -3095,7 +3323,7 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
  }
  
  export interface ActiveAsyncCapacitySnapshot {
-@@ -2366,6 +2387,12 @@
+@@ -2366,6 +2387,14 @@
  export const INTERCOM_DETACH_RESPONSE_EVENT = "pi-intercom:detach-response";
  export const SUBAGENT_ASYNC_STARTED_EVENT = "subagent:async-started";
  export const SUBAGENT_ASYNC_COMPLETE_EVENT = "subagent:async-complete";
@@ -3105,10 +3333,12 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
 +export const SUBAGENT_PEER_REQUEST_EVENT = "subagent:peer-request";
 +/** A message or note of a peer's code (RPC `peerMessage`, `peerNote`) with its verified sender. */
 +export const SUBAGENT_PEER_MESSAGE_EVENT = "subagent:peer-message";
++/** The reply of a peer's model to a question of this session's code (RPC `peerAsk`). */
++export const SUBAGENT_PEER_REPLY_EVENT = "subagent:peer-reply";
  export const SUBAGENT_PROCESS_TERMINAL_EVENT = "subagent:process-terminal";
  export const SUBAGENT_FOREGROUND_COMPLETE_EVENT = "subagent:foreground-complete";
  export const SUBAGENT_CONTROL_EVENT = "subagent:control-event";
-@@ -2821,7 +2848,7 @@
+@@ -2821,7 +2850,7 @@
  export const WIDGET_ANIMATION_INTERVAL_MS = 1000;
  export const MAX_WIDGET_JOBS = 4;
  export const DEFAULT_SUBAGENT_MAX_DEPTH = 2;
@@ -3118,8 +3348,8 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
  export const DEFAULT_FORK_PREAMBLE =
  	"You are a delegated subagent running from a fork of the parent session. " +
 diff -ruN -x .git a/src/web/peer-open.ts b/src/web/peer-open.ts
---- a/src/web/peer-open.ts	2026-12-25 04:19:30.045999707 +0000
-+++ b/src/web/peer-open.ts	2026-12-25 04:19:30.146002093 +0000
+--- a/src/web/peer-open.ts	2026-12-25 07:41:01.263758598 +0000
++++ b/src/web/peer-open.ts	2026-12-25 07:41:01.375761312 +0000
 @@ -26,7 +26,7 @@
  export interface PeerOpener {
    sessionId: string;
@@ -3168,8 +3398,8 @@ diff -ruN -x .git a/src/web/peer-open.ts b/src/web/peer-open.ts
        `The session file of this session could not be written out (${opener.sessionFile});`
          + " no peer session was opened.",
 diff -ruN -x .git a/test/integration/async-execution.part-4.test.ts b/test/integration/async-execution.part-4.test.ts
---- a/test/integration/async-execution.part-4.test.ts	2026-12-25 04:19:29.257980900 +0000
-+++ b/test/integration/async-execution.part-4.test.ts	2026-12-25 04:19:30.146002093 +0000
+--- a/test/integration/async-execution.part-4.test.ts	2026-12-25 07:41:00.491739891 +0000
++++ b/test/integration/async-execution.part-4.test.ts	2026-12-25 07:41:01.379761409 +0000
 @@ -153,6 +153,9 @@
  		]);
  		assert.equal(report.samples[2].status.steps[1].turnCount, 1);
@@ -3191,8 +3421,8 @@ diff -ruN -x .git a/test/integration/async-execution.part-4.test.ts b/test/integ
  		assert.doesNotMatch(eventText, /"type":"needs_attention"/);
  		await waitForAsyncResultFile(id);
 diff -ruN -x .git a/test/integration/async-job-tracker.test.ts b/test/integration/async-job-tracker.test.ts
---- a/test/integration/async-job-tracker.test.ts	2026-12-25 04:19:29.261980995 +0000
-+++ b/test/integration/async-job-tracker.test.ts	2026-12-25 04:19:30.146002093 +0000
+--- a/test/integration/async-job-tracker.test.ts	2026-12-25 07:41:00.495739988 +0000
++++ b/test/integration/async-job-tracker.test.ts	2026-12-25 07:41:01.379761409 +0000
 @@ -4,7 +4,7 @@
  import { afterEach, describe, it } from "node:test";
  import { registerExternalJobProvider } from "../../src/api/external-job-provider.ts";
@@ -3254,8 +3484,8 @@ diff -ruN -x .git a/test/integration/async-job-tracker.test.ts b/test/integratio
  	it("coalesces close per-job status refreshes into one widget replacement", async () => {
  		const asyncRoot = createTempDir("pi-async-job-tracker-coalesce-");
 diff -ruN -x .git a/test/integration/intercom-result-delivery.test.ts b/test/integration/intercom-result-delivery.test.ts
---- a/test/integration/intercom-result-delivery.test.ts	2026-12-25 04:19:29.265981091 +0000
-+++ b/test/integration/intercom-result-delivery.test.ts	2026-12-25 04:19:30.150002189 +0000
+--- a/test/integration/intercom-result-delivery.test.ts	2026-12-25 07:41:00.499740085 +0000
++++ b/test/integration/intercom-result-delivery.test.ts	2026-12-25 07:41:01.379761409 +0000
 @@ -12,6 +12,7 @@
  import { waitForSubagents } from "../../src/runs/background/subagent-wait.ts";
  import { createRunFanoutBudget } from "../../src/runs/shared/run-fanout-budget.ts";
@@ -3333,7 +3563,7 @@ diff -ruN -x .git a/test/integration/intercom-result-delivery.test.ts b/test/int
  		const sourceAsyncDir = path.join(ASYNC_DIR, sourceRunId);
 diff -ruN -x .git a/test/unit/caller-owned-runs.test.ts b/test/unit/caller-owned-runs.test.ts
 --- a/test/unit/caller-owned-runs.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/caller-owned-runs.test.ts	2026-12-25 04:19:30.150002189 +0000
++++ b/test/unit/caller-owned-runs.test.ts	2026-12-25 07:41:01.379761409 +0000
 @@ -0,0 +1,444 @@
 +import assert from "node:assert/strict";
 +import { execFileSync } from "node:child_process";
@@ -3780,8 +4010,8 @@ diff -ruN -x .git a/test/unit/caller-owned-runs.test.ts b/test/unit/caller-owned
 +	});
 +});
 diff -ruN -x .git a/test/unit/inspector-authority-policy.test.ts b/test/unit/inspector-authority-policy.test.ts
---- a/test/unit/inspector-authority-policy.test.ts	2026-12-25 04:19:29.317982333 +0000
-+++ b/test/unit/inspector-authority-policy.test.ts	2026-12-25 04:19:30.150002189 +0000
+--- a/test/unit/inspector-authority-policy.test.ts	2026-12-25 07:41:00.551741345 +0000
++++ b/test/unit/inspector-authority-policy.test.ts	2026-12-25 07:41:01.379761409 +0000
 @@ -1,9 +1,12 @@
  import assert from "node:assert/strict";
 +import * as fs from "node:fs";
@@ -3906,8 +4136,8 @@ diff -ruN -x .git a/test/unit/inspector-authority-policy.test.ts b/test/unit/ins
  });
 diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.test.ts
 --- a/test/unit/peer-requests.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/peer-requests.test.ts	2026-12-25 06:49:15.292407612 +0000
-@@ -0,0 +1,564 @@
++++ b/test/unit/peer-requests.test.ts	2026-12-25 10:07:46.827020211 +0000
+@@ -0,0 +1,658 @@
 +import assert from "node:assert/strict";
 +import * as fs from "node:fs";
 +import * as os from "node:os";
@@ -3917,7 +4147,7 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +import { createNativeSupervisorChannel, ensureSupervisorChannelDir, resolvePeerChannelDir, sendPeerRequest } from "../../src/intercom/native-supervisor-channel.ts";
 +import { ensureSessionFileWritten, MAX_PEER_PARENT_LINKS, peerSenderLines, verifyPeerSender, type PeerSender } from "../../src/intercom/peer-sender.ts";
 +import { PEER_NOTE_ENTRY_TYPE, PEER_REQUEST_MESSAGE_TYPE, SUPERVISOR_REPLY_ENTRY_TYPE } from "../../src/intercom/supervisor-ui.ts";
-+import { SUBAGENT_PEER_MESSAGE_EVENT, SUBAGENT_PEER_REQUEST_EVENT, type SubagentState } from "../../src/shared/types.ts";
++import { SUBAGENT_PEER_MESSAGE_EVENT, SUBAGENT_PEER_REPLY_EVENT, SUBAGENT_PEER_REQUEST_EVENT, type SubagentState } from "../../src/shared/types.ts";
 +
 +const cleanup: string[] = [];
 +
@@ -3981,9 +4211,9 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +	execute: (id: string, params: unknown) => Promise<{ details?: Record<string, unknown> }>;
 +}
 +
-+function receiver(input: { sessionFile?: string; appendFails?: boolean; noContext?: boolean } = {}) {
++function receiver(input: { sessionFile?: string; appendFails?: boolean; noContext?: boolean; timers?: Pick<typeof globalThis, "setInterval" | "clearInterval" | "setImmediate" | "clearImmediate"> } = {}) {
 +	const sessionId = `session-${randomUUID()}`;
-+	const sent: Array<{ message: { customType?: string; content?: string; details?: Record<string, unknown> }; options?: { triggerTurn?: boolean } }> = [];
++	const sent: Array<{ message: { customType?: string; content?: string; details?: Record<string, unknown> }; options?: { triggerTurn?: boolean; deliverAs?: string } }> = [];
 +	const events: Array<{ channel: string; data: Record<string, unknown> }> = [];
 +	const entries: Array<{ customType: string; data: Record<string, unknown>; fileWritten: boolean }> = [];
 +	const tools: Tool[] = [];
@@ -4003,7 +4233,7 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +	const pi = {
 +		getAllTools: () => tools,
 +		registerTool: (tool: Tool) => { tools.push(tool); },
-+		sendMessage: (message: typeof sent[number]["message"], options?: { triggerTurn?: boolean }) => { sent.push({ message, options }); },
++		sendMessage: (message: typeof sent[number]["message"], options?: typeof sent[number]["options"]) => { sent.push({ message, options }); },
 +		appendEntry: (customType: string, data: Record<string, unknown>) => {
 +			entries.push({ customType, data, fileWritten: input.sessionFile ? fs.existsSync(input.sessionFile) : false });
 +			// Pi adds an entry to memory before writing it to the session file.
@@ -4014,7 +4244,7 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +			on: () => () => {},
 +		},
 +	};
-+	const channel = createNativeSupervisorChannel(pi as never, makeState(sessionId, input.noContext ? null : ctx), { platform: "darwin" });
++	const channel = createNativeSupervisorChannel(pi as never, makeState(sessionId, input.noContext ? null : ctx), { platform: "darwin", ...(input.timers ? { timers: input.timers } : {}) });
 +	return { sessionId, channel, sent, events, entries, tools };
 +}
 +
@@ -4159,7 +4389,7 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +			assert.equal(sent.length, 1);
 +			const card = sent[0]!;
 +			assert.equal(card.message.customType, PEER_REQUEST_MESSAGE_TYPE);
-+			assert.deepEqual(card.options, { triggerTurn: true });
++			assert.deepEqual(card.options, { triggerTurn: true, deliverAs: "followUp" });
 +			assert.match(card.message.content ?? "", new RegExp(`Sender session: ${fork.id}`));
 +			assert.ok((card.message.content ?? "").includes(`- ${origin.id} (file ${origin.file}, cwd ${dir})`));
 +			assert.doesNotMatch(card.message.content ?? "", /claimed/);
@@ -4175,6 +4405,7 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +			assert.equal(event.data.message, "Please decide");
 +			assert.equal(event.data.reason, "need_decision");
 +			assert.equal(event.data.expectsReply, true);
++			assert.equal(event.data.expiresAt, undefined);
 +			assert.equal((event.data.sender as PeerSender).sessionId, fork.id);
 +			assert.equal(events.some((candidate) => candidate.channel !== SUBAGENT_PEER_REQUEST_EVENT), false);
 +			assert.equal(channel.pending.has(request.id), true);
@@ -4240,8 +4471,9 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +			assert.equal(sent.length, 0);
 +			assert.equal(events.length, 0);
 +			assert.equal(fs.existsSync(waiting.requestFile), false);
-+			const reply = JSON.parse(fs.readFileSync(waiting.replyFile, "utf-8")) as { message?: string };
++			const reply = JSON.parse(fs.readFileSync(waiting.replyFile, "utf-8")) as { message?: string; refused?: boolean };
 +			assert.match(reply.message ?? "", /^Request refused: the sender session could not be verified: the sender session file does not exist/);
++			assert.equal(reply.refused, true);
 +			assert.equal(fs.existsSync(progress.requestFile), false);
 +			assert.equal(fs.existsSync(progress.replyFile), false);
 +			assert.equal(channel.hasPendingRequests(), false);
@@ -4472,9 +4704,101 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +		assert.equal(fs.existsSync(resolvePeerChannelDir(to)), false);
 +	});
 +});
++
++describe("peer questions to a model", () => {
++	it("gives the reply of a peer's model to the asking code once, refusals included", async () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const ticks: Array<() => void> = [];
++		let stopped = 0;
++		const timers = {
++			setInterval: (callback: () => void) => {
++				ticks.push(callback);
++				return { unref: () => {} };
++			},
++			clearInterval: () => { stopped++; },
++			setImmediate,
++			clearImmediate,
++		};
++		const asker = receiver({ timers: timers as never });
++		const target = receiver();
++		const channelDir = resolvePeerChannelDir(target.sessionId);
++		cleanup.push(channelDir);
++		const interview = { questions: [{ id: "q1", question: "A or B?" }] };
++		const answer = "```json\n{\"q1\":\"A\"}\n```";
++		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, message: "Pick one", ask: { reason: "interview_request", interview } });
++		const refusedId = asker.channel.askPeer({ to: target.sessionId, senderFile: path.join(dir, "gone.jsonl"), message: "Decide", ask: { reason: "need_decision" } });
++		const replyFile = path.join(channelDir, "replies", `${requestId}.json`);
++		const refusedFile = path.join(channelDir, "replies", `${refusedId}.json`);
++		try {
++			assert.equal(ticks.length, 1, "one poller serves every question");
++			ticks[0]!();
++			assert.equal(asker.events.length, 0, "no event before a reply");
++			assert.equal(stopped, 0, "the poller keeps running while a question waits");
++
++			target.channel.start();
++			assert.equal(target.sent.length, 1);
++			assert.deepEqual(target.sent[0]!.options, { triggerTurn: true, deliverAs: "followUp" });
++			assert.deepEqual(target.sent[0]!.message.details?.interview, interview);
++			await target.tools.find((tool) => tool.name === "subagent_supervisor")!.execute("call", { action: "reply", replyTo: requestId, message: answer });
++			assert.equal(fs.existsSync(replyFile), true);
++			assert.equal(fs.existsSync(refusedFile), true);
++
++			ticks[0]!();
++			const replies = () => asker.events.filter((event) => event.channel === SUBAGENT_PEER_REPLY_EVENT);
++			assert.equal(replies().length, 2);
++			assert.deepEqual(replies().find((event) => event.data.requestId === requestId)?.data, {
++				requestId,
++				to: target.sessionId,
++				reason: "interview_request",
++				status: "replied",
++				message: answer,
++				structuredReply: { q1: "A" },
++			});
++			const refusal = replies().find((event) => event.data.requestId === refusedId)?.data;
++			assert.equal(refusal?.status, "refused");
++			assert.equal(refusal?.reason, "need_decision");
++			assert.match(String(refusal?.message), /^Request refused: the sender session could not be verified/);
++			assert.equal("structuredReply" in (refusal ?? {}), false);
++			assert.equal(fs.existsSync(replyFile), false);
++			assert.equal(fs.existsSync(refusedFile), false);
++			assert.equal(stopped, 1, "the poller stops once no question waits");
++
++			ticks[0]!();
++			assert.equal(replies().length, 2, "each reply comes once");
++			assert.equal(target.events.some((event) => event.channel === SUBAGENT_PEER_REPLY_EVENT), false, "only the asking code gets the reply");
++		} finally {
++			asker.channel.dispose();
++			target.channel.dispose();
++		}
++	});
++
++	it("shows a question card Pi dropped from its queue once again without a turn, and not a shown one", () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(target.sessionId));
++		sendPeerRequest({ to: target.sessionId, senderFile: sender.file, message: "Decide", ask: { reason: "need_decision" } });
++		sendPeerRequest({ to: target.sessionId, senderFile: sender.file, message: "Pick", ask: { reason: "need_decision" } });
++		try {
++			target.channel.start();
++			assert.equal(target.sent.length, 2);
++			const [dropped, shown] = target.sent;
++			target.channel.peerCardShown({ role: "custom", ...shown!.message });
++			target.channel.resendLostPeerCards();
++			assert.equal(target.sent.length, 3, "only the card Pi did not show comes again");
++			assert.deepEqual(target.sent[2]!.message, dropped!.message);
++			assert.deepEqual(target.sent[2]!.options, { triggerTurn: false });
++			target.channel.resendLostPeerCards();
++			assert.equal(target.sent.length, 3, "a card comes again only once");
++		} finally {
++			target.channel.dispose();
++		}
++	});
++});
 diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
---- a/test/unit/rpc.test.ts	2026-12-25 04:19:29.337982809 +0000
-+++ b/test/unit/rpc.test.ts	2026-12-25 05:19:57.331174088 +0000
+--- a/test/unit/rpc.test.ts	2026-12-25 07:41:00.567741733 +0000
++++ b/test/unit/rpc.test.ts	2026-12-25 09:02:27.203872241 +0000
 @@ -5,6 +5,7 @@
  import { describe, it } from "node:test";
  import type { AgentToolResult } from "@earendil-works/pi-agent-core";
@@ -4509,7 +4833,7 @@ diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
  describe("subagent extension RPC bridge", () => {
  	it("emits ready and answers ping with versioned capability metadata", async () => {
  		const events = new FakeEvents();
-@@ -117,6 +137,142 @@
+@@ -117,6 +137,144 @@
  			(reply as { data: { capabilities?: { statusProjection?: unknown } } }).data.capabilities?.statusProjection,
  			{ version: 1, untargeted: "in-memory-when-ready", targeted: "executor" },
  		);
@@ -4521,10 +4845,12 @@ diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
 +			(reply as { data: { capabilities?: { statusActivity?: unknown; statusTurns?: unknown } } }).data.capabilities?.statusTurns,
 +			{ version: 1 },
 +		);
-+		const peerPing = (reply as { data: { methods?: string[]; capabilities?: { peerMessages?: unknown }; events?: { peerMessage?: string } } }).data;
-+		assert.ok(peerPing.methods?.includes("peerMessage") && peerPing.methods.includes("peerNote"));
++		const peerPing = (reply as { data: { methods?: string[]; capabilities?: { peerMessages?: unknown; peerAsks?: unknown }; events?: { peerMessage?: string; peerReply?: string } } }).data;
++		assert.ok(peerPing.methods?.includes("peerMessage") && peerPing.methods.includes("peerNote") && peerPing.methods.includes("peerAsk"));
 +		assert.deepEqual(peerPing.capabilities?.peerMessages, { version: 1 });
++		assert.deepEqual(peerPing.capabilities?.peerAsks, { version: 1 });
 +		assert.equal(peerPing.events?.peerMessage, "subagent:peer-message");
++		assert.equal(peerPing.events?.peerReply, "subagent:peer-reply");
 +
 +		bridge.dispose();
 +	});
@@ -4652,7 +4978,7 @@ diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
  
  		bridge.dispose();
  	});
-@@ -260,6 +416,14 @@
+@@ -260,6 +418,14 @@
  		assert.equal((invalid as { error: { code: string } }).error.code, "invalid_params");
  		assert.equal(executed.length, 1);
  
@@ -4669,7 +4995,7 @@ diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
  
 diff -ruN -x .git a/test/unit/run-activity.test.ts b/test/unit/run-activity.test.ts
 --- a/test/unit/run-activity.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/run-activity.test.ts	2026-12-25 04:19:30.150002189 +0000
++++ b/test/unit/run-activity.test.ts	2026-12-25 07:41:01.383761505 +0000
 @@ -0,0 +1,114 @@
 +import assert from "node:assert/strict";
 +import { describe, it } from "node:test";
@@ -4786,8 +5112,8 @@ diff -ruN -x .git a/test/unit/run-activity.test.ts b/test/unit/run-activity.test
 +  });
 +});
 diff -ruN -x .git a/test/unit/run-status.test.ts b/test/unit/run-status.test.ts
---- a/test/unit/run-status.test.ts	2026-12-25 04:19:29.337982809 +0000
-+++ b/test/unit/run-status.test.ts	2026-12-25 04:19:30.154002284 +0000
+--- a/test/unit/run-status.test.ts	2026-12-25 07:41:00.567741733 +0000
++++ b/test/unit/run-status.test.ts	2026-12-25 07:41:01.383761505 +0000
 @@ -1739,3 +1739,132 @@
  		}
  	});
@@ -4923,7 +5249,7 @@ diff -ruN -x .git a/test/unit/run-status.test.ts b/test/unit/run-status.test.ts
 +});
 diff -ruN -x .git a/test/unit/runner-cache-tokens.test.ts b/test/unit/runner-cache-tokens.test.ts
 --- a/test/unit/runner-cache-tokens.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/runner-cache-tokens.test.ts	2026-12-25 04:19:30.154002284 +0000
++++ b/test/unit/runner-cache-tokens.test.ts	2026-12-25 07:41:01.383761505 +0000
 @@ -0,0 +1,166 @@
 +import assert from "node:assert/strict";
 +import * as fs from "node:fs";
@@ -5092,8 +5418,8 @@ diff -ruN -x .git a/test/unit/runner-cache-tokens.test.ts b/test/unit/runner-cac
 +  });
 +});
 diff -ruN -x .git a/test/unit/schemas.test.ts b/test/unit/schemas.test.ts
---- a/test/unit/schemas.test.ts	2026-12-25 04:19:29.337982809 +0000
-+++ b/test/unit/schemas.test.ts	2026-12-25 04:19:30.154002284 +0000
+--- a/test/unit/schemas.test.ts	2026-12-25 07:41:00.567741733 +0000
++++ b/test/unit/schemas.test.ts	2026-12-25 07:41:01.383761505 +0000
 @@ -379,7 +379,7 @@
  		const viewSchema = SubagentParams?.properties?.view;
  		assert.ok(viewSchema, "view schema should exist");
@@ -5128,7 +5454,7 @@ diff -ruN -x .git a/test/unit/schemas.test.ts b/test/unit/schemas.test.ts
  		assert.equal(serialized.split("Evidence policy;").length - 1, 1);
 diff -ruN -x .git a/test/unit/session-turns.test.ts b/test/unit/session-turns.test.ts
 --- a/test/unit/session-turns.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/session-turns.test.ts	2026-12-25 04:19:30.154002284 +0000
++++ b/test/unit/session-turns.test.ts	2026-12-25 07:41:01.387761603 +0000
 @@ -0,0 +1,424 @@
 +import assert from "node:assert/strict";
 +import * as fs from "node:fs";
@@ -5555,8 +5881,8 @@ diff -ruN -x .git a/test/unit/session-turns.test.ts b/test/unit/session-turns.te
 +  });
 +});
 diff -ruN -x .git a/test/unit/supervisor-ui.test.ts b/test/unit/supervisor-ui.test.ts
---- a/test/unit/supervisor-ui.test.ts	2026-12-25 04:19:29.349983096 +0000
-+++ b/test/unit/supervisor-ui.test.ts	2026-12-25 04:19:30.154002284 +0000
+--- a/test/unit/supervisor-ui.test.ts	2026-12-25 07:41:00.579742024 +0000
++++ b/test/unit/supervisor-ui.test.ts	2026-12-25 07:41:01.387761603 +0000
 @@ -134,4 +134,44 @@
  		assert.match(text, /END_INTERVIEW/);
  		assert.doesNotMatch(text, /\[truncated\]/);
@@ -5603,8 +5929,8 @@ diff -ruN -x .git a/test/unit/supervisor-ui.test.ts b/test/unit/supervisor-ui.te
 +	});
  });
 diff -ruN -x .git a/test/unit/web-peer-open.test.ts b/test/unit/web-peer-open.test.ts
---- a/test/unit/web-peer-open.test.ts	2026-12-25 04:19:30.066000183 +0000
-+++ b/test/unit/web-peer-open.test.ts	2026-12-25 04:19:30.154002284 +0000
+--- a/test/unit/web-peer-open.test.ts	2026-12-25 07:41:01.283759083 +0000
++++ b/test/unit/web-peer-open.test.ts	2026-12-25 07:41:01.387761603 +0000
 @@ -112,7 +112,7 @@
      let persisted = 0;
      const persist = () => {
