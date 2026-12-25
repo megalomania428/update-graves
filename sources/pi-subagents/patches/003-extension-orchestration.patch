@@ -1,6 +1,6 @@
 diff -ruN -x .git a/docs/configuration.md b/docs/configuration.md
---- a/docs/configuration.md	2026-12-25 07:41:01.239758017 +0000
-+++ b/docs/configuration.md	2026-12-25 07:41:01.355760827 +0000
+--- a/docs/configuration.md	2026-12-25 11:59:27.979372030 +0000
++++ b/docs/configuration.md	2026-12-25 11:59:28.103375306 +0000
 @@ -522,7 +522,8 @@
      "stopRun": "auto",
      "steerRun": "auto",
@@ -21,28 +21,29 @@ diff -ruN -x .git a/docs/configuration.md b/docs/configuration.md
  
  ```json
 diff -ruN -x .git a/docs/extension-api.md b/docs/extension-api.md
---- a/docs/extension-api.md	2026-12-25 07:41:00.335736111 +0000
-+++ b/docs/extension-api.md	2026-12-25 09:02:26.775862038 +0000
+--- a/docs/extension-api.md	2026-12-25 11:59:27.007346350 +0000
++++ b/docs/extension-api.md	2026-12-25 13:29:07.052175601 +0000
 @@ -114,7 +114,7 @@
  });
  ```
  
 -The RPC methods are `ping`, `status`, `manage`, `spawn`, `steer`, `interrupt`, `stop`, and `resume`. `status`, `manage`, `steer`, `interrupt`, and `resume` reuse normal package-owned actions.
-+The RPC methods are `ping`, `status`, `manage`, `spawn`, `steer`, `interrupt`, `stop`, `resume`, `peerOpen`, `peerOpener`, `peerMessage`, `peerNote`, and `peerAsk`. `status`, `manage`, `steer`, `interrupt`, and `resume` reuse normal package-owned actions.
++The RPC methods are `ping`, `status`, `manage`, `spawn`, `steer`, `interrupt`, `stop`, `resume`, `peerOpen`, `peerOpener`, `peerMessage`, `peerNote`, `peerAsk`, `peerPending`, and `peerCancel`. `status`, `manage`, `steer`, `interrupt`, and `resume` reuse normal package-owned actions.
  
  Method notes:
  
-@@ -123,6 +123,9 @@
+@@ -123,6 +123,10 @@
  - `steer` requires an async run `id` (plus optional child `index`) and a non-empty `message`; its reply preserves the normal acknowledged-delivery result. Optional `mode` values are `steer` (default), `follow_up`, and `auto`, and receipts include `deliveryStatus: "delivered" | "queued"`. RPC steering disables the direct tool's pause-and-revive recovery in every mode so an extension keeps authority over the exact child it spawned; `ping.capabilities.nonRecoveringSteer` advertises this guarantee.
  - `resume` requires a run target and non-empty `message`. It delegates to the existing revival path, which validates current-session ownership, persisted session/recovery metadata, stopped/live state, capability ceilings, and the exclusive session lease before returning the new async run details. Callers may request a `file-only` output path for the revived result without overriding its model, tools, or budgets. `ping.capabilities.resume` advertises this seam.
  - `stop` targets current-session top-level async runs through the stop control channel and records a `stopped` lifecycle instead of reporting a timeout.
 +- `peerOpen` (`message`, optional `cwd`) opens an independent top-level PI WEB session through the `peer.open` action and answers `text`, `sessionId`, `sessionFile`, and `cwd`; `peerOpener` answers `{ sessionId, sessionFile }` of the session that opened this one, or `null`. See [PI WEB peer sessions](tool-reference.md#pi-web-peer-sessions).
 +- `peerMessage` and `peerNote` queue a request of the code for the peer session `to` and answer `{ requestId }`. See [Peer code messages](tool-reference.md#peer-code-messages).
 +- `peerAsk` (`to`, `reason`, `message`, optional `interview`) queues a question for the model of the peer session `to` and answers `{ requestId }`; the reply comes as `events.peerReply`. See [Peer questions](tool-reference.md#peer-questions).
++- `peerMessage`, `peerNote` and `peerAsk` take an optional `ttlMs`, an integer from 60000 (a minute) to 2592000000 (30 days), a week by default. `peerPending` answers `{ requests }`, the pending requests of the calling session, and `peerCancel` (`requestId`) cancels one. See [Pending peer requests](tool-reference.md#pending-peer-requests).
  - `status` keeps targeted and rich requests on the executor-backed path. A request with no `id`, `runId`, `dir`, `index`, `view`, or `lines` may use the restored in-memory projections and a short summary; when the live state is missing, stale, session-mismatched, or not restored, it falls back to normal executor status. Status `view`, `lines`, and `index` are forwarded for targeted transcript/fleet requests. Successful replies retain `text`, `details`, `fleet`, and `asyncSnapshot`; the short summary intentionally omits canonical filesystem details, wait subscriptions, and budget annotations.
  
  Capability advertisements on `ping`:
-@@ -136,6 +139,10 @@
+@@ -136,6 +140,11 @@
  - `resume` — the revival seam described above.
  - `statusProjection: { version: 1, untargeted: "in-memory-when-ready", targeted: "executor" }` — untargeted status may use restored bounded projections; targeted or rich status remains executor-backed.
  - `fleetStatus: { version: 1 }` — successful `status` replies additionally include `data.fleet`.
@@ -50,12 +51,13 @@ diff -ruN -x .git a/docs/extension-api.md b/docs/extension-api.md
 +- `peerRequests: { version: 1 }` — the receiver takes peer requests with a sender verified from session file headers and emits them as `events.peerRequest`. See [Peer requests](tool-reference.md#peer-requests).
 +- `peerMessages: { version: 1 }` — RPC `peerMessage` and `peerNote`; the receiver emits both as `events.peerMessage`.
 +- `peerAsks: { version: 1 }` — RPC `peerAsk`; the asking runtime emits the reply as `events.peerReply`.
++- `peerLifecycle: { version: 1 }` — RPC `peerPending` and `peerCancel`, `ttlMs` of peer requests and `status: "expired"` of `events.peerReply`.
  
  Structured delegation progress updates carry `runId` as soon as foreground execution allocates it, so a caller can retain the package-owned revival target even if its own tool turn is interrupted before the terminal response. Foreground `details.results[]` rows also include a numeric `index` that is unique within the run and stable across partial progress snapshots and the final result; use `(runId, index)` instead of row position to correlate single, counted parallel, and chain children.
  
 diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
---- a/docs/tool-reference.md	2026-12-25 07:41:01.243758113 +0000
-+++ b/docs/tool-reference.md	2026-12-25 10:07:46.835020413 +0000
+--- a/docs/tool-reference.md	2026-12-25 11:59:27.979372030 +0000
++++ b/docs/tool-reference.md	2026-12-25 16:20:42.098509322 +0000
 @@ -92,7 +92,7 @@
  |-------|------|---------|-------------|
  | `agent` | string | - | One direct child or agent-management target. Workflow child agents are set inside `runs.run` or `runs.all`. |
@@ -84,7 +86,7 @@ diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
  - Nested status shows the root/parent path, nested children, session/artifact paths when known, and nested control commands.
  - Inside child-safe fanout mode, bare `status` requires an id when no local foreground run is active, so children cannot enumerate unrelated top-level async runs.
  - Bare `interrupt` still targets only the visible top-level run; interrupting a nested run requires its explicit nested id.
-@@ -481,6 +483,79 @@
+@@ -481,6 +483,95 @@
  
  Inline status counts active current-session work and Herdr project panes. Use Herdr itself or the project-pane API to focus or close project panes.
  
@@ -113,11 +115,11 @@ diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
 +- Only the session whose id is `orchestratorSessionId` takes it; others leave the file alone.
 +- The receiver reads the sender from session file headers only: id and cwd from the header of `sender.sessionFile`, then the `parentSession` chain up to a session without a parent, nearest first. Whatever else the request says of its sender, run or child is neither read nor shown.
 +- A chain cut by a missing or unreadable file, a cycle or 32 links ends with `rootReached: false` and `chainBreak` (`missing`, `unreadable`, `cycle` or `limit`); the request is still taken.
-+- A request whose `sender.sessionFile` is not an absolute `.jsonl` path of a regular file starting with a session header is removed, and one waiting for a reply gets `Request refused: the sender session could not be verified: <reason>`.
++- A request whose `sender.sessionFile` is not an absolute `.jsonl` path of a regular file starting with a session header is removed, and one waiting for a reply gets `Request refused: the sender session could not be verified: <reason>`. A sender file that cannot be opened or read for now (`EIO`, `EMFILE`, `ENFILE`, `EAGAIN`, `EBUSY`, `EINTR`) leaves the request for a later poll instead.
 +- A taken request waiting for a reply is a visible card with a model turn that names the sender, its file, cwd and parent sessions; `subagent_supervisor({ action: "reply", replyTo })` answers it into `replies/` of the same channel, and `to` also takes the sender's session id. A progress update gets no card.
 +  - A busy receiver gets the card once the work under way ends: it is queued as a follow-up and steers nothing.
 +    - Stop of that work drops the queued card in Pi; once the session settles, the card goes into the history without a turn, and the model sees it with the next prompt.
-+  - A request without `expiresAt` waits for its reply however long the receiver stays busy.
++  - A request waits for its reply until its `expiresAt`; one written without `expiresAt` by other code than RPC waits however long the receiver stays busy. A receiver drops an expired peer request of any kind.
 +- Every taken request but the [code messages and notes](#peer-code-messages) is emitted on `pi.events` as `subagent:peer-request` (`ping` `events.peerRequest`, `capabilities.peerRequests`).
 +  - It has `requestId`, `reason`, `message`, `interview`, `expectsReply`, `expiresAt` when the request waits for a reply and has one, and `sender: { sessionId, sessionFile, cwd, parents, rootReached, chainBreak }`.
 +- Sessions that watch the whole channel root take peer requests: not child-safe fanout, and on macOS only while the channel polls, so an idle session there may not take a request until its channel polls again.
@@ -129,8 +131,8 @@ diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
 +
 +- Both queue a [peer request](#peer-requests) in the channel of the session id `to` and answer `{ requestId }` once its file is written, without waiting for the receiver.
 +  - The request is a progress update without a reply, with `sender.sessionFile` of the calling session and `peerDelivery` naming the kind.
-+  - Any non-empty `to` without edge spaces is taken, the caller's own too; a closed session takes the request when it opens again.
-+  - A session closed before Pi wrote its file never opens again, so a request to it stays queued.
++  - Any non-empty `to` without edge spaces is taken, the caller's own too; a closed session takes the request when it opens again, until the request [expires](#pending-peer-requests).
++  - A session closed before Pi wrote its file never opens again, so a request to it waits until it expires.
 +  - A queued request is lost if the sender's file is gone when it is taken, as after archiving or deleting that session, or if the temp root of the channels is cleaned.
 +- The calling session's file is written out first when Pi has not written it yet, as the receiver reads the sender from its header; if that fails, the call gets `execution_failed`.
 +  - A session without a session file, as with `--no-session`, gets `no_active_session`; a request over 64 KiB, as for a child, gets `invalid_params`.
@@ -152,21 +154,37 @@ diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
 +
 +- `peerAsk` takes `to`, `reason` – `need_decision` or `interview_request` – a `message`, which only an interview may leave out, and an optional JSON object `interview`.
 +- It queues a [peer request](#peer-requests) waiting for a reply and answers `{ requestId }` once the file is written, with the checks of `to`, of the caller's session file and of 64 KiB of [code messages](#peer-code-messages).
-+- The request has no `expiresAt`: a busy peer takes it once the work under way ends, a closed one when it opens again.
++- A busy peer takes the request once the work under way ends, a closed one when it opens again, until it [expires](#pending-peer-requests).
 +- The asking runtime checks for the reply every 250 ms, emits `subagent:peer-reply` (`ping` `events.peerReply`) once and removes the reply file.
 +  - The event has `requestId`, `to`, `reason`, `status`, `message` and, for an interview that was not refused, `structuredReply` or `structuredReplyParseError` parsed as for `contact_supervisor`.
-+  - `status` is `refused` when the peer could not verify the sender and answered `Request refused: …`, otherwise `replied`.
-+- Only the runtime that asked watches for the reply: a reply that comes after it reloaded or closed stays in the channel without an event.
++  - `status` is `refused` when the peer could not verify the sender and answered `Request refused: …`, `expired` when the question expired before a reply, otherwise `replied`.
++- The asking session keeps the question in its outbox: a reply that comes while it is closed or reloading comes as the event once it runs again.
 +- On macOS an idle peer takes the question only while its channel is polled, as any [peer request](#peer-requests).
 +- While a question waits for its reply, the end-of-turn drain of a peer without UI (print mode) does not wait for its background work, as with any pending request.
 +- A PI WEB hosted child has no `subagent_supervisor` tool and child-safe fanout takes no peer requests, so a question to either never gets a reply.
++
++## Pending peer requests
++
++Requests that RPC `peerMessage`, `peerNote` and `peerAsk` queue stay on disk until they are delivered, answered, cancelled or expired (`ping` `capabilities.peerLifecycle`); a restart of either session loses none of them. A receiver takes a message or note by renaming its file to `.taking-<id>.json` before delivering it; one that dies in between, or could not remove the file before it closed, delivers it again when it runs again, even past its expiry if within the 31 days below. A listener that throws on a message or note had its delivery.
++
++- Each request expires `ttlMs` after it was sent, a week by default; `ttlMs` is an integer from 60000 (a minute) to 2592000000 (30 days), otherwise `invalid_params`. The request file carries the time as `expiresAt`.
++- The sending session keeps each request in `outbox/` of its own channel `peer-<sender session id>` and follows it every 250 ms while any waits, after a reload or reopening too.
++  - A message or note is done once its receiver took it; an expired one is removed unread, without an event.
++  - A question is done once its reply comes as `subagent:peer-reply`; at its expiry the event comes with `status: "expired"`, unless a reply came first. A question whose request is gone without a reply, as when its sender died while sending it, expires at once.
++  - The event comes once; only a session that dies right as it emits the event gets it again when it runs again.
++- RPC `peerPending` answers `{ requests }`, the pending requests of the calling session, oldest first, each with `requestId`, `to`, `kind` (`message`, `note` or `ask`), `reason` of a question, `createdAt` and `expiresAt`.
++- RPC `peerCancel` (`requestId`) cancels a pending request of the calling session and answers `{ requestId, cancelled: true }`.
++  - An unknown request, or one of another session, gets `not_found`; one whose entry in the outbox cannot be read for now gets `execution_failed` and stays pending; a message or note its receiver already took, a question whose reply came first and a request past its `expiresAt` get `invalid_state`, and the reply or expiry of a question still comes as the event. While the sending session runs, a request that already ended this way gets `invalid_state` too; after it reopens, `not_found`.
++- A cancelled or expired question leaves the receiver's pending requests without a word; `subagent_supervisor` `reply` to it fails with `No pending supervisor request found for replyTo '<id>': its sender cancelled it…` or `…: it expired…`, and nothing reaches the sender. The receiving session knows the reason for its last 256 ended requests while it runs; after it reopens, the text may end after the id.
++- The first of a reply, a cancellation and an expiry wins: each creates `replies/<id>.json` only if it does not exist yet. On a file system without hard links two of them within a moment may both succeed, the later file replacing the earlier one.
++- Every session that watches the channel root removes files of `peer-*` channels older than 31 days, a request without `expiresAt` excepted. A sending session closed longer than that after a request gets no event for it when it opens again: its outbox entry and the reply are gone.
 +
  ## Orca progress tabs (experimental observer)
  
  Orca progress tabs are a global, opt-in observer, not an agent runner. Enable them in the extension config:
 diff -ruN -x .git a/src/extension/control-notices.ts b/src/extension/control-notices.ts
---- a/src/extension/control-notices.ts	2026-12-25 07:41:00.359736693 +0000
-+++ b/src/extension/control-notices.ts	2026-12-25 07:41:01.359760924 +0000
+--- a/src/extension/control-notices.ts	2026-12-25 11:59:27.035347090 +0000
++++ b/src/extension/control-notices.ts	2026-12-25 11:59:28.103375306 +0000
 @@ -10,6 +10,8 @@
  	asyncDir?: string;
  	childIntercomTarget?: string;
@@ -186,8 +204,8 @@ diff -ruN -x .git a/src/extension/control-notices.ts b/src/extension/control-not
  }
  
 diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
---- a/src/extension/index.ts	2026-12-25 07:41:01.243758113 +0000
-+++ b/src/extension/index.ts	2026-12-25 09:02:31.399972275 +0000
+--- a/src/extension/index.ts	2026-12-25 11:59:27.979372030 +0000
++++ b/src/extension/index.ts	2026-12-25 13:29:10.248248352 +0000
 @@ -49,7 +49,10 @@
  import { registerSlashSubagentBridge } from "../slash/slash-bridge.ts";
  import { createNativeSupervisorChannel } from "../intercom/native-supervisor-channel.ts";
@@ -213,16 +231,18 @@ diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
  	}
  
  	pi.registerMessageRenderer<SlashMessageDetails>(SLASH_RESULT_TYPE, (message, options, theme) => {
-@@ -768,6 +773,8 @@
+@@ -768,6 +773,10 @@
  		getContext: () => state.lastUiContext,
  		execute: (id, params, signal, onUpdate, ctx) => executor.executePublic(id, params, signal, onUpdate, ctx),
  		state,
 +		supervisorReply: (input) => supervisorChannel.reply(input),
 +		peerAsk: (input) => supervisorChannel.askPeer(input),
++		peerPending: (senderId) => supervisorChannel.peerPending(senderId),
++		peerCancel: (senderId, requestId) => supervisorChannel.cancelPeer(senderId, requestId),
  	});
  
  
-@@ -1145,8 +1152,12 @@
+@@ -1145,8 +1154,12 @@
  		herdrStatusBridge.agentStarted();
  	});
  
@@ -235,7 +255,7 @@ diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
  	});
  
  	pi.on("session_before_compact", (event) => {
-@@ -1155,7 +1166,8 @@
+@@ -1155,7 +1168,8 @@
  
  	pi.on("session_compact", (event) => {
  		if (event.reason !== "manual") return;
@@ -246,8 +266,8 @@ diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
  		pi.sendMessage(
  			{
 diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
---- a/src/extension/rpc.ts	2026-12-25 07:41:00.363736790 +0000
-+++ b/src/extension/rpc.ts	2026-12-25 09:02:26.959866424 +0000
+--- a/src/extension/rpc.ts	2026-12-25 11:59:27.035347090 +0000
++++ b/src/extension/rpc.ts	2026-12-25 13:29:06.964173599 +0000
 @@ -7,6 +7,7 @@
  import { reconcileAsyncRun } from "../runs/background/stale-run-reconciler.ts";
  import type { SubagentParamsLike } from "../runs/foreground/subagent-executor.ts";
@@ -256,7 +276,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  import {
  	type AsyncJobStep,
  	type Details,
-@@ -15,13 +16,21 @@
+@@ -15,13 +16,29 @@
  	DIRS,
  	SUBAGENT_ASYNC_COMPLETE_EVENT,
  	SUBAGENT_CHILD_STATUS_EVENT,
@@ -272,22 +292,30 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  import { readStatus } from "../shared/utils.ts";
  import { SubagentParams } from "./schemas.ts";
 +import { PEER_OPENER_TYPE } from "../web/peer-open.ts";
-+import { sendPeerRequest, type PeerRequestInput } from "../intercom/native-supervisor-channel.ts";
++import {
++	MAX_PEER_REQUEST_TTL_MS,
++	MIN_PEER_REQUEST_TTL_MS,
++	sendPeerRequest,
++	type PeerCancelResult,
++	type PeerOutboxEntry,
++	type PeerRequestInput,
++	type PeerSendInput,
++} from "../intercom/native-supervisor-channel.ts";
 +import { ensureSessionFileWritten } from "../intercom/peer-sender.ts";
 +import { isPeerNoteLevel } from "../intercom/supervisor-ui.ts";
  import { normalizePublicSubagentExecution } from "./public-execution.ts";
  import { ASYNC_STATUS_SNAPSHOT_KIND, ASYNC_STATUS_SNAPSHOT_VERSION, buildAsyncStatusSnapshotForState } from "../runs/background/async-status-snapshot.ts";
  import { isStoppableAsyncStatusStep, resolveAsyncStatusChild, stopStoppableAsyncStatusChildren, type ResolvedAsyncStatusChild } from "../runs/shared/child-identity.ts";
-@@ -31,7 +40,7 @@
+@@ -31,7 +48,7 @@
  export const SUBAGENT_RPC_READY_EVENT = "subagents:rpc:v1:ready";
  export const SUBAGENT_RPC_REPLY_EVENT_PREFIX = "subagents:rpc:v1:reply:";
  
 -export const SUBAGENT_RPC_METHODS = ["ping", "status", "manage", "spawn", "steer", "interrupt", "stop", "resume"] as const;
-+export const SUBAGENT_RPC_METHODS = ["ping", "status", "manage", "spawn", "steer", "interrupt", "stop", "resume", "reply", "peerOpen", "peerOpener", "peerMessage", "peerNote", "peerAsk"] as const;
++export const SUBAGENT_RPC_METHODS = ["ping", "status", "manage", "spawn", "steer", "interrupt", "stop", "resume", "reply", "peerOpen", "peerOpener", "peerMessage", "peerNote", "peerAsk", "peerPending", "peerCancel"] as const;
  export type SubagentRpcMethod = typeof SUBAGENT_RPC_METHODS[number];
  
  export interface SubagentRpcRequestEnvelope {
-@@ -172,7 +181,14 @@
+@@ -172,7 +189,14 @@
  	goal?: unknown;
  }
  
@@ -303,18 +331,25 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  
  function buildFleetStatus(
  	state: SubagentState | undefined,
-@@ -317,6 +333,10 @@
+@@ -317,6 +341,17 @@
  	now?: () => number;
  	/** Native live state, projected into the optional public fleet-status capability. */
  	state?: SubagentState;
 +	/** Answers a pending supervisor request (RPC `reply`); throws when there is no such request. */
 +	supervisorReply?: (input: SupervisorReplyInput) => { replyTo: string; runId: string; agent: string };
-+	/** Queues a question of this session's code for a peer's model and watches for its reply (RPC `peerAsk`). */
-+	peerAsk?: (input: PeerRequestInput & { senderFile: string }) => string;
++	/**
++	 * Queues a request of this session's code for a peer and follows it in the outbox (RPC `peerMessage`, `peerNote`
++	 * and `peerAsk`); without it messages and notes are queued unfollowed and `peerAsk` is unavailable.
++	 */
++	peerAsk?: (input: PeerSendInput) => string;
++	/** The pending requests of the session `senderId` to its peers (RPC `peerPending`). */
++	peerPending?: (senderId: string) => PeerOutboxEntry[];
++	/** Cancels a pending request of the session `senderId` (RPC `peerCancel`). */
++	peerCancel?: (senderId: string, requestId: string) => PeerCancelResult;
  }
  
  class SubagentRpcError extends Error {
-@@ -400,6 +420,7 @@
+@@ -400,6 +435,7 @@
  	const output: StatusRpcParams = normalizeTargetParamsFromRecord(input);
  	if (input.view !== undefined) output.view = input.view as StatusRpcParams["view"];
  	if (input.lines !== undefined) output.lines = input.lines as number;
@@ -322,7 +357,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  	return output;
  }
  
-@@ -409,7 +430,8 @@
+@@ -409,7 +445,8 @@
  		|| params.dir !== undefined
  		|| params.index !== undefined
  		|| params.view !== undefined
@@ -332,7 +367,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
  function canUseInMemoryStatus(state: SubagentState | undefined, sessionId: string | undefined): state is SubagentState {
-@@ -456,6 +478,14 @@
+@@ -456,6 +493,15 @@
  			launchResolvedExtensions: { version: 1, source: "launch-resolved" },
  			runtimeAcknowledgedExtensions: { version: 1, source: "child-runtime", event: "subagent:acknowledge-extension" },
  			processTerminalProof: { version: 1, lifecycleArtifactVersion: SUBAGENT_LIFECYCLE_ARTIFACT_VERSION },
@@ -344,10 +379,11 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
 +			peerRequests: { version: 1 },
 +			peerMessages: { version: 1 },
 +			peerAsks: { version: 1 },
++			peerLifecycle: { version: 1 },
  		},
  		events: {
  			ready: SUBAGENT_RPC_READY_EVENT,
-@@ -464,6 +494,10 @@
+@@ -464,6 +510,10 @@
  			asyncComplete: SUBAGENT_ASYNC_COMPLETE_EVENT,
  			childStatus: SUBAGENT_CHILD_STATUS_EVENT,
  			processTerminal: SUBAGENT_PROCESS_TERMINAL_EVENT,
@@ -358,7 +394,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  		},
  		session: sessionData(ctx),
  	};
-@@ -511,8 +545,19 @@
+@@ -511,8 +561,19 @@
  	return output;
  }
  
@@ -379,7 +415,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  	const normalized = normalizePublicSubagentExecution(input);
  	if (!normalized.ok) throw new SubagentRpcError("invalid_params", normalized.error);
  	if (normalized.params.action !== undefined) {
-@@ -521,7 +566,8 @@
+@@ -521,7 +582,8 @@
  	if (input.async === false) {
  		throw new SubagentRpcError("invalid_params", "RPC spawn only supports detached async launches; omit async or set async: true.");
  	}
@@ -389,7 +425,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
  function steerParams(params: unknown): SubagentParamsLike {
-@@ -550,12 +596,162 @@
+@@ -550,12 +612,194 @@
  		throw new SubagentRpcError("invalid_params", "RPC resume output must be a non-empty path.");
  	if (input.outputMode !== undefined && input.outputMode !== "file-only")
  		throw new SubagentRpcError("invalid_params", "RPC resume supports only file-only output mode.");
@@ -460,7 +496,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
 +		throw new SubagentRpcError("invalid_params", "RPC peerMessage data must be serializable as JSON.");
 +	}
 +	const data = input.data !== undefined ? { data: input.data } : {};
-+	return { to, message: input.message, delivery: { kind: "message", ...data } };
++	return { to, message: input.message, ...peerTtl(input, "peerMessage"), delivery: { kind: "message", ...data } };
 +}
 +
 +function peerNoteParams(params: unknown): PeerRequestInput {
@@ -477,7 +513,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
 +		throw new SubagentRpcError("invalid_params", "RPC peerNote details must be a string.");
 +	}
 +	const details = typeof input.details === "string" && input.details ? { details: input.details } : {};
-+	return { to, message: input.text, delivery: { kind: "note", level, ...details } };
++	return { to, message: input.text, ...peerTtl(input, "peerNote"), delivery: { kind: "note", level, ...details } };
 +}
 +
 +function peerAskParams(params: unknown): PeerRequestInput {
@@ -499,7 +535,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
 +		throw new SubagentRpcError("invalid_params", "RPC peerAsk interview must be an object serializable as JSON.");
 +	}
 +	const interview = input.interview !== undefined ? { interview: input.interview } : {};
-+	return { to, message, ask: { reason, ...interview } };
++	return { to, message, ...peerTtl(input, "peerAsk"), ask: { reason, ...interview } };
 +}
 +
 +/**
@@ -510,7 +546,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
 +	ctx: ExtensionContext,
 +	method: SubagentRpcMethod,
 +	input: PeerRequestInput,
-+	send: (request: PeerRequestInput & { senderFile: string }) => string = sendPeerRequest,
++	send: (request: PeerSendInput) => string = sendPeerRequest,
 +): { requestId: string } {
 +	const sessionFile = ctx.sessionManager.getSessionFile();
 +	if (!sessionFile) {
@@ -527,11 +563,43 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
 +		throw new SubagentRpcError("execution_failed", `The session file of this session could not be written out: ${sessionFile}`);
 +	}
 +	try {
-+		return { requestId: send({ ...input, senderFile: sessionFile }) };
++		return { requestId: send({ ...input, senderFile: sessionFile, senderId: ctx.sessionManager.getSessionId() || undefined }) };
 +	} catch (error) {
 +		const message = error instanceof Error ? error.message : String(error);
 +		throw new SubagentRpcError(/^Peer request is too large/.test(message) ? "invalid_params" : "execution_failed", message);
 +	}
++}
++
++/** How long a peer request lives (`ttlMs`); the default of the channel applies without it. */
++function peerTtl(input: Record<string, unknown>, method: SubagentRpcMethod): { ttlMs?: number } {
++	if (input.ttlMs === undefined) return {};
++	const ttlMs = input.ttlMs;
++	if (typeof ttlMs !== "number" || !Number.isInteger(ttlMs) || ttlMs < MIN_PEER_REQUEST_TTL_MS || ttlMs > MAX_PEER_REQUEST_TTL_MS) {
++		throw new SubagentRpcError("invalid_params", `RPC ${method} ttlMs must be an integer from ${MIN_PEER_REQUEST_TTL_MS} to ${MAX_PEER_REQUEST_TTL_MS}.`);
++	}
++	return { ttlMs };
++}
++
++function peerSenderId(ctx: ExtensionContext, method: SubagentRpcMethod): string {
++	const sessionId = ctx.sessionManager.getSessionId();
++	if (!sessionId) throw new SubagentRpcError("no_active_session", `RPC ${method} needs a session with an id; this one has none.`);
++	return sessionId;
++}
++
++/** Cancel a pending request of this session's code; a reply that came first, a message already taken or the expiry wins. */
++function cancelPeer(ctx: ExtensionContext, params: unknown, options: RegisterSubagentRpcBridgeOptions): { requestId: string; cancelled: true } {
++	const input = assertRecordParams(params, "peerCancel");
++	const requestId = input.requestId;
++	if (typeof requestId !== "string" || !requestId.trim() || requestId !== requestId.trim()) {
++		throw new SubagentRpcError("invalid_params", "RPC peerCancel requires a requestId without edge spaces.");
++	}
++	if (!options.peerCancel) throw new SubagentRpcError("unsupported_method", "RPC peerCancel is not available in this runtime.");
++	const result = options.peerCancel(peerSenderId(ctx, "peerCancel"), requestId);
++	if (result === "not-found") throw new SubagentRpcError("not_found", `No pending peer request ${requestId} of this session.`);
++	if (result === "answered") throw new SubagentRpcError("invalid_state", `Peer request ${requestId} already has a reply; it comes as events.peerReply.`);
++	if (result === "taken") throw new SubagentRpcError("invalid_state", `Peer request ${requestId} was already taken by its receiver.`);
++	if (result === "expired") throw new SubagentRpcError("invalid_state", `Peer request ${requestId} already expired.`);
++	return { requestId, cancelled: true };
 +}
 +
 +function replyToSupervisor(params: unknown, options: RegisterSubagentRpcBridgeOptions): { replyTo: string; runId: string; agent: string } {
@@ -553,7 +621,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
  function stopAsyncRun(
-@@ -765,6 +961,23 @@
+@@ -765,6 +1009,29 @@
  	if (request.method === "resume") {
  		return executeChecked(options, ctx, request.requestId, request.method, resumeParams(request.params));
  	}
@@ -567,8 +635,14 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
 +		return { text: opened.text, ...peer };
 +	}
 +	if (request.method === "peerOpener") return peerOpenerData(ctx);
-+	if (request.method === "peerMessage") return queuePeerRequest(ctx, request.method, peerMessageParams(request.params));
-+	if (request.method === "peerNote") return queuePeerRequest(ctx, request.method, peerNoteParams(request.params));
++	if (request.method === "peerMessage") return queuePeerRequest(ctx, request.method, peerMessageParams(request.params), options.peerAsk);
++	if (request.method === "peerNote") return queuePeerRequest(ctx, request.method, peerNoteParams(request.params), options.peerAsk);
++	if (request.method === "peerPending") {
++		assertRecordParams(request.params, request.method);
++		if (!options.peerPending) throw new SubagentRpcError("unsupported_method", "RPC peerPending is not available in this runtime.");
++		return { requests: options.peerPending(peerSenderId(ctx, request.method)) };
++	}
++	if (request.method === "peerCancel") return cancelPeer(ctx, request.params, options);
 +	if (request.method === "peerAsk") {
 +		const input = peerAskParams(request.params);
 +		if (!options.peerAsk) throw new SubagentRpcError("unsupported_method", "RPC peerAsk is not available in this runtime.");
@@ -578,8 +652,8 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
 diff -ruN -x .git a/src/extension/schemas.ts b/src/extension/schemas.ts
---- a/src/extension/schemas.ts	2026-12-25 07:41:01.243758113 +0000
-+++ b/src/extension/schemas.ts	2026-12-25 07:41:01.359760924 +0000
+--- a/src/extension/schemas.ts	2026-12-25 11:59:27.983372136 +0000
++++ b/src/extension/schemas.ts	2026-12-25 11:59:28.107375412 +0000
 @@ -304,12 +304,13 @@
  	index: Type.Optional(Type.Integer({ minimum: 0, description: "Zero-based child/transcript index." })),
  	childId: Type.Optional(Type.String({ minLength: 1, maxLength: 256, description: "Child-scoped stop identity." })),
@@ -598,8 +672,8 @@ diff -ruN -x .git a/src/extension/schemas.ts b/src/extension/schemas.ts
  	steeringRecovery: Type.Optional(Type.Boolean({ description: "steer: pause/revive after missed acknowledgment; default true in direct steer mode, forced false by extension RPC for exact ownership." })),
  	additional: Type.Optional(Type.Integer({ minimum: 1, description: "grant-spawn-budget: root interactive parent + native user confirmation only; total grants capped at original configured cap." })),
 diff -ruN -x .git a/src/extension/steering-notices.ts b/src/extension/steering-notices.ts
---- a/src/extension/steering-notices.ts	2026-12-25 07:41:00.363736790 +0000
-+++ b/src/extension/steering-notices.ts	2026-12-25 07:41:01.359760924 +0000
+--- a/src/extension/steering-notices.ts	2026-12-25 11:59:27.035347090 +0000
++++ b/src/extension/steering-notices.ts	2026-12-25 11:59:28.107375412 +0000
 @@ -7,6 +7,8 @@
  	source?: "async";
  	asyncDir?: string;
@@ -617,8 +691,8 @@ diff -ruN -x .git a/src/extension/steering-notices.ts b/src/extension/steering-n
 +	}, { triggerTurn: input.details.callerOwned !== true });
  }
 diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/native-supervisor-channel.ts
---- a/src/intercom/native-supervisor-channel.ts	2026-12-25 07:41:01.243758113 +0000
-+++ b/src/intercom/native-supervisor-channel.ts	2026-12-25 09:02:27.055868713 +0000
+--- a/src/intercom/native-supervisor-channel.ts	2026-12-25 11:59:27.983372136 +0000
++++ b/src/intercom/native-supervisor-channel.ts	2026-12-25 16:20:42.094509225 +0000
 @@ -2,13 +2,19 @@
  import * as fs from "node:fs";
  import * as path from "node:path";
@@ -641,7 +715,14 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	SUPERVISOR_REQUEST_MESSAGE_TYPE,
  	SUPERVISOR_REPLY_ENTRY_TYPE,
  	supervisorReplyHint,
-@@ -24,6 +30,8 @@
+@@ -19,15 +25,25 @@
+ const SUPERVISOR_CHANNEL_ROOT = path.join(TEMP_ROOT_DIR, "supervisor-channels");
+ const REQUESTS_DIR = "requests";
+ const REPLIES_DIR = "replies";
++/** Requests of this session's code to its peers in its own channel, until they are done. */
++const OUTBOX_DIR = "outbox";
+ export const NATIVE_SUPERVISOR_TOOL_NAME = "subagent_supervisor";
+ const MAX_MESSAGE_BYTES = 64 * 1024;
  const DEFAULT_ASK_TIMEOUT_MS = 10 * 60 * 1000;
  const CHANNEL_POLL_MS = Math.min(POLL_INTERVAL_MS, 500);
  const CHANNEL_SAFETY_POLL_MS = 5000;
@@ -650,7 +731,17 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  const STALE_EMPTY_CHANNEL_AGE_MS = 60 * 1000;
  const STALE_EMPTY_CHANNEL_CLEANUP_INTERVAL_MS = 60 * 1000;
  const MAX_SUPERVISOR_REQUEST_CORRELATIONS = 256;
-@@ -35,6 +43,7 @@
+ const SUPERVISOR_REQUEST_CORRELATION_RETENTION_MS = 10 * 60 * 1000;
++/** A peer request lives a week unless its code sets `ttlMs` from a minute to 30 days. */
++export const DEFAULT_PEER_REQUEST_TTL_MS = 7 * 24 * 60 * 60 * 1000;
++export const MIN_PEER_REQUEST_TTL_MS = 60 * 1000;
++export const MAX_PEER_REQUEST_TTL_MS = 30 * 24 * 60 * 60 * 1000;
++/** Files of peer channels older than any request may live: no session takes them any more. */
++const PEER_FILE_RETENTION_MS = MAX_PEER_REQUEST_TTL_MS + 24 * 60 * 60 * 1000;
+ 
+ export type SupervisorRequestState = "pending" | "resolved" | "unknown";
+ 
+@@ -35,6 +51,7 @@
  export type SupervisorRequestObserver = (request: { id: string; reason: SupervisorReason }) => void;
  
  let supervisorRequestObserver: SupervisorRequestObserver | undefined;
@@ -658,7 +749,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  
  /** The host of this child session wants to learn of its waiting requests; `undefined` removes the observer. */
  export function setSupervisorRequestObserver(observer: SupervisorRequestObserver | undefined): void {
-@@ -57,6 +66,12 @@
+@@ -57,6 +74,12 @@
  	toolCallId?: string;
  	childTarget?: string;
  	interview?: unknown;
@@ -671,16 +762,24 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  }
  
  interface PendingSupervisorRequest extends SupervisorRequest {
-@@ -75,6 +90,8 @@
+@@ -75,8 +98,16 @@
  	requestId: string;
  	createdAt: number;
  	message: string;
 +	/** Set on the refusal of a peer request whose sender could not be verified. */
 +	refused?: true;
++	/** The sender of a peer question ended it here in place of a reply: `peerCancel` or its expiry. */
++	cancelled?: true;
++	expired?: true;
  }
  
++/** How a peer question ended, for a reply that comes too late. */
++type PeerRequestEnd = "cancelled" | "expired" | "answered";
++
  interface ContactSupervisorParams {
-@@ -98,6 +115,8 @@
+ 	reason: SupervisorReason;
+ 	message?: string;
+@@ -98,6 +129,8 @@
  	/** Retained scheduled states for the current runtime owner, never foreign owners. */
  	getCurrentOwnerStates?: () => Iterable<SubagentState>;
  	platform?: NodeJS.Platform;
@@ -689,7 +788,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	watch?: SupervisorWatch;
  	timers?: Pick<typeof globalThis, "setInterval" | "clearInterval" | "setImmediate" | "clearImmediate">;
  }
-@@ -128,6 +147,69 @@
+@@ -128,6 +161,107 @@
  	fs.mkdirSync(path.join(channelDir, REPLIES_DIR), { recursive: true, mode: 0o700 });
  }
  
@@ -710,23 +809,42 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +}
 +
 +/** A request of this session's code for a peer: a message or note without a reply, or a question to its model. */
-+export type PeerRequestInput = { to: string; message: string } & ({ delivery: PeerDelivery } | { ask: PeerAsk });
++export type PeerRequestInput = { to: string; message: string; ttlMs?: number } & ({ delivery: PeerDelivery } | { ask: PeerAsk });
++
++/** What a session sends to a peer: the request, its own session file and, to keep the request in its outbox, its id. */
++export type PeerSendInput = PeerRequestInput & { senderFile: string; senderId?: string };
++
++/** What the sender keeps of a pending request in `outbox/` of its own channel until it is delivered, answered, cancelled or expired. */
++export interface PeerOutboxEntry {
++	requestId: string;
++	to: string;
++	kind: PeerDelivery["kind"] | "ask";
++	reason?: PeerAsk["reason"];
++	createdAt: number;
++	expiresAt: number;
++}
++
++/** How `cancelPeerRequest` ended: a reply that came first, a message already taken or the expiry wins over the cancellation. */
++export type PeerCancelResult = "cancelled" | "not-found" | "answered" | "taken" | "expired";
 +
 +/**
 + * Queue a request of this session's code in the channel of the peer session `to` and answer its id.
-+ * Nothing waits: a closed session takes it when it opens again, unless it closed before Pi wrote its file.
++ * Nothing waits: a closed session takes it when it opens again, until it expires after `ttlMs`, a week by default.
++ * With `senderId` the request goes into the sender's outbox first, so that it outlives the sender's runtime.
 + */
-+export function sendPeerRequest(input: PeerRequestInput & { senderFile: string }): string {
++export function sendPeerRequest(input: PeerSendInput): string {
 +	const requestId = randomUUID();
 +	// Strictly increasing, so that a receiver taking several at once keeps the order they were sent in.
 +	lastPeerRequestCreatedAt = Math.max(Date.now(), lastPeerRequestCreatedAt + 1);
++	const createdAt = lastPeerRequestCreatedAt;
++	const expiresAt = createdAt + (input.ttlMs ?? DEFAULT_PEER_REQUEST_TTL_MS);
 +	const request = {
 +		type: "subagent.supervisor.request",
 +		id: requestId,
-+		createdAt: lastPeerRequestCreatedAt,
++		createdAt,
++		expiresAt,
 +		reason: "ask" in input ? input.ask.reason : "progress_update",
 +		message: input.message,
-+		// A question has no `expiresAt`: it waits for its reply however long the receiver stays busy.
 +		expectsReply: "ask" in input,
 +		orchestratorSessionId: input.to,
 +		sender: { sessionFile: input.senderFile },
@@ -736,9 +854,28 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +	// Measured as `writeAtomicJson` writes the file.
 +	const serialized = JSON.stringify(request, null, 2);
 +	if (Buffer.byteLength(serialized, "utf-8") > MAX_MESSAGE_BYTES) throw new Error("Peer request is too large.");
-+	const channelDir = resolvePeerChannelDir(input.to);
-+	ensureSupervisorChannelDir(channelDir);
-+	writeAtomicJson(requestPath(channelDir, requestId), request);
++	const outboxFile = input.senderId ? outboxPath(input.senderId, requestId) : undefined;
++	if (outboxFile) {
++		const entry: PeerOutboxEntry = {
++			requestId,
++			to: input.to,
++			kind: "ask" in input ? "ask" : input.delivery.kind,
++			...("ask" in input ? { reason: input.ask.reason } : {}),
++			createdAt,
++			expiresAt,
++		};
++		fs.mkdirSync(path.dirname(outboxFile), { recursive: true, mode: 0o700 });
++		writeAtomicJson(outboxFile, entry);
++	}
++	try {
++		const channelDir = resolvePeerChannelDir(input.to);
++		ensureSupervisorChannelDir(channelDir);
++		writeAtomicJson(requestPath(channelDir, requestId), request);
++	} catch (error) {
++		// A request that was never written must not wait in the outbox.
++		if (outboxFile) removeRequestFile(outboxFile);
++		throw error;
++	}
 +	return requestId;
 +}
 +
@@ -759,10 +896,164 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  function requestPath(channelDir: string, requestId: string): string {
  	return path.join(channelDir, REQUESTS_DIR, `${safeSegment(requestId)}.json`);
  }
-@@ -136,6 +218,19 @@
+@@ -136,6 +270,173 @@
  	return path.join(channelDir, REPLIES_DIR, `${safeSegment(requestId)}.json`);
  }
  
++function peerOutboxDir(senderId: string): string {
++	return path.join(resolvePeerChannelDir(senderId), OUTBOX_DIR);
++}
++
++function outboxPath(senderId: string, requestId: string): string {
++	return path.join(peerOutboxDir(senderId), `${safeSegment(requestId)}.json`);
++}
++
++function readPeerOutboxEntry(file: string): PeerOutboxEntry | undefined {
++	try {
++		const parsed = JSON.parse(fs.readFileSync(file, "utf-8")) as Partial<PeerOutboxEntry>;
++		if (typeof parsed.requestId !== "string" || !parsed.requestId || typeof parsed.to !== "string" || !parsed.to) return undefined;
++		if (parsed.kind !== "message" && parsed.kind !== "note" && parsed.kind !== "ask") return undefined;
++		if (typeof parsed.createdAt !== "number" || typeof parsed.expiresAt !== "number" || !Number.isFinite(parsed.expiresAt)) return undefined;
++		return {
++			requestId: parsed.requestId,
++			to: parsed.to,
++			kind: parsed.kind,
++			...(parsed.reason === "need_decision" || parsed.reason === "interview_request" ? { reason: parsed.reason } : {}),
++			createdAt: parsed.createdAt,
++			expiresAt: parsed.expiresAt,
++		};
++	} catch {
++		return undefined;
++	}
++}
++
++/** The pending requests of the session `senderId` to its peers, oldest first. */
++export function listPeerOutbox(senderId: string): PeerOutboxEntry[] {
++	const dir = peerOutboxDir(senderId);
++	const entries: PeerOutboxEntry[] = [];
++	for (const entry of readDirectoryEntries(dir) ?? []) {
++		if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
++		const parsed = readPeerOutboxEntry(path.join(dir, entry.name));
++		// Only a file named after its request counts: the request is found by that name.
++		if (parsed && `${safeSegment(parsed.requestId)}.json` === entry.name) entries.push(parsed);
++	}
++	return entries.sort((left, right) => left.createdAt - right.createdAt);
++}
++
++/** Whether `outbox/` of the session `senderId` surely holds no request: a failed read or an unreadable entry says no. */
++function peerOutboxEmpty(senderId: string): boolean {
++	const entries = readDirectoryEntries(peerOutboxDir(senderId));
++	return entries !== undefined && !entries.some((entry) => entry.name.endsWith(".json"));
++}
++
++/** Create `file` holding `value` unless it exists; false when another writer came first. */
++function createJsonExclusive(file: string, value: object): boolean {
++	fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
++	const temp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${randomUUID()}.tmp`);
++	try {
++		writeJsonDurably(temp, value);
++		// A hard link never replaces an existing file, unlike the rename of `writeAtomicJson`.
++		fs.linkSync(temp, file);
++		return true;
++	} catch (error) {
++		const code = (error as NodeJS.ErrnoException).code;
++		if (code === "EEXIST") return false;
++		// A file system without hard links (`PI_SUBAGENTS_TEMP_ROOT` may point anywhere): the written file is renamed
++		// unless the name is taken, so a reader never meets it half written; two writers within that check may both win,
++		// the later one replacing the earlier file.
++		// Windows reports one, such as FAT, as EISDIR (libuv maps ERROR_INVALID_FUNCTION so); a fresh file gets it from nothing else.
++		if (code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "ENOSYS" || code === "EISDIR") {
++			if (fs.existsSync(file)) return false;
++			fs.renameSync(temp, file);
++			return true;
++		}
++		throw error;
++	} finally {
++		fs.rmSync(temp, { force: true });
++	}
++}
++
++/** Create `file` exclusively with `value`, flushed to disk: once it has its name, its content must outlive a crash. */
++function writeJsonDurably(file: string, value: object): void {
++	const fd = fs.openSync(file, "wx", 0o600);
++	try {
++		fs.writeFileSync(fd, JSON.stringify(value, null, 2), "utf-8");
++		fs.fsyncSync(fd);
++	} catch (error) {
++		fs.closeSync(fd);
++		// A half written file of its own must not hold the name.
++		fs.rmSync(file, { force: true });
++		throw error;
++	}
++	fs.closeSync(fd);
++}
++
++/** End a peer question with a marker in place of its reply; nothing when a reply or another marker came first. */
++function claimPeerReply(channelDir: string, requestId: string, end: "cancelled" | "expired"): SupervisorReply | undefined {
++	const marker: SupervisorReply = {
++		type: "subagent.supervisor.reply",
++		requestId,
++		createdAt: Date.now(),
++		message: end === "cancelled" ? "The sender cancelled the request." : "The request expired before a reply.",
++		...(end === "cancelled" ? { cancelled: true as const } : { expired: true as const }),
++	};
++	return createJsonExclusive(replyPath(channelDir, requestId), marker) ? marker : undefined;
++}
++
++function peerReplyEnd(reply: SupervisorReply | undefined): PeerRequestEnd {
++	if (reply?.cancelled) return "cancelled";
++	if (reply?.expired) return "expired";
++	return "answered";
++}
++
++/** Why a reply to the peer request `requestId` is turned away; the text starts as for a request that is not pending. */
++function peerReplyRefusal(requestId: string, end: PeerRequestEnd): string {
++	const prefix = `No pending supervisor request found for replyTo '${requestId}'`;
++	if (end === "cancelled") return `${prefix}: its sender cancelled it, so the reply was not delivered.`;
++	if (end === "expired") return `${prefix}: it expired, so the reply was not delivered.`;
++	return `${prefix}: it already has a reply.`;
++}
++
++/**
++ * Cancel a pending request of the session `senderId` (RPC `peerCancel`). A question ends with a marker its receiver
++ * turns a later reply away by; a reply that came first, or the expiry, wins and still comes as `subagent:peer-reply`.
++ */
++export function cancelPeerRequest(senderId: string, requestId: string, now = Date.now()): PeerCancelResult {
++	const outboxFile = outboxPath(senderId, requestId);
++	const entry = readPeerOutboxEntry(outboxFile);
++	// A read failing otherwise than with ENOENT leaves the request where it is: the caller tries again.
++	if (!entry && !fileGone(outboxFile)) throw new Error(`Failed to read the pending peer request ${requestId}; try again.`);
++	if (!entry || entry.requestId !== requestId) return "not-found";
++	const channelDir = resolvePeerChannelDir(entry.to);
++	const requestFile = requestPath(channelDir, requestId);
++	const expired = now > entry.expiresAt;
++	if (entry.kind !== "ask") {
++		if (expired) {
++			// An expired message or note goes unread, as if its sender had noticed the expiry first.
++			removeRequestFile(requestFile);
++			removeRequestFile(outboxFile);
++			return "expired";
++		}
++		// The receiver removes a message or note before it takes it: whoever removes the file first wins.
++		let removed = true;
++		try {
++			fs.unlinkSync(requestFile);
++		} catch (error) {
++			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
++			removed = false;
++		}
++		removeRequestFile(outboxFile);
++		return removed ? "cancelled" : "taken";
++	}
++	const marker = claimPeerReply(channelDir, requestId, expired ? "expired" : "cancelled");
++	const end = marker ? peerReplyEnd(marker) : peerReplyEnd(readPeerReply(replyPath(channelDir, requestId), requestId));
++	// The outbox keeps an answered or expired question: its reply or expiry comes as the event.
++	if (end !== "cancelled") return end;
++	removeRequestFile(requestFile);
++	removeRequestFile(outboxFile);
++	return "cancelled";
++}
++
 +/** The reply in `file` to the request `requestId`; nothing while there is no such reply. */
 +function readPeerReply(file: string, requestId: string): SupervisorReply | undefined {
 +	// A stat while the reply is not there yet; the file is read only once it exists.
@@ -779,7 +1070,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  function reasonHeading(reason: SupervisorReason): string {
  	if (reason === "interview_request") return "Subagent requests a structured supervisor interview.";
  	if (reason === "progress_update") return "Subagent progress update.";
-@@ -293,10 +388,35 @@
+@@ -293,10 +594,35 @@
  		if (typeof parsed.id !== "string" || !parsed.id) return undefined;
  		if (parsed.reason !== "need_decision" && parsed.reason !== "interview_request" && parsed.reason !== "progress_update") return undefined;
  		if (typeof parsed.message !== "string" || (!parsed.message.trim() && parsed.reason !== "interview_request")) return undefined;
@@ -815,16 +1106,142 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  			channelDir,
  			requestFile: file,
  		};
-@@ -458,6 +578,8 @@
+@@ -363,10 +689,12 @@
+ function removeStaleEmptySupervisorChannel(channelDir: string, nowMs: number): boolean {
+ 	const requestsDir = path.join(channelDir, REQUESTS_DIR);
+ 	const repliesDir = path.join(channelDir, REPLIES_DIR);
++	const outboxDir = path.join(channelDir, OUTBOX_DIR);
+ 	const newestKnownMtimeMs = Math.max(
+ 		directoryMtimeMs(channelDir),
+ 		directoryMtimeMs(requestsDir),
+ 		directoryMtimeMs(repliesDir),
++		directoryMtimeMs(outboxDir),
+ 	);
+ 	if (nowMs - newestKnownMtimeMs < STALE_EMPTY_CHANNEL_AGE_MS) return false;
+ 
+@@ -374,13 +702,37 @@
+ 	if (!requestEntries || requestEntries.length > 0) return false;
+ 	const replyEntries = readDirectoryEntries(repliesDir);
+ 	if (!replyEntries || replyEntries.length > 0) return false;
++	const outboxEntries = readDirectoryEntries(outboxDir);
++	if (!outboxEntries || outboxEntries.length > 0) return false;
+ 
++	if (!removeEmptyDirectory(outboxDir)) return false;
+ 	if (!removeEmptyDirectory(requestsDir)) return false;
+ 	if (!removeEmptyDirectory(repliesDir)) return false;
+ 	if (!removeEmptyDirectory(channelDir)) return false;
+ 	return true;
+ }
+ 
++/** Files of a peer channel older than any request may live: expired requests and replies of sessions that never open again. */
++function removeExpiredPeerFiles(channelDir: string, nowMs: number): void {
++	for (const dir of [REQUESTS_DIR, REPLIES_DIR, OUTBOX_DIR]) {
++		for (const entry of readDirectoryEntries(path.join(channelDir, dir)) ?? []) {
++			if (!entry.isFile()) continue;
++			const file = path.join(channelDir, dir, entry.name);
++			try {
++				if (nowMs - fs.statSync(file).mtimeMs <= PEER_FILE_RETENTION_MS) continue;
++				if (dir === REQUESTS_DIR && entry.name.endsWith(".json")) {
++					// A request written without `expiresAt` by other code waits however long it takes.
++					const expiresAt = (JSON.parse(fs.readFileSync(file, "utf-8")) as { expiresAt?: unknown }).expiresAt;
++					if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) continue;
++				}
++				fs.rmSync(file, { force: true });
++			} catch {
++				// Another runtime may take or remove the file meanwhile.
++			}
++		}
++	}
++}
++
+ function cleanupStaleEmptySupervisorChannels(nowMs = Date.now()): number {
+ 	let channelEntries: fs.Dirent[];
+ 	try {
+@@ -394,7 +746,9 @@
+ 	for (const entry of channelEntries) {
+ 		if (!entry.isDirectory()) continue;
+ 		try {
+-			if (removeStaleEmptySupervisorChannel(path.join(SUPERVISOR_CHANNEL_ROOT, entry.name), nowMs)) removed++;
++			const channelDir = path.join(SUPERVISOR_CHANNEL_ROOT, entry.name);
++			if (entry.name.startsWith("peer-")) removeExpiredPeerFiles(channelDir, nowMs);
++			if (removeStaleEmptySupervisorChannel(channelDir, nowMs)) removed++;
+ 		} catch {
+ 			// Cleanup is opportunistic; active writers can race with us and will be picked up by a later pass.
+ 		}
+@@ -452,12 +806,56 @@
+ 	}
+ }
+ 
++/** Remove `file` if it is there; false when the removal failed. */
++function removeFileReported(file: string): boolean {
++	try {
++		fs.rmSync(file, { force: true });
++		return true;
++	} catch {
++		return false;
++	}
++}
++
++/** Whether `file` is surely gone: a stat failing otherwise than with ENOENT says no. */
++function fileGone(file: string): boolean {
++	try {
++		fs.statSync(file);
++		return false;
++	} catch (error) {
++		return (error as NodeJS.ErrnoException).code === "ENOENT";
++	}
++}
++
++/** The name a receiver gives the file of a peer's message or note while it delivers it. */
++const TAKING_PREFIX = ".taking-";
++
++/**
++ * Take the file of a peer's message or note by renaming it before delivery, so that a cancellation either wins before
++ * or fails after; a receiver that dies before removing the renamed file delivers it again when it runs again.
++ * `gone` when its sender cancelled it meanwhile, `retry` when the rename failed and the next poll tries again.
++ */
++function takePeerRequestFile(file: string): { file: string } | { gone: true } | { retry: true } {
++	// A file a runtime took before it died.
++	if (path.basename(file).startsWith(TAKING_PREFIX)) return { file };
++	const taking = path.join(path.dirname(file), `${TAKING_PREFIX}${path.basename(file)}`);
++	try {
++		fs.renameSync(file, taking);
++		return { file: taking };
++	} catch (error) {
++		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { gone: true };
++		console.error(`Failed to take the peer request file ${file}; the next poll tries again:`, error);
++		return { retry: true };
++	}
++}
++
+ type SupervisorRequestLifecycle = "pending" | "resolved" | "expired" | "inactive" | "missing" | "wrong-session";
+ type SupervisorRequestLifecycleObserver = (request: PendingSupervisorRequest, lifecycle: SupervisorRequestLifecycle) => void;
+ 
  function requestExpiresAt(request: SupervisorRequest, now: number): number {
  	const expiresAt = (request as { expiresAt?: unknown }).expiresAt;
  	if (typeof expiresAt === "number" && Number.isFinite(expiresAt)) return expiresAt;
-+	// A peer's question waits for its reply however long the receiver stays busy.
++	// A peer request written without `expiresAt`, by other code than RPC, never expires.
 +	if (request.sender !== undefined) return Number.POSITIVE_INFINITY;
  	return Number.isFinite(request.createdAt) ? request.createdAt + askTimeoutMs() : now;
  }
  
-@@ -499,10 +621,33 @@
+@@ -475,9 +873,13 @@
+ 
+ function requestLifecycle(request: PendingSupervisorRequest, state: SubagentState, now: number, runState: SubagentState): SupervisorRequestLifecycle {
+ 	if (!requestMatchesOwner(request, state)) return "wrong-session";
+-	if (!fs.existsSync(request.requestFile)) return "missing";
++	// A stat failing otherwise than with ENOENT keeps the request: a shown question stays, a taken message is delivered.
++	if (fileGone(request.requestFile)) return "missing";
+ 	if (request.expectsReply && fs.existsSync(replyPath(request.channelDir, request.id))) return "resolved";
+-	if (request.expectsReply && now > requestExpiresAt(request, now)) return "expired";
++	// A peer's message or note expires too; a child's progress update never does.
++	// A message or note a receiver took before it died is delivered, however late.
++	const taken = path.basename(request.requestFile).startsWith(TAKING_PREFIX);
++	if ((request.expectsReply || (request.sender !== undefined && !taken)) && now > requestExpiresAt(request, now)) return "expired";
+ 	if (request.expectsReply && requestRunInactive(request, runState)) return "inactive";
+ 	return "pending";
+ }
+@@ -499,10 +901,33 @@
  
  function formatPendingLine(request: PendingSupervisorRequest): string {
  	const replyHint = request.expectsReply ? ` Reply: ${supervisorReplyHint(request.id)}` : "";
@@ -859,7 +1276,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	const lines = [
  		reasonHeading(request.reason),
  		`Run: ${request.runId}`,
-@@ -523,19 +668,34 @@
+@@ -523,19 +948,41 @@
  	return lines.join("\n").trimEnd();
  }
  
@@ -873,7 +1290,15 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  		message: message.trim(),
 +		...(refused ? { refused: true as const } : {}),
  	};
- 	writeAtomicJson(replyPath(request.channelDir, request.id), reply);
+-	writeAtomicJson(replyPath(request.channelDir, request.id), reply);
++	const file = replyPath(request.channelDir, request.id);
++	if (request.sender === undefined) writeAtomicJson(file, reply);
++	else {
++		// A reply after the expiry loses to it even before the sender notices, which then gets the expiry.
++		if (reply.createdAt > requestExpiresAt(request, reply.createdAt)) claimPeerReply(request.channelDir, request.id, "expired");
++		// A peer's question takes only the first reply: a cancellation or expiry written first turns this one away.
++		if (!createJsonExclusive(file, reply)) throw new Error(peerReplyRefusal(request.id, peerReplyEnd(readPeerReply(file, request.id))));
++	}
  	removeRequestFile(request.requestFile);
  	return reply;
  }
@@ -895,7 +1320,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  function appendSupervisorReplyEntry(pi: ExtensionAPI, request: PendingSupervisorRequest, reply: SupervisorReply): void {
  	const appendEntry = (pi as unknown as {
  		appendEntry?: (customType: string, data?: SupervisorReplyEntryData) => void;
-@@ -549,6 +709,7 @@
+@@ -549,6 +996,7 @@
  			agent: request.agent,
  			childIndex: request.childIndex,
  			...(request.childTarget ? { childTarget: request.childTarget } : {}),
@@ -903,7 +1328,20 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  			message: reply.message,
  			createdAt: reply.createdAt,
  		});
-@@ -570,7 +731,8 @@
+@@ -558,9 +1006,11 @@
+ 	}
+ }
+ 
+-function resolvePendingRequest(pending: Map<string, PendingSupervisorRequest>, params: IntercomParams): PendingSupervisorRequest {
++function resolvePendingRequest(pending: Map<string, PendingSupervisorRequest>, params: IntercomParams, ended: Map<string, PeerRequestEnd>): PendingSupervisorRequest {
+ 	if (params.replyTo) {
+ 		const request = pending.get(params.replyTo);
++		const end = ended.get(params.replyTo);
++		if (!request && end) throw new Error(peerReplyRefusal(params.replyTo, end));
+ 		if (!request) throw new Error(`No pending supervisor request found for replyTo '${params.replyTo}'.`);
+ 		return request;
+ 	}
+@@ -570,7 +1020,8 @@
  		const matches = requests.filter((request) =>
  			request.id.toLowerCase().startsWith(normalizedTo)
  			|| request.agent.toLowerCase() === normalizedTo
@@ -913,7 +1351,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  		);
  		if (matches.length === 1) return matches[0]!;
  		if (matches.length > 1) throw new Error(`Multiple pending supervisor requests match '${params.to}'. Use replyTo.`);
-@@ -584,9 +746,7 @@
+@@ -584,15 +1035,13 @@
  function publicPendingRequests(pending: Map<string, PendingSupervisorRequest>): Array<Record<string, unknown>> {
  	return [...pending.values()].map((request) => ({
  		id: request.id,
@@ -924,7 +1362,23 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  		reason: request.reason,
  		expectsReply: request.expectsReply,
  	}));
-@@ -624,6 +784,63 @@
+ }
+ 
+-function buildParentSupervisorTool(pi: ExtensionAPI, pending: Map<string, PendingSupervisorRequest>, state: SubagentState, onLifecycle: SupervisorRequestLifecycleObserver, discover: () => void, runState: (request: SupervisorRequest) => SubagentState): ToolDefinition<typeof IntercomParamsSchema, Record<string, unknown>> {
++function buildParentSupervisorTool(pi: ExtensionAPI, pending: Map<string, PendingSupervisorRequest>, state: SubagentState, onLifecycle: SupervisorRequestLifecycleObserver, discover: () => void, runState: (request: SupervisorRequest) => SubagentState, ended: Map<string, PeerRequestEnd>): ToolDefinition<typeof IntercomParamsSchema, Record<string, unknown>> {
+ 	return {
+ 		name: NATIVE_SUPERVISOR_TOOL_NAME,
+ 		label: "Subagent Supervisor",
+@@ -611,7 +1060,7 @@
+ 				return { content: [{ type: "text", text: lines.length ? lines.join("\n") : "No pending supervisor requests." }], details: { pending: publicPendingRequests(pending) } };
+ 			}
+ 			if (input.action === "reply") {
+-				const request = resolvePendingRequest(pending, input);
++				const request = resolvePendingRequest(pending, input, ended);
+ 				const reply = writeReply(request, input.message ?? "");
+ 				appendSupervisorReplyEntry(pi, request, reply);
+ 				onLifecycle(request, "resolved");
+@@ -624,6 +1073,63 @@
  	};
  }
  
@@ -988,17 +1442,21 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentState, deps: NativeSupervisorChannelDeps = {}): {
  	registerTools: () => void;
  	start: () => void;
-@@ -633,6 +850,17 @@
+@@ -633,6 +1139,21 @@
  	dispose: () => void;
  	pending: Map<string, PendingSupervisorRequest>;
  	getSupervisorRequestState: (event: ControlEvent) => SupervisorRequestState;
 +	/** The calling code answers a pending request (RPC `reply`); throws when there is no such request. */
 +	reply: (input: { runId: string; replyTo: string; message: string }) => { replyTo: string; runId: string; agent: string };
 +	/**
-+	 * Queue a request of this session's code for a peer as `sendPeerRequest` does. While this runtime lives,
-+	 * the reply to a question goes to this session's code once as `subagent:peer-reply`.
++	 * Queue a request of this session's code for a peer as `sendPeerRequest` does and follow its outbox: the reply to a
++	 * question, or its expiry, goes to this session's code once as `subagent:peer-reply`, after a reload too.
 +	 */
-+	askPeer: (input: PeerRequestInput & { senderFile: string }) => string;
++	askPeer: (input: PeerSendInput) => string;
++	/** The pending requests of the session `senderId` to its peers (RPC `peerPending`), after settling the finished ones. */
++	peerPending: (senderId: string) => PeerOutboxEntry[];
++	/** Cancel a pending request of the session `senderId` (RPC `peerCancel`). */
++	cancelPeer: (senderId: string, requestId: string) => PeerCancelResult;
 +	/** Pi put a message into the history (`message_end`): a peer's question card there is shown. */
 +	peerCardShown: (message: { role?: string; customType?: string; details?: unknown }) => void;
 +	/** The session settled (`agent_settled`): cards of peers' questions Pi dropped from its queue go once into the history without a turn. */
@@ -1006,7 +1464,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  } {
  	const watch = deps.watch ?? fs.watch;
  	const timers = deps.timers ?? globalThis;
-@@ -642,7 +870,71 @@
+@@ -642,7 +1163,166 @@
  		}
  		return state;
  	};
@@ -1041,53 +1499,205 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	const pending = new Map<string, PendingSupervisorRequest>();
 +	/** Cards of peers' questions sent to Pi and not yet in the history: Stop drops queued messages without a word. */
 +	const peerCardsInQueue = new Map<string, Parameters<ExtensionAPI["sendMessage"]>[0]>();
-+	/** Questions of this session's code to peers' models by request id, until their replies come. */
-+	const outgoingAsks = new Map<string, { to: string; reason: PeerAsk["reason"]; replyFile: string }>();
-+	let askPoller: ReturnType<typeof setInterval> | undefined;
-+	/** Only the asking session reads a peer's reply, so its file goes once the code has it. */
-+	const deliverPeerReplies = (): void => {
-+		for (const [requestId, ask] of outgoingAsks) {
-+			const reply = readPeerReply(ask.replyFile, requestId);
-+			if (!reply) continue;
-+			outgoingAsks.delete(requestId);
-+			const refused = reply.refused === true;
-+			const structured = ask.reason === "interview_request" && !refused ? parseStructuredReply(reply.message) : undefined;
-+			try {
-+				(pi as { events?: IntercomEventBus }).events?.emit(SUBAGENT_PEER_REPLY_EVENT, {
-+					requestId,
-+					to: ask.to,
-+					reason: ask.reason,
-+					status: refused ? "refused" : "replied",
-+					message: reply.message,
-+					...(structured ? (structured.error ? { structuredReplyParseError: structured.error } : { structuredReply: structured.value }) : {}),
-+				});
-+			} catch (error) {
-+				console.error(`Failed to deliver the peer reply to request ${requestId}:`, error);
-+			}
-+			try {
-+				fs.rmSync(ask.replyFile, { force: true });
-+			} catch (error) {
-+				console.error(`Failed to remove the peer reply file ${ask.replyFile}:`, error);
++	/** How peers' questions to this session ended, for a reply that comes too late; the oldest go first. */
++	const endedPeerRequests = new Map<string, PeerRequestEnd>();
++	const rememberPeerEnd = (requestId: string, end: PeerRequestEnd): void => {
++		endedPeerRequests.delete(requestId);
++		endedPeerRequests.set(requestId, end);
++		while (endedPeerRequests.size > MAX_SUPERVISOR_REQUEST_CORRELATIONS) {
++			const oldest = endedPeerRequests.keys().next().value;
++			if (oldest === undefined) break;
++			endedPeerRequests.delete(oldest);
++		}
++	};
++	let outboxPoller: ReturnType<typeof setInterval> | undefined;
++	/** Questions whose event this runtime emitted while their outbox file could not go yet: the event comes once. */
++	const emittedPeerReplies = new Set<string>();
++	/**
++	 * How requests of this session's code that left its outbox ended, so that a late `peerCancel` gets `invalid_state`;
++	 * kept while this runtime lives, a few dozen bytes each.
++	 */
++	const settledPeerRequests = new Map<string, Exclude<PeerCancelResult, "cancelled" | "not-found">>();
++	/** Requests this runtime cancelled: an outbox entry that outlived the cancellation goes without an event. */
++	const cancelledPeerRequests = new Set<string>();
++	const rememberSettled = (requestId: string, end: Exclude<PeerCancelResult, "cancelled" | "not-found">): void => {
++		settledPeerRequests.set(requestId, end);
++	};
++	const emitPeerReply = (entry: PeerOutboxEntry, reply: SupervisorReply): void => {
++		if (emittedPeerReplies.has(entry.requestId)) return;
++		emittedPeerReplies.add(entry.requestId);
++		const status = reply.expired ? "expired" : reply.refused ? "refused" : "replied";
++		const structured = entry.reason === "interview_request" && status === "replied" ? parseStructuredReply(reply.message) : undefined;
++		try {
++			(pi as { events?: IntercomEventBus }).events?.emit(SUBAGENT_PEER_REPLY_EVENT, {
++				requestId: entry.requestId,
++				to: entry.to,
++				reason: entry.reason,
++				status,
++				message: reply.message,
++				...(structured ? (structured.error ? { structuredReplyParseError: structured.error } : { structuredReply: structured.value }) : {}),
++			});
++		} catch (error) {
++			console.error(`Failed to deliver the peer reply to request ${entry.requestId}:`, error);
++		}
++	};
++	/** Settle one pending request of this session's code; true while it still waits. */
++	const settleOutboxEntry = (senderId: string, entry: PeerOutboxEntry, now: number): boolean => {
++		const channelDir = resolvePeerChannelDir(entry.to);
++		const requestFile = requestPath(channelDir, entry.requestId);
++		const outboxFile = outboxPath(senderId, entry.requestId);
++		if (cancelledPeerRequests.has(entry.requestId)) {
++			// Unlike `removeRequestFile`, a failure leaves the entry for the next round.
++			fs.rmSync(outboxFile, { force: true });
++			cancelledPeerRequests.delete(entry.requestId);
++			removeRequestFile(requestFile);
++			return false;
++		}
++		if (entry.kind !== "ask") {
++			// The receiver takes a message or note by renaming its file; an expired one goes unread. A stat failing
++			// otherwise than with ENOENT leaves the request waiting.
++			const waits = !fileGone(requestFile);
++			if (waits && now <= entry.expiresAt) return true;
++			removeRequestFile(requestFile);
++			removeRequestFile(outboxFile);
++			rememberSettled(entry.requestId, waits ? "expired" : "taken");
++			return false;
++		}
++		const replyFile = replyPath(channelDir, entry.requestId);
++		let reply = readPeerReply(replyFile, entry.requestId);
++		// A reply that came first wins over the expiry. A question whose request file is gone without a reply was never
++		// written, as when the sender died while sending it: nobody would ever answer it, so it expires now.
++		if (!reply && (now > entry.expiresAt || fileGone(requestFile))) {
++			reply = claimPeerReply(channelDir, entry.requestId, "expired") ?? readPeerReply(replyFile, entry.requestId);
++		}
++		if (!reply) return true;
++		// The event comes before the question leaves the outbox, so that a runtime dying in between loses nothing;
++		// a cancellation cut short before its end gets no event, as `peerCancel` already answered.
++		if (!reply.cancelled) emitPeerReply(entry, reply);
++		// Unlike `removeRequestFile`, a failure leaves the question for the next round, without a second event.
++		fs.rmSync(outboxFile, { force: true });
++		emittedPeerReplies.delete(entry.requestId);
++		if (!reply.cancelled) rememberSettled(entry.requestId, reply.expired ? "expired" : "answered");
++		if (reply.cancelled || reply.expired) {
++			// The receiver removes the marker; the request goes in case the receiver never takes it.
++			removeRequestFile(requestFile);
++			return false;
++		}
++		// Only the asking session reads a peer's reply, so its file goes once the code has it.
++		try {
++			fs.rmSync(replyFile, { force: true });
++		} catch (error) {
++			console.error(`Failed to remove the peer reply file ${replyFile}:`, error);
++		}
++		return false;
++	};
++	/** Follow the outbox of this session while any request of its code waits. */
++	const followOutboxRound = (): void => {
++		const senderId = state.supervisorOwnerSessionId;
++		let waiting = 0;
++		if (senderId) {
++			const now = Date.now();
++			for (const entry of listPeerOutbox(senderId)) {
++				try {
++					if (settleOutboxEntry(senderId, entry, now)) waiting++;
++				} catch (error) {
++					waiting++;
++					console.error(`Failed to follow the peer request ${entry.requestId}:`, error);
++				}
 +			}
 +		}
-+		if (outgoingAsks.size === 0 && askPoller) {
-+			timers.clearInterval(askPoller);
-+			askPoller = undefined;
++		// A failed read of the outbox, or an entry that could not be read, keeps it followed for the next tick.
++		if (waiting === 0 && outboxPoller && (!senderId || peerOutboxEmpty(senderId))) {
++			timers.clearInterval(outboxPoller);
++			outboxPoller = undefined;
 +		}
++	};
++	let followingOutbox = false;
++	/** Follow the outbox once; code asking for its pending requests from within a reply event waits for the round under way. */
++	const followOutbox = (): void => {
++		if (followingOutbox) return;
++		followingOutbox = true;
++		try {
++			followOutboxRound();
++		} finally {
++			followingOutbox = false;
++		}
++	};
++	const startOutboxPoller = (): void => {
++		if (outboxPoller) return;
++		outboxPoller = timers.setInterval(followOutbox, PEER_REPLY_POLL_MS);
++		outboxPoller.unref?.();
 +	};
  	const requestCorrelations = new Map<string, SupervisorRequestCorrelation>();
  	const correlationKey = (request: { runId: string; agent: string; childIndex: number; toolCallId?: string }): string | undefined => {
  		if (!request.toolCallId) return undefined;
-@@ -738,10 +1030,17 @@
+@@ -672,6 +1352,12 @@
+ 	};
+ 	const observeRequestLifecycle: SupervisorRequestLifecycleObserver = (request, lifecycle) => {
+ 		if (lifecycle !== "wrong-session") rememberResolvedRequest(request);
++		if (request.sender === undefined) return;
++		// A peer's question gone by its sender's cancellation or by expiry turns a later reply away with the reason.
++		if (lifecycle === "expired") rememberPeerEnd(request.id, "expired");
++		if (lifecycle !== "missing" && lifecycle !== "resolved") return;
++		const end = peerReplyEnd(readPeerReply(replyPath(request.channelDir, request.id), request.id));
++		if (end !== "answered") rememberPeerEnd(request.id, end);
+ 	};
+ 	const getSupervisorRequestState = (event: ControlEvent): SupervisorRequestState => {
+ 		if (event.currentTool === "intercom" || event.index === undefined) return "unknown";
+@@ -717,7 +1403,7 @@
+ 	};
+ 
+ 	const registerParentTools = (): void => {
+-		if (!hasTool(pi, NATIVE_SUPERVISOR_TOOL_NAME)) pi.registerTool(buildParentSupervisorTool(pi, pending, state, observeRequestLifecycle, () => poll(), runState));
++		if (!hasTool(pi, NATIVE_SUPERVISOR_TOOL_NAME)) pi.registerTool(buildParentSupervisorTool(pi, pending, state, observeRequestLifecycle, () => poll(), runState, endedPeerRequests));
+ 	};
+ 
+ 	const cleanupStaleChannelsIfDue = (): void => {
+@@ -732,16 +1418,51 @@
+ 		}
+ 	};
+ 
++	/** Markers of questions their senders cancelled or let expire in this session's channel: the question goes, a later reply is turned away. */
++	const sweepPeerEndMarkers = (): void => {
++		const ownerId = state.supervisorOwnerSessionId;
++		if (!ownerId || deps.getChannelDirs) return;
++		const channelDir = resolvePeerChannelDir(ownerId);
++		for (const entry of readDirectoryEntries(path.join(channelDir, REPLIES_DIR)) ?? []) {
++			if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
++			const file = path.join(channelDir, REPLIES_DIR, entry.name);
++			const requestId = entry.name.slice(0, -".json".length);
++			const marker = readPeerReply(file, requestId);
++			if (!marker || (!marker.cancelled && !marker.expired)) continue;
++			const request = pending.get(requestId);
++			if (request) {
++				pending.delete(requestId);
++				observeRequestLifecycle(request, "resolved");
++			}
++			rememberPeerEnd(requestId, peerReplyEnd(marker));
++			// The marker stays while the request does, so that a runtime of this session to come still turns it away.
++			if (removeFileReported(requestPath(channelDir, requestId))) removeRequestFile(file);
++		}
++	};
++
+ 	const poll = (): void => {
+ 		cleanupStaleChannelsIfDue();
+ 		// Only display notifications require a live UI context, not request registration.
  		refreshPendingRequests(pending, state, observeRequestLifecycle, runState);
++		sweepPeerEndMarkers();
  		const now = Date.now();
  		const channels = deps.getChannelDirs?.();
 +		const taken: PendingSupervisorRequest[] = [];
  		for (const { channelDir, file } of listRequestFiles(channels?.dirs)) {
- 			if (seenFiles.has(file)) continue;
+-			if (seenFiles.has(file)) continue;
++			if (seenFiles.has(file)) {
++				// A delivered message or note whose file could not go yet: it would come again after a restart.
++				if (path.basename(file).startsWith(TAKING_PREFIX)) removeRequestFile(file);
++				continue;
++			}
  			const request = parseRequestFile(file, channelDir);
 -			if (!request || !requestMatchesOwner(request, state)) continue;
-+			if (request && requestMatchesOwner(request, state)) taken.push(request);
++			// A question its sender ended stays out, also while its file could not go.
++			if (request && requestMatchesOwner(request, state) && !endedPeerRequests.has(request.id)) taken.push(request);
 +		}
 +		// One poll may take several requests of a peer's code, which counts on the order it sent them in.
 +		const sentAt = (request: PendingSupervisorRequest) => (Number.isFinite(request.createdAt) ? request.createdAt : 0);
@@ -1097,13 +1707,18 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  			const lifecycle = requestLifecycle(request, state, now, runState(request));
  			if (lifecycle !== "pending") {
  				seenFiles.add(file);
-@@ -750,20 +1049,33 @@
+@@ -750,20 +1471,51 @@
  				continue;
  			}
  			seenFiles.add(file);
 +			if (request.sender !== undefined) {
 +				const verified = verifyPeerSender(request.sender);
 +				if ("error" in verified) {
++					// A sender file that cannot be read for now leaves the request for a later poll, a taken message included.
++					if (verified.transient) {
++						seenFiles.delete(file);
++						continue;
++					}
 +					refusePeerRequest(request, verified.error);
 +					continue;
 +				}
@@ -1113,8 +1728,21 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  				// Progress is already visible through child activity; do not inject a
 -				// parent message or trigger a parent model turn.
 +				// parent message or trigger a parent model turn. A peer's goes to the code only.
-+				if (request.peer && request.peerDelivery) deliverPeerMessage(request, request.peer, request.peerDelivery);
-+				else if (request.peer) emitPeerRequest(request, request.peer);
++				if (request.peer && request.peerDelivery) {
++					const take = takePeerRequestFile(file);
++					if ("retry" in take) seenFiles.delete(file);
++					if (!("file" in take)) continue;
++					seenFiles.add(take.file);
++					try {
++						deliverPeerMessage(request, request.peer, request.peerDelivery);
++					} catch (error) {
++						// A listener that throws had its delivery: the poll goes on with the other requests.
++						console.error(`A listener failed on the peer ${request.peerDelivery.kind} ${request.id}:`, error);
++					}
++					removeRequestFile(take.file);
++					continue;
++				}
++				if (request.peer) emitPeerRequest(request, request.peer);
  				removeRequestFile(request.requestFile);
  				continue;
  			}
@@ -1134,7 +1762,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  					content: requestVisibleText(request),
  					display: true,
  					details: {
-@@ -771,19 +1083,35 @@
+@@ -771,19 +1523,35 @@
  						requestId: request.id,
  						reason: request.reason,
  						expectsReply: request.expectsReply,
@@ -1175,19 +1803,38 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  				requestId: request.id,
  				runId: request.runId,
  				agent: request.agent,
-@@ -854,6 +1182,50 @@
+@@ -854,6 +1622,69 @@
  
  	return {
  		registerTools: registerParentTools,
 +		askPeer: (input) => {
 +			const requestId = sendPeerRequest(input);
-+			if (!("ask" in input)) return requestId;
-+			outgoingAsks.set(requestId, { to: input.to, reason: input.ask.reason, replyFile: replyPath(resolvePeerChannelDir(input.to), requestId) });
-+			if (!askPoller) {
-+				askPoller = timers.setInterval(deliverPeerReplies, PEER_REPLY_POLL_MS);
-+				askPoller.unref?.();
-+			}
++			if (input.senderId) startOutboxPoller();
 +			return requestId;
++		},
++		peerPending: (senderId) => {
++			if (senderId === state.supervisorOwnerSessionId) followOutbox();
++			const entries = listPeerOutbox(senderId);
++			// Requests another runtime of this session queued are followed from now on, an entry not readable for now included.
++			if (senderId === state.supervisorOwnerSessionId && !peerOutboxEmpty(senderId)) startOutboxPoller();
++			return entries;
++		},
++		// No settling first: a reply already there must make the cancellation fail, not vanish into the event.
++		cancelPeer: (senderId, requestId) => {
++			// A request this runtime cancelled is unknown from then on, also while its outbox entry outlives the cancellation.
++			if (senderId === state.supervisorOwnerSessionId && cancelledPeerRequests.has(requestId)) return "not-found";
++			const result = cancelPeerRequest(senderId, requestId);
++			if (senderId !== state.supervisorOwnerSessionId) return result;
++			// A request this runtime saw end is no longer in the outbox, yet it is not unknown.
++			if (result === "not-found") return settledPeerRequests.get(requestId) ?? result;
++			if (result === "cancelled") {
++				settledPeerRequests.delete(requestId);
++				// Its outbox entry may have outlived the cancellation: it then goes without an event.
++				cancelledPeerRequests.add(requestId);
++			} else rememberSettled(requestId, result);
++			// A reply or expiry that won comes as the event, also for a request another runtime of this session sent.
++			if (!peerOutboxEmpty(senderId)) startOutboxPoller();
++			return result;
 +		},
 +		peerCardShown: (message) => {
 +			if (message.role !== "custom" || message.customType !== PEER_REQUEST_MESSAGE_TYPE) return;
@@ -1226,21 +1873,33 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  		activateTransport: () => {
  			if (!started) return;
  			poll();
-@@ -924,6 +1296,10 @@
+@@ -886,6 +1717,9 @@
+ 			started = true;
+ 			registerParentTools();
+ 			poll();
++			// Requests of this session's code that outlived its last runtime are followed again.
++			const ownerId = state.supervisorOwnerSessionId;
++			if (ownerId && !fileGone(peerOutboxDir(ownerId)) && !peerOutboxEmpty(ownerId)) startOutboxPoller();
+ 			if (deps.getChannelDirs) return; // Child polling starts only after a descendant launch.
+ 			try {
+ 				fs.mkdirSync(SUPERVISOR_CHANNEL_ROOT, { recursive: true });
+@@ -924,6 +1758,12 @@
  			safetyPoller = undefined;
  			if (deferredWatcherRefresh) timers.clearImmediate(deferredWatcherRefresh);
  			deferredWatcherRefresh = undefined;
-+			if (askPoller) timers.clearInterval(askPoller);
-+			askPoller = undefined;
-+			outgoingAsks.clear();
++			if (outboxPoller) timers.clearInterval(outboxPoller);
++			outboxPoller = undefined;
++			emittedPeerReplies.clear();
++			settledPeerRequests.clear();
++			endedPeerRequests.clear();
 +			peerCardsInQueue.clear();
  			pending.clear();
  			requestCorrelations.clear();
  			seenFiles.clear();
 diff -ruN -x .git a/src/intercom/peer-sender.ts b/src/intercom/peer-sender.ts
 --- a/src/intercom/peer-sender.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/intercom/peer-sender.ts	2026-12-25 07:41:01.363761021 +0000
-@@ -0,0 +1,204 @@
++++ b/src/intercom/peer-sender.ts	2026-12-25 16:20:42.094509225 +0000
+@@ -0,0 +1,211 @@
 +import * as fs from "node:fs";
 +import * as path from "node:path";
 +
@@ -1278,7 +1937,14 @@ diff -ruN -x .git a/src/intercom/peer-sender.ts b/src/intercom/peer-sender.ts
 +	parentSession?: string | null;
 +}
 +
-+type HeaderRead = { header: SessionHeader } | { error: "missing" | "unreadable"; detail: string };
++type HeaderRead = { header: SessionHeader } | { error: "missing" | "unreadable"; detail: string; transient?: true };
++
++/** Codes of a failure that passes: a request whose sender cannot be read for now waits instead of being refused. */
++const TRANSIENT_READ_CODES = new Set(["EIO", "EMFILE", "ENFILE", "EAGAIN", "EBUSY", "EINTR"]);
++
++function unreadable(detail: string, code: string): HeaderRead {
++	return { error: "unreadable", detail, ...(TRANSIENT_READ_CODES.has(code) ? { transient: true as const } : {}) };
++}
 +
 +function errorCode(error: unknown): string {
 +	return (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error));
@@ -1292,7 +1958,7 @@ diff -ruN -x .git a/src/intercom/peer-sender.ts b/src/intercom/peer-sender.ts
 +	} catch (error) {
 +		const code = errorCode(error);
 +		if (code === "ENOENT" || code === "ENOTDIR") return { error: "missing", detail: "does not exist" };
-+		return { error: "unreadable", detail: `cannot be opened (${code})` };
++		return unreadable(`cannot be opened (${code})`, code);
 +	}
 +	try {
 +		if (!fs.fstatSync(fd).isFile()) return { error: "unreadable", detail: "is not a regular file" };
@@ -1311,7 +1977,7 @@ diff -ruN -x .git a/src/intercom/peer-sender.ts b/src/intercom/peer-sender.ts
 +		return { header: { id: parsed.id, cwd: parsed.cwd, ...(parentSession !== undefined ? { parentSession } : {}) } };
 +	} catch (error) {
 +		if (error instanceof SyntaxError) return { error: "unreadable", detail: "does not start with a session header" };
-+		return { error: "unreadable", detail: `cannot be read (${errorCode(error)})` };
++		return unreadable(`cannot be read (${errorCode(error)})`, errorCode(error));
 +	} finally {
 +		fs.closeSync(fd);
 +	}
@@ -1362,14 +2028,14 @@ diff -ruN -x .git a/src/intercom/peer-sender.ts b/src/intercom/peer-sender.ts
 + * that file's header, then the `parentSession` chain from the headers of the
 + * parent files. Any other field of the claim is ignored.
 + */
-+export function verifyPeerSender(claim: unknown): { sender: PeerSender } | { error: string } {
++export function verifyPeerSender(claim: unknown): { sender: PeerSender } | { error: string; transient?: true } {
 +	const sessionFile = claim && typeof claim === "object" ? (claim as { sessionFile?: unknown }).sessionFile : undefined;
 +	if (typeof sessionFile !== "string" || !sessionFile) return { error: "sender.sessionFile is missing" };
 +	if (!path.isAbsolute(sessionFile) || !sessionFile.endsWith(".jsonl")) return { error: "sender.sessionFile is not an absolute path of a .jsonl file" };
 +	// Opened as named: lexical normalization would resolve `..` past a symbolic link differently from the OS.
 +	const file = sessionFile;
 +	const own = readSessionHeader(file);
-+	if ("error" in own) return { error: `the sender session file ${own.detail}` };
++	if ("error" in own) return { error: `the sender session file ${own.detail}`, ...(own.transient ? { transient: true as const } : {}) };
 +
 +	const parents: PeerSessionLink[] = [];
 +	const visited = new Set([file]);
@@ -1446,8 +2112,8 @@ diff -ruN -x .git a/src/intercom/peer-sender.ts b/src/intercom/peer-sender.ts
 +	return lines;
 +}
 diff -ruN -x .git a/src/intercom/supervisor-ui.ts b/src/intercom/supervisor-ui.ts
---- a/src/intercom/supervisor-ui.ts	2026-12-25 07:41:00.367736886 +0000
-+++ b/src/intercom/supervisor-ui.ts	2026-12-25 07:41:01.363761021 +0000
+--- a/src/intercom/supervisor-ui.ts	2026-12-25 11:59:27.043347301 +0000
++++ b/src/intercom/supervisor-ui.ts	2026-12-25 11:59:28.111375518 +0000
 @@ -1,9 +1,16 @@
  import type { EntryRenderOptions, MessageRenderOptions, Theme } from "@earendil-works/pi-coding-agent";
  import { truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
@@ -1627,8 +2293,8 @@ diff -ruN -x .git a/src/intercom/supervisor-ui.ts b/src/intercom/supervisor-ui.t
 +	return new SupervisorCardComponent("✉ Note from peer session", lines, theme, options.expanded);
  }
 diff -ruN -x .git a/src/policy/authority.ts b/src/policy/authority.ts
---- a/src/policy/authority.ts	2026-12-25 07:41:00.371736984 +0000
-+++ b/src/policy/authority.ts	2026-12-25 07:41:01.363761021 +0000
+--- a/src/policy/authority.ts	2026-12-25 11:59:27.043347301 +0000
++++ b/src/policy/authority.ts	2026-12-25 11:59:28.111375518 +0000
 @@ -7,6 +7,7 @@
  	"steerRun",
  	"inspectorOpen",
@@ -1646,8 +2312,8 @@ diff -ruN -x .git a/src/policy/authority.ts b/src/policy/authority.ts
  
  export function resolveAuthorityDecision(input: {
 diff -ruN -x .git a/src/runs/background/async-execution.ts b/src/runs/background/async-execution.ts
---- a/src/runs/background/async-execution.ts	2026-12-25 07:41:00.375737081 +0000
-+++ b/src/runs/background/async-execution.ts	2026-12-25 07:41:01.363761021 +0000
+--- a/src/runs/background/async-execution.ts	2026-12-25 11:59:27.047347407 +0000
++++ b/src/runs/background/async-execution.ts	2026-12-25 11:59:28.111375518 +0000
 @@ -324,6 +324,8 @@
  	workflowKey?: string;
  	lane?: WorkflowLaneMetadata;
@@ -1690,8 +2356,8 @@ diff -ruN -x .git a/src/runs/background/async-execution.ts b/src/runs/background
  			agent,
  			task: task?.trim() ? PROMPT_REDACTED : undefined,
 diff -ruN -x .git a/src/runs/background/async-job-tracker.ts b/src/runs/background/async-job-tracker.ts
---- a/src/runs/background/async-job-tracker.ts	2026-12-25 07:41:00.375737081 +0000
-+++ b/src/runs/background/async-job-tracker.ts	2026-12-25 07:41:01.363761021 +0000
+--- a/src/runs/background/async-job-tracker.ts	2026-12-25 11:59:27.051347513 +0000
++++ b/src/runs/background/async-job-tracker.ts	2026-12-25 11:59:28.115375623 +0000
 @@ -165,6 +165,7 @@
  			toolCallId: run.toolCallId,
  			status: run.state,
@@ -1741,8 +2407,8 @@ diff -ruN -x .git a/src/runs/background/async-job-tracker.ts b/src/runs/backgrou
  			description: info.goal ?? info.task,
  			agents,
 diff -ruN -x .git a/src/runs/background/async-resume.ts b/src/runs/background/async-resume.ts
---- a/src/runs/background/async-resume.ts	2026-12-25 07:41:00.375737081 +0000
-+++ b/src/runs/background/async-resume.ts	2026-12-25 07:41:01.363761021 +0000
+--- a/src/runs/background/async-resume.ts	2026-12-25 11:59:27.051347513 +0000
++++ b/src/runs/background/async-resume.ts	2026-12-25 11:59:28.115375623 +0000
 @@ -60,6 +60,8 @@
  	launchContractDigest?: string;
  	runner?: NonNullable<AsyncStatus["steps"]>[number]["runner"];
@@ -1810,8 +2476,8 @@ diff -ruN -x .git a/src/runs/background/async-resume.ts b/src/runs/background/as
  }
  
 diff -ruN -x .git a/src/runs/background/async-status.ts b/src/runs/background/async-status.ts
---- a/src/runs/background/async-status.ts	2026-12-25 07:41:00.375737081 +0000
-+++ b/src/runs/background/async-status.ts	2026-12-25 07:41:01.363761021 +0000
+--- a/src/runs/background/async-status.ts	2026-12-25 11:59:27.051347513 +0000
++++ b/src/runs/background/async-status.ts	2026-12-25 11:59:28.115375623 +0000
 @@ -96,6 +96,7 @@
  	asyncDir: string;
  	toolCallId?: string;
@@ -1829,8 +2495,8 @@ diff -ruN -x .git a/src/runs/background/async-status.ts b/src/runs/background/as
  		...(status.error ? { error: status.error } : {}),
  		activityState,
 diff -ruN -x .git a/src/runs/background/notify.ts b/src/runs/background/notify.ts
---- a/src/runs/background/notify.ts	2026-12-25 07:41:00.379737177 +0000
-+++ b/src/runs/background/notify.ts	2026-12-25 07:41:01.367761118 +0000
+--- a/src/runs/background/notify.ts	2026-12-25 11:59:27.055347618 +0000
++++ b/src/runs/background/notify.ts	2026-12-25 11:59:28.115375623 +0000
 @@ -129,6 +129,8 @@
  	parallelHandoff?: ParallelHandoffReference;
  	scheduleOrigin?: ScheduleOrigin;
@@ -1887,8 +2553,8 @@ diff -ruN -x .git a/src/runs/background/notify.ts b/src/runs/background/notify.t
  			emit([item]);
  			return completion;
 diff -ruN -x .git a/src/runs/background/result-watcher.ts b/src/runs/background/result-watcher.ts
---- a/src/runs/background/result-watcher.ts	2026-12-25 07:41:00.383737274 +0000
-+++ b/src/runs/background/result-watcher.ts	2026-12-25 07:41:01.367761118 +0000
+--- a/src/runs/background/result-watcher.ts	2026-12-25 11:59:27.055347618 +0000
++++ b/src/runs/background/result-watcher.ts	2026-12-25 11:59:28.115375623 +0000
 @@ -532,7 +532,9 @@
  
  			const intercomTarget = data.intercomTarget?.trim();
@@ -1919,8 +2585,8 @@ diff -ruN -x .git a/src/runs/background/result-watcher.ts b/src/runs/background/
  					...(nestedChildren?.length ? { nestedChildren } : {}),
  					...(Array.isArray(data.results) ? {
 diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-status.ts
---- a/src/runs/background/run-status.ts	2026-12-25 07:41:00.383737274 +0000
-+++ b/src/runs/background/run-status.ts	2026-12-25 07:41:01.367761118 +0000
+--- a/src/runs/background/run-status.ts	2026-12-25 11:59:27.059347723 +0000
++++ b/src/runs/background/run-status.ts	2026-12-25 11:59:28.119375728 +0000
 @@ -9,9 +9,11 @@
  import { formatNestedRunStatusLines } from "../shared/nested-render.ts";
  import { formatModelThinking } from "../../shared/formatters.ts";
@@ -2079,8 +2745,8 @@ diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-
  				try {
  					return { content: [{ type: "text", text: formatAsyncResultTranscript(data, resultPath, { index: params.index, lines: params.lines }) }], details: { mode: "single", results: [] } };
 diff -ruN -x .git a/src/runs/background/stale-run-reconciler.ts b/src/runs/background/stale-run-reconciler.ts
---- a/src/runs/background/stale-run-reconciler.ts	2026-12-25 07:41:00.383737274 +0000
-+++ b/src/runs/background/stale-run-reconciler.ts	2026-12-25 07:41:01.367761118 +0000
+--- a/src/runs/background/stale-run-reconciler.ts	2026-12-25 11:59:27.059347723 +0000
++++ b/src/runs/background/stale-run-reconciler.ts	2026-12-25 11:59:28.119375728 +0000
 @@ -20,6 +20,7 @@
  	pid?: number;
  	sessionId?: string;
@@ -2106,8 +2772,8 @@ diff -ruN -x .git a/src/runs/background/stale-run-reconciler.ts b/src/runs/backg
  			state: "failed",
  			summary: message,
 diff -ruN -x .git a/src/runs/background/subagent-runner.ts b/src/runs/background/subagent-runner.ts
---- a/src/runs/background/subagent-runner.ts	2026-12-25 07:41:01.231757822 +0000
-+++ b/src/runs/background/subagent-runner.ts	2026-12-25 07:41:01.371761215 +0000
+--- a/src/runs/background/subagent-runner.ts	2026-12-25 11:59:27.967371713 +0000
++++ b/src/runs/background/subagent-runner.ts	2026-12-25 11:59:28.119375728 +0000
 @@ -118,6 +118,7 @@
  } from "../shared/long-running-guard.ts";
  import { parseSessionTokens } from "../../shared/session-tokens.ts";
@@ -2278,8 +2944,8 @@ diff -ruN -x .git a/src/runs/background/subagent-runner.ts b/src/runs/background
  			intercomTarget: config.controlIntercomTarget,
  			shareUrl,
 diff -ruN -x .git a/src/runs/background/wait-subscriptions.ts b/src/runs/background/wait-subscriptions.ts
---- a/src/runs/background/wait-subscriptions.ts	2026-12-25 07:41:00.395737565 +0000
-+++ b/src/runs/background/wait-subscriptions.ts	2026-12-25 07:41:01.371761215 +0000
+--- a/src/runs/background/wait-subscriptions.ts	2026-12-25 11:59:27.067347935 +0000
++++ b/src/runs/background/wait-subscriptions.ts	2026-12-25 11:59:28.123375834 +0000
 @@ -58,6 +58,8 @@
  	now?: () => number;
  	pollIntervalMs?: number;
@@ -2341,8 +3007,8 @@ diff -ruN -x .git a/src/runs/background/wait-subscriptions.ts b/src/runs/backgro
  			fs.mkdirSync(subscriptionsDir, { recursive: true });
  			writeAtomicJson(subscriptionFile(subscriptionsDir, record.token), record);
 diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foreground/subagent-executor.ts
---- a/src/runs/foreground/subagent-executor.ts	2026-12-25 07:41:01.251758307 +0000
-+++ b/src/runs/foreground/subagent-executor.ts	2026-12-25 07:41:01.375761312 +0000
+--- a/src/runs/foreground/subagent-executor.ts	2026-12-25 11:59:27.987372242 +0000
++++ b/src/runs/foreground/subagent-executor.ts	2026-12-25 11:59:28.127375940 +0000
 @@ -67,7 +67,8 @@
  import { retainLiveForegroundNestedRoute } from "../../integrations/pi-web-session-liveness.ts";
  import { hasWebChildCompanionForRun } from "../../web/registry.ts";
@@ -2621,7 +3287,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  
 diff -ruN -x .git a/src/runs/shared/run-activity.ts b/src/runs/shared/run-activity.ts
 --- a/src/runs/shared/run-activity.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/runs/shared/run-activity.ts	2026-12-25 07:41:01.375761312 +0000
++++ b/src/runs/shared/run-activity.ts	2026-12-25 11:59:28.127375940 +0000
 @@ -0,0 +1,152 @@
 +import { safeTerminalText } from "../../shared/display-text.ts";
 +import type { AsyncStatus, TokenUsage } from "../../shared/types.ts";
@@ -2777,7 +3443,7 @@ diff -ruN -x .git a/src/runs/shared/run-activity.ts b/src/runs/shared/run-activi
 +}
 diff -ruN -x .git a/src/runs/shared/session-turns.ts b/src/runs/shared/session-turns.ts
 --- a/src/runs/shared/session-turns.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/runs/shared/session-turns.ts	2026-12-25 07:41:01.375761312 +0000
++++ b/src/runs/shared/session-turns.ts	2026-12-25 11:59:28.127375940 +0000
 @@ -0,0 +1,428 @@
 +/**
 + * The last turns of a child from its Pi session file: one parser for the terminal and
@@ -3209,7 +3875,7 @@ diff -ruN -x .git a/src/runs/shared/session-turns.ts b/src/runs/shared/session-t
 +}
 diff -ruN -x .git a/src/shared/caller-owned.ts b/src/shared/caller-owned.ts
 --- a/src/shared/caller-owned.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/shared/caller-owned.ts	2026-12-25 07:41:01.375761312 +0000
++++ b/src/shared/caller-owned.ts	2026-12-25 11:59:28.127375940 +0000
 @@ -0,0 +1,25 @@
 +/**
 + * Runs whose completion the calling code takes (RPC `callerOwned`): their outcome,
@@ -3237,8 +3903,8 @@ diff -ruN -x .git a/src/shared/caller-owned.ts b/src/shared/caller-owned.ts
 +	return `run ${runId} is owned by the calling code; resume it with callerOwned: true`;
 +}
 diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
---- a/src/shared/types.ts	2026-12-25 07:41:01.255758404 +0000
-+++ b/src/shared/types.ts	2026-12-25 09:02:31.399972275 +0000
+--- a/src/shared/types.ts	2026-12-25 11:59:27.991372347 +0000
++++ b/src/shared/types.ts	2026-12-25 11:59:28.127375940 +0000
 @@ -12,6 +12,8 @@
  import type { ResolvedSubagentCapabilityCeiling, SubagentCapabilityAudit } from "../runs/shared/capability-ceiling.ts";
  import type { AuthorityPolicyConfig } from "../policy/authority.ts";
@@ -3348,8 +4014,8 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
  export const DEFAULT_FORK_PREAMBLE =
  	"You are a delegated subagent running from a fork of the parent session. " +
 diff -ruN -x .git a/src/web/peer-open.ts b/src/web/peer-open.ts
---- a/src/web/peer-open.ts	2026-12-25 07:41:01.263758598 +0000
-+++ b/src/web/peer-open.ts	2026-12-25 07:41:01.375761312 +0000
+--- a/src/web/peer-open.ts	2026-12-25 11:59:27.999372558 +0000
++++ b/src/web/peer-open.ts	2026-12-25 11:59:28.127375940 +0000
 @@ -26,7 +26,7 @@
  export interface PeerOpener {
    sessionId: string;
@@ -3398,8 +4064,8 @@ diff -ruN -x .git a/src/web/peer-open.ts b/src/web/peer-open.ts
        `The session file of this session could not be written out (${opener.sessionFile});`
          + " no peer session was opened.",
 diff -ruN -x .git a/test/integration/async-execution.part-4.test.ts b/test/integration/async-execution.part-4.test.ts
---- a/test/integration/async-execution.part-4.test.ts	2026-12-25 07:41:00.491739891 +0000
-+++ b/test/integration/async-execution.part-4.test.ts	2026-12-25 07:41:01.379761409 +0000
+--- a/test/integration/async-execution.part-4.test.ts	2026-12-25 11:59:27.179350894 +0000
++++ b/test/integration/async-execution.part-4.test.ts	2026-12-25 11:59:28.131376046 +0000
 @@ -153,6 +153,9 @@
  		]);
  		assert.equal(report.samples[2].status.steps[1].turnCount, 1);
@@ -3421,8 +4087,8 @@ diff -ruN -x .git a/test/integration/async-execution.part-4.test.ts b/test/integ
  		assert.doesNotMatch(eventText, /"type":"needs_attention"/);
  		await waitForAsyncResultFile(id);
 diff -ruN -x .git a/test/integration/async-job-tracker.test.ts b/test/integration/async-job-tracker.test.ts
---- a/test/integration/async-job-tracker.test.ts	2026-12-25 07:41:00.495739988 +0000
-+++ b/test/integration/async-job-tracker.test.ts	2026-12-25 07:41:01.379761409 +0000
+--- a/test/integration/async-job-tracker.test.ts	2026-12-25 11:59:27.179350894 +0000
++++ b/test/integration/async-job-tracker.test.ts	2026-12-25 11:59:28.131376046 +0000
 @@ -4,7 +4,7 @@
  import { afterEach, describe, it } from "node:test";
  import { registerExternalJobProvider } from "../../src/api/external-job-provider.ts";
@@ -3484,8 +4150,8 @@ diff -ruN -x .git a/test/integration/async-job-tracker.test.ts b/test/integratio
  	it("coalesces close per-job status refreshes into one widget replacement", async () => {
  		const asyncRoot = createTempDir("pi-async-job-tracker-coalesce-");
 diff -ruN -x .git a/test/integration/intercom-result-delivery.test.ts b/test/integration/intercom-result-delivery.test.ts
---- a/test/integration/intercom-result-delivery.test.ts	2026-12-25 07:41:00.499740085 +0000
-+++ b/test/integration/intercom-result-delivery.test.ts	2026-12-25 07:41:01.379761409 +0000
+--- a/test/integration/intercom-result-delivery.test.ts	2026-12-25 11:59:27.187351105 +0000
++++ b/test/integration/intercom-result-delivery.test.ts	2026-12-25 11:59:28.131376046 +0000
 @@ -12,6 +12,7 @@
  import { waitForSubagents } from "../../src/runs/background/subagent-wait.ts";
  import { createRunFanoutBudget } from "../../src/runs/shared/run-fanout-budget.ts";
@@ -3563,7 +4229,7 @@ diff -ruN -x .git a/test/integration/intercom-result-delivery.test.ts b/test/int
  		const sourceAsyncDir = path.join(ASYNC_DIR, sourceRunId);
 diff -ruN -x .git a/test/unit/caller-owned-runs.test.ts b/test/unit/caller-owned-runs.test.ts
 --- a/test/unit/caller-owned-runs.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/caller-owned-runs.test.ts	2026-12-25 07:41:01.379761409 +0000
++++ b/test/unit/caller-owned-runs.test.ts	2026-12-25 11:59:28.131376046 +0000
 @@ -0,0 +1,444 @@
 +import assert from "node:assert/strict";
 +import { execFileSync } from "node:child_process";
@@ -4010,8 +4676,8 @@ diff -ruN -x .git a/test/unit/caller-owned-runs.test.ts b/test/unit/caller-owned
 +	});
 +});
 diff -ruN -x .git a/test/unit/inspector-authority-policy.test.ts b/test/unit/inspector-authority-policy.test.ts
---- a/test/unit/inspector-authority-policy.test.ts	2026-12-25 07:41:00.551741345 +0000
-+++ b/test/unit/inspector-authority-policy.test.ts	2026-12-25 07:41:01.379761409 +0000
+--- a/test/unit/inspector-authority-policy.test.ts	2026-12-25 11:59:27.243352585 +0000
++++ b/test/unit/inspector-authority-policy.test.ts	2026-12-25 11:59:28.131376046 +0000
 @@ -1,9 +1,12 @@
  import assert from "node:assert/strict";
 +import * as fs from "node:fs";
@@ -4136,13 +4802,14 @@ diff -ruN -x .git a/test/unit/inspector-authority-policy.test.ts b/test/unit/ins
  });
 diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.test.ts
 --- a/test/unit/peer-requests.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/peer-requests.test.ts	2026-12-25 10:07:46.827020211 +0000
-@@ -0,0 +1,658 @@
++++ b/test/unit/peer-requests.test.ts	2026-12-25 17:23:07.086178728 +0000
+@@ -0,0 +1,1468 @@
 +import assert from "node:assert/strict";
 +import * as fs from "node:fs";
 +import * as os from "node:os";
 +import * as path from "node:path";
 +import { randomUUID } from "node:crypto";
++import { syncBuiltinESMExports } from "node:module";
 +import { afterEach, describe, it } from "node:test";
 +import { createNativeSupervisorChannel, ensureSupervisorChannelDir, resolvePeerChannelDir, sendPeerRequest } from "../../src/intercom/native-supervisor-channel.ts";
 +import { ensureSessionFileWritten, MAX_PEER_PARENT_LINKS, peerSenderLines, verifyPeerSender, type PeerSender } from "../../src/intercom/peer-sender.ts";
@@ -4211,8 +4878,8 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +	execute: (id: string, params: unknown) => Promise<{ details?: Record<string, unknown> }>;
 +}
 +
-+function receiver(input: { sessionFile?: string; appendFails?: boolean; noContext?: boolean; timers?: Pick<typeof globalThis, "setInterval" | "clearInterval" | "setImmediate" | "clearImmediate"> } = {}) {
-+	const sessionId = `session-${randomUUID()}`;
++function receiver(input: { sessionId?: string; sessionFile?: string; appendFails?: boolean; noContext?: boolean; timers?: Pick<typeof globalThis, "setInterval" | "clearInterval" | "setImmediate" | "clearImmediate"> } = {}) {
++	const sessionId = input.sessionId ?? `session-${randomUUID()}`;
 +	const sent: Array<{ message: { customType?: string; content?: string; details?: Record<string, unknown> }; options?: { triggerTurn?: boolean; deliverAs?: string } }> = [];
 +	const events: Array<{ channel: string; data: Record<string, unknown> }> = [];
 +	const entries: Array<{ customType: string; data: Record<string, unknown>; fileWritten: boolean }> = [];
@@ -4246,6 +4913,21 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +	};
 +	const channel = createNativeSupervisorChannel(pi as never, makeState(sessionId, input.noContext ? null : ctx), { platform: "darwin", ...(input.timers ? { timers: input.timers } : {}) });
 +	return { sessionId, channel, sent, events, entries, tools };
++}
++
++/** Timers whose intervals run only when the test calls them. */
++function manualTimers() {
++	const ticks: Array<() => void> = [];
++	const timers = {
++		setInterval: (callback: () => void) => {
++			ticks.push(callback);
++			return { unref: () => {} };
++		},
++		clearInterval: () => {},
++		setImmediate,
++		clearImmediate,
++	};
++	return { ticks, timers: timers as never, tick: () => { for (const callback of ticks) callback(); } };
 +}
 +
 +function writePeerRequest(input: { to: string; channelOf?: string; sender?: unknown; reason?: "need_decision" | "interview_request" | "progress_update"; extra?: Record<string, unknown> }): { id: string; requestFile: string; replyFile: string } {
@@ -4726,8 +5408,9 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +		cleanup.push(channelDir);
 +		const interview = { questions: [{ id: "q1", question: "A or B?" }] };
 +		const answer = "```json\n{\"q1\":\"A\"}\n```";
-+		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, message: "Pick one", ask: { reason: "interview_request", interview } });
-+		const refusedId = asker.channel.askPeer({ to: target.sessionId, senderFile: path.join(dir, "gone.jsonl"), message: "Decide", ask: { reason: "need_decision" } });
++		cleanup.push(resolvePeerChannelDir(asker.sessionId));
++		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Pick one", ask: { reason: "interview_request", interview } });
++		const refusedId = asker.channel.askPeer({ to: target.sessionId, senderFile: path.join(dir, "gone.jsonl"), senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
 +		const replyFile = path.join(channelDir, "replies", `${requestId}.json`);
 +		const refusedFile = path.join(channelDir, "replies", `${refusedId}.json`);
 +		try {
@@ -4796,14 +5479,807 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +		}
 +	});
 +});
++
++describe("pending peer requests", () => {
++	const peerReplies = (events: Array<{ channel: string; data: Record<string, unknown> }>) =>
++		events.filter((event) => event.channel === SUBAGENT_PEER_REPLY_EVENT);
++	const replyTool = (tools: Tool[]) => tools.find((tool) => tool.name === "subagent_supervisor")!;
++	/** Make `fs[name]` throw `code` for the paths `fails` picks, in every module, until the returned restore runs. */
++	const failFs = (name: "rmSync" | "linkSync" | "readFileSync" | "openSync", code: string, fails: (file: string) => boolean) => {
++		const object = (fs as unknown as { default: Record<string, (...args: unknown[]) => unknown> }).default;
++		const original = object[name];
++		object[name] = (...args: unknown[]) => {
++			if (fails(String(args[0]))) throw Object.assign(new Error(`${code}: ${name} failed`), { code });
++			return original(...args);
++		};
++		syncBuiltinESMExports();
++		return () => {
++			object[name] = original;
++			syncBuiltinESMExports();
++		};
++	};
++	/** Timers that honour clearInterval, so that a stopped outbox poller no longer ticks. */
++	/** Make a stat of the paths `fails` picks fail with EIO, `fs.existsSync` included, in every module, until the returned restore runs. */
++	/** Make `fs[name]` throw `code` on a descriptor of `file` opened meanwhile, in every module, until the returned restore runs. */
++	const failOpened = (name: "readSync" | "fstatSync", code: string, file: string) => {
++		const object = (fs as unknown as { default: Record<string, (...args: unknown[]) => unknown> }).default;
++		const { openSync, closeSync } = object;
++		const original = object[name];
++		const fds = new Set<unknown>();
++		object.openSync = (...args: unknown[]) => {
++			const fd = openSync(...args);
++			if (String(args[0]) === file) fds.add(fd);
++			return fd;
++		};
++		object.closeSync = (...args: unknown[]) => {
++			fds.delete(args[0]);
++			return closeSync(...args);
++		};
++		object[name] = (...args: unknown[]) => {
++			if (fds.has(args[0])) throw Object.assign(new Error(`${code}: ${name} failed`), { code });
++			return original(...args);
++		};
++		syncBuiltinESMExports();
++		return () => {
++			object.openSync = openSync;
++			object.closeSync = closeSync;
++			object[name] = original;
++			syncBuiltinESMExports();
++		};
++	};
++	const failStat = (fails: (file: string) => boolean) => {
++		const object = (fs as unknown as { default: Record<string, (...args: unknown[]) => unknown> }).default;
++		const { existsSync, statSync } = object;
++		object.existsSync = (...args: unknown[]) => (fails(String(args[0])) ? false : existsSync(...args));
++		object.statSync = (...args: unknown[]) => {
++			if (fails(String(args[0]))) throw Object.assign(new Error("EIO: i/o error, stat"), { code: "EIO" });
++			return statSync(...args);
++		};
++		syncBuiltinESMExports();
++		return () => {
++			object.existsSync = existsSync;
++			object.statSync = statSync;
++			syncBuiltinESMExports();
++		};
++	};
++	const liveTimers = () => {
++		const live = new Set<() => void>();
++		const timers = {
++			setInterval: (callback: () => void) => {
++				live.add(callback);
++				return { callback, unref: () => {} };
++			},
++			clearInterval: (handle?: { callback: () => void }) => {
++				if (handle) live.delete(handle.callback);
++			},
++			setImmediate,
++			clearImmediate,
++		};
++		return { timers: timers as never, tick: () => { for (const callback of [...live]) callback(); } };
++	};
++
++	it("turns away a reply to a question its sender cancelled, and the sender gets no event", async () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const clock = manualTimers();
++		const asker = receiver({ timers: clock.timers });
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
++		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
++		const channelDir = resolvePeerChannelDir(target.sessionId);
++		try {
++			target.channel.start();
++			assert.equal(target.channel.pending.has(requestId), true);
++			assert.deepEqual(asker.channel.peerPending(asker.sessionId).map((entry) => [entry.requestId, entry.to, entry.kind, entry.reason]), [[requestId, target.sessionId, "ask", "need_decision"]]);
++			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "cancelled");
++			assert.deepEqual(asker.channel.peerPending(asker.sessionId), []);
++
++			await assert.rejects(replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message: "Too late" }), /its sender cancelled it/);
++			assert.equal(target.channel.pending.has(requestId), false);
++			assert.equal(fs.existsSync(path.join(channelDir, "replies", `${requestId}.json`)), false, "the receiver removes the marker");
++			assert.equal(fs.existsSync(path.join(channelDir, "requests", `${requestId}.json`)), false);
++			await assert.rejects(replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message: "Again" }), /its sender cancelled it/);
++
++			clock.tick();
++			assert.equal(peerReplies(asker.events).length, 0, "a cancelled question has no event");
++			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "not-found");
++		} finally {
++			asker.channel.dispose();
++			target.channel.dispose();
++		}
++	});
++
++	it("lets a reply that came first win over a cancellation, and still gives it to the code", async () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const clock = manualTimers();
++		const asker = receiver({ timers: clock.timers });
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
++		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
++		try {
++			target.channel.start();
++			await replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message: "Done" });
++			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "answered");
++			clock.tick();
++			assert.deepEqual(peerReplies(asker.events).map((event) => [event.data.requestId, event.data.status, event.data.message]), [[requestId, "replied", "Done"]]);
++			assert.deepEqual(asker.channel.peerPending(asker.sessionId), []);
++			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "answered", "a question that left the outbox is still known");
++		} finally {
++			asker.channel.dispose();
++			target.channel.dispose();
++		}
++	});
++
++	it("ends a question at its expiry with status expired once, and turns a later reply away", async () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const clock = manualTimers();
++		const asker = receiver({ timers: clock.timers });
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
++		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ttlMs: 200, ask: { reason: "need_decision" } });
++		try {
++			target.channel.start();
++			assert.equal(target.channel.pending.has(requestId), true);
++			await new Promise((resolve) => setTimeout(resolve, 250));
++			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "expired", "the expiry wins over a later cancellation");
++			clock.tick();
++			assert.deepEqual(peerReplies(asker.events).map((event) => [event.data.requestId, event.data.reason, event.data.status]), [[requestId, "need_decision", "expired"]]);
++			assert.deepEqual(asker.channel.peerPending(asker.sessionId), []);
++
++			await assert.rejects(replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message: "Too late" }), /it expired/);
++			clock.tick();
++			assert.equal(peerReplies(asker.events).length, 1, "the expiry comes once");
++			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "expired");
++		} finally {
++			asker.channel.dispose();
++			target.channel.dispose();
++		}
++	});
++
++	it("never delivers a message cancelled before its receiver took it, and turns away the cancellation of one it took", () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const clock = manualTimers();
++		const asker = receiver({ timers: clock.timers });
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
++		const send = (message: string) => asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message, delivery: { kind: "message" } });
++		const cancelledId = send("cancelled");
++		const takenId = send("taken");
++		try {
++			assert.equal(asker.channel.cancelPeer(asker.sessionId, cancelledId), "cancelled");
++			target.channel.start();
++			const delivered = target.events.filter((event) => event.channel === SUBAGENT_PEER_MESSAGE_EVENT).map((event) => event.data.requestId);
++			assert.deepEqual(delivered, [takenId]);
++			assert.deepEqual(fs.readdirSync(path.join(resolvePeerChannelDir(target.sessionId), "requests")), [], "the taken file goes after delivery");
++			assert.equal(asker.channel.cancelPeer(asker.sessionId, takenId), "taken");
++			clock.tick();
++			assert.deepEqual(asker.channel.peerPending(asker.sessionId), []);
++			assert.equal(asker.channel.cancelPeer(asker.sessionId, takenId), "taken", "a request that left the outbox is still known");
++			assert.equal(asker.channel.cancelPeer(asker.sessionId, cancelledId), "not-found");
++		} finally {
++			asker.channel.dispose();
++			target.channel.dispose();
++		}
++	});
++
++	it("delivers again a message whose receiver died while delivering it, even past its expiry", async () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(target.sessionId));
++		const requestId = sendPeerRequest({ to: target.sessionId, senderFile: sender.file, message: "again", ttlMs: 1, delivery: { kind: "message" } });
++		const requestsDir = path.join(resolvePeerChannelDir(target.sessionId), "requests");
++		// As if a runtime took the file before its expiry and died before the delivery.
++		fs.renameSync(path.join(requestsDir, `${requestId}.json`), path.join(requestsDir, `.taking-${requestId}.json`));
++		await new Promise((resolve) => setTimeout(resolve, 10));
++		try {
++			target.channel.start();
++			assert.deepEqual(target.events.filter((event) => event.channel === SUBAGENT_PEER_MESSAGE_EVENT).map((event) => event.data.requestId), [requestId]);
++			assert.deepEqual(fs.readdirSync(requestsDir), []);
++		} finally {
++			target.channel.dispose();
++		}
++	});
++
++	it("takes a message on a later poll when renaming its file failed", () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(target.sessionId));
++		const requestId = sendPeerRequest({ to: target.sessionId, senderFile: sender.file, message: "later", delivery: { kind: "message" } });
++		const requestsDir = path.join(resolvePeerChannelDir(target.sessionId), "requests");
++		// A directory in the way makes the rename fail with EISDIR.
++		const blocker = path.join(requestsDir, `.taking-${requestId}.json`);
++		fs.mkdirSync(blocker);
++		const delivered = () => target.events.filter((event) => event.channel === SUBAGENT_PEER_MESSAGE_EVENT).map((event) => event.data.requestId);
++		try {
++			target.channel.start();
++			assert.deepEqual(delivered(), []);
++			assert.equal(fs.existsSync(path.join(requestsDir, `${requestId}.json`)), true);
++			fs.rmdirSync(blocker);
++			// The receiver is polled when asked for its pending requests: on darwin it runs no timer of its own.
++			target.channel.hasPendingRequests();
++			assert.deepEqual(delivered(), [requestId]);
++			assert.deepEqual(fs.readdirSync(requestsDir), []);
++		} finally {
++			target.channel.dispose();
++		}
++	});
++
++	it("removes on a later poll a delivered message whose file could not go, without delivering it again", () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(target.sessionId));
++		const requestId = sendPeerRequest({ to: target.sessionId, senderFile: sender.file, message: "once", delivery: { kind: "message" } });
++		const requestsDir = path.join(resolvePeerChannelDir(target.sessionId), "requests");
++		const taking = path.join(requestsDir, `.taking-${requestId}.json`);
++		let content = "";
++		const push = target.events.push.bind(target.events);
++		target.events.push = (...items) => {
++			target.events.push = push;
++			// A directory in place of the taken file makes its removal after the delivery fail.
++			content = fs.readFileSync(taking, "utf-8");
++			fs.rmSync(taking);
++			fs.mkdirSync(taking);
++			return push(...items);
++		};
++		const delivered = () => target.events.filter((event) => event.channel === SUBAGENT_PEER_MESSAGE_EVENT).map((event) => event.data.requestId);
++		try {
++			target.channel.start();
++			assert.deepEqual(delivered(), [requestId]);
++			assert.equal(fs.statSync(taking).isDirectory(), true);
++			fs.rmdirSync(taking);
++			fs.writeFileSync(taking, content);
++			// The receiver is polled when asked for its pending requests: on darwin it runs no timer of its own.
++			target.channel.hasPendingRequests();
++			assert.deepEqual(delivered(), [requestId]);
++			assert.deepEqual(fs.readdirSync(requestsDir), []);
++		} finally {
++			target.channel.dispose();
++		}
++	});
++
++	it("counts a message whose listener threw as delivered and goes on with the next", () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(target.sessionId));
++		const ids = [
++			sendPeerRequest({ to: target.sessionId, senderFile: sender.file, message: "first", delivery: { kind: "message" } }),
++			sendPeerRequest({ to: target.sessionId, senderFile: sender.file, message: "second", delivery: { kind: "message" } }),
++		];
++		const requestsDir = path.join(resolvePeerChannelDir(target.sessionId), "requests");
++		const push = target.events.push.bind(target.events);
++		target.events.push = () => {
++			target.events.push = push;
++			throw new Error("listener failed");
++		};
++		try {
++			target.channel.start();
++			// Whichever of the two came first met the failing listener; the other still came.
++			const delivered = target.events.filter((event) => event.channel === SUBAGENT_PEER_MESSAGE_EVENT).map((event) => event.data.requestId);
++			assert.equal(delivered.length, 1);
++			assert.ok(ids.includes(delivered[0] as string));
++			assert.deepEqual(fs.readdirSync(requestsDir), []);
++		} finally {
++			target.channel.dispose();
++		}
++	});
++
++	it("removes old expired peer requests but keeps old ones written without expiresAt", () => {
++		const owner = `session-${randomUUID()}`;
++		const lasting = writePeerRequest({ to: owner, sender: { sessionFile: "/nowhere.jsonl" }, reason: "progress_update" });
++		const expired = writePeerRequest({ to: owner, sender: { sessionFile: "/nowhere.jsonl" }, reason: "progress_update", extra: { expiresAt: Date.now() - 40 * 24 * 60 * 60 * 1000 } });
++		const old = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000);
++		fs.utimesSync(lasting.requestFile, old, old);
++		fs.utimesSync(expired.requestFile, old, old);
++		// The first poll of a root runtime cleans the channel root.
++		const watcher = receiver();
++		cleanup.push(resolvePeerChannelDir(watcher.sessionId));
++		try {
++			watcher.channel.start();
++			assert.equal(fs.existsSync(expired.requestFile), false);
++			assert.equal(fs.existsSync(lasting.requestFile), true);
++		} finally {
++			watcher.channel.dispose();
++		}
++	});
++
++	it("ends at once a question whose request file is gone without a reply", () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const clock = manualTimers();
++		const asker = receiver({ timers: clock.timers });
++		const to = `session-${randomUUID()}`;
++		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(to));
++		const requestId = asker.channel.askPeer({ to, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
++		try {
++			// As if the sender died after its outbox entry and before the request file.
++			fs.rmSync(path.join(resolvePeerChannelDir(to), "requests", `${requestId}.json`));
++			clock.tick();
++			assert.deepEqual(peerReplies(asker.events).map((event) => [event.data.requestId, event.data.status]), [[requestId, "expired"]]);
++			assert.deepEqual(asker.channel.peerPending(asker.sessionId), []);
++		} finally {
++			asker.channel.dispose();
++		}
++	});
++
++	it("gives a reply that came while the asking runtime was gone to the next runtime of the session", async () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const asker = receiver({ timers: manualTimers().timers });
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
++		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Pick", ask: { reason: "interview_request" } });
++		asker.channel.dispose();
++		const clock = manualTimers();
++		const reloaded = receiver({ sessionId: asker.sessionId, timers: clock.timers });
++		try {
++			target.channel.start();
++			await replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message: "{\"pick\":\"A\"}" });
++			reloaded.channel.start();
++			assert.ok(clock.ticks.length > 0, "the next runtime follows the outbox it found");
++			clock.tick();
++			assert.deepEqual(peerReplies(reloaded.events).map((event) => event.data), [{
++				requestId,
++				to: target.sessionId,
++				reason: "interview_request",
++				status: "replied",
++				message: "{\"pick\":\"A\"}",
++				structuredReply: { pick: "A" },
++			}]);
++			assert.equal(fs.existsSync(path.join(resolvePeerChannelDir(target.sessionId), "replies", `${requestId}.json`)), false);
++			assert.deepEqual(reloaded.channel.peerPending(asker.sessionId), []);
++		} finally {
++			reloaded.channel.dispose();
++			target.channel.dispose();
++		}
++	});
++
++	it("keeps following the outbox through a failed read, and peerPending follows requests queued elsewhere", () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		// Timers that honour clearInterval, so that a stopped outbox poller no longer ticks.
++		const live = new Set<() => void>();
++		const timers = {
++			setInterval: (callback: () => void) => {
++				live.add(callback);
++				return { callback, unref: () => {} };
++			},
++			clearInterval: (handle?: { callback: () => void }) => {
++				if (handle) live.delete(handle.callback);
++			},
++			setImmediate,
++			clearImmediate,
++		};
++		const tick = () => {
++			for (const callback of [...live]) callback();
++		};
++		const asker = receiver({ timers: timers as never });
++		const to = `session-${randomUUID()}`;
++		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(to));
++		const outboxDir = path.join(resolvePeerChannelDir(asker.sessionId), "outbox");
++		const idle = live.size;
++		try {
++			const requestId = asker.channel.askPeer({ to, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
++			assert.equal(live.size, idle + 1, "the outbox is followed");
++			// A file in place of the outbox makes its read fail with ENOTDIR.
++			fs.renameSync(outboxDir, `${outboxDir}.away`);
++			fs.writeFileSync(outboxDir, "");
++			tick();
++			assert.equal(live.size, idle + 1, "a failed read does not end the following");
++			fs.rmSync(outboxDir);
++			fs.renameSync(`${outboxDir}.away`, outboxDir);
++			// An entry that cannot be read keeps it followed as well.
++			const unreadable = path.join(outboxDir, "unreadable.json");
++			fs.writeFileSync(unreadable, "{");
++			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "cancelled");
++			tick();
++			assert.equal(live.size, idle + 1, "an unreadable entry does not end the following");
++			fs.rmSync(unreadable);
++			tick();
++			assert.equal(live.size, idle, "an empty outbox ends the following");
++			// A request another runtime of the session queued meanwhile.
++			sendPeerRequest({ to, senderFile: sender.file, senderId: asker.sessionId, message: "Later", delivery: { kind: "message" } });
++			assert.equal(asker.channel.peerPending(asker.sessionId).length, 1);
++			assert.equal(live.size, idle + 1, "peerPending follows it from now on");
++		} finally {
++			asker.channel.dispose();
++		}
++	});
++
++	it("keeps the marker of a cancelled question while its request cannot go, also for the next runtime", async () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const asker = receiver({ timers: manualTimers().timers });
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
++		const channelDir = resolvePeerChannelDir(target.sessionId);
++		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
++		const requestFile = path.join(channelDir, "requests", `${requestId}.json`);
++		const markerFile = path.join(channelDir, "replies", `${requestId}.json`);
++		// As if requests/ of the receiver had turned read-only.
++		let restore = failFs("rmSync", "EACCES", (file) => file.startsWith(path.join(channelDir, "requests")));
++		let reloaded: ReturnType<typeof receiver> | undefined;
++		try {
++			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "cancelled");
++			target.channel.start();
++			assert.equal(target.channel.pending.has(requestId), false, "a cancelled question is not shown");
++			assert.equal(fs.existsSync(markerFile), true, "the marker stays while the request does");
++			await assert.rejects(replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message: "Late" }), /its sender cancelled it/);
++			target.channel.dispose();
++			reloaded = receiver({ sessionId: target.sessionId });
++			reloaded.channel.start();
++			assert.equal(reloaded.channel.pending.has(requestId), false, "nor by the next runtime");
++			await assert.rejects(replyTool(reloaded.tools).execute("call", { action: "reply", replyTo: requestId, message: "Late" }), /its sender cancelled it/);
++			restore();
++			restore = () => {};
++			reloaded.channel.hasPendingRequests();
++			assert.equal(fs.existsSync(requestFile), false);
++			assert.equal(fs.existsSync(markerFile), false, "both go once the request can");
++		} finally {
++			restore();
++			asker.channel.dispose();
++			(reloaded ?? target).channel.dispose();
++		}
++	});
++
++	it("keeps the requests to a peer whose channel cannot be read for now", () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const clock = manualTimers();
++		const asker = receiver({ timers: clock.timers });
++		const to = `session-${randomUUID()}`;
++		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(to));
++		const askId = asker.channel.askPeer({ to, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
++		const messageId = sendPeerRequest({ to, senderFile: sender.file, senderId: asker.sessionId, message: "Note", delivery: { kind: "message" } });
++		const requestsDir = path.join(resolvePeerChannelDir(to), "requests");
++		try {
++			// A file in place of requests/ makes a stat of a request in it fail with ENOTDIR.
++			fs.renameSync(requestsDir, `${requestsDir}.away`);
++			fs.writeFileSync(requestsDir, "");
++			clock.tick();
++			assert.equal(peerReplies(asker.events).length, 0, "the question does not expire early");
++			assert.deepEqual(asker.channel.peerPending(asker.sessionId).map((entry) => entry.requestId), [askId, messageId], "the message is not taken as delivered");
++			fs.rmSync(requestsDir);
++			fs.renameSync(`${requestsDir}.away`, requestsDir);
++			clock.tick();
++			assert.deepEqual(asker.channel.peerPending(asker.sessionId).map((entry) => entry.requestId), [askId, messageId]);
++		} finally {
++			asker.channel.dispose();
++		}
++	});
++
++	it("follows the outbox at start, on peerPending and on cancelPeer while an entry cannot be read for now", async () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const sessionId = `session-${randomUUID()}`;
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(sessionId), resolvePeerChannelDir(target.sessionId));
++		const outboxDir = path.join(resolvePeerChannelDir(sessionId), "outbox");
++		// Each question comes from another runtime of the session.
++		const ask = (message: string) => sendPeerRequest({ to: target.sessionId, senderFile: sender.file, senderId: sessionId, message, ask: { reason: "need_decision" } });
++		const hide = (requestId: string) => {
++			const file = path.join(outboxDir, `${requestId}.json`);
++			const entry = fs.readFileSync(file, "utf-8");
++			fs.writeFileSync(file, "{");
++			return () => fs.writeFileSync(file, entry);
++		};
++		const answer = async (requestId: string, message: string) => {
++			target.channel.hasPendingRequests();
++			await replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message });
++		};
++		const clock = liveTimers();
++		const asker = receiver({ sessionId, timers: clock.timers });
++		const statuses = () => peerReplies(asker.events).map((event) => [event.data.requestId, event.data.status]);
++		try {
++			target.channel.start();
++			const firstId = ask("One");
++			const showFirst = hide(firstId);
++			asker.channel.start();
++			showFirst();
++			await answer(firstId, "A");
++			clock.tick();
++			assert.deepEqual(statuses(), [[firstId, "replied"]], "start follows an outbox with an entry it cannot read");
++
++			const secondId = ask("Two");
++			const showSecond = hide(secondId);
++			assert.deepEqual(asker.channel.peerPending(sessionId), []);
++			showSecond();
++			await answer(secondId, "B");
++			clock.tick();
++			assert.deepEqual(statuses(), [[firstId, "replied"], [secondId, "replied"]], "so does peerPending");
++
++			const thirdId = ask("Three");
++			await answer(thirdId, "C");
++			assert.equal(asker.channel.cancelPeer(sessionId, thirdId), "answered");
++			clock.tick();
++			assert.deepEqual(statuses(), [[firstId, "replied"], [secondId, "replied"], [thirdId, "replied"]], "and cancelPeer of an answered question");
++		} finally {
++			asker.channel.dispose();
++			target.channel.dispose();
++		}
++	});
++
++	it("gives each reply once when the code asks for its pending requests while it handles one", async () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const clock = manualTimers();
++		const asker = receiver({ timers: clock.timers });
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
++		const firstId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "One", ask: { reason: "need_decision" } });
++		const secondId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Two", ask: { reason: "need_decision" } });
++		try {
++			target.channel.start();
++			await replyTool(target.tools).execute("call", { action: "reply", replyTo: firstId, message: "A" });
++			await replyTool(target.tools).execute("call", { action: "reply", replyTo: secondId, message: "B" });
++			// A listener that asks for the pending requests as the first reply comes.
++			const push = asker.events.push.bind(asker.events);
++			let asked = false;
++			asker.events.push = (...items: typeof asker.events) => {
++				const count = push(...items);
++				if (!asked) {
++					asked = true;
++					asker.channel.peerPending(asker.sessionId);
++				}
++				return count;
++			};
++			clock.tick();
++			clock.tick();
++			assert.deepEqual(peerReplies(asker.events).map((event) => [event.data.requestId, event.data.status, event.data.message]), [[firstId, "replied", "A"], [secondId, "replied", "B"]]);
++			assert.deepEqual(asker.channel.peerPending(asker.sessionId), []);
++		} finally {
++			asker.channel.dispose();
++			target.channel.dispose();
++		}
++	});
++
++	it("gives no event for a question whose outbox entry outlived its cancellation", () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const clock = manualTimers();
++		const asker = receiver({ timers: clock.timers });
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
++		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
++		const entryFile = path.join(resolvePeerChannelDir(asker.sessionId), "outbox", `${requestId}.json`);
++		const restore = failFs("rmSync", "EIO", (file) => file === entryFile);
++		try {
++			target.channel.start();
++			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "cancelled");
++			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "not-found", "a repeated cancellation finds nothing");
++			restore();
++			assert.equal(fs.existsSync(entryFile), true, "the entry outlived the cancellation");
++			target.channel.hasPendingRequests();
++			assert.equal(fs.existsSync(path.join(resolvePeerChannelDir(target.sessionId), "replies", `${requestId}.json`)), false, "the receiver removed the marker");
++			clock.tick();
++			assert.equal(peerReplies(asker.events).length, 0, "a cancelled question has no event");
++			assert.equal(fs.existsSync(entryFile), false);
++			assert.deepEqual(asker.channel.peerPending(asker.sessionId), []);
++		} finally {
++			restore();
++			asker.channel.dispose();
++			target.channel.dispose();
++		}
++	});
++
++	it("ends questions by rename where hard links fail with EISDIR, as on Windows without NTFS", async () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const clock = manualTimers();
++		const asker = receiver({ timers: clock.timers });
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
++		const channelDir = resolvePeerChannelDir(target.sessionId);
++		const restore = failFs("linkSync", "EISDIR", (file) => file.startsWith(channelDir));
++		try {
++			const answeredId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "One", ask: { reason: "need_decision" } });
++			const cancelledId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Two", ask: { reason: "need_decision" } });
++			target.channel.start();
++			await replyTool(target.tools).execute("call", { action: "reply", replyTo: answeredId, message: "Done" });
++			assert.equal(asker.channel.cancelPeer(asker.sessionId, cancelledId), "cancelled");
++			clock.tick();
++			assert.deepEqual(peerReplies(asker.events).map((event) => [event.data.requestId, event.data.status, event.data.message]), [[answeredId, "replied", "Done"]]);
++			await assert.rejects(replyTool(target.tools).execute("call", { action: "reply", replyTo: cancelledId, message: "Late" }), /its sender cancelled it/);
++		} finally {
++			restore();
++			asker.channel.dispose();
++			target.channel.dispose();
++		}
++	});
++
++	it("keeps a shown question while a stat of its file fails, and takes its reply once it can", async () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const clock = manualTimers();
++		const asker = receiver({ timers: clock.timers });
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
++		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
++		const requestFile = path.join(resolvePeerChannelDir(target.sessionId), "requests", `${requestId}.json`);
++		let restore = () => {};
++		try {
++			target.channel.start();
++			assert.equal(target.channel.pending.has(requestId), true);
++			restore = failStat((file) => file === requestFile);
++			target.channel.hasPendingRequests();
++			assert.equal(target.channel.pending.has(requestId), true, "a failed stat does not drop the question");
++			restore();
++			await replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message: "Done" });
++			clock.tick();
++			assert.deepEqual(peerReplies(asker.events).map((event) => [event.data.requestId, event.data.status]), [[requestId, "replied"]]);
++		} finally {
++			restore();
++			asker.channel.dispose();
++			target.channel.dispose();
++		}
++	});
++
++	it("delivers a message its receiver died taking, also when the first stat of its file fails", () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(target.sessionId));
++		const requestId = sendPeerRequest({ to: target.sessionId, senderFile: sender.file, message: "again", delivery: { kind: "message" } });
++		const requestsDir = path.join(resolvePeerChannelDir(target.sessionId), "requests");
++		const taking = path.join(requestsDir, `.taking-${requestId}.json`);
++		// As if a runtime took the file and died before the delivery.
++		fs.renameSync(path.join(requestsDir, `${requestId}.json`), taking);
++		let restore = failStat((file) => file === taking);
++		try {
++			target.channel.start();
++			restore();
++			restore = () => {};
++			target.channel.hasPendingRequests();
++			assert.deepEqual(target.events.filter((event) => event.channel === SUBAGENT_PEER_MESSAGE_EVENT).map((event) => event.data.requestId), [requestId]);
++			assert.deepEqual(fs.readdirSync(requestsDir), []);
++		} finally {
++			restore();
++			target.channel.dispose();
++		}
++	});
++
++	it("follows at start an outbox whose stat fails for now", async () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const sessionId = `session-${randomUUID()}`;
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(sessionId), resolvePeerChannelDir(target.sessionId));
++		const requestId = sendPeerRequest({ to: target.sessionId, senderFile: sender.file, senderId: sessionId, message: "Decide", ask: { reason: "need_decision" } });
++		const outboxDir = path.join(resolvePeerChannelDir(sessionId), "outbox");
++		const clock = manualTimers();
++		const asker = receiver({ sessionId, timers: clock.timers });
++		let restore = failStat((file) => file === outboxDir);
++		try {
++			asker.channel.start();
++			restore();
++			restore = () => {};
++			assert.ok(clock.ticks.length > 0, "start follows the outbox");
++			target.channel.start();
++			await replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message: "Done" });
++			clock.tick();
++			assert.deepEqual(peerReplies(asker.events).map((event) => [event.data.requestId, event.data.status]), [[requestId, "replied"]]);
++		} finally {
++			restore();
++			asker.channel.dispose();
++			target.channel.dispose();
++		}
++	});
++
++	it("fails a cancellation while the outbox entry cannot be read for now, rather than finding nothing", () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const clock = manualTimers();
++		const asker = receiver({ timers: clock.timers });
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
++		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
++		const entryFile = path.join(resolvePeerChannelDir(asker.sessionId), "outbox", `${requestId}.json`);
++		let restore = failFs("readFileSync", "EIO", (file) => file === entryFile);
++		try {
++			assert.throws(() => asker.channel.cancelPeer(asker.sessionId, requestId), /Failed to read the pending peer request/);
++			restore();
++			restore = () => {};
++			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "cancelled", "the request was still there to cancel");
++		} finally {
++			restore();
++			asker.channel.dispose();
++			target.channel.dispose();
++		}
++	});
++
++	it("delivers a message its receiver died taking once the sender file can be read again", () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(target.sessionId));
++		const requestId = sendPeerRequest({ to: target.sessionId, senderFile: sender.file, message: "again", delivery: { kind: "message" } });
++		const requestsDir = path.join(resolvePeerChannelDir(target.sessionId), "requests");
++		const taking = path.join(requestsDir, `.taking-${requestId}.json`);
++		// As if a runtime took the file and died before the delivery.
++		fs.renameSync(path.join(requestsDir, `${requestId}.json`), taking);
++		const delivered = () => target.events.filter((event) => event.channel === SUBAGENT_PEER_MESSAGE_EVENT).map((event) => event.data.requestId);
++		let restore = failFs("openSync", "EIO", (file) => file === sender.file);
++		try {
++			target.channel.start();
++			assert.deepEqual(delivered(), []);
++			assert.equal(fs.existsSync(taking), true, "a sender file that cannot be read for now keeps the message");
++			restore();
++			restore = () => {};
++			target.channel.hasPendingRequests();
++			assert.deepEqual(delivered(), [requestId]);
++			assert.deepEqual(fs.readdirSync(requestsDir), []);
++		} finally {
++			restore();
++			target.channel.dispose();
++		}
++	});
++
++	it("keeps a question whose sender file cannot be opened for now, rather than refusing it", () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const clock = manualTimers();
++		const asker = receiver({ timers: clock.timers });
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
++		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
++		let restore = failFs("openSync", "EMFILE", (file) => file === sender.file);
++		try {
++			target.channel.start();
++			assert.equal(target.channel.pending.has(requestId), false);
++			clock.tick();
++			assert.deepEqual(peerReplies(asker.events), [], "the question is not refused");
++			restore();
++			restore = () => {};
++			target.channel.hasPendingRequests();
++			assert.equal(target.channel.pending.has(requestId), true);
++		} finally {
++			restore();
++			asker.channel.dispose();
++			target.channel.dispose();
++		}
++	});
++
++	for (const name of ["readSync", "fstatSync"] as const) {
++		it(`keeps a question whose opened sender file fails ${name} for now, rather than refusing it`, () => {
++			const dir = tempDir();
++			const sender = writeSession(dir);
++			const clock = manualTimers();
++			const asker = receiver({ timers: clock.timers });
++			const target = receiver();
++			cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
++			const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
++			let restore = failOpened(name, "EIO", sender.file);
++			try {
++				target.channel.start();
++				assert.equal(target.channel.pending.has(requestId), false, name);
++				clock.tick();
++				assert.deepEqual(peerReplies(asker.events), [], `the question is not refused when ${name} fails`);
++				restore();
++				restore = () => {};
++				target.channel.hasPendingRequests();
++				assert.equal(target.channel.pending.has(requestId), true, name);
++			} finally {
++				restore();
++				asker.channel.dispose();
++				target.channel.dispose();
++			}
++		});
++	}
++});
 diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
---- a/test/unit/rpc.test.ts	2026-12-25 07:41:00.567741733 +0000
-+++ b/test/unit/rpc.test.ts	2026-12-25 09:02:27.203872241 +0000
+--- a/test/unit/rpc.test.ts	2026-12-25 11:59:27.259353008 +0000
++++ b/test/unit/rpc.test.ts	2026-12-25 13:29:07.296181155 +0000
 @@ -5,6 +5,7 @@
  import { describe, it } from "node:test";
  import type { AgentToolResult } from "@earendil-works/pi-agent-core";
  import { consumeStopRequestPayload, stopRequestPath, stopRequestsDir } from "../../src/runs/background/control-channel.ts";
-+import { resolvePeerChannelDir } from "../../src/intercom/native-supervisor-channel.ts";
++import { cancelPeerRequest, listPeerOutbox, resolvePeerChannelDir } from "../../src/intercom/native-supervisor-channel.ts";
  import {
  	SUBAGENT_RPC_PROTOCOL_VERSION,
  	SUBAGENT_RPC_READY_EVENT,
@@ -4833,7 +6309,7 @@ diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
  describe("subagent extension RPC bridge", () => {
  	it("emits ready and answers ping with versioned capability metadata", async () => {
  		const events = new FakeEvents();
-@@ -117,6 +137,144 @@
+@@ -117,6 +137,193 @@
  			(reply as { data: { capabilities?: { statusProjection?: unknown } } }).data.capabilities?.statusProjection,
  			{ version: 1, untargeted: "in-memory-when-ready", targeted: "executor" },
  		);
@@ -4845,8 +6321,10 @@ diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
 +			(reply as { data: { capabilities?: { statusActivity?: unknown; statusTurns?: unknown } } }).data.capabilities?.statusTurns,
 +			{ version: 1 },
 +		);
-+		const peerPing = (reply as { data: { methods?: string[]; capabilities?: { peerMessages?: unknown; peerAsks?: unknown }; events?: { peerMessage?: string; peerReply?: string } } }).data;
++		const peerPing = (reply as { data: { methods?: string[]; capabilities?: { peerMessages?: unknown; peerAsks?: unknown; peerLifecycle?: unknown }; events?: { peerMessage?: string; peerReply?: string } } }).data;
 +		assert.ok(peerPing.methods?.includes("peerMessage") && peerPing.methods.includes("peerNote") && peerPing.methods.includes("peerAsk"));
++		assert.ok(peerPing.methods?.includes("peerPending") && peerPing.methods.includes("peerCancel"));
++		assert.deepEqual(peerPing.capabilities?.peerLifecycle, { version: 1 });
 +		assert.deepEqual(peerPing.capabilities?.peerMessages, { version: 1 });
 +		assert.deepEqual(peerPing.capabilities?.peerAsks, { version: 1 });
 +		assert.equal(peerPing.events?.peerMessage, "subagent:peer-message");
@@ -4874,6 +6352,7 @@ diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
 +				[messageFile.reason, messageFile.expectsReply, messageFile.orchestratorSessionId, messageFile.sender, messageFile.message, messageFile.peerDelivery],
 +				["progress_update", false, to, { sessionFile: path.join(dir, "sender.jsonl") }, "hello", { kind: "message", data: { n: 1 } }],
 +			);
++			assert.equal(messageFile.expiresAt, (messageFile.createdAt as number) + 7 * 24 * 60 * 60 * 1000, "a week by default");
 +			const note = await request(events, "peer-note-1", "peerNote", { to, text: "done" });
 +			assert.equal(note.success, true);
 +			const noteFile = readPeerRequest(to, (note as { data: { requestId: string } }).data.requestId);
@@ -4885,6 +6364,8 @@ diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
 +			bridge.dispose();
 +			fs.rmSync(dir, { recursive: true, force: true });
 +			fs.rmSync(resolvePeerChannelDir(to), { recursive: true, force: true });
++			// The outbox of the sending session.
++			fs.rmSync(resolvePeerChannelDir("sender-1"), { recursive: true, force: true });
 +		}
 +	});
 +
@@ -4912,6 +6393,10 @@ diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
 +			["peerNote", { to: "peer-x", text: "done", level: "debug" }, "invalid_params"],
 +			["peerNote", { to: "peer-x", text: "done", level: null }, "invalid_params"],
 +			["peerNote", { to: "peer-x", text: "done", details: 5 }, "invalid_params"],
++			["peerMessage", { to: "peer-x", message: "hello", ttlMs: 59_999 }, "invalid_params"],
++			["peerNote", { to: "peer-x", text: "done", ttlMs: 30 * 24 * 60 * 60 * 1000 + 1 }, "invalid_params"],
++			["peerMessage", { to: "peer-x", message: "hello", ttlMs: 60_000.5 }, "invalid_params"],
++			["peerMessage", { to: "peer-x", message: "hello", ttlMs: "60000" }, "invalid_params"],
 +		];
 +		try {
 +			for (const [index, [method, params, code]] of cases.entries()) {
@@ -4928,6 +6413,46 @@ diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
 +			bridge.dispose();
 +			fs.rmSync(dir, { recursive: true, force: true });
 +			fs.rmSync(resolvePeerChannelDir("peer-x"), { recursive: true, force: true });
++		}
++	});
++
++	it("lists and cancels the pending peer requests of the calling session with peerPending and peerCancel", async () => {
++		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "peer-rpc-"));
++		const to = `peer-${path.basename(dir)}`;
++		const { ctx: senderCtx } = peerSenderContext(dir);
++		const events = new FakeEvents();
++		const bridge = registerSubagentRpcBridge({
++			events,
++			getContext: () => senderCtx,
++			execute: async () => assert.fail("peer requests should not call executor"),
++			peerPending: (senderId) => listPeerOutbox(senderId),
++			peerCancel: (senderId, requestId) => cancelPeerRequest(senderId, requestId),
++		});
++		try {
++			const sent = await request(events, "peer-pending-1", "peerMessage", { to, message: "hello", ttlMs: 60_000 });
++			assert.equal(sent.success, true);
++			const requestId = (sent as { data: { requestId: string } }).data.requestId;
++			const requestFile = readPeerRequest(to, requestId);
++			assert.equal(requestFile.expiresAt, (requestFile.createdAt as number) + 60_000);
++
++			const listed = await request(events, "peer-pending-2", "peerPending");
++			const requests = (listed as { data: { requests: Array<Record<string, unknown>> } }).data.requests;
++			assert.deepEqual(requests.map((entry) => [entry.requestId, entry.to, entry.kind, entry.expiresAt]), [[requestId, to, "message", requestFile.expiresAt]]);
++
++			const cancelled = await request(events, "peer-cancel-1", "peerCancel", { requestId });
++			assert.deepEqual((cancelled as { data: unknown }).data, { requestId, cancelled: true });
++			assert.equal(fs.existsSync(path.join(resolvePeerChannelDir(to), "requests", `${requestId}.json`)), false);
++			const again = await request(events, "peer-cancel-2", "peerCancel", { requestId });
++			assert.equal((again as { error: { code: string } }).error.code, "not_found");
++			const empty = await request(events, "peer-pending-3", "peerPending");
++			assert.deepEqual((empty as { data: { requests: unknown[] } }).data.requests, []);
++			const invalid = await request(events, "peer-cancel-3", "peerCancel", { requestId: ` ${requestId}` });
++			assert.equal((invalid as { error: { code: string } }).error.code, "invalid_params");
++		} finally {
++			bridge.dispose();
++			fs.rmSync(dir, { recursive: true, force: true });
++			fs.rmSync(resolvePeerChannelDir(to), { recursive: true, force: true });
++			fs.rmSync(resolvePeerChannelDir("sender-1"), { recursive: true, force: true });
 +		}
 +	});
 +
@@ -4978,7 +6503,7 @@ diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
  
  		bridge.dispose();
  	});
-@@ -260,6 +418,14 @@
+@@ -260,6 +467,14 @@
  		assert.equal((invalid as { error: { code: string } }).error.code, "invalid_params");
  		assert.equal(executed.length, 1);
  
@@ -4995,7 +6520,7 @@ diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
  
 diff -ruN -x .git a/test/unit/run-activity.test.ts b/test/unit/run-activity.test.ts
 --- a/test/unit/run-activity.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/run-activity.test.ts	2026-12-25 07:41:01.383761505 +0000
++++ b/test/unit/run-activity.test.ts	2026-12-25 11:59:28.135376152 +0000
 @@ -0,0 +1,114 @@
 +import assert from "node:assert/strict";
 +import { describe, it } from "node:test";
@@ -5112,8 +6637,8 @@ diff -ruN -x .git a/test/unit/run-activity.test.ts b/test/unit/run-activity.test
 +  });
 +});
 diff -ruN -x .git a/test/unit/run-status.test.ts b/test/unit/run-status.test.ts
---- a/test/unit/run-status.test.ts	2026-12-25 07:41:00.567741733 +0000
-+++ b/test/unit/run-status.test.ts	2026-12-25 07:41:01.383761505 +0000
+--- a/test/unit/run-status.test.ts	2026-12-25 11:59:27.259353008 +0000
++++ b/test/unit/run-status.test.ts	2026-12-25 11:59:28.135376152 +0000
 @@ -1739,3 +1739,132 @@
  		}
  	});
@@ -5249,7 +6774,7 @@ diff -ruN -x .git a/test/unit/run-status.test.ts b/test/unit/run-status.test.ts
 +});
 diff -ruN -x .git a/test/unit/runner-cache-tokens.test.ts b/test/unit/runner-cache-tokens.test.ts
 --- a/test/unit/runner-cache-tokens.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/runner-cache-tokens.test.ts	2026-12-25 07:41:01.383761505 +0000
++++ b/test/unit/runner-cache-tokens.test.ts	2026-12-25 11:59:28.135376152 +0000
 @@ -0,0 +1,166 @@
 +import assert from "node:assert/strict";
 +import * as fs from "node:fs";
@@ -5418,8 +6943,8 @@ diff -ruN -x .git a/test/unit/runner-cache-tokens.test.ts b/test/unit/runner-cac
 +  });
 +});
 diff -ruN -x .git a/test/unit/schemas.test.ts b/test/unit/schemas.test.ts
---- a/test/unit/schemas.test.ts	2026-12-25 07:41:00.567741733 +0000
-+++ b/test/unit/schemas.test.ts	2026-12-25 07:41:01.383761505 +0000
+--- a/test/unit/schemas.test.ts	2026-12-25 11:59:27.259353008 +0000
++++ b/test/unit/schemas.test.ts	2026-12-25 11:59:28.139376257 +0000
 @@ -379,7 +379,7 @@
  		const viewSchema = SubagentParams?.properties?.view;
  		assert.ok(viewSchema, "view schema should exist");
@@ -5454,7 +6979,7 @@ diff -ruN -x .git a/test/unit/schemas.test.ts b/test/unit/schemas.test.ts
  		assert.equal(serialized.split("Evidence policy;").length - 1, 1);
 diff -ruN -x .git a/test/unit/session-turns.test.ts b/test/unit/session-turns.test.ts
 --- a/test/unit/session-turns.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/session-turns.test.ts	2026-12-25 07:41:01.387761603 +0000
++++ b/test/unit/session-turns.test.ts	2026-12-25 11:59:28.139376257 +0000
 @@ -0,0 +1,424 @@
 +import assert from "node:assert/strict";
 +import * as fs from "node:fs";
@@ -5881,8 +7406,8 @@ diff -ruN -x .git a/test/unit/session-turns.test.ts b/test/unit/session-turns.te
 +  });
 +});
 diff -ruN -x .git a/test/unit/supervisor-ui.test.ts b/test/unit/supervisor-ui.test.ts
---- a/test/unit/supervisor-ui.test.ts	2026-12-25 07:41:00.579742024 +0000
-+++ b/test/unit/supervisor-ui.test.ts	2026-12-25 07:41:01.387761603 +0000
+--- a/test/unit/supervisor-ui.test.ts	2026-12-25 11:59:27.271353325 +0000
++++ b/test/unit/supervisor-ui.test.ts	2026-12-25 11:59:28.139376257 +0000
 @@ -134,4 +134,44 @@
  		assert.match(text, /END_INTERVIEW/);
  		assert.doesNotMatch(text, /\[truncated\]/);
@@ -5929,8 +7454,8 @@ diff -ruN -x .git a/test/unit/supervisor-ui.test.ts b/test/unit/supervisor-ui.te
 +	});
  });
 diff -ruN -x .git a/test/unit/web-peer-open.test.ts b/test/unit/web-peer-open.test.ts
---- a/test/unit/web-peer-open.test.ts	2026-12-25 07:41:01.283759083 +0000
-+++ b/test/unit/web-peer-open.test.ts	2026-12-25 07:41:01.387761603 +0000
+--- a/test/unit/web-peer-open.test.ts	2026-12-25 11:59:28.019373087 +0000
++++ b/test/unit/web-peer-open.test.ts	2026-12-25 11:59:28.139376257 +0000
 @@ -112,7 +112,7 @@
      let persisted = 0;
      const persist = () => {
