@@ -10,7 +10,11 @@ A declarative application builder for upstream projects with local patches. Go h
 - `sources/<name>/build.yaml` – upstream ref or release asset, patch number, optional release version and patch width, optional tests job, targets with downloads, secrets, variables and time limits, and release destinations.
 - `sources/<name>/README.md` – application and patch descriptions used for release notes.
 - `sources/<name>/patches/` and `scripts/` – application-specific implementation.
-- `_shared/` – optional shared assets each consuming recipe declares; `_shared/_all/prepare.sh` installs packages common to all builds, `_shared/helpers/batches.sh` holds the batch functions of `xray-core`, `duplicacy` and `rclone`, and `_shared/modzip/` is the Go program that writes the file-based GOPROXY of `duplicacy`, `rclone` and `mongo-tools`.
+- `_shared/` – optional shared assets each consuming recipe declares:
+  - `_shared/_all/prepare.sh` installs packages common to all builds;
+  - `_shared/helpers/batches.sh` holds the batch functions of `xray-core`, `duplicacy` and `rclone`;
+  - `_shared/helpers/apk-signing.sh` aligns and signs the APKs of `happ` and `neo-backup`;
+  - `_shared/modzip/` is the Go program that writes the file-based GOPROXY of `duplicacy`, `rclone` and `mongo-tools`.
 - `golang/cmd/graves/` – the `prepare`, `fetch`, `deps`, `build`, `upload` and `telegram` commands.
 - `.graves/` – ignored upstream clone or release asset, target downloads, published assets, release notes and the `github-actions` checkout with the release notes extensions.
   - `deps` and `deps-work` hold the results and the work directories of the tests job dependencies.
@@ -20,6 +24,8 @@ The first recipes build opencode CLI and Electron desktop for Linux/Windows x64,
 The `happ` Android APK with neutralized traps is rebuilt from a private release asset and published only to the private `megalomania428/update-bunker` repository. The `donut` Tauri desktop application is built as a Windows x64 installer, a Windows x64 portable archive and a Linux x64 AppImage, cross-built in local Podman images and published only to the same private repository.
 
 Patched `xray-core` binaries for 34 platforms and patched `rclone` CLI binaries for 45 platforms with a file-based GOPROXY of its Go module are published to this repository, and so is a file-based GOPROXY of the `mongo-tools` Go module, built without binaries. Heavy application builds run only in the build workflow.
+
+The `neo-backup` Android APK is built from the upstream sources, signed with the own key and published to this repository.
 
 ## Recipe schema
 
@@ -119,7 +125,7 @@ The target is built as a draft in `.graves/deps-work/<source>/<target>` when the
 
 `fetch` fails on a GitHub API error, an asset without a `sha256` `digest` or with an unsafe name, a part of the `assets` globs that matched nothing, and a SHA256 that differs from the digest.
 
-The `happ` recipe writes its signing key into `RUNNER_TEMP`, so its script must move to the work directory before `happ` is declared as a dependency.
+The `happ` and `neo-backup` recipes write their signing key into `RUNNER_TEMP` through `_shared/helpers/apk-signing.sh`, so the helper must move to the work directory before either recipe is declared as a dependency.
 
 `fetch` only reads the network: it decides, downloads, or fetches the upstream and `downloads` of a draft build. The `deps` command in the step `build dependencies` builds the prepared dependencies one after another, moves the output files that match `assets` into `GRAVES_DEPS_DIR/<source>/<target>` and removes every work directory. A recipe with secrets must not write them outside its own work directory.
 
@@ -185,6 +191,13 @@ When a pull request changes an application's upstream ref or release asset, vers
 
   ```bash
   git checkout master && git pull; TAG4REL='mongo-tools-v100.20.1p002'
+  git tag -fm $(git branch --sho) ${TAG4REL} && git push --force origin ${TAG4REL}
+  ```
+
+- `neo-backup`:
+
+  ```bash
+  git checkout master && git pull; TAG4REL='neo-backup-v8.4.0-1p000'
   git tag -fm $(git branch --sho) ${TAG4REL} && git push --force origin ${TAG4REL}
   ```
 
@@ -257,7 +270,7 @@ Tagged release destinations are any combination of `self`, `repo` (a repository 
 - `TELEGRAM_BOT_TOKEN` – bot token; the bot must be a channel administrator with permission to post.
 - `LLM_API_URL`, `LLM_API_MDL2PI`, `LLM_API_KEY` – exposed as `LLM_URL`, `LLM_NAME`, `LLM_KEY` to the notes generator.
 - `SEARCH_MCP_URL`, `SEARCH_MCP_KEY`, `FETCH_MCP_URL`, `FETCH_MCP_KEY` – optional search/fetch endpoints. A server with a missing URL or key is excluded.
-- `APK_SIGNING_KEY` – secret with the one-line base64 of the PKCS#8 DER signing key of `happ`.
+- `APK_SIGNING_KEY` – secret with the one-line base64 of the PKCS#8 DER signing key of `happ` and `neo-backup`.
 - `APK_SIGNING_CERT` – repository variable with the PEM certificate of that key.
 
 Target `secrets` and `vars` reach only the `build and package` step and only for matrix entries that declare them: the workflow passes each supported name as `NAME: ${{ contains(matrix.secrets, 'NAME') && secrets.NAME || '' }}`, or with `matrix.vars` and `vars.NAME` for a variable. A new name is added to that step in the same way, without `toJSON(secrets)` or `secrets[...]`.

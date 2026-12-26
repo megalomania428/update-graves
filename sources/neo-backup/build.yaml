@@ -1,0 +1,27 @@
+---
+upstream:
+  url: https://github.com/NeoApplications/Neo-Backup.git
+  ref: 8.4.0-1
+  patch: 0
+  patch_width: 3
+shared: [_shared/helpers/apk-signing.sh]
+tests:
+  runner: ubuntu-24.04
+  timeout: 22
+  cache:
+    paths:
+      - ~/.gradle/caches
+      - ~/.gradle/wrapper
+    key_files: ["scripts/**"]
+  steps:
+    - bash scripts/build-test.sh
+    - bash scripts/build.sh test
+# The target restores the cache of the tests job.
+targets:
+  - name: android
+    runner: ubuntu-24.04
+    timeout: 22
+    secrets: [APK_SIGNING_KEY]
+    vars: [APK_SIGNING_CERT]
+    steps:
+      - bash scripts/build.sh
