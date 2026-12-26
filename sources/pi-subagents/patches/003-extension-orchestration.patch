@@ -1,6 +1,6 @@
 diff -ruN -x .git a/docs/configuration.md b/docs/configuration.md
---- a/docs/configuration.md	2026-12-25 11:59:27.979372030 +0000
-+++ b/docs/configuration.md	2026-12-25 11:59:28.103375306 +0000
+--- a/docs/configuration.md	2026-12-25 20:42:34.069235659 +0000
++++ b/docs/configuration.md	2026-12-25 20:42:34.165237981 +0000
 @@ -522,7 +522,8 @@
      "stopRun": "auto",
      "steerRun": "auto",
@@ -21,8 +21,8 @@ diff -ruN -x .git a/docs/configuration.md b/docs/configuration.md
  
  ```json
 diff -ruN -x .git a/docs/extension-api.md b/docs/extension-api.md
---- a/docs/extension-api.md	2026-12-25 11:59:27.007346350 +0000
-+++ b/docs/extension-api.md	2026-12-25 13:29:07.052175601 +0000
+--- a/docs/extension-api.md	2026-12-25 20:42:33.029210503 +0000
++++ b/docs/extension-api.md	2026-12-25 20:42:34.165237981 +0000
 @@ -114,7 +114,7 @@
  });
  ```
@@ -56,8 +56,8 @@ diff -ruN -x .git a/docs/extension-api.md b/docs/extension-api.md
  Structured delegation progress updates carry `runId` as soon as foreground execution allocates it, so a caller can retain the package-owned revival target even if its own tool turn is interrupted before the terminal response. Foreground `details.results[]` rows also include a numeric `index` that is unique within the run and stable across partial progress snapshots and the final result; use `(runId, index)` instead of row position to correlate single, counted parallel, and chain children.
  
 diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
---- a/docs/tool-reference.md	2026-12-25 11:59:27.979372030 +0000
-+++ b/docs/tool-reference.md	2026-12-25 16:20:42.098509322 +0000
+--- a/docs/tool-reference.md	2026-12-25 20:42:34.069235659 +0000
++++ b/docs/tool-reference.md	2026-12-25 23:20:09.942112065 +0000
 @@ -92,7 +92,7 @@
  |-------|------|---------|-------------|
  | `agent` | string | - | One direct child or agent-management target. Workflow child agents are set inside `runs.run` or `runs.all`. |
@@ -86,7 +86,7 @@ diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
  - Nested status shows the root/parent path, nested children, session/artifact paths when known, and nested control commands.
  - Inside child-safe fanout mode, bare `status` requires an id when no local foreground run is active, so children cannot enumerate unrelated top-level async runs.
  - Bare `interrupt` still targets only the visible top-level run; interrupting a nested run requires its explicit nested id.
-@@ -481,6 +483,95 @@
+@@ -481,6 +483,100 @@
  
  Inline status counts active current-session work and Herdr project panes. Use Herdr itself or the project-pane API to focus or close project panes.
  
@@ -155,6 +155,11 @@ diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
 +- `peerAsk` takes `to`, `reason` – `need_decision` or `interview_request` – a `message`, which only an interview may leave out, and an optional JSON object `interview`.
 +- It queues a [peer request](#peer-requests) waiting for a reply and answers `{ requestId }` once the file is written, with the checks of `to`, of the caller's session file and of 64 KiB of [code messages](#peer-code-messages).
 +- A busy peer takes the request once the work under way ends, a closed one when it opens again, until it [expires](#pending-peer-requests).
++  - Every top-level session under PI WEB with a session file records its address – `sessionId`, `cwd`, `sessionFile` and the daemon's `dataDir` – as a new `address-<time>-<pid>.json` in `peer-addresses/<session id>` of the temp root of pi-subagents (`PI_SUBAGENTS_TEMP_ROOT` or the system temp directory), apart from the peer channels, when it starts and removes the older ones; any other start of the session with this version of pi-subagents loaded and the same temp root, in a terminal among them, removes them all and logs an address it cannot check or remove. An address older than 31 days is not used and is removed. A session last started before this version has no address, so a question opens it only after it starts under PI WEB again.
++  - Under PI WEB the asking session then opens a closed peer through `GET /sessions/:id/status` of the daemon right after writing the question, as a child opens its closed parent, so that the peer takes the question and its model answers. Nothing waits for the daemon, a failure is only logged and the question waits as before.
++  - Only a peer whose address names the daemon of the asking session and whose session file still exists is opened. A session last started in a terminal or by another daemon is left alone: started again on the same session file, it takes the question then. Messages and notes never open a peer.
++  - The daemon finds the peer by id among the sessions of its cwd, so a peer whose session file lies elsewhere is not opened and the failure is logged; an archived peer the daemon still finds by id in its archive is opened as the daemon opens archived sessions, possibly read-only, and then may not answer.
++  - Nothing locks a session file across processes, so the daemon can still open a peer that also runs in a terminal: one kept open in PI WEB and in a terminal at once, one started in a terminal without pi-subagents or with an older version, one started in a terminal while a question opens it, one whose terminal start could not remove its address, which is logged, or one started in a terminal with another temp root than the daemon's, which neither removes its address nor sees the question.
 +- The asking runtime checks for the reply every 250 ms, emits `subagent:peer-reply` (`ping` `events.peerReply`) once and removes the reply file.
 +  - The event has `requestId`, `to`, `reason`, `status`, `message` and, for an interview that was not refused, `structuredReply` or `structuredReplyParseError` parsed as for `contact_supervisor`.
 +  - `status` is `refused` when the peer could not verify the sender and answered `Request refused: …`, `expired` when the question expired before a reply, otherwise `replied`.
@@ -183,8 +188,8 @@ diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
  
  Orca progress tabs are a global, opt-in observer, not an agent runner. Enable them in the extension config:
 diff -ruN -x .git a/src/extension/control-notices.ts b/src/extension/control-notices.ts
---- a/src/extension/control-notices.ts	2026-12-25 11:59:27.035347090 +0000
-+++ b/src/extension/control-notices.ts	2026-12-25 11:59:28.103375306 +0000
+--- a/src/extension/control-notices.ts	2026-12-25 20:42:33.053211083 +0000
++++ b/src/extension/control-notices.ts	2026-12-25 20:42:34.169238078 +0000
 @@ -10,6 +10,8 @@
  	asyncDir?: string;
  	childIntercomTarget?: string;
@@ -204,11 +209,14 @@ diff -ruN -x .git a/src/extension/control-notices.ts b/src/extension/control-not
  }
  
 diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
---- a/src/extension/index.ts	2026-12-25 11:59:27.979372030 +0000
-+++ b/src/extension/index.ts	2026-12-25 13:29:10.248248352 +0000
-@@ -49,7 +49,10 @@
+--- a/src/extension/index.ts	2026-12-25 20:42:34.069235659 +0000
++++ b/src/extension/index.ts	2026-12-25 22:33:53.268413930 +0000
+@@ -47,9 +47,12 @@
+ import { registerPromptTemplateDelegationBridge } from "../slash/prompt-template-bridge.ts";
+ import { registerMainWatchdog } from "../watchdog/register-main.ts";
  import { registerSlashSubagentBridge } from "../slash/slash-bridge.ts";
- import { createNativeSupervisorChannel } from "../intercom/native-supervisor-channel.ts";
+-import { createNativeSupervisorChannel } from "../intercom/native-supervisor-channel.ts";
++import { createNativeSupervisorChannel, readPeerSessionAddress, removePeerSessionAddress, writePeerSessionAddress } from "../intercom/native-supervisor-channel.ts";
  import {
 +	renderPeerNote,
  	renderSupervisorReply,
@@ -217,6 +225,15 @@ diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
  	renderSupervisorRequest,
  	SUPERVISOR_REPLY_ENTRY_TYPE,
  	SUPERVISOR_REQUEST_MESSAGE_TYPE,
+@@ -70,7 +73,7 @@
+ import { SUBAGENT_CHILD_ENV, SUBAGENT_PARENT_SESSION_ENV } from "../runs/shared/child-runtime-config.ts";
+ import { disposeChildSessions } from "../runs/shared/child-session.ts";
+ import { registerWebChildCompanion } from "../web/companion.ts";
+-import { disposeWebChildSessions, isCallerOwnedWebRun, restoreCallerOwnedWebCompletions } from "../web/host-integration.ts";
++import { disposeWebChildSessions, isCallerOwnedWebRun, openWebSession, restoreCallerOwnedWebCompletions, webSessionAddress } from "../web/host-integration.ts";
+ import { registerWebSlashCommands } from "../web/slash.ts";
+ import { resolveCurrentSubagentCapabilityCeiling } from "../runs/shared/capability-ceiling.ts";
+ import { formatDuration, shortenPath } from "../shared/formatters.ts";
 @@ -657,11 +660,13 @@
  	executorScheduled = executor.executeScheduled;
  
@@ -231,18 +248,26 @@ diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
  	}
  
  	pi.registerMessageRenderer<SlashMessageDetails>(SLASH_RESULT_TYPE, (message, options, theme) => {
-@@ -768,6 +773,10 @@
+@@ -768,6 +773,18 @@
  		getContext: () => state.lastUiContext,
  		execute: (id, params, signal, onUpdate, ctx) => executor.executePublic(id, params, signal, onUpdate, ctx),
  		state,
 +		supervisorReply: (input) => supervisorChannel.reply(input),
-+		peerAsk: (input) => supervisorChannel.askPeer(input),
++		peerAsk: (input) => {
++			const requestId = supervisorChannel.askPeer(input);
++			// A question opens a closed peer of this PI WEB daemon, so that its model answers; messages and notes wait.
++			if ("ask" in input) {
++				const address = readPeerSessionAddress(input.to);
++				if (address) openWebSession(address, "for a peer question");
++			}
++			return requestId;
++		},
 +		peerPending: (senderId) => supervisorChannel.peerPending(senderId),
 +		peerCancel: (senderId, requestId) => supervisorChannel.cancelPeer(senderId, requestId),
  	});
  
  
-@@ -1145,8 +1154,12 @@
+@@ -1145,8 +1162,12 @@
  		herdrStatusBridge.agentStarted();
  	});
  
@@ -255,7 +280,7 @@ diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
  	});
  
  	pi.on("session_before_compact", (event) => {
-@@ -1155,7 +1168,8 @@
+@@ -1155,7 +1176,8 @@
  
  	pi.on("session_compact", (event) => {
  		if (event.reason !== "manual") return;
@@ -265,9 +290,24 @@ diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
  		if (!hasActiveAsyncWork || !withLastUiContext(() => true)) return;
  		pi.sendMessage(
  			{
+@@ -1193,6 +1215,14 @@
+ 		});
+ 		rpcBridge.emitReady(ctx);
+ 		restoreCallerOwnedWebCompletions(state, ctx, pi);
++		const webAddress = webSessionAddress(ctx);
++		try {
++			// A session started outside PI WEB drops the address an earlier PI WEB run left, so questions stop finding it.
++			if (webAddress) writePeerSessionAddress(webAddress);
++			else removePeerSessionAddress(ctx.sessionManager.getSessionId());
++		} catch (error) {
++			console.error("Failed to update the PI WEB address of this session for its peers:", error);
++		}
+ 		supervisorChannel.start();
+ 		supervisorChannel.activateTransport();
+ 	});
 diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
---- a/src/extension/rpc.ts	2026-12-25 11:59:27.035347090 +0000
-+++ b/src/extension/rpc.ts	2026-12-25 13:29:06.964173599 +0000
+--- a/src/extension/rpc.ts	2026-12-25 20:42:33.053211083 +0000
++++ b/src/extension/rpc.ts	2026-12-25 20:42:34.169238078 +0000
 @@ -7,6 +7,7 @@
  import { reconcileAsyncRun } from "../runs/background/stale-run-reconciler.ts";
  import type { SubagentParamsLike } from "../runs/foreground/subagent-executor.ts";
@@ -652,8 +692,8 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
 diff -ruN -x .git a/src/extension/schemas.ts b/src/extension/schemas.ts
---- a/src/extension/schemas.ts	2026-12-25 11:59:27.983372136 +0000
-+++ b/src/extension/schemas.ts	2026-12-25 11:59:28.107375412 +0000
+--- a/src/extension/schemas.ts	2026-12-25 20:42:34.069235659 +0000
++++ b/src/extension/schemas.ts	2026-12-25 20:42:34.169238078 +0000
 @@ -304,12 +304,13 @@
  	index: Type.Optional(Type.Integer({ minimum: 0, description: "Zero-based child/transcript index." })),
  	childId: Type.Optional(Type.String({ minLength: 1, maxLength: 256, description: "Child-scoped stop identity." })),
@@ -672,8 +712,8 @@ diff -ruN -x .git a/src/extension/schemas.ts b/src/extension/schemas.ts
  	steeringRecovery: Type.Optional(Type.Boolean({ description: "steer: pause/revive after missed acknowledgment; default true in direct steer mode, forced false by extension RPC for exact ownership." })),
  	additional: Type.Optional(Type.Integer({ minimum: 1, description: "grant-spawn-budget: root interactive parent + native user confirmation only; total grants capped at original configured cap." })),
 diff -ruN -x .git a/src/extension/steering-notices.ts b/src/extension/steering-notices.ts
---- a/src/extension/steering-notices.ts	2026-12-25 11:59:27.035347090 +0000
-+++ b/src/extension/steering-notices.ts	2026-12-25 11:59:28.107375412 +0000
+--- a/src/extension/steering-notices.ts	2026-12-25 20:42:33.057211179 +0000
++++ b/src/extension/steering-notices.ts	2026-12-25 20:42:34.169238078 +0000
 @@ -7,6 +7,8 @@
  	source?: "async";
  	asyncDir?: string;
@@ -691,8 +731,8 @@ diff -ruN -x .git a/src/extension/steering-notices.ts b/src/extension/steering-n
 +	}, { triggerTurn: input.details.callerOwned !== true });
  }
 diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/native-supervisor-channel.ts
---- a/src/intercom/native-supervisor-channel.ts	2026-12-25 11:59:27.983372136 +0000
-+++ b/src/intercom/native-supervisor-channel.ts	2026-12-25 16:20:42.094509225 +0000
+--- a/src/intercom/native-supervisor-channel.ts	2026-12-25 20:42:34.069235659 +0000
++++ b/src/intercom/native-supervisor-channel.ts	2026-12-25 23:49:12.855861434 +0000
 @@ -2,13 +2,19 @@
  import * as fs from "node:fs";
  import * as path from "node:path";
@@ -715,12 +755,18 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	SUPERVISOR_REQUEST_MESSAGE_TYPE,
  	SUPERVISOR_REPLY_ENTRY_TYPE,
  	supervisorReplyHint,
-@@ -19,15 +25,25 @@
+@@ -19,15 +25,33 @@
  const SUPERVISOR_CHANNEL_ROOT = path.join(TEMP_ROOT_DIR, "supervisor-channels");
  const REQUESTS_DIR = "requests";
  const REPLIES_DIR = "replies";
 +/** Requests of this session's code to its peers in its own channel, until they are done. */
 +const OUTBOX_DIR = "outbox";
++/**
++ * Where sessions last ran under PI WEB, a directory per session apart from the polled channels: one file per start,
++ * never rewritten, so removing an old one cannot remove a newer one.
++ */
++const PEER_ADDRESS_ROOT = path.join(TEMP_ROOT_DIR, "peer-addresses");
++const PEER_ADDRESS_FILE_PATTERN = /^address-\d+-\d+\.json$/;
  export const NATIVE_SUPERVISOR_TOOL_NAME = "subagent_supervisor";
  const MAX_MESSAGE_BYTES = 64 * 1024;
  const DEFAULT_ASK_TIMEOUT_MS = 10 * 60 * 1000;
@@ -730,6 +776,8 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +const PEER_REPLY_POLL_MS = 250;
  const STALE_EMPTY_CHANNEL_AGE_MS = 60 * 1000;
  const STALE_EMPTY_CHANNEL_CLEANUP_INTERVAL_MS = 60 * 1000;
++/** Addresses live 31 days, so looking for expired ones hourly is enough. */
++const PEER_ADDRESS_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
  const MAX_SUPERVISOR_REQUEST_CORRELATIONS = 256;
  const SUPERVISOR_REQUEST_CORRELATION_RETENTION_MS = 10 * 60 * 1000;
 +/** A peer request lives a week unless its code sets `ttlMs` from a minute to 30 days. */
@@ -741,15 +789,16 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  
  export type SupervisorRequestState = "pending" | "resolved" | "unknown";
  
-@@ -35,6 +51,7 @@
+@@ -35,6 +59,8 @@
  export type SupervisorRequestObserver = (request: { id: string; reason: SupervisorReason }) => void;
  
  let supervisorRequestObserver: SupervisorRequestObserver | undefined;
 +let lastPeerRequestCreatedAt = 0;
++let lastPeerAddressCleanupAt = 0;
  
  /** The host of this child session wants to learn of its waiting requests; `undefined` removes the observer. */
  export function setSupervisorRequestObserver(observer: SupervisorRequestObserver | undefined): void {
-@@ -57,6 +74,12 @@
+@@ -57,6 +83,12 @@
  	toolCallId?: string;
  	childTarget?: string;
  	interview?: unknown;
@@ -762,7 +811,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  }
  
  interface PendingSupervisorRequest extends SupervisorRequest {
-@@ -75,8 +98,16 @@
+@@ -75,8 +107,16 @@
  	requestId: string;
  	createdAt: number;
  	message: string;
@@ -779,7 +828,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  interface ContactSupervisorParams {
  	reason: SupervisorReason;
  	message?: string;
-@@ -98,6 +129,8 @@
+@@ -98,6 +138,8 @@
  	/** Retained scheduled states for the current runtime owner, never foreign owners. */
  	getCurrentOwnerStates?: () => Iterable<SubagentState>;
  	platform?: NodeJS.Platform;
@@ -788,13 +837,124 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	watch?: SupervisorWatch;
  	timers?: Pick<typeof globalThis, "setInterval" | "clearInterval" | "setImmediate" | "clearImmediate">;
  }
-@@ -128,6 +161,107 @@
+@@ -128,6 +170,218 @@
  	fs.mkdirSync(path.join(channelDir, REPLIES_DIR), { recursive: true, mode: 0o700 });
  }
  
 +/** The channel of peer requests addressed to one session, under the common root. */
 +export function resolvePeerChannelDir(receiverSessionId: string): string {
 +	return path.join(SUPERVISOR_CHANNEL_ROOT, `peer-${safeSegment(receiverSessionId)}`);
++}
++
++/** The directory of the addresses one session recorded. */
++export function resolvePeerAddressDir(sessionId: string): string {
++	return path.join(PEER_ADDRESS_ROOT, safeSegment(sessionId));
++}
++
++/** Where a session last ran under PI WEB. */
++export interface PeerSessionAddress {
++	sessionId: string;
++	cwd: string;
++	sessionFile: string;
++	/** The data directory of the PI WEB daemon that hosted it. */
++	dataDir: string;
++}
++
++/** The address files in `dir`, none when it is missing; throws when it cannot be read. */
++function peerAddressFiles(dir: string): string[] {
++	let entries: fs.Dirent[];
++	try {
++		entries = fs.readdirSync(dir, { withFileTypes: true });
++	} catch (error) {
++		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
++		throw error;
++	}
++	return entries
++		.filter((entry) => entry.isFile() && PEER_ADDRESS_FILE_PATTERN.test(entry.name))
++		.map((entry) => path.join(dir, entry.name));
++}
++
++const PEER_ADDRESS_WRITE_ATTEMPTS = 10;
++
++/** Record where this session runs under PI WEB; every start writes a new file and drops the older ones. */
++export function writePeerSessionAddress(address: PeerSessionAddress): void {
++	const dir = resolvePeerAddressDir(address.sessionId);
++	const file = path.join(dir, `address-${Date.now()}-${process.pid}.json`);
++	for (let attempt = 1; ; attempt++) {
++		try {
++			fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
++			writeAtomicJson(file, address);
++			break;
++		} catch (error) {
++			// Cleanup that judged the old empty directory stale may remove it at any step of the mkdir and the write;
++			// writing again recreates it, and a recreated directory is fresh for every later cleanup.
++			if ((error as NodeJS.ErrnoException).code !== "ENOENT" || attempt >= PEER_ADDRESS_WRITE_ATTEMPTS) throw error;
++		}
++	}
++	for (const older of peerAddressFiles(dir)) {
++		if (older !== file) fs.rmSync(older, { force: true });
++	}
++}
++
++/**
++ * The latest address the session `sessionId` recorded, or undefined when there is none, it names another session or it
++ * expired; an address that cannot be read is logged, so that a question that opens nothing says why.
++ */
++export function readPeerSessionAddress(sessionId: string, nowMs = Date.now()): PeerSessionAddress | undefined {
++	try {
++		return readLatestPeerSessionAddress(sessionId, nowMs);
++	} catch (error) {
++		console.error(`[pi-subagents] Could not read the PI WEB address of session ${sessionId}:`, error);
++		return undefined;
++	}
++}
++
++function readLatestPeerSessionAddress(sessionId: string, nowMs: number): PeerSessionAddress | undefined {
++	let latest: { file: string; mtimeMs: number } | undefined;
++	for (const file of peerAddressFiles(resolvePeerAddressDir(sessionId))) {
++		try {
++			const { mtimeMs } = fs.statSync(file);
++			if (!latest || mtimeMs > latest.mtimeMs) latest = { file, mtimeMs };
++		} catch (error) {
++			// Its session or cleanup removes it meanwhile.
++			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
++		}
++	}
++	// An address its session has not renewed for that long is not used, whether or not cleanup removed it yet.
++	if (!latest || nowMs - latest.mtimeMs > PEER_FILE_RETENTION_MS) return undefined;
++	let parsed: Partial<PeerSessionAddress> | null;
++	try {
++		parsed = JSON.parse(fs.readFileSync(latest.file, "utf-8")) as Partial<PeerSessionAddress> | null;
++	} catch (error) {
++		// A file removed meanwhile or not JSON is no address; one that cannot be read is a failure.
++		if ((error as NodeJS.ErrnoException).code === "ENOENT" || error instanceof SyntaxError) return undefined;
++		throw error;
++	}
++	// The directory name holds a sanitized id, so the file must name exactly the session asked for.
++	if (!parsed || parsed.sessionId !== sessionId) return undefined;
++	if (typeof parsed.cwd !== "string" || !parsed.cwd) return undefined;
++	if (typeof parsed.sessionFile !== "string" || !parsed.sessionFile) return undefined;
++	if (typeof parsed.dataDir !== "string" || !parsed.dataDir) return undefined;
++	return { sessionId, cwd: parsed.cwd, sessionFile: parsed.sessionFile, dataDir: parsed.dataDir };
++}
++
++/**
++ * Drop the addresses of a session that now runs outside PI WEB, so that questions stop finding them; throws when it
++ * cannot check one, so that the start logs it.
++ */
++export function removePeerSessionAddress(sessionId: string): void {
++	if (!sessionId) return;
++	for (const file of peerAddressFiles(resolvePeerAddressDir(sessionId))) {
++		let recorded: unknown;
++		try {
++			recorded = (JSON.parse(fs.readFileSync(file, "utf-8")) as { sessionId?: unknown } | null)?.sessionId;
++		} catch (error) {
++			// A file that is gone or is not JSON names no session; one that cannot be read may still name this one.
++			if ((error as NodeJS.ErrnoException).code === "ENOENT" || error instanceof SyntaxError) continue;
++			throw error;
++		}
++		if (recorded === sessionId) fs.rmSync(file, { force: true });
++	}
 +}
 +
 +/** What a request of a peer's code carries besides its text; an older receiver takes it as a progress update. */
@@ -896,7 +1056,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  function requestPath(channelDir: string, requestId: string): string {
  	return path.join(channelDir, REQUESTS_DIR, `${safeSegment(requestId)}.json`);
  }
-@@ -136,6 +270,173 @@
+@@ -136,6 +390,173 @@
  	return path.join(channelDir, REPLIES_DIR, `${safeSegment(requestId)}.json`);
  }
  
@@ -1070,7 +1230,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  function reasonHeading(reason: SupervisorReason): string {
  	if (reason === "interview_request") return "Subagent requests a structured supervisor interview.";
  	if (reason === "progress_update") return "Subagent progress update.";
-@@ -293,10 +594,35 @@
+@@ -293,10 +714,35 @@
  		if (typeof parsed.id !== "string" || !parsed.id) return undefined;
  		if (parsed.reason !== "need_decision" && parsed.reason !== "interview_request" && parsed.reason !== "progress_update") return undefined;
  		if (typeof parsed.message !== "string" || (!parsed.message.trim() && parsed.reason !== "interview_request")) return undefined;
@@ -1106,7 +1266,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  			channelDir,
  			requestFile: file,
  		};
-@@ -363,10 +689,12 @@
+@@ -363,10 +809,12 @@
  function removeStaleEmptySupervisorChannel(channelDir: string, nowMs: number): boolean {
  	const requestsDir = path.join(channelDir, REQUESTS_DIR);
  	const repliesDir = path.join(channelDir, REPLIES_DIR);
@@ -1119,7 +1279,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	);
  	if (nowMs - newestKnownMtimeMs < STALE_EMPTY_CHANNEL_AGE_MS) return false;
  
-@@ -374,13 +702,37 @@
+@@ -374,13 +822,62 @@
  	if (!requestEntries || requestEntries.length > 0) return false;
  	const replyEntries = readDirectoryEntries(repliesDir);
  	if (!replyEntries || replyEntries.length > 0) return false;
@@ -1154,10 +1314,35 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +	}
 +}
 +
++/** Addresses their sessions have not renewed for longer than any request lives, and the directories they leave empty. */
++export function cleanupExpiredPeerAddresses(nowMs = Date.now()): void {
++	let entries: fs.Dirent[];
++	try {
++		entries = fs.readdirSync(PEER_ADDRESS_ROOT, { withFileTypes: true });
++	} catch (error) {
++		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
++		throw error;
++	}
++	for (const entry of entries) {
++		if (!entry.isDirectory()) continue;
++		const dir = path.join(PEER_ADDRESS_ROOT, entry.name);
++		try {
++			// A session that has not started for that long is not opened by a question any more.
++			for (const file of peerAddressFiles(dir)) {
++				if (nowMs - fs.statSync(file).mtimeMs > PEER_FILE_RETENTION_MS) fs.rmSync(file, { force: true });
++			}
++			// A start that finds the directory gone writes it again.
++			if (nowMs - directoryMtimeMs(dir) >= STALE_EMPTY_CHANNEL_AGE_MS) removeEmptyDirectory(dir);
++		} catch {
++			// Its session writes or drops its addresses meanwhile; a later pass looks again.
++		}
++	}
++}
++
  function cleanupStaleEmptySupervisorChannels(nowMs = Date.now()): number {
  	let channelEntries: fs.Dirent[];
  	try {
-@@ -394,7 +746,9 @@
+@@ -394,7 +891,9 @@
  	for (const entry of channelEntries) {
  		if (!entry.isDirectory()) continue;
  		try {
@@ -1168,7 +1353,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  		} catch {
  			// Cleanup is opportunistic; active writers can race with us and will be picked up by a later pass.
  		}
-@@ -452,12 +806,56 @@
+@@ -452,12 +951,56 @@
  	}
  }
  
@@ -1225,7 +1410,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	return Number.isFinite(request.createdAt) ? request.createdAt + askTimeoutMs() : now;
  }
  
-@@ -475,9 +873,13 @@
+@@ -475,9 +1018,13 @@
  
  function requestLifecycle(request: PendingSupervisorRequest, state: SubagentState, now: number, runState: SubagentState): SupervisorRequestLifecycle {
  	if (!requestMatchesOwner(request, state)) return "wrong-session";
@@ -1241,7 +1426,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	if (request.expectsReply && requestRunInactive(request, runState)) return "inactive";
  	return "pending";
  }
-@@ -499,10 +901,33 @@
+@@ -499,10 +1046,33 @@
  
  function formatPendingLine(request: PendingSupervisorRequest): string {
  	const replyHint = request.expectsReply ? ` Reply: ${supervisorReplyHint(request.id)}` : "";
@@ -1276,7 +1461,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	const lines = [
  		reasonHeading(request.reason),
  		`Run: ${request.runId}`,
-@@ -523,19 +948,41 @@
+@@ -523,19 +1093,41 @@
  	return lines.join("\n").trimEnd();
  }
  
@@ -1320,7 +1505,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  function appendSupervisorReplyEntry(pi: ExtensionAPI, request: PendingSupervisorRequest, reply: SupervisorReply): void {
  	const appendEntry = (pi as unknown as {
  		appendEntry?: (customType: string, data?: SupervisorReplyEntryData) => void;
-@@ -549,6 +996,7 @@
+@@ -549,6 +1141,7 @@
  			agent: request.agent,
  			childIndex: request.childIndex,
  			...(request.childTarget ? { childTarget: request.childTarget } : {}),
@@ -1328,7 +1513,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  			message: reply.message,
  			createdAt: reply.createdAt,
  		});
-@@ -558,9 +1006,11 @@
+@@ -558,9 +1151,11 @@
  	}
  }
  
@@ -1341,7 +1526,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  		if (!request) throw new Error(`No pending supervisor request found for replyTo '${params.replyTo}'.`);
  		return request;
  	}
-@@ -570,7 +1020,8 @@
+@@ -570,7 +1165,8 @@
  		const matches = requests.filter((request) =>
  			request.id.toLowerCase().startsWith(normalizedTo)
  			|| request.agent.toLowerCase() === normalizedTo
@@ -1351,7 +1536,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  		);
  		if (matches.length === 1) return matches[0]!;
  		if (matches.length > 1) throw new Error(`Multiple pending supervisor requests match '${params.to}'. Use replyTo.`);
-@@ -584,15 +1035,13 @@
+@@ -584,15 +1180,13 @@
  function publicPendingRequests(pending: Map<string, PendingSupervisorRequest>): Array<Record<string, unknown>> {
  	return [...pending.values()].map((request) => ({
  		id: request.id,
@@ -1369,7 +1554,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	return {
  		name: NATIVE_SUPERVISOR_TOOL_NAME,
  		label: "Subagent Supervisor",
-@@ -611,7 +1060,7 @@
+@@ -611,7 +1205,7 @@
  				return { content: [{ type: "text", text: lines.length ? lines.join("\n") : "No pending supervisor requests." }], details: { pending: publicPendingRequests(pending) } };
  			}
  			if (input.action === "reply") {
@@ -1378,7 +1563,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  				const reply = writeReply(request, input.message ?? "");
  				appendSupervisorReplyEntry(pi, request, reply);
  				onLifecycle(request, "resolved");
-@@ -624,6 +1073,63 @@
+@@ -624,6 +1218,63 @@
  	};
  }
  
@@ -1442,7 +1627,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentState, deps: NativeSupervisorChannelDeps = {}): {
  	registerTools: () => void;
  	start: () => void;
-@@ -633,6 +1139,21 @@
+@@ -633,6 +1284,21 @@
  	dispose: () => void;
  	pending: Map<string, PendingSupervisorRequest>;
  	getSupervisorRequestState: (event: ControlEvent) => SupervisorRequestState;
@@ -1464,7 +1649,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  } {
  	const watch = deps.watch ?? fs.watch;
  	const timers = deps.timers ?? globalThis;
-@@ -642,7 +1163,166 @@
+@@ -642,7 +1308,166 @@
  		}
  		return state;
  	};
@@ -1631,7 +1816,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	const requestCorrelations = new Map<string, SupervisorRequestCorrelation>();
  	const correlationKey = (request: { runId: string; agent: string; childIndex: number; toolCallId?: string }): string | undefined => {
  		if (!request.toolCallId) return undefined;
-@@ -672,6 +1352,12 @@
+@@ -672,6 +1497,12 @@
  	};
  	const observeRequestLifecycle: SupervisorRequestLifecycleObserver = (request, lifecycle) => {
  		if (lifecycle !== "wrong-session") rememberResolvedRequest(request);
@@ -1644,7 +1829,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	};
  	const getSupervisorRequestState = (event: ControlEvent): SupervisorRequestState => {
  		if (event.currentTool === "intercom" || event.index === undefined) return "unknown";
-@@ -717,7 +1403,7 @@
+@@ -717,7 +1548,7 @@
  	};
  
  	const registerParentTools = (): void => {
@@ -1653,10 +1838,20 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	};
  
  	const cleanupStaleChannelsIfDue = (): void => {
-@@ -732,16 +1418,51 @@
+@@ -730,18 +1561,61 @@
+ 		} catch {
+ 			// Supervisor delivery must not fail because best-effort temp cleanup failed.
  		}
- 	};
- 
++		// One pass per process: the runtimes of a daemon share the addresses.
++		if (nowMs - lastPeerAddressCleanupAt < PEER_ADDRESS_CLEANUP_INTERVAL_MS) return;
++		lastPeerAddressCleanupAt = nowMs;
++		try {
++			cleanupExpiredPeerAddresses(nowMs);
++		} catch {
++			// As above.
++		}
++	};
++
 +	/** Markers of questions their senders cancelled or let expire in this session's channel: the question goes, a later reply is turned away. */
 +	const sweepPeerEndMarkers = (): void => {
 +		const ownerId = state.supervisorOwnerSessionId;
@@ -1677,8 +1872,8 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +			// The marker stays while the request does, so that a runtime of this session to come still turns it away.
 +			if (removeFileReported(requestPath(channelDir, requestId))) removeRequestFile(file);
 +		}
-+	};
-+
+ 	};
+ 
  	const poll = (): void => {
  		cleanupStaleChannelsIfDue();
  		// Only display notifications require a live UI context, not request registration.
@@ -1707,7 +1902,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  			const lifecycle = requestLifecycle(request, state, now, runState(request));
  			if (lifecycle !== "pending") {
  				seenFiles.add(file);
-@@ -750,20 +1471,51 @@
+@@ -750,20 +1624,51 @@
  				continue;
  			}
  			seenFiles.add(file);
@@ -1762,7 +1957,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  					content: requestVisibleText(request),
  					display: true,
  					details: {
-@@ -771,19 +1523,35 @@
+@@ -771,19 +1676,35 @@
  						requestId: request.id,
  						reason: request.reason,
  						expectsReply: request.expectsReply,
@@ -1803,7 +1998,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  				requestId: request.id,
  				runId: request.runId,
  				agent: request.agent,
-@@ -854,6 +1622,69 @@
+@@ -854,6 +1775,69 @@
  
  	return {
  		registerTools: registerParentTools,
@@ -1873,7 +2068,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  		activateTransport: () => {
  			if (!started) return;
  			poll();
-@@ -886,6 +1717,9 @@
+@@ -886,6 +1870,9 @@
  			started = true;
  			registerParentTools();
  			poll();
@@ -1883,7 +2078,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  			if (deps.getChannelDirs) return; // Child polling starts only after a descendant launch.
  			try {
  				fs.mkdirSync(SUPERVISOR_CHANNEL_ROOT, { recursive: true });
-@@ -924,6 +1758,12 @@
+@@ -924,6 +1911,12 @@
  			safetyPoller = undefined;
  			if (deferredWatcherRefresh) timers.clearImmediate(deferredWatcherRefresh);
  			deferredWatcherRefresh = undefined;
@@ -1898,7 +2093,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  			seenFiles.clear();
 diff -ruN -x .git a/src/intercom/peer-sender.ts b/src/intercom/peer-sender.ts
 --- a/src/intercom/peer-sender.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/intercom/peer-sender.ts	2026-12-25 16:20:42.094509225 +0000
++++ b/src/intercom/peer-sender.ts	2026-12-25 20:42:34.173238175 +0000
 @@ -0,0 +1,211 @@
 +import * as fs from "node:fs";
 +import * as path from "node:path";
@@ -2112,8 +2307,8 @@ diff -ruN -x .git a/src/intercom/peer-sender.ts b/src/intercom/peer-sender.ts
 +	return lines;
 +}
 diff -ruN -x .git a/src/intercom/supervisor-ui.ts b/src/intercom/supervisor-ui.ts
---- a/src/intercom/supervisor-ui.ts	2026-12-25 11:59:27.043347301 +0000
-+++ b/src/intercom/supervisor-ui.ts	2026-12-25 11:59:28.111375518 +0000
+--- a/src/intercom/supervisor-ui.ts	2026-12-25 20:42:33.061211276 +0000
++++ b/src/intercom/supervisor-ui.ts	2026-12-25 20:42:34.173238175 +0000
 @@ -1,9 +1,16 @@
  import type { EntryRenderOptions, MessageRenderOptions, Theme } from "@earendil-works/pi-coding-agent";
  import { truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
@@ -2293,8 +2488,8 @@ diff -ruN -x .git a/src/intercom/supervisor-ui.ts b/src/intercom/supervisor-ui.t
 +	return new SupervisorCardComponent("✉ Note from peer session", lines, theme, options.expanded);
  }
 diff -ruN -x .git a/src/policy/authority.ts b/src/policy/authority.ts
---- a/src/policy/authority.ts	2026-12-25 11:59:27.043347301 +0000
-+++ b/src/policy/authority.ts	2026-12-25 11:59:28.111375518 +0000
+--- a/src/policy/authority.ts	2026-12-25 20:42:33.065211373 +0000
++++ b/src/policy/authority.ts	2026-12-25 20:42:34.173238175 +0000
 @@ -7,6 +7,7 @@
  	"steerRun",
  	"inspectorOpen",
@@ -2312,8 +2507,8 @@ diff -ruN -x .git a/src/policy/authority.ts b/src/policy/authority.ts
  
  export function resolveAuthorityDecision(input: {
 diff -ruN -x .git a/src/runs/background/async-execution.ts b/src/runs/background/async-execution.ts
---- a/src/runs/background/async-execution.ts	2026-12-25 11:59:27.047347407 +0000
-+++ b/src/runs/background/async-execution.ts	2026-12-25 11:59:28.111375518 +0000
+--- a/src/runs/background/async-execution.ts	2026-12-25 20:42:33.069211470 +0000
++++ b/src/runs/background/async-execution.ts	2026-12-25 20:42:34.173238175 +0000
 @@ -324,6 +324,8 @@
  	workflowKey?: string;
  	lane?: WorkflowLaneMetadata;
@@ -2356,8 +2551,8 @@ diff -ruN -x .git a/src/runs/background/async-execution.ts b/src/runs/background
  			agent,
  			task: task?.trim() ? PROMPT_REDACTED : undefined,
 diff -ruN -x .git a/src/runs/background/async-job-tracker.ts b/src/runs/background/async-job-tracker.ts
---- a/src/runs/background/async-job-tracker.ts	2026-12-25 11:59:27.051347513 +0000
-+++ b/src/runs/background/async-job-tracker.ts	2026-12-25 11:59:28.115375623 +0000
+--- a/src/runs/background/async-job-tracker.ts	2026-12-25 20:42:33.069211470 +0000
++++ b/src/runs/background/async-job-tracker.ts	2026-12-25 20:42:34.173238175 +0000
 @@ -165,6 +165,7 @@
  			toolCallId: run.toolCallId,
  			status: run.state,
@@ -2407,8 +2602,8 @@ diff -ruN -x .git a/src/runs/background/async-job-tracker.ts b/src/runs/backgrou
  			description: info.goal ?? info.task,
  			agents,
 diff -ruN -x .git a/src/runs/background/async-resume.ts b/src/runs/background/async-resume.ts
---- a/src/runs/background/async-resume.ts	2026-12-25 11:59:27.051347513 +0000
-+++ b/src/runs/background/async-resume.ts	2026-12-25 11:59:28.115375623 +0000
+--- a/src/runs/background/async-resume.ts	2026-12-25 20:42:33.069211470 +0000
++++ b/src/runs/background/async-resume.ts	2026-12-25 20:42:34.173238175 +0000
 @@ -60,6 +60,8 @@
  	launchContractDigest?: string;
  	runner?: NonNullable<AsyncStatus["steps"]>[number]["runner"];
@@ -2476,8 +2671,8 @@ diff -ruN -x .git a/src/runs/background/async-resume.ts b/src/runs/background/as
  }
  
 diff -ruN -x .git a/src/runs/background/async-status.ts b/src/runs/background/async-status.ts
---- a/src/runs/background/async-status.ts	2026-12-25 11:59:27.051347513 +0000
-+++ b/src/runs/background/async-status.ts	2026-12-25 11:59:28.115375623 +0000
+--- a/src/runs/background/async-status.ts	2026-12-25 20:42:33.069211470 +0000
++++ b/src/runs/background/async-status.ts	2026-12-25 20:42:34.173238175 +0000
 @@ -96,6 +96,7 @@
  	asyncDir: string;
  	toolCallId?: string;
@@ -2495,8 +2690,8 @@ diff -ruN -x .git a/src/runs/background/async-status.ts b/src/runs/background/as
  		...(status.error ? { error: status.error } : {}),
  		activityState,
 diff -ruN -x .git a/src/runs/background/notify.ts b/src/runs/background/notify.ts
---- a/src/runs/background/notify.ts	2026-12-25 11:59:27.055347618 +0000
-+++ b/src/runs/background/notify.ts	2026-12-25 11:59:28.115375623 +0000
+--- a/src/runs/background/notify.ts	2026-12-25 20:42:33.073211567 +0000
++++ b/src/runs/background/notify.ts	2026-12-25 20:42:34.177238271 +0000
 @@ -129,6 +129,8 @@
  	parallelHandoff?: ParallelHandoffReference;
  	scheduleOrigin?: ScheduleOrigin;
@@ -2553,8 +2748,8 @@ diff -ruN -x .git a/src/runs/background/notify.ts b/src/runs/background/notify.t
  			emit([item]);
  			return completion;
 diff -ruN -x .git a/src/runs/background/result-watcher.ts b/src/runs/background/result-watcher.ts
---- a/src/runs/background/result-watcher.ts	2026-12-25 11:59:27.055347618 +0000
-+++ b/src/runs/background/result-watcher.ts	2026-12-25 11:59:28.115375623 +0000
+--- a/src/runs/background/result-watcher.ts	2026-12-25 20:42:33.077211663 +0000
++++ b/src/runs/background/result-watcher.ts	2026-12-25 20:42:34.177238271 +0000
 @@ -532,7 +532,9 @@
  
  			const intercomTarget = data.intercomTarget?.trim();
@@ -2585,8 +2780,8 @@ diff -ruN -x .git a/src/runs/background/result-watcher.ts b/src/runs/background/
  					...(nestedChildren?.length ? { nestedChildren } : {}),
  					...(Array.isArray(data.results) ? {
 diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-status.ts
---- a/src/runs/background/run-status.ts	2026-12-25 11:59:27.059347723 +0000
-+++ b/src/runs/background/run-status.ts	2026-12-25 11:59:28.119375728 +0000
+--- a/src/runs/background/run-status.ts	2026-12-25 20:42:33.077211663 +0000
++++ b/src/runs/background/run-status.ts	2026-12-25 20:42:34.177238271 +0000
 @@ -9,9 +9,11 @@
  import { formatNestedRunStatusLines } from "../shared/nested-render.ts";
  import { formatModelThinking } from "../../shared/formatters.ts";
@@ -2745,8 +2940,8 @@ diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-
  				try {
  					return { content: [{ type: "text", text: formatAsyncResultTranscript(data, resultPath, { index: params.index, lines: params.lines }) }], details: { mode: "single", results: [] } };
 diff -ruN -x .git a/src/runs/background/stale-run-reconciler.ts b/src/runs/background/stale-run-reconciler.ts
---- a/src/runs/background/stale-run-reconciler.ts	2026-12-25 11:59:27.059347723 +0000
-+++ b/src/runs/background/stale-run-reconciler.ts	2026-12-25 11:59:28.119375728 +0000
+--- a/src/runs/background/stale-run-reconciler.ts	2026-12-25 20:42:33.081211760 +0000
++++ b/src/runs/background/stale-run-reconciler.ts	2026-12-25 20:42:34.177238271 +0000
 @@ -20,6 +20,7 @@
  	pid?: number;
  	sessionId?: string;
@@ -2772,8 +2967,8 @@ diff -ruN -x .git a/src/runs/background/stale-run-reconciler.ts b/src/runs/backg
  			state: "failed",
  			summary: message,
 diff -ruN -x .git a/src/runs/background/subagent-runner.ts b/src/runs/background/subagent-runner.ts
---- a/src/runs/background/subagent-runner.ts	2026-12-25 11:59:27.967371713 +0000
-+++ b/src/runs/background/subagent-runner.ts	2026-12-25 11:59:28.119375728 +0000
+--- a/src/runs/background/subagent-runner.ts	2026-12-25 20:42:34.057235370 +0000
++++ b/src/runs/background/subagent-runner.ts	2026-12-25 20:42:34.181238368 +0000
 @@ -118,6 +118,7 @@
  } from "../shared/long-running-guard.ts";
  import { parseSessionTokens } from "../../shared/session-tokens.ts";
@@ -2944,8 +3139,8 @@ diff -ruN -x .git a/src/runs/background/subagent-runner.ts b/src/runs/background
  			intercomTarget: config.controlIntercomTarget,
  			shareUrl,
 diff -ruN -x .git a/src/runs/background/wait-subscriptions.ts b/src/runs/background/wait-subscriptions.ts
---- a/src/runs/background/wait-subscriptions.ts	2026-12-25 11:59:27.067347935 +0000
-+++ b/src/runs/background/wait-subscriptions.ts	2026-12-25 11:59:28.123375834 +0000
+--- a/src/runs/background/wait-subscriptions.ts	2026-12-25 20:42:33.085211857 +0000
++++ b/src/runs/background/wait-subscriptions.ts	2026-12-25 20:42:34.181238368 +0000
 @@ -58,6 +58,8 @@
  	now?: () => number;
  	pollIntervalMs?: number;
@@ -3007,8 +3202,8 @@ diff -ruN -x .git a/src/runs/background/wait-subscriptions.ts b/src/runs/backgro
  			fs.mkdirSync(subscriptionsDir, { recursive: true });
  			writeAtomicJson(subscriptionFile(subscriptionsDir, record.token), record);
 diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foreground/subagent-executor.ts
---- a/src/runs/foreground/subagent-executor.ts	2026-12-25 11:59:27.987372242 +0000
-+++ b/src/runs/foreground/subagent-executor.ts	2026-12-25 11:59:28.127375940 +0000
+--- a/src/runs/foreground/subagent-executor.ts	2026-12-25 20:42:34.077235852 +0000
++++ b/src/runs/foreground/subagent-executor.ts	2026-12-25 20:42:34.185238465 +0000
 @@ -67,7 +67,8 @@
  import { retainLiveForegroundNestedRoute } from "../../integrations/pi-web-session-liveness.ts";
  import { hasWebChildCompanionForRun } from "../../web/registry.ts";
@@ -3287,7 +3482,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  
 diff -ruN -x .git a/src/runs/shared/run-activity.ts b/src/runs/shared/run-activity.ts
 --- a/src/runs/shared/run-activity.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/runs/shared/run-activity.ts	2026-12-25 11:59:28.127375940 +0000
++++ b/src/runs/shared/run-activity.ts	2026-12-25 20:42:34.185238465 +0000
 @@ -0,0 +1,152 @@
 +import { safeTerminalText } from "../../shared/display-text.ts";
 +import type { AsyncStatus, TokenUsage } from "../../shared/types.ts";
@@ -3443,7 +3638,7 @@ diff -ruN -x .git a/src/runs/shared/run-activity.ts b/src/runs/shared/run-activi
 +}
 diff -ruN -x .git a/src/runs/shared/session-turns.ts b/src/runs/shared/session-turns.ts
 --- a/src/runs/shared/session-turns.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/runs/shared/session-turns.ts	2026-12-25 11:59:28.127375940 +0000
++++ b/src/runs/shared/session-turns.ts	2026-12-25 20:42:34.185238465 +0000
 @@ -0,0 +1,428 @@
 +/**
 + * The last turns of a child from its Pi session file: one parser for the terminal and
@@ -3875,7 +4070,7 @@ diff -ruN -x .git a/src/runs/shared/session-turns.ts b/src/runs/shared/session-t
 +}
 diff -ruN -x .git a/src/shared/caller-owned.ts b/src/shared/caller-owned.ts
 --- a/src/shared/caller-owned.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/shared/caller-owned.ts	2026-12-25 11:59:28.127375940 +0000
++++ b/src/shared/caller-owned.ts	2026-12-25 20:42:34.185238465 +0000
 @@ -0,0 +1,25 @@
 +/**
 + * Runs whose completion the calling code takes (RPC `callerOwned`): their outcome,
@@ -3903,8 +4098,8 @@ diff -ruN -x .git a/src/shared/caller-owned.ts b/src/shared/caller-owned.ts
 +	return `run ${runId} is owned by the calling code; resume it with callerOwned: true`;
 +}
 diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
---- a/src/shared/types.ts	2026-12-25 11:59:27.991372347 +0000
-+++ b/src/shared/types.ts	2026-12-25 11:59:28.127375940 +0000
+--- a/src/shared/types.ts	2026-12-25 20:42:34.081235949 +0000
++++ b/src/shared/types.ts	2026-12-25 20:42:34.185238465 +0000
 @@ -12,6 +12,8 @@
  import type { ResolvedSubagentCapabilityCeiling, SubagentCapabilityAudit } from "../runs/shared/capability-ceiling.ts";
  import type { AuthorityPolicyConfig } from "../policy/authority.ts";
@@ -4014,8 +4209,8 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
  export const DEFAULT_FORK_PREAMBLE =
  	"You are a delegated subagent running from a fork of the parent session. " +
 diff -ruN -x .git a/src/web/peer-open.ts b/src/web/peer-open.ts
---- a/src/web/peer-open.ts	2026-12-25 11:59:27.999372558 +0000
-+++ b/src/web/peer-open.ts	2026-12-25 11:59:28.127375940 +0000
+--- a/src/web/peer-open.ts	2026-12-25 20:42:34.085236046 +0000
++++ b/src/web/peer-open.ts	2026-12-25 20:42:34.185238465 +0000
 @@ -26,7 +26,7 @@
  export interface PeerOpener {
    sessionId: string;
@@ -4064,8 +4259,8 @@ diff -ruN -x .git a/src/web/peer-open.ts b/src/web/peer-open.ts
        `The session file of this session could not be written out (${opener.sessionFile});`
          + " no peer session was opened.",
 diff -ruN -x .git a/test/integration/async-execution.part-4.test.ts b/test/integration/async-execution.part-4.test.ts
---- a/test/integration/async-execution.part-4.test.ts	2026-12-25 11:59:27.179350894 +0000
-+++ b/test/integration/async-execution.part-4.test.ts	2026-12-25 11:59:28.131376046 +0000
+--- a/test/integration/async-execution.part-4.test.ts	2026-12-25 20:42:33.205214760 +0000
++++ b/test/integration/async-execution.part-4.test.ts	2026-12-25 20:42:34.189238562 +0000
 @@ -153,6 +153,9 @@
  		]);
  		assert.equal(report.samples[2].status.steps[1].turnCount, 1);
@@ -4087,8 +4282,8 @@ diff -ruN -x .git a/test/integration/async-execution.part-4.test.ts b/test/integ
  		assert.doesNotMatch(eventText, /"type":"needs_attention"/);
  		await waitForAsyncResultFile(id);
 diff -ruN -x .git a/test/integration/async-job-tracker.test.ts b/test/integration/async-job-tracker.test.ts
---- a/test/integration/async-job-tracker.test.ts	2026-12-25 11:59:27.179350894 +0000
-+++ b/test/integration/async-job-tracker.test.ts	2026-12-25 11:59:28.131376046 +0000
+--- a/test/integration/async-job-tracker.test.ts	2026-12-25 20:42:33.205214760 +0000
++++ b/test/integration/async-job-tracker.test.ts	2026-12-25 20:42:34.189238562 +0000
 @@ -4,7 +4,7 @@
  import { afterEach, describe, it } from "node:test";
  import { registerExternalJobProvider } from "../../src/api/external-job-provider.ts";
@@ -4150,8 +4345,8 @@ diff -ruN -x .git a/test/integration/async-job-tracker.test.ts b/test/integratio
  	it("coalesces close per-job status refreshes into one widget replacement", async () => {
  		const asyncRoot = createTempDir("pi-async-job-tracker-coalesce-");
 diff -ruN -x .git a/test/integration/intercom-result-delivery.test.ts b/test/integration/intercom-result-delivery.test.ts
---- a/test/integration/intercom-result-delivery.test.ts	2026-12-25 11:59:27.187351105 +0000
-+++ b/test/integration/intercom-result-delivery.test.ts	2026-12-25 11:59:28.131376046 +0000
+--- a/test/integration/intercom-result-delivery.test.ts	2026-12-25 20:42:33.209214857 +0000
++++ b/test/integration/intercom-result-delivery.test.ts	2026-12-25 20:42:34.189238562 +0000
 @@ -12,6 +12,7 @@
  import { waitForSubagents } from "../../src/runs/background/subagent-wait.ts";
  import { createRunFanoutBudget } from "../../src/runs/shared/run-fanout-budget.ts";
@@ -4229,7 +4424,7 @@ diff -ruN -x .git a/test/integration/intercom-result-delivery.test.ts b/test/int
  		const sourceAsyncDir = path.join(ASYNC_DIR, sourceRunId);
 diff -ruN -x .git a/test/unit/caller-owned-runs.test.ts b/test/unit/caller-owned-runs.test.ts
 --- a/test/unit/caller-owned-runs.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/caller-owned-runs.test.ts	2026-12-25 11:59:28.131376046 +0000
++++ b/test/unit/caller-owned-runs.test.ts	2026-12-25 20:42:34.189238562 +0000
 @@ -0,0 +1,444 @@
 +import assert from "node:assert/strict";
 +import { execFileSync } from "node:child_process";
@@ -4676,8 +4871,8 @@ diff -ruN -x .git a/test/unit/caller-owned-runs.test.ts b/test/unit/caller-owned
 +	});
 +});
 diff -ruN -x .git a/test/unit/inspector-authority-policy.test.ts b/test/unit/inspector-authority-policy.test.ts
---- a/test/unit/inspector-authority-policy.test.ts	2026-12-25 11:59:27.243352585 +0000
-+++ b/test/unit/inspector-authority-policy.test.ts	2026-12-25 11:59:28.131376046 +0000
+--- a/test/unit/inspector-authority-policy.test.ts	2026-12-25 20:42:33.273216405 +0000
++++ b/test/unit/inspector-authority-policy.test.ts	2026-12-25 20:42:34.189238562 +0000
 @@ -1,9 +1,12 @@
  import assert from "node:assert/strict";
 +import * as fs from "node:fs";
@@ -4802,7 +4997,7 @@ diff -ruN -x .git a/test/unit/inspector-authority-policy.test.ts b/test/unit/ins
  });
 diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.test.ts
 --- a/test/unit/peer-requests.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/peer-requests.test.ts	2026-12-25 17:23:07.086178728 +0000
++++ b/test/unit/peer-requests.test.ts	2026-12-25 20:42:34.193238659 +0000
 @@ -0,0 +1,1468 @@
 +import assert from "node:assert/strict";
 +import * as fs from "node:fs";
@@ -6272,9 +6467,253 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +		});
 +	}
 +});
+diff -ruN -x .git a/test/unit/peer-session-address.test.ts b/test/unit/peer-session-address.test.ts
+--- a/test/unit/peer-session-address.test.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/test/unit/peer-session-address.test.ts	2026-12-25 23:49:12.915862930 +0000
+@@ -0,0 +1,240 @@
++import assert from "node:assert/strict";
++import { spawnSync } from "node:child_process";
++import { randomUUID } from "node:crypto";
++import * as fs from "node:fs";
++import fsDefault from "node:fs";
++import { syncBuiltinESMExports } from "node:module";
++import * as os from "node:os";
++import * as path from "node:path";
++import { afterEach, describe, it, mock } from "node:test";
++import {
++	cleanupExpiredPeerAddresses,
++	readPeerSessionAddress,
++	removePeerSessionAddress,
++	resolvePeerAddressDir,
++	resolvePeerChannelDir,
++	writePeerSessionAddress,
++} from "../../src/intercom/native-supervisor-channel.ts";
++
++const DAY_MS = 24 * 60 * 60 * 1000;
++const createdDirs: string[] = [];
++
++function address(sessionId: string, cwd = "/work/project") {
++	return { sessionId, cwd, sessionFile: path.join(cwd, `${sessionId}.jsonl`), dataDir: "/data/pi-web" };
++}
++
++function addressDirOf(sessionId: string): string {
++	const dir = resolvePeerAddressDir(sessionId);
++	createdDirs.push(dir, resolvePeerChannelDir(sessionId));
++	return dir;
++}
++
++function addressFiles(dir: string): string[] {
++	return fs.existsSync(dir) ? fs.readdirSync(dir).filter((name) => name.startsWith("address-")).sort() : [];
++}
++
++function age(file: string, ageMs: number): void {
++	const timestamp = new Date(Date.now() - ageMs);
++	fs.utimesSync(file, timestamp, timestamp);
++}
++
++/** Replaces one synchronous fs method for the module under test until the returned function restores it. */
++function breakFs<K extends "mkdirSync" | "readdirSync" | "readFileSync" | "statSync">(method: K, replacement: (...args: unknown[]) => unknown): () => void {
++	const replaced = mock.method(fsDefault, method, replacement as never);
++	syncBuiltinESMExports();
++	return () => {
++		replaced.mock.restore();
++		syncBuiltinESMExports();
++	};
++}
++
++afterEach(() => {
++	for (const dir of createdDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
++});
++
++describe("peer session address", () => {
++	it("reads the latest address a session recorded and keeps only that one", async () => {
++		const sessionId = `session-${randomUUID()}`;
++		const dir = addressDirOf(sessionId);
++		writePeerSessionAddress(address(sessionId, "/work/first"));
++		await new Promise((resolve) => setTimeout(resolve, 5));
++		writePeerSessionAddress(address(sessionId, "/work/second"));
++
++		assert.deepEqual(readPeerSessionAddress(sessionId), address(sessionId, "/work/second"));
++		assert.equal(addressFiles(dir).length, 1, "a new start drops the older address");
++		assert.equal(fs.existsSync(resolvePeerChannelDir(sessionId)), false, "an address adds no channel for every runtime to poll");
++		assert.equal(readPeerSessionAddress(`session-${randomUUID()}`), undefined, "a session that recorded nothing has no address");
++	});
++
++	it("does not use an address its session has not renewed for 31 days", () => {
++		const sessionId = `session-${randomUUID()}`;
++		const dir = addressDirOf(sessionId);
++		writePeerSessionAddress(address(sessionId));
++		age(path.join(dir, addressFiles(dir)[0]!), 32 * DAY_MS);
++
++		assert.equal(readPeerSessionAddress(sessionId), undefined);
++	});
++
++	it("drops only the addresses that name the session", () => {
++		const sessionId = `session-${randomUUID()}`;
++		const dir = addressDirOf(sessionId);
++		writePeerSessionAddress(address(sessionId));
++		// An address of another session in this directory, as one whose id sanitizes to the same name would leave.
++		const foreign = path.join(dir, `address-1-${process.pid}.json`);
++		fs.writeFileSync(foreign, JSON.stringify(address(`${sessionId}-other`)));
++
++		removePeerSessionAddress(sessionId);
++
++		assert.deepEqual(addressFiles(dir), [path.basename(foreign)]);
++		assert.equal(readPeerSessionAddress(sessionId), undefined, "an address naming another session is not used");
++	});
++
++	it("logs an address it cannot read and has no address then, but not one that is not JSON", () => {
++		const sessionId = `session-${randomUUID()}`;
++		const dir = addressDirOf(sessionId);
++		writePeerSessionAddress(address(sessionId));
++		for (const method of ["readdirSync", "statSync", "readFileSync"] as const) {
++			const real = fsDefault[method] as unknown as (...args: unknown[]) => unknown;
++			const restore = breakFs(method, (target, ...rest) => {
++				if (String(target).startsWith(dir)) throw Object.assign(new Error(`EIO: i/o error, ${method} '${String(target)}'`), { code: "EIO" });
++				return real(target, ...rest);
++			});
++			const logged = mock.method(console, "error", () => {});
++			try {
++				assert.equal(readPeerSessionAddress(sessionId), undefined, method);
++				assert.equal(logged.mock.callCount(), 1, `a failing ${method} is logged`);
++				assert.match(String(logged.mock.calls[0]!.arguments[0]), new RegExp(`address of session ${sessionId}`));
++				assert.match(String(logged.mock.calls[0]!.arguments[1]), /EIO/);
++			} finally {
++				logged.mock.restore();
++				restore();
++			}
++		}
++		assert.deepEqual(readPeerSessionAddress(sessionId), address(sessionId), "the address is read again once storage works");
++		fs.writeFileSync(path.join(dir, addressFiles(dir)[0]!), "{");
++		const logged = mock.method(console, "error", () => {});
++		try {
++			assert.equal(readPeerSessionAddress(sessionId), undefined, "an address that is not JSON is no address");
++			assert.equal(logged.mock.callCount(), 0, "an address that is not JSON is not a failure");
++		} finally {
++			logged.mock.restore();
++		}
++	});
++
++	it("fails when it cannot check the addresses of the session, and not when there are none", () => {
++		const sessionId = `session-${randomUUID()}`;
++		const dir = addressDirOf(sessionId);
++		assert.doesNotThrow(() => removePeerSessionAddress(sessionId), "a session that recorded nothing has nothing to drop");
++		writePeerSessionAddress(address(sessionId));
++		for (const method of ["readdirSync", "readFileSync"] as const) {
++			const real = fsDefault[method] as unknown as (...args: unknown[]) => unknown;
++			const restore = breakFs(method, (target, ...rest) => {
++				if (String(target).startsWith(dir)) throw Object.assign(new Error(`EIO: i/o error, ${method} '${String(target)}'`), { code: "EIO" });
++				return real(target, ...rest);
++			});
++			try {
++				assert.throws(() => removePeerSessionAddress(sessionId), /EIO/, `a failing ${method} is reported`);
++			} finally {
++				restore();
++			}
++		}
++		assert.deepEqual(readPeerSessionAddress(sessionId), address(sessionId), "nothing unchecked is dropped");
++	});
++
++	it("writes the address when cleanup removes the old empty directory at any step of the write", () => {
++		for (const step of ["mkdir", "write"] as const) {
++			const sessionId = `session-${randomUUID()}`;
++			const dir = addressDirOf(sessionId);
++			fs.mkdirSync(dir, { recursive: true });
++			const real = fsDefault.mkdirSync as unknown as (...args: unknown[]) => unknown;
++			let raced = false;
++			const restore = breakFs("mkdirSync", (target, ...rest) => {
++				if (raced || String(target) !== dir) return real(target, ...rest);
++				raced = true;
++				// Cleanup removes the empty directory after mkdir found it in place.
++				fs.rmdirSync(dir);
++				if (step === "mkdir") throw Object.assign(new Error(`ENOENT: no such file or directory, mkdir '${dir}'`), { code: "ENOENT" });
++				return undefined;
++			});
++			try {
++				writePeerSessionAddress(address(sessionId));
++			} finally {
++				restore();
++			}
++			assert.equal(raced, true, step);
++			assert.deepEqual(readPeerSessionAddress(sessionId), address(sessionId), step);
++		}
++	});
++
++	it("keeps a fresh address, removes an expired one and never the newer one, then its empty directory", () => {
++		const fresh = `session-${randomUUID()}`;
++		const expired = `session-${randomUUID()}`;
++		const renewed = `session-${randomUUID()}`;
++		const freshDir = addressDirOf(fresh);
++		const expiredDir = addressDirOf(expired);
++		const renewedDir = addressDirOf(renewed);
++		writePeerSessionAddress(address(fresh));
++		writePeerSessionAddress(address(expired));
++		age(path.join(expiredDir, addressFiles(expiredDir)[0]!), 32 * DAY_MS);
++		// An old address and the one its session wrote since, as when cleanup and a start meet.
++		fs.mkdirSync(renewedDir, { recursive: true });
++		const old = path.join(renewedDir, `address-1-${process.pid}.json`);
++		fs.writeFileSync(old, JSON.stringify(address(renewed, "/work/old")));
++		age(old, 32 * DAY_MS);
++		fs.writeFileSync(path.join(renewedDir, `address-${Date.now()}-${process.pid}.json`), JSON.stringify(address(renewed, "/work/new")));
++		for (const dir of [freshDir, expiredDir, renewedDir]) age(dir, 32 * DAY_MS);
++
++		cleanupExpiredPeerAddresses();
++
++		assert.equal(addressFiles(freshDir).length, 1, "a fresh address stays");
++		assert.deepEqual(addressFiles(expiredDir), [], "an expired address goes");
++		assert.equal(addressFiles(renewedDir).length, 1, "only the expired address of a renewed session goes");
++		assert.deepEqual(readPeerSessionAddress(renewed), address(renewed, "/work/new"));
++
++		cleanupExpiredPeerAddresses(Date.now() + 2 * 60 * 1000);
++
++		assert.equal(fs.existsSync(expiredDir), false, "the directory an expired address left empty goes once it is stale");
++		assert.equal(addressFiles(freshDir).length, 1, "a fresh address still stays");
++	});
++
++	it("drops the address an earlier PI WEB run left when the session starts outside PI WEB", () => {
++		const root = fs.mkdtempSync(path.join(os.tmpdir(), "peer-address-terminal-"));
++		const script = String.raw`
++			const channel = await import("./src/intercom/native-supervisor-channel.ts");
++			const { default: registerSubagentExtension } = await import("./src/extension/index.ts");
++			const handlers = new Map();
++			const pi = new Proxy({
++				events: { on() { return () => {}; }, emit() {} },
++				on(name, handler) { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
++				registerTool() {}, registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {}, sendMessage() {}, getSessionName() {},
++			}, { get(target, property) { return property in target ? target[property] : () => undefined; } });
++			const sessionFile = process.env.TEST_SESSION_FILE;
++			const ctx = {
++				cwd: process.cwd(), hasUI: false, model: undefined,
++				ui: { setWidget() {}, theme: { fg(_name, text) { return text; }, bg(_name, text) { return text; }, bold(text) { return text; } } },
++				sessionManager: { getSessionId() { return "terminal-session"; }, getSessionFile() { return sessionFile; }, getEntries() { return []; } },
++				modelRegistry: { getAvailable() { return []; } },
++			};
++			const recorded = (sessionId) => ({ sessionId, cwd: process.cwd(), sessionFile, dataDir: "/data/pi-web" });
++			channel.writePeerSessionAddress(recorded("terminal-session"));
++			channel.writePeerSessionAddress(recorded("other-session"));
++			registerSubagentExtension(pi);
++			for (const handler of handlers.get("session_start") ?? []) await handler({ reason: "startup" }, ctx);
++			const result = { own: channel.readPeerSessionAddress("terminal-session") ?? null, other: channel.readPeerSessionAddress("other-session")?.sessionId ?? null };
++			for (const handler of handlers.get("session_shutdown") ?? []) await handler({ reason: "quit" }, ctx);
++			process.stdout.write(JSON.stringify(result));
++		`;
++		try {
++			const sessionFile = path.join(root, "terminal-session.jsonl");
++			fs.writeFileSync(sessionFile, "");
++			const env: NodeJS.ProcessEnv = { ...process.env, PI_SUBAGENTS_TEMP_ROOT: path.join(root, "temp"), TEST_SESSION_FILE: sessionFile };
++			delete env.PI_SUBAGENT_CHILD;
++			delete env.PI_WEB_SESSION;
++			const result = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "--eval", script], { cwd: process.cwd(), encoding: "utf-8", env });
++			assert.equal(result.status, 0, result.stderr);
++			assert.deepEqual(JSON.parse(result.stdout), { own: null, other: "other-session" });
++		} finally {
++			fs.rmSync(root, { recursive: true, force: true });
++		}
++	});
++});
 diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
---- a/test/unit/rpc.test.ts	2026-12-25 11:59:27.259353008 +0000
-+++ b/test/unit/rpc.test.ts	2026-12-25 13:29:07.296181155 +0000
+--- a/test/unit/rpc.test.ts	2026-12-25 20:42:33.289216792 +0000
++++ b/test/unit/rpc.test.ts	2026-12-25 20:42:34.193238659 +0000
 @@ -5,6 +5,7 @@
  import { describe, it } from "node:test";
  import type { AgentToolResult } from "@earendil-works/pi-agent-core";
@@ -6520,7 +6959,7 @@ diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
  
 diff -ruN -x .git a/test/unit/run-activity.test.ts b/test/unit/run-activity.test.ts
 --- a/test/unit/run-activity.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/run-activity.test.ts	2026-12-25 11:59:28.135376152 +0000
++++ b/test/unit/run-activity.test.ts	2026-12-25 20:42:34.193238659 +0000
 @@ -0,0 +1,114 @@
 +import assert from "node:assert/strict";
 +import { describe, it } from "node:test";
@@ -6637,8 +7076,8 @@ diff -ruN -x .git a/test/unit/run-activity.test.ts b/test/unit/run-activity.test
 +  });
 +});
 diff -ruN -x .git a/test/unit/run-status.test.ts b/test/unit/run-status.test.ts
---- a/test/unit/run-status.test.ts	2026-12-25 11:59:27.259353008 +0000
-+++ b/test/unit/run-status.test.ts	2026-12-25 11:59:28.135376152 +0000
+--- a/test/unit/run-status.test.ts	2026-12-25 20:42:33.289216792 +0000
++++ b/test/unit/run-status.test.ts	2026-12-25 20:42:34.193238659 +0000
 @@ -1739,3 +1739,132 @@
  		}
  	});
@@ -6774,7 +7213,7 @@ diff -ruN -x .git a/test/unit/run-status.test.ts b/test/unit/run-status.test.ts
 +});
 diff -ruN -x .git a/test/unit/runner-cache-tokens.test.ts b/test/unit/runner-cache-tokens.test.ts
 --- a/test/unit/runner-cache-tokens.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/runner-cache-tokens.test.ts	2026-12-25 11:59:28.135376152 +0000
++++ b/test/unit/runner-cache-tokens.test.ts	2026-12-25 20:42:34.197238755 +0000
 @@ -0,0 +1,166 @@
 +import assert from "node:assert/strict";
 +import * as fs from "node:fs";
@@ -6943,8 +7382,8 @@ diff -ruN -x .git a/test/unit/runner-cache-tokens.test.ts b/test/unit/runner-cac
 +  });
 +});
 diff -ruN -x .git a/test/unit/schemas.test.ts b/test/unit/schemas.test.ts
---- a/test/unit/schemas.test.ts	2026-12-25 11:59:27.259353008 +0000
-+++ b/test/unit/schemas.test.ts	2026-12-25 11:59:28.139376257 +0000
+--- a/test/unit/schemas.test.ts	2026-12-25 20:42:33.293216889 +0000
++++ b/test/unit/schemas.test.ts	2026-12-25 20:42:34.197238755 +0000
 @@ -379,7 +379,7 @@
  		const viewSchema = SubagentParams?.properties?.view;
  		assert.ok(viewSchema, "view schema should exist");
@@ -6979,7 +7418,7 @@ diff -ruN -x .git a/test/unit/schemas.test.ts b/test/unit/schemas.test.ts
  		assert.equal(serialized.split("Evidence policy;").length - 1, 1);
 diff -ruN -x .git a/test/unit/session-turns.test.ts b/test/unit/session-turns.test.ts
 --- a/test/unit/session-turns.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/session-turns.test.ts	2026-12-25 11:59:28.139376257 +0000
++++ b/test/unit/session-turns.test.ts	2026-12-25 20:42:34.197238755 +0000
 @@ -0,0 +1,424 @@
 +import assert from "node:assert/strict";
 +import * as fs from "node:fs";
@@ -7406,8 +7845,8 @@ diff -ruN -x .git a/test/unit/session-turns.test.ts b/test/unit/session-turns.te
 +  });
 +});
 diff -ruN -x .git a/test/unit/supervisor-ui.test.ts b/test/unit/supervisor-ui.test.ts
---- a/test/unit/supervisor-ui.test.ts	2026-12-25 11:59:27.271353325 +0000
-+++ b/test/unit/supervisor-ui.test.ts	2026-12-25 11:59:28.139376257 +0000
+--- a/test/unit/supervisor-ui.test.ts	2026-12-25 20:42:33.301217082 +0000
++++ b/test/unit/supervisor-ui.test.ts	2026-12-25 20:42:34.197238755 +0000
 @@ -134,4 +134,44 @@
  		assert.match(text, /END_INTERVIEW/);
  		assert.doesNotMatch(text, /\[truncated\]/);
@@ -7454,8 +7893,8 @@ diff -ruN -x .git a/test/unit/supervisor-ui.test.ts b/test/unit/supervisor-ui.te
 +	});
  });
 diff -ruN -x .git a/test/unit/web-peer-open.test.ts b/test/unit/web-peer-open.test.ts
---- a/test/unit/web-peer-open.test.ts	2026-12-25 11:59:28.019373087 +0000
-+++ b/test/unit/web-peer-open.test.ts	2026-12-25 11:59:28.139376257 +0000
+--- a/test/unit/web-peer-open.test.ts	2026-12-25 20:42:34.105236530 +0000
++++ b/test/unit/web-peer-open.test.ts	2026-12-25 20:42:34.197238755 +0000
 @@ -112,7 +112,7 @@
      let persisted = 0;
      const persist = () => {
