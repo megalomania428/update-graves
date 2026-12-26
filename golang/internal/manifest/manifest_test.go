@@ -1,3 +1,4 @@
+// cspell:ignore testsx
 package manifest
 
 import (
@@ -121,6 +122,7 @@ func TestDecode(t *testing.T) {
 		},
 		{"unknown", "  ref: v1.2.3", "  ref: v1.2.3\n  typo: true", "field typo"},
 		{"target tests", "name: linux", "name: tests", "targets[0].name"},
+		{"target tests prefix", "name: linux", "name: tests-x", "targets[0].name"},
 		{"timeout", "    steps: [bash", "    timeout: 361\n    steps: [bash", ".timeout"},
 		{"timeout fraction", "    steps: [bash", "    timeout: 1.5\n    steps: [bash",
 			"targets[0].timeout"},
@@ -194,6 +196,59 @@ func TestDecode(t *testing.T) {
 			"tests.deps[0].target"},
 		{"target tests", testsDeps("  deps: [{source: pi, target: tests}]\n"),
 			"tests.deps[0].target"},
+		{"target tests job", testsDeps("  deps: [{source: pi, target: tests-x}]\n"),
+			"tests.deps[0].target"},
+		{"jobs in a target", strings.Replace(validYAML, "    steps:",
+			"    jobs: [{name: a, steps: [x]}]\n    steps:", 1), "targets[0].jobs"},
+		{"jobs empty in a target", strings.Replace(validYAML, "    steps:",
+			"    jobs: []\n    steps:", 1), "targets[0].jobs: allowed only in tests"},
+		{"jobs null in a target", strings.Replace(validYAML, "    steps:",
+			"    jobs: ~\n    steps:", 1), "targets[0].jobs: allowed only in tests"},
+		{"jobs scalar in a target", strings.Replace(validYAML, "    steps:",
+			"    jobs: a\n    steps:", 1), "targets[0].jobs: allowed only in tests"},
+		{"jobs of scalars in a target", strings.Replace(validYAML, "    steps:",
+			"    jobs: [a]\n    steps:", 1), "targets[0].jobs: allowed only in tests"},
+		{"job name empty", testsDeps("  jobs: [{name: '', steps: [x]}]\n"),
+			"tests.jobs[0].name: invalid job name"},
+		{"job name invalid", testsDeps("  jobs: [{name: A!, steps: [x]}]\n"),
+			"tests.jobs[0].name: invalid job name"},
+		{"job name duplicate", testsDeps("  jobs: [{name: a, steps: [x]}, " +
+			"{name: a, steps: [y]}]\n"), "tests.jobs[1].name: duplicate job name"},
+		{"job null", testsDeps("  jobs: [{name: a, steps: [x]}, ~]\n"),
+			"tests.jobs[1]: must be a mapping"},
+		{"job scalar", testsDeps("  jobs: [a]\n"), "tests.jobs[0]: must be a mapping"},
+		{"job steps", testsDeps("  jobs: [{name: a}]\n"), "tests.jobs[0].steps"},
+		{"job step empty", testsDeps("  jobs: [{name: a, steps: ['']}]\n"),
+			"tests.jobs[0].steps"},
+		{"job timeout", testsDeps("  jobs: [{name: a, timeout: 361, steps: [x]}]\n"),
+			"tests.jobs[0].timeout"},
+		{"job timeout negative", testsDeps("  jobs: [{name: a, timeout: -1, steps: [x]}]\n"),
+			"tests.jobs[0].timeout"},
+		{"job timeout fraction", testsDeps("  jobs: [{name: a, timeout: 1.5, steps: [x]}]\n"),
+			"tests.jobs[0].timeout"},
+		{"job unknown", testsDeps("  jobs: [{name: a, typo: 1, steps: [x]}]\n"), "field typo"},
+		{"job jobs", testsDeps("  jobs: [{name: a, jobs: [], steps: [x]}]\n"), "field jobs"},
+		{"job patches", testsDeps("  jobs: [{name: a, patches: [], steps: [x]}]\n"),
+			"tests.jobs[0].patches: not allowed, shared from tests"},
+		{"job deps", testsDeps("  jobs: [{name: a, deps: null, steps: [x]}]\n"),
+			"tests.jobs[0].deps: not allowed, shared from tests"},
+		{"job downloads", testsDeps("  jobs: [{name: a, downloads: [], steps: [x]}]\n"),
+			"tests.jobs[0].downloads: not allowed, shared from tests"},
+		{"job cache", testsDeps("  jobs: [{name: b, steps: [x]}, " +
+			"{name: a, cache: null, steps: [x]}]\n"),
+			"tests.jobs[1].cache: not allowed, shared from tests"},
+		{"job secrets", testsDeps("  jobs: [{name: a, secrets: [], steps: [x]}]\n"),
+			"tests.jobs[0].secrets: not allowed in tests"},
+		{"job vars", testsDeps("  jobs: [{name: a, vars: [X], steps: [x]}]\n"),
+			"tests.jobs[0].vars: not allowed in tests"},
+		{"job merged mapping", testsDeps("  jobs: [{name: a, steps: [x], " +
+			"<<: {secrets: [X]}}]\n"), "tests.jobs[0].secrets: not allowed in tests"},
+		{"job merged target", strings.Replace(validYAML, "  - name: linux\n",
+			"  - &t\n    name: linux\n", 1) + "tests:\n  steps: [echo ok]\n" +
+			"  jobs: [{<<: *t, name: a}]\n",
+			"tests.jobs[0].patches: not allowed, shared from tests"},
+		{"job merged list", testsDeps("  jobs: [&a {name: a, steps: [x]}, " +
+			"{name: c, <<: [*a, {vars: [X]}]}]\n"), "tests.jobs[1].vars: not allowed in tests"},
 		{"duplicate pair", testsDeps("  deps: [{source: pi, target: npm}, " +
 			"{source: pi-web, target: npm}, {source: pi, target: npm}]\n"),
 			"tests.deps[2]: duplicate dependency"},
@@ -215,6 +270,12 @@ func TestDecode(t *testing.T) {
 				t.Fatalf("expected %s: %v", tt.field, err)
 			}
 		})
+	}
+	merged, err := Decode([]byte(testsDeps("  jobs: [&a {name: a, steps: [x]}, "+
+		"{<<: *a, name: b}]\n")), "recipe.yaml")
+	if err != nil || len(merged.TestJobs) != 2 || merged.TestJobs[1].Name != "tests-b" ||
+		!reflect.DeepEqual(merged.TestJobs[1].Steps, []string{"x"}) {
+		t.Fatalf("merged job: %+v %v", merged, err)
 	}
 	cacheWithDeps := func(p string, deps bool) string {
 		path, _ := json.Marshal([]string{p})
@@ -293,6 +354,33 @@ func TestDecode(t *testing.T) {
 		t.Fatalf("%+v %v", m, err)
 	} else if tests, err := m.TargetByName(TestsName); err != nil || tests != m.Tests {
 		t.Fatalf("tests section is not found by name: %v", err)
+	}
+	jobs := strings.Replace(tested, "tests: {steps: [echo ok]}", "tests:\n"+
+		"  timeout: 30\n  image: node\n  patches: [patches]\n"+
+		"  deps: [{source: pi, target: npm}]\n  steps: [echo ok]\n  jobs:\n"+
+		"    - {name: a, steps: [echo a]}\n"+
+		"    - {name: b, runner: big, timeout: 9, image: go, steps: [echo b]}", 1)
+	m, err = Decode([]byte(jobs), "jobs.yaml")
+	if err != nil || len(m.TestJobs) != 2 {
+		t.Fatalf("%+v %v", m, err)
+	}
+	a, b := m.TestJobs[0], m.TestJobs[1]
+	if a.Name != "tests-a" || a.Runner != "ubuntu-24.04" || a.Timeout != 30 ||
+		a.Image != "node" || fmt.Sprint(a.Steps) != "[echo a]" ||
+		fmt.Sprint(a.Patches) != "[patches]" || len(a.Deps) != 1 || a.Jobs != nil ||
+		b.Name != "tests-b" || b.Runner != "big" || b.Timeout != 9 || b.Image != "go" ||
+		fmt.Sprint(b.Steps) != "[echo b]" || len(b.Deps) != 1 ||
+		m.Tests.Name != TestsName || fmt.Sprint(m.Tests.Steps) != "[echo ok]" {
+		t.Fatalf("jobs do not inherit the tests section: %+v", m.TestJobs)
+	}
+	if job, err := m.TargetByName("tests-b"); err != nil || job != &m.TestJobs[1] {
+		t.Fatalf("job of tests.jobs is not found by name: %v", err)
+	}
+	if _, err := m.TargetByName("tests-c"); err == nil {
+		t.Fatal("unknown job of tests.jobs")
+	}
+	if !IsTests(TestsName) || !IsTests("tests-b") || IsTests("testsx") || IsTests("npm") {
+		t.Fatal("IsTests")
 	}
 	pinned := strings.Replace(validYAML, "  ref: v1.2.3", "  ref: "+strings.Repeat("a", 40)+
 		"\n  version: 3.3.0\n  patch_width: 3", 1)

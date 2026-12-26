@@ -1021,6 +1021,10 @@ func TestBuilder_DepsEnvironment(t *testing.T) {
 		"deps")) {
 		t.Fatalf("tests with deps miss GRAVES_DEPS_DIR: %v", b.Environment())
 	}
+	b.Target.Name = manifest.TestsPrefix + "part"
+	if !slices.Contains(b.Environment(), "GRAVES_DEPS_DIR="+b.DepsDir()) {
+		t.Fatalf("tests-part with deps misses GRAVES_DEPS_DIR: %v", b.Environment())
+	}
 	b.Target.Name, b.Target.Deps = "linux", nil
 	if env := strings.Join(b.Environment(), "\n"); strings.Contains(env, "GRAVES_DEPS_DIR") {
 		t.Fatalf("a target got GRAVES_DEPS_DIR: %s", env)

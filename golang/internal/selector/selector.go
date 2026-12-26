@@ -17,7 +17,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Entry is the tests job or one build job of an application in an Actions matrix.
+// Entry is one tests job or one build job of an application in an Actions matrix.
 type Entry struct {
 	Source      string   `json:"source"`
 	Target      string   `json:"target"`
@@ -32,16 +32,17 @@ type Entry struct {
 	Vars        []string `json:"vars,omitempty"`
 }
 
-// Jobs is serialized directly as the include matrix of the build jobs.
+// Jobs is serialized directly as the include matrix of the tests or the build jobs.
 type Jobs struct {
 	Include []Entry `json:"include"`
 }
 
-// Pipeline is one application of the top matrix; Tests is nil without a tests job.
+// Pipeline is one application of the top matrix; Tests is nil without a tests job and
+// otherwise starts with the job of the tests section, followed by tests.jobs in order.
 type Pipeline struct {
 	Source   string `json:"source"`
 	HasTests bool   `json:"has_tests"`
-	Tests    *Entry `json:"tests"`
+	Tests    *Jobs  `json:"tests"`
 	Builds   Jobs   `json:"builds"`
 }
 
@@ -239,7 +240,8 @@ func sortedNames(set map[string]bool) []string {
 }
 
 // BuildMatrix keeps source order sorted and target order as declared in each recipe.
-// A target without its own cache only restores the cache of the tests job. A release
+// A target without its own cache only restores the cache of the tests job named tests,
+// and every job of tests.jobs has a cache key of its own. A release
 // matrix does not resolve the dependencies of tests jobs, which a tag does not run. A
 // damaged dependency of a tests job is reported to stderr and never fails the matrix,
 // because its tests job reports it with the same error when it fetches dependencies.
@@ -258,7 +260,14 @@ func BuildMatrix(root string, names []string, release bool) (*Matrix, error) {
 			if tests, err = entry(root, name, m, m.Tests, release); err != nil {
 				return nil, err
 			}
-			p.HasTests, p.Tests = true, &tests
+			p.HasTests, p.Tests = true, &Jobs{Include: []Entry{tests}}
+			for i := range m.TestJobs {
+				job, err := entry(root, name, m, &m.TestJobs[i], release)
+				if err != nil {
+					return nil, err
+				}
+				p.Tests.Include = append(p.Tests.Include, job)
+			}
 		}
 		for i := range m.Targets {
 			e, err := entry(root, name, m, &m.Targets[i], release)

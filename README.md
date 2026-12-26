@@ -75,6 +75,13 @@ tests:
     - { source: pi-web, target: npm, assets: ["pi-web-*.tgz"] }
   steps:
     - bash scripts/build.sh test
+  # Optional more tests jobs, run in parallel with the tests job as tests-<name>.
+  # runner, timeout and image default to the section, the rest is shared from it.
+  jobs:
+    - name: stand-1
+      timeout: 12
+      steps:
+        - bash scripts/stand.sh 1 2
 targets:
   - name: linux
     # Optional; defaults to ubuntu-24.04.
@@ -111,7 +118,17 @@ The key of a tests job with `deps` also hashes the files and symbolic links of `
 
 The optional `tests` section describes the tests job of the recipe with the target fields `runner`, `image`, `patches`, `downloads`, `cache`, `steps`, `timeout` and `deps`; `name`, `secrets` and `vars` are errors there. The job runs with `GRAVES_TARGET=tests`, so no target can be named `tests`, gets no `GRAVES_OUT_DIR` and publishes nothing.
 
-A pull request and a manual run start it before the targets, a tag does not: the tag is set after the pull request whose tests job has passed, so `prepare` gives the recipe of a tag `has_tests` false and `tests` null, as a recipe without the section has.
+The optional list `tests.jobs` adds more tests jobs to the recipe, for example batches of a long test suite. Every item runs as the job `tests-<name>` with `GRAVES_TARGET=tests-<name>` in parallel with the job `tests`, and the builds wait for all of them. An item:
+
+- needs a `name` that matches `[a-z0-9][a-z0-9_-]*` and is unique in the list, and its own non-empty `steps`;
+- may set `runner`, `timeout` and `image`, which default to the values of the section;
+- shares `patches`, `deps`, `downloads` and `cache` of the section, so these keys are errors in an item, as are `secrets`, `vars`, `jobs` and unknown keys.
+
+No target name starts with `tests-`, and no dependency names such a job. Every tests job runs on its own runner: it fetches the upstream with the shared patches, downloads or builds the dependencies by itself, gets no `GRAVES_OUT_DIR` and publishes nothing.
+
+How the tests are split between the jobs and what runs in parallel inside a job is up to the recipe. A recipe script that compares `GRAVES_TARGET` with `tests` has to treat every `tests-<name>` the same way before the recipe gets `tests.jobs`, for example with `[[ ${GRAVES_TARGET} == tests || ${GRAVES_TARGET} == tests-* ]]`.
+
+A pull request and a manual run start the tests jobs before the targets, a tag starts none of them: the tag is set after the pull request whose tests jobs have passed, so `prepare` gives the recipe of a tag `has_tests` false and `tests` null, as a recipe without the section has.
 
 The cache of a pull request lives in its `refs/pull/N/merge` scope, which a tag cannot read, so a target of a tag restores the cache key of the tests job only if a cache with that key is available to the tag, for example one saved on the default branch.
 
@@ -129,9 +146,9 @@ The `happ` and `neo-backup` recipes write their signing key into `RUNNER_TEMP` t
 
 `fetch` only reads the network: it decides, downloads, or fetches the upstream and `downloads` of a draft build. The `deps` command in the step `build dependencies` builds the prepared dependencies one after another, moves the output files that match `assets` into `GRAVES_DEPS_DIR/<source>/<target>` and removes every work directory. A recipe with secrets must not write them outside its own work directory.
 
-`timeout` limits the tests job and every build job in minutes, from 1 to 360, and defaults to 22. With `deps` the limit of the tests job is its `timeout` plus the `timeout` of every dependency target, at most 360.
+`timeout` limits the tests job and every build job in minutes, from 1 to 360, and defaults to 22. With `deps` the limit of every tests job is its `timeout` plus the `timeout` of every dependency target, at most 360.
 
-The tests job restores and saves its cache under the `tests` key. A target without its own `cache` in a recipe whose tests job has one only restores the key of the tests job and never saves it, so a batch of the application starts from what the tests job compiled when a cache with that key is available to the run, which on a tag means one saved outside the pull request, for example on the default branch; a target with its own `cache` restores and saves it as before.
+The tests job restores and saves its cache under the `tests` key, and every job of `tests.jobs` restores and saves the cache of the section under its own `tests-<name>` key. A target without its own `cache` in a recipe whose tests job has one only restores the key of the tests job and never saves it, so a batch of the application starts from what the tests job compiled when a cache with that key is available to the run, which on a tag means one saved outside the pull request, for example on the default branch; a target with its own `cache` restores and saves it as before.
 
 A recipe can split its build into batches: targets `bin-1`, `bin-2` and so on, each building a part of the platforms and uploading only its own assets, so the assets of the application are the union of its batches.
 
@@ -144,13 +161,13 @@ Their tests job fails unless every `bin-N` target ends with exactly one such ste
 Each step runs as `bash -euo pipefail -c <command>` from the absolute source directory, inheriting the builder's environment. An `image` runs the same command in Podman with host networking, the repository mounted at the same absolute path, `GRAVES_*` values and configured proxy variables. Secrets and variables declared by the target must be non-empty before the first step; a container receives them as `-e <name>`, so their values never appear in Podman arguments.
 
 - `GRAVES_NAME` – application directory name.
-- `GRAVES_TARGET` – target name, or `tests` in the tests job.
+- `GRAVES_TARGET` – target name, `tests` in the tests job or `tests-<name>` in a job of `tests.jobs`.
 - `GRAVES_SOURCE_DIR` – absolute `sources/<name>` directory.
 - `GRAVES_UPSTREAM_DIR` – absolute `.graves/upstream`: the clone with patches or the directory of the release asset.
 - `GRAVES_UPSTREAM_ASSET` – absolute path of the downloaded `upstream.release` asset, set only for such a recipe.
 - `GRAVES_DOWNLOADS_DIR` – absolute `.graves/downloads` with the target `downloads`, recreated empty by every fetch.
-- `GRAVES_DEPS_DIR` – absolute `.graves/deps` with a `<source>/<target>` directory per dependency, set only in the tests job with `deps`; downloaded and built results lie alike.
-- `GRAVES_OUT_DIR` – absolute `.graves/out`, where steps place outputs; not set in the tests job.
+- `GRAVES_DEPS_DIR` – absolute `.graves/deps` with a `<source>/<target>` directory per dependency, set only in tests jobs with `deps`; downloaded and built results lie alike.
+- `GRAVES_OUT_DIR` – absolute `.graves/out`, where steps place outputs; not set in tests jobs.
 - `GRAVES_UPSTREAM_REF` – the ref from `build.yaml`, or the tag of `upstream.release`.
 - `GRAVES_MODE` – `release` or `draft`.
 - `GRAVES_TAG` – release tag, empty in draft builds.
@@ -257,7 +274,7 @@ Identical asset names are replaced, while unrelated and older assets remain unti
 
 The build workflow runs `prepare`, then one call of `.github/workflows/pipeline.yaml` per selected application from a matrix, then `telegram`.
 
-A call runs the tests job of its application, when the recipe has one and the build is not one of a tag: `fetch`, the step `build dependencies` (`graves deps`, which does nothing without `deps`) and the tests; only after its success the matrix of the application's build jobs; without tests the builds start at once.
+A call runs the tests jobs of its application as one matrix, when the recipe has a tests section and the build is not one of a tag: each job runs `fetch`, the step `build dependencies` (`graves deps`, which does nothing without `deps`) and its tests; only after all of them succeed the matrix of the application's build jobs; without tests the builds start at once.
 
 A failed tests job skips only the builds of its own application, and secrets reach the call through `secrets: inherit`.
 
@@ -275,7 +292,7 @@ Tagged release destinations are any combination of `self`, `repo` (a repository 
 
 Target `secrets` and `vars` reach only the `build and package` step and only for matrix entries that declare them: the workflow passes each supported name as `NAME: ${{ contains(matrix.secrets, 'NAME') && secrets.NAME || '' }}`, or with `matrix.vars` and `vars.NAME` for a variable. A new name is added to that step in the same way, without `toJSON(secrets)` or `secrets[...]`.
 
-The secrets and vars of dependency targets reach only the `build dependencies` step of the tests job through `fromJSON(inputs.tests).secrets` and `.vars`, so a new name is added to both steps. A dependency build sees only the names its target declares, and its work directory is removed before the next build. What a recipe writes into its `out` lands in `GRAVES_DEPS_DIR` and is visible to the tests.
+The secrets and vars of dependency targets reach only the `build dependencies` step of every tests job, through `matrix.secrets` and `matrix.vars` of its entry of the tests matrix, so a new name is added to both steps. A dependency build sees only the names its target declares, and its work directory is removed before the next build. What a recipe writes into its `out` lands in `GRAVES_DEPS_DIR` and is visible to the tests.
 
 Dependencies read releases with `RELEASES_TOKEN`, which stays in the `prepare`, `fetch` and `upload` steps. Outside GitHub Actions an empty token switches to anonymous reading of public repositories with a log line; in Actions an empty token with `deps` fails `fetch`.
 

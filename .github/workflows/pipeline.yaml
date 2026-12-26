@@ -9,7 +9,7 @@ on:
         type: boolean
         required: true
       tests:
-        description: "entry of the tests job, null without tests"
+        description: "include matrix of the tests jobs, null without tests"
         type: string
         required: true
       builds:
@@ -31,17 +31,20 @@ on:
 permissions: {}
 jobs:
   tests:
-    name: tests
-    # Evaluated before the other fields, so the null entry of a recipe without tests
-    # is never read.
+    name: ${{ matrix.target }}
+    # Evaluated before the matrix is expanded, so the null tests of a recipe without
+    # tests is never read.
     if: inputs.has_tests
-    timeout-minutes: ${{ fromJSON(inputs.tests).timeout }}
-    runs-on: ${{ fromJSON(inputs.tests).runner }}
+    timeout-minutes: ${{ matrix.timeout }}
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(inputs.tests) }}
     env:
-      GRAVES_SOURCE: ${{ fromJSON(inputs.tests).source }}
-      GRAVES_TARGET: ${{ fromJSON(inputs.tests).target }}
+      GRAVES_SOURCE: ${{ matrix.source }}
+      GRAVES_TARGET: ${{ matrix.target }}
       GRAVES_MODE: ${{ inputs.mode }}
       GRAVES_TAG: ${{ inputs.tag }}
     steps:
@@ -68,36 +71,35 @@ jobs:
         run: '"${RUNNER_TEMP}/graves" fetch'
       - name: build dependencies
         env:
-          APK_SIGNING_KEY:
-            ${{ contains(fromJSON(inputs.tests).secrets, 'APK_SIGNING_KEY') &&
+          APK_SIGNING_KEY: ${{ contains(matrix.secrets, 'APK_SIGNING_KEY') &&
             secrets.APK_SIGNING_KEY || '' }}
-          APK_SIGNING_CERT:
-            ${{ contains(fromJSON(inputs.tests).vars, 'APK_SIGNING_CERT') &&
+          APK_SIGNING_CERT: ${{ contains(matrix.vars, 'APK_SIGNING_CERT') &&
             vars.APK_SIGNING_CERT || '' }}
         run: '"${RUNNER_TEMP}/graves" deps'
       - name: restore cache
-        if: fromJSON(inputs.tests).cache_key != ''
+        if: matrix.cache_key != ''
         id: cache
         uses: actions/cache/restore@v6
         with:
-          path: ${{ fromJSON(inputs.tests).cache_paths }}
-          key: ${{ fromJSON(inputs.tests).cache_key }}-${{ steps.fetch.outputs.sha }}
+          path: ${{ matrix.cache_paths }}
+          key: ${{ matrix.cache_key }}-${{ steps.fetch.outputs.sha }}
       # jscpd:ignore-end
       - name: run tests
         run: '"${RUNNER_TEMP}/graves" build'
       # jscpd:ignore-start
       - name: save cache
-        if: fromJSON(inputs.tests).cache_key != '' &&
-          fromJSON(inputs.tests).cache_save && steps.cache.outputs.cache-hit != 'true'
+        if: matrix.cache_key != '' && matrix.cache_save &&
+          steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: ${{ fromJSON(inputs.tests).cache_paths }}
-          key: ${{ fromJSON(inputs.tests).cache_key }}-${{ steps.fetch.outputs.sha }}
+          path: ${{ matrix.cache_paths }}
+          key: ${{ matrix.cache_key }}-${{ steps.fetch.outputs.sha }}
   # jscpd:ignore-end
   build:
     name: build ${{ matrix.target }}
     needs: tests
-    # Skipped tests mean a recipe without tests; failed or cancelled ones stop builds.
+    # Skipped tests mean a recipe without tests; any failed or cancelled tests job
+    # stops builds.
     if: ${{ !cancelled() && (needs.tests.result == 'success' ||
       needs.tests.result == 'skipped') }}
     timeout-minutes: ${{ matrix.timeout }}
