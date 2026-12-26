@@ -111,6 +111,15 @@ PATCH="${PWD}/sources/${NAME}/patches/NNN-<description>.patch"
 - Every patch is described in the list of patches of `sources/<name>/README.md`, and a changed patch set follows the `TAG4REL` and version rules of `README.md`.
 - Temporary patch worktrees under `/var/tmp/wt4gh` never outlive the task; `git -C "${UP}" worktree list` shows leftovers, which are removed the same way.
 
+## Tests jobs of recipes
+
+- The `tests` section of `sources/<name>/build.yaml` is the tests job `tests`; more parallel tests jobs, listed in `tests.jobs`, run as `tests-<name>`, and the builds wait for all of them.
+  - An item runs with `GRAVES_TARGET=tests-<name>`.
+  - An item has a `name` and its own `steps` and may set `runner`, `timeout` and `image`; `patches`, `deps`, `downloads` and `cache` stay in the section and are shared by all tests jobs.
+  - The full rules are in the description of `build.yaml` in `README.md`.
+- The split of the tests between the jobs and the parallelism inside a job belong to the recipe: graves only runs the declared jobs.
+- Before a recipe gets `tests.jobs`, its scripts that compare `GRAVES_TARGET` with `tests` have to handle every `tests-<name>` the same way.
+
 ## Versions in recipe READMEs
 
 - `sources/pi/README.md`, `sources/pi-web/README.md` and `sources/pi-subagents/README.md` list the versions of their recipe only in their `## Versions` section: the upstream ref, the package version, the patch number, the release tag, the asset names, the draft names, the asset URLs as shell variables and the releases of other recipes the recipe requires. The rest of the README refers to that section, and its commands use those variables, so a release changes one place of the README plus the `TAG4REL` command of `README.md`.

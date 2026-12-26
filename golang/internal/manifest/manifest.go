@@ -25,6 +25,9 @@ type Manifest struct {
 	Targets  []Target `yaml:"targets"`
 	// Tests is the optional tests job, run before the targets of the source.
 	Tests *Target `yaml:"tests"`
+	// TestJobs are the jobs of tests.jobs expanded to full tests jobs named
+	// tests-<name>; Decode fills them, YAML cannot set them.
+	TestJobs []Target `yaml:"-"`
 }
 
 // Upstream pins a git ref or a release asset, the release version and the local patch
@@ -74,8 +77,21 @@ type Target struct {
 	// Deps lists targets of other recipes that the tests job needs; only the tests
 	// section may declare it.
 	Deps []Dep `yaml:"deps"`
+	// Jobs adds tests jobs that share the rest of the tests section; only the tests
+	// section may declare it.
+	Jobs []TestJob `yaml:"jobs"`
 	// patchesKey records an explicit patches key, even with a null value.
 	patchesKey bool
+}
+
+// TestJob is one more tests job of tests.jobs; an omitted runner, timeout or image
+// comes from the tests section, and the other fields of the section are shared.
+type TestJob struct {
+	Name    string   `yaml:"name"`
+	Runner  string   `yaml:"runner"`
+	Timeout int      `yaml:"timeout"`
+	Image   string   `yaml:"image"`
+	Steps   []string `yaml:"steps"`
 }
 
 // Dep is a target of another recipe that the tests job needs.
@@ -145,6 +161,16 @@ func flattenGlobs(node *yaml.Node, active map[*yaml.Node]bool) ([]string, error)
 // TestsName is GRAVES_TARGET of the tests job and cannot name a target.
 const TestsName = "tests"
 
+// TestsPrefix starts GRAVES_TARGET of every job of tests.jobs and cannot start the
+// name of a target.
+const TestsPrefix = TestsName + "-"
+
+// IsTests reports whether a GRAVES_TARGET names the tests section or a job of
+// tests.jobs.
+func IsTests(name string) bool {
+	return name == TestsName || strings.HasPrefix(name, TestsPrefix)
+}
+
 var (
 	targetName     = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 	commitSHA      = regexp.MustCompile(`^[0-9a-f]{40}$`)
@@ -189,14 +215,39 @@ func Load(file string) (*Manifest, error) {
 	return Decode(data, file)
 }
 
+// jobKeys lists the keys of a tests job together with the keys it merges with <<,
+// because the strict decode reads a merged key as one written in the job.
+func jobKeys(node *yaml.Node) []string {
+	if node.Kind == yaml.AliasNode {
+		node = node.Alias
+	}
+	var keys []string
+	switch node.Kind {
+	case yaml.SequenceNode:
+		for _, item := range node.Content {
+			keys = append(keys, jobKeys(item)...)
+		}
+	case yaml.MappingNode:
+		for k := 0; k+1 < len(node.Content); k += 2 {
+			if key := node.Content[k]; key.Value == "<<" && key.ShortTag() == "!!merge" {
+				keys = append(keys, jobKeys(node.Content[k+1])...)
+			} else {
+				keys = append(keys, key.Value)
+			}
+		}
+	}
+	return keys
+}
+
 // Decode validates manifest data, labeling every diagnostic with its origin.
 func Decode(data []byte, file string) (*Manifest, error) {
 	m := &Manifest{Release: Release{NotesLimit: 4096}}
 	var tests struct {
 		Tests struct {
-			Name    yaml.Node `yaml:"name"`
-			Secrets yaml.Node `yaml:"secrets"`
-			Vars    yaml.Node `yaml:"vars"`
+			Name    yaml.Node   `yaml:"name"`
+			Secrets yaml.Node   `yaml:"secrets"`
+			Vars    yaml.Node   `yaml:"vars"`
+			Jobs    []yaml.Node `yaml:"jobs"`
 		} `yaml:"tests"`
 	}
 	// The name is always tests and the tests job gets no signing material, so these
@@ -210,6 +261,43 @@ func Decode(data []byte, file string) (*Manifest, error) {
 			return nil, fmt.Errorf("%s: tests.secrets: not allowed in tests", file)
 		case tests.Tests.Vars.Kind != 0:
 			return nil, fmt.Errorf("%s: tests.vars: not allowed in tests", file)
+		}
+		// A job shares the patches, dependencies, downloads and cache of the section,
+		// so they cannot differ between the tests jobs of a recipe. The strict decode
+		// drops a null item, so only this pass sees it.
+		for i, job := range tests.Tests.Jobs {
+			if job.Kind == yaml.AliasNode {
+				job = *job.Alias
+			}
+			if job.Kind != yaml.MappingNode {
+				return nil, fmt.Errorf("%s: tests.jobs[%d]: must be a mapping", file, i)
+			}
+			for _, key := range jobKeys(&job) {
+				switch key {
+				case "patches", "deps", "downloads", "cache":
+					return nil, fmt.Errorf("%s: tests.jobs[%d].%s: not allowed, "+
+						"shared from tests", file, i, key)
+				case "secrets", "vars":
+					return nil, fmt.Errorf("%s: tests.jobs[%d].%s: not allowed in tests",
+						file, i, key)
+				}
+			}
+		}
+	}
+	var targets struct {
+		Targets []struct {
+			Jobs yaml.Node `yaml:"jobs"`
+		} `yaml:"targets"`
+	}
+	// Any value, even an empty list or a malformed one, would read as tests jobs of a
+	// target, so the key is checked before the strict decode, in a pass of its own
+	// that a malformed tests section cannot skip.
+	if yaml.Unmarshal(data, &targets) == nil {
+		for i, target := range targets.Targets {
+			if target.Jobs.Kind != 0 {
+				return nil, fmt.Errorf("%s: targets[%d].jobs: allowed only in tests",
+					file, i)
+			}
 		}
 	}
 	if err := checkTimeouts(data, file); err != nil {
@@ -257,6 +345,9 @@ func checkTimeouts(data []byte, file string) error {
 		} `yaml:"targets"`
 		Tests struct {
 			Timeout yaml.Node `yaml:"timeout"`
+			Jobs    []struct {
+				Timeout yaml.Node `yaml:"timeout"`
+			} `yaml:"jobs"`
 		} `yaml:"tests"`
 	}
 	if yaml.Unmarshal(data, &keys) != nil {
@@ -264,6 +355,10 @@ func checkTimeouts(data []byte, file string) error {
 	}
 	nodes := []yaml.Node{keys.Tests.Timeout}
 	fields := []string{"tests"}
+	for i, job := range keys.Tests.Jobs {
+		nodes = append(nodes, job.Timeout)
+		fields = append(fields, fmt.Sprintf("tests.jobs[%d]", i))
+	}
 	for i, target := range keys.Targets {
 		nodes = append(nodes, target.Timeout)
 		fields = append(fields, fmt.Sprintf("targets[%d]", i))
@@ -336,6 +431,9 @@ func (m *Manifest) validate(file string) error {
 		if t.Name == TestsName {
 			return bad(field+".name", "tests is reserved for the tests section")
 		}
+		if strings.HasPrefix(t.Name, TestsPrefix) {
+			return bad(field+".name", "the tests- prefix is reserved for tests.jobs")
+		}
 		seen[t.Name] = true
 		if t.Runner == "" {
 			t.Runner = "ubuntu-24.04"
@@ -358,6 +456,42 @@ func (m *Manifest) validate(file string) error {
 		if err := validateDeps(t, bad); err != nil {
 			return err
 		}
+		if err := m.expandJobs(t, bad); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// expandJobs turns the jobs of a checked tests section into full tests jobs, which
+// share everything but the name, the runner, the timeout, the image and the steps.
+func (m *Manifest) expandJobs(t *Target, bad func(field, why string) error) error {
+	names := map[string]bool{}
+	for i, job := range t.Jobs {
+		field := fmt.Sprintf("tests.jobs[%d]", i)
+		if !targetName.MatchString(job.Name) {
+			return bad(field+".name", "invalid job name")
+		}
+		if names[job.Name] {
+			return bad(field+".name", "duplicate job name")
+		}
+		names[job.Name] = true
+		full := *t
+		full.Name, full.Steps, full.Jobs = TestsPrefix+job.Name, job.Steps, nil
+		if job.Runner != "" {
+			full.Runner = job.Runner
+		}
+		if job.Image != "" {
+			full.Image = job.Image
+		}
+		full.Timeout = job.Timeout
+		if full.Timeout == 0 {
+			full.Timeout = t.Timeout
+		}
+		if err := m.validateTarget(&full, field, bad); err != nil {
+			return err
+		}
+		m.TestJobs = append(m.TestJobs, full)
 	}
 	return nil
 }
@@ -371,7 +505,7 @@ func validateDeps(t *Target, bad func(field, why string) error) error {
 			dep.Source == "." || dep.Source == ".." {
 			return bad(field+".source", "required source directory name")
 		}
-		if !targetName.MatchString(dep.Target) || dep.Target == TestsName {
+		if !targetName.MatchString(dep.Target) || IsTests(dep.Target) {
 			return bad(field+".target", "invalid target name")
 		}
 		pair := [2]string{dep.Source, dep.Target}
@@ -562,10 +696,16 @@ func safeRelative(s string) bool {
 		!strings.Contains(s, "/../") && !strings.HasSuffix(s, "/..")
 }
 
-// TargetByName finds a configured target or, for TestsName, the tests section.
+// TargetByName finds a configured target, the tests section for TestsName or a job of
+// tests.jobs by its tests-<name>.
 func (m *Manifest) TargetByName(name string) (*Target, error) {
 	if name == TestsName && m.Tests != nil {
 		return m.Tests, nil
+	}
+	for i := range m.TestJobs {
+		if m.TestJobs[i].Name == name {
+			return &m.TestJobs[i], nil
+		}
 	}
 	for i := range m.Targets {
 		if m.Targets[i].Name == name {
