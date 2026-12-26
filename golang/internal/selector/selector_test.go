@@ -353,6 +353,7 @@ func TestBuildMatrix(t *testing.T) {
 	}
 	data = []byte("upstream: {url: u, ref: v1, patch: 0}\ntests:\n  timeout: 30\n" +
 		"  cache: {paths: ['~/go/pkg/mod'], key_files: ['scripts/**']}\n" +
+		"  jobs: [{name: part, runner: big, steps: [echo part]}]\n" +
 		"  steps: [echo test]\ntargets:\n  - name: bin-1\n    steps: [echo ok]\n" +
 		"  - name: own\n    timeout: 111\n" +
 		"    cache: {paths: ['~/.cache/own'], key_files: ['scripts/**']}\n" +
@@ -362,10 +363,18 @@ func TestBuildMatrix(t *testing.T) {
 	}
 	matrix, err = BuildMatrix(root, []string{"tested"}, false)
 	if err != nil || len(matrix.Include) != 1 || !matrix.Include[0].HasTests ||
-		matrix.Include[0].Tests == nil || len(matrix.Include[0].Builds.Include) != 2 {
+		matrix.Include[0].Tests == nil || len(matrix.Include[0].Tests.Include) != 2 ||
+		len(matrix.Include[0].Builds.Include) != 2 {
 		t.Fatalf("%v %v", matrix, err)
 	}
-	tests := *matrix.Include[0].Tests
+	tests, part := matrix.Include[0].Tests.Include[0], matrix.Include[0].Tests.Include[1]
+	// A job of tests.jobs takes the timeout and the cache of the section with a key of
+	// its own.
+	if part.Target != "tests-part" || part.Runner != "big" || part.Timeout != 30 ||
+		!part.CacheSave || part.CachePaths != "~/go/pkg/mod" ||
+		!strings.HasPrefix(part.CacheKey, "graves-tested-tests-part-v1-") {
+		t.Fatalf("%+v", part)
+	}
 	bin, own := matrix.Include[0].Builds.Include[0], matrix.Include[0].Builds.Include[1]
 	if tests.Target != "tests" || !tests.CacheSave || tests.Timeout != 30 ||
 		!strings.HasPrefix(tests.CacheKey, "graves-tested-tests-v1-") {
@@ -378,6 +387,21 @@ func TestBuildMatrix(t *testing.T) {
 	if !strings.HasPrefix(own.CacheKey, "graves-tested-own-v1-") || !own.CacheSave ||
 		own.CachePaths != "~/.cache/own" || own.Timeout != 111 {
 		t.Fatalf("%+v", own)
+	}
+	data = []byte(strings.Replace(string(data),
+		"  jobs: [{name: part, runner: big, steps: [echo part]}]\n", "", 1))
+	if err := os.WriteFile(filepath.Join(tested, "build.yaml"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Without tests.jobs the recipe keeps its single tests job.
+	matrix, err = BuildMatrix(root, []string{"tested"}, false)
+	if err != nil || len(matrix.Include) != 1 || matrix.Include[0].Tests == nil ||
+		len(matrix.Include[0].Tests.Include) != 1 ||
+		matrix.Include[0].Tests.Include[0].Target != "tests" ||
+		matrix.Include[0].Tests.Include[0].Timeout != 30 ||
+		!strings.HasPrefix(matrix.Include[0].Tests.Include[0].CacheKey,
+			"graves-tested-tests-v1-") {
+		t.Fatalf("%v %v", matrix, err)
 	}
 	testsWithDeps(t)
 }
@@ -402,6 +426,7 @@ func depsRoot(t *testing.T) string {
 		"upstream: {url: u, ref: v1, patch: 0}\ntests:\n  timeout: 33\n"+
 			"  cache: {paths: ['out/cache'], key_files: ['scripts/**']}\n"+
 			"  deps:\n    - {source: d1, target: t1}\n    - {source: d2, target: t1}\n"+
+			"  jobs: [{name: part, steps: [echo part]}]\n"+
 			"  steps: [echo ok]\ntargets:\n  - name: t1\n    steps: [echo ok]\n"+
 			"  - name: own\n    cache: {paths: ['out/own'], key_files: ['scripts/**']}\n"+
 			"    steps: [echo ok]\n")
@@ -416,10 +441,11 @@ func testsKeys(t *testing.T, root string, release bool) (*Entry, string) {
 		t.Fatal(err)
 	}
 	p := matrix.Include[0]
-	if p.Builds.Include[0].CacheKey != p.Tests.CacheKey {
+	tests := &p.Tests.Include[0]
+	if p.Builds.Include[0].CacheKey != tests.CacheKey {
 		t.Fatalf("build without cache lost the tests key: %+v", p)
 	}
-	return p.Tests, p.Tests.CacheKey
+	return tests, tests.CacheKey
 }
 func testsWithDeps(t *testing.T) {
 	root := depsRoot(t)
@@ -432,6 +458,17 @@ func testsWithDeps(t *testing.T) {
 	data, err := json.Marshal(tests)
 	if err != nil || !strings.Contains(string(data), `"secrets":["A_SECRET","Z_SECRET"]`) {
 		t.Fatalf("%s %v", data, err)
+	}
+	matrix, err := BuildMatrix(root, []string{"user"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Every tests job builds the dependencies itself, with their time and names.
+	part := matrix.Include[0].Tests.Include[1]
+	if part.Target != "tests-part" || part.Timeout != 85 ||
+		!reflect.DeepEqual(part.Secrets, tests.Secrets) ||
+		!reflect.DeepEqual(part.Vars, tests.Vars) || part.CacheKey == key {
+		t.Fatalf("job of tests.jobs misses the dependencies: %+v", part)
 	}
 	releaseTests, releaseKey := testsKeys(t, root, true)
 	if releaseKey != key || releaseTests.Timeout != 33 || releaseTests.Secrets != nil ||
@@ -623,7 +660,10 @@ func TestBuildMatrixDepsFailures(t *testing.T) {
 					t.Errorf("release %t: the entry of another recipe changed: %+v",
 						release, matrix.Include[0])
 				}
-				tests := matrix.Include[1].Tests
+				var tests *Entry
+				if jobs := matrix.Include[1].Tests; jobs != nil && len(jobs.Include) == 2 {
+					tests = &jobs.Include[0]
+				}
 				wantTimeout := 33
 				if tt.reported == "" && !release {
 					wantTimeout = 85

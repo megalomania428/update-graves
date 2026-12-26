@@ -234,11 +234,11 @@ func (b *Builder) Environment() []string {
 		"GRAVES_MODE=" + b.Mode, "GRAVES_TAG=" + tag,
 		"GRAVES_VERSION=" + version, "GRAVES_FILE_VERSION=" + FileVersion(version),
 		"GRAVES_RUN=" + Run()}
-	// The tests job publishes nothing, so it has no output directory.
-	if b.Target.Name != manifest.TestsName {
+	// Tests jobs publish nothing, so they have no output directory.
+	if !manifest.IsTests(b.Target.Name) {
 		env = append(env, "GRAVES_OUT_DIR="+b.WorkDir("out"))
 	}
-	if len(b.Target.Deps) > 0 && b.Target.Name == manifest.TestsName {
+	if len(b.Target.Deps) > 0 && manifest.IsTests(b.Target.Name) {
 		env = append(env, "GRAVES_DEPS_DIR="+b.DepsDir())
 	}
 	if r := b.Manifest.Upstream.Release; r != nil {
@@ -276,7 +276,7 @@ func (b *Builder) declared() ([]string, error) {
 // hostUnset returns the env arguments that remove variables from a host step.
 func (b *Builder) hostUnset() []string {
 	var args []string
-	if b.Target.Name == manifest.TestsName {
+	if manifest.IsTests(b.Target.Name) {
 		args = append(args, "-u", "GRAVES_OUT_DIR")
 	}
 	for _, name := range b.Unset {
@@ -310,7 +310,7 @@ func (b *Builder) Build(ctx context.Context) error {
 			for _, env := range declared {
 				args = append(args, "-e", env)
 			}
-			if b.Target.Name == manifest.TestsName {
+			if manifest.IsTests(b.Target.Name) {
 				// The image may set GRAVES_OUT_DIR itself.
 				args = append(args, "--unsetenv", "GRAVES_OUT_DIR")
 			}
@@ -326,7 +326,7 @@ func (b *Builder) Build(ctx context.Context) error {
 			return fmt.Errorf("%s/%s step %d: %w", b.Name, b.Target.Name, i+1, err)
 		}
 	}
-	if b.Target.Name == manifest.TestsName {
+	if manifest.IsTests(b.Target.Name) {
 		return nil
 	}
 	return b.Package()

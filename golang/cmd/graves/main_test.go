@@ -42,6 +42,7 @@ func cliFixture(t *testing.T) string {
 		}
 		if name == "pi-web" {
 			data += "tests:\n  cache: {paths: ['~/.npm'], key_files: ['scripts/**']}\n" +
+				"  jobs: [{name: part, timeout: 9, steps: [echo part]}]\n" +
 				"  steps: [echo ok]\n"
 		}
 		for file, value := range map[string]string{
@@ -157,13 +158,17 @@ func Test_prepare(t *testing.T) {
 		t.Fatal(values)
 	}
 	app := matrix.Include[0].Builds.Include[0]
-	// A manual run starts the tests job of pi-web, whose cache key its target takes.
+	// A manual run starts both tests jobs of pi-web; its target takes the cache key of
+	// the job named tests, and the job of tests.jobs has its own key.
 	pi := matrix.Include[2]
 	if app.CacheKey != "" || app.ReleaseRepo != "owner/bunker" ||
 		fmt.Sprint(app.Secrets) != "[SIGN_KEY]" ||
 		matrix.Include[1].Builds.Include[0].CacheKey == "" ||
-		!pi.HasTests || pi.Tests == nil || pi.Tests.CacheKey == "" ||
-		pi.Builds.Include[0].CacheKey != pi.Tests.CacheKey {
+		!pi.HasTests || pi.Tests == nil || len(pi.Tests.Include) != 2 ||
+		pi.Tests.Include[0].Target != "tests" || pi.Tests.Include[0].CacheKey == "" ||
+		pi.Tests.Include[1].Target != "tests-part" || pi.Tests.Include[1].Timeout != 9 ||
+		!strings.HasPrefix(pi.Tests.Include[1].CacheKey, "graves-pi-web-tests-part-") ||
+		pi.Builds.Include[0].CacheKey != pi.Tests.Include[0].CacheKey {
 		t.Fatal(values)
 	}
 	for _, p := range matrix.Include {
@@ -199,7 +204,7 @@ func Test_prepare(t *testing.T) {
 	if len(tagged.Include) != 1 || tagged.Include[0].HasTests ||
 		tagged.Include[0].Tests != nil ||
 		!strings.Contains(values["matrix"], `"has_tests":false,"tests":null`) ||
-		tagged.Include[0].Builds.Include[0].CacheKey != pi.Tests.CacheKey {
+		tagged.Include[0].Builds.Include[0].CacheKey != pi.Tests.Include[0].CacheKey {
 		t.Fatal(values)
 	}
 	data, err := os.ReadFile(filepath.Join(root, ".graves", "notes", "notes.md"))
@@ -577,11 +582,19 @@ func TestWorkflowContract(t *testing.T) {
 		t.Fatalf("build job does not call the source pipeline: %v", caller)
 	}
 	testsJob := pipeline["tests"].(map[string]any)
-	if testsJob["if"] != "inputs.has_tests" || testsJob["name"] != "tests" ||
-		testsJob["strategy"] != nil {
-		t.Fatalf("tests job is not one job run only with tests: if %v, name %v, "+
+	strategy, _ := testsJob["strategy"].(map[string]any)
+	if testsJob["if"] != "inputs.has_tests" ||
+		testsJob["name"] != "${{ matrix.target }}" || len(strategy) != 2 ||
+		strategy["fail-fast"] != false ||
+		strategy["matrix"] != "${{ fromJSON(inputs.tests) }}" {
+		t.Fatalf("tests jobs are not a matrix run only with tests: if %v, name %v, "+
 			"strategy %v",
 			testsJob["if"], testsJob["name"], testsJob["strategy"])
+	}
+	// Every runner of the matrix runs the steps of its own entry.
+	testsEnv, _ := testsJob["env"].(map[string]any)
+	if testsEnv["GRAVES_TARGET"] != "${{ matrix.target }}" {
+		t.Fatalf("GRAVES_TARGET of the tests jobs is %v", testsEnv["GRAVES_TARGET"])
 	}
 	buildJob := pipeline["build"].(map[string]any)
 	if buildJob["needs"] != "tests" || buildJob["if"] != "${{ !cancelled() && "+
@@ -648,18 +661,14 @@ func TestWorkflowContract(t *testing.T) {
 		t.Fatalf("build dependencies env %v differs from build and package env %v",
 			depsEnv, env)
 	}
+	// Every job reads its own matrix entry, so the tests entry gives the names to
+	// build dependencies exactly as the build entry gives them to build and package.
 	for name, raw := range env {
 		got, _ := depsEnv[name].(string)
 		want, _ := raw.(string)
-		for _, kind := range []string{"secrets", "vars"} {
-			if strings.Contains(want, "contains(matrix."+kind+", '"+name+"')") &&
-				!strings.Contains(got, "contains(fromJSON(inputs.tests)."+kind+", '"+name+"')") {
-				t.Errorf("%s of build dependencies is %q, build and package has %q",
-					name, got, want)
-			}
-		}
-		if strings.Contains(got, "matrix.") {
-			t.Errorf("%s of build dependencies reads the build matrix: %q", name, got)
+		if got != want {
+			t.Errorf("%s of build dependencies is %q, build and package has %q",
+				name, got, want)
 		}
 	}
 	for _, name := range []string{"build.yaml", "pipeline.yaml"} {
