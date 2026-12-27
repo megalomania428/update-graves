@@ -241,6 +241,8 @@ func TestDecode(t *testing.T) {
 			"tests.jobs[0].secrets: not allowed in tests"},
 		{"job vars", testsDeps("  jobs: [{name: a, vars: [X], steps: [x]}]\n"),
 			"tests.jobs[0].vars: not allowed in tests"},
+		{"job host with image", testsDeps("  jobs: [{name: a, host: true, image: x, " +
+			"steps: [x]}]\n"), "tests.jobs[0].host: conflicts with image"},
 		{"job merged mapping", testsDeps("  jobs: [{name: a, steps: [x], " +
 			"<<: {secrets: [X]}}]\n"), "tests.jobs[0].secrets: not allowed in tests"},
 		{"job merged target", strings.Replace(validYAML, "  - name: linux\n",
@@ -359,9 +361,10 @@ func TestDecode(t *testing.T) {
 		"  timeout: 30\n  image: node\n  patches: [patches]\n"+
 		"  deps: [{source: pi, target: npm}]\n  steps: [echo ok]\n  jobs:\n"+
 		"    - {name: a, steps: [echo a]}\n"+
-		"    - {name: b, runner: big, timeout: 9, image: go, steps: [echo b]}", 1)
+		"    - {name: b, runner: big, timeout: 9, image: go, steps: [echo b]}\n"+
+		"    - {name: c, host: true, steps: [echo c]}", 1)
 	m, err = Decode([]byte(jobs), "jobs.yaml")
-	if err != nil || len(m.TestJobs) != 2 {
+	if err != nil || len(m.TestJobs) != 3 {
 		t.Fatalf("%+v %v", m, err)
 	}
 	a, b := m.TestJobs[0], m.TestJobs[1]
@@ -373,10 +376,15 @@ func TestDecode(t *testing.T) {
 		m.Tests.Name != TestsName || fmt.Sprint(m.Tests.Steps) != "[echo ok]" {
 		t.Fatalf("jobs do not inherit the tests section: %+v", m.TestJobs)
 	}
+	host := m.TestJobs[2]
+	if host.Name != "tests-c" || host.Image != "" || host.Runner != "ubuntu-24.04" ||
+		host.Timeout != 30 || fmt.Sprint(host.Steps) != "[echo c]" || len(host.Deps) != 1 {
+		t.Fatalf("a host job keeps the image of the tests section: %+v", host)
+	}
 	if job, err := m.TargetByName("tests-b"); err != nil || job != &m.TestJobs[1] {
 		t.Fatalf("job of tests.jobs is not found by name: %v", err)
 	}
-	if _, err := m.TargetByName("tests-c"); err == nil {
+	if _, err := m.TargetByName("tests-d"); err == nil {
 		t.Fatal("unknown job of tests.jobs")
 	}
 	if !IsTests(TestsName) || !IsTests("tests-b") || IsTests("testsx") || IsTests("npm") {

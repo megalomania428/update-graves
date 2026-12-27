@@ -28,7 +28,7 @@ if [[ "$(free_gib)" -lt 20 ]]; then
   echo "less than 20 GiB free on /, the build would run out of disk space" >&2
   exit 1
 fi
-bash "${GRAVES_SOURCE_DIR}/scripts/host.sh"
+bash "${GRAVES_SOURCE_DIR}/../../_shared/helpers/podman-host.sh"
 pnpm_version="$(jq -r '.packageManager' "${GRAVES_UPSTREAM_DIR:?}/package.json")"
 pnpm_version="${pnpm_version#pnpm@}"
 if [[ ! "${pnpm_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then

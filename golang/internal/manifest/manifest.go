@@ -92,6 +92,9 @@ type TestJob struct {
 	Timeout int      `yaml:"timeout"`
 	Image   string   `yaml:"image"`
 	Steps   []string `yaml:"steps"`
+	// Host runs the steps on the runner without any image; an omitted or empty Image
+	// keeps the image of the section.
+	Host bool `yaml:"host"`
 }
 
 // Dep is a target of another recipe that the tests job needs.
@@ -483,6 +486,12 @@ func (m *Manifest) expandJobs(t *Target, bad func(field, why string) error) erro
 		}
 		if job.Image != "" {
 			full.Image = job.Image
+		}
+		if job.Host {
+			if job.Image != "" {
+				return bad(field+".host", "conflicts with image")
+			}
+			full.Image = ""
 		}
 		full.Timeout = job.Timeout
 		if full.Timeout == 0 {

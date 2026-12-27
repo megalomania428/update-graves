@@ -176,3 +176,19 @@ GRAVES_UPSTREAM_DIR='<upstream>' GRAVES_DEPS_DIR='<deps>' bash scripts/web-e2e.s
 Per tree, `herdr-native-placement` ran 75 times (15 calm and 60 under `--cpus 4`) and `deadline-checkpoint` 45 times (5 calm and 40 under `--cpus 4`). The only failure was of `herdr-native-placement` on `v0.69.0`; `deadline-checkpoint` never failed in these runs. It did fail once outside them, in an earlier run of all integration test files at the same time.
 
 If one of them fails, retain the log and rerun the unchanged tests job to tell an intermittent failure from a regression; investigate other failures normally. Do not disable these tests, weaken their assertions or change `build.sh` to bypass them.
+
+## Stand
+
+`stand/` holds scenarios of whole runs of pi-subagents on the pi-web and Pi of the deps, with a deterministic provider and without a human; `stand/README.md` lists them together with the scenarios of past runs that later tasks port.
+
+The tests jobs `tests-stand-<k>` run them in batches on the runner, outside the image of the tests section: `scripts/stand.sh` builds a local image of `node-builder` with tmux, installs pi-web and Pi into one prefix and runs every scenario in a container of its own, four at a time.
+
+To run the stand by hand on `coder@coding`, use a copy of this repository with the patched upstream tree and `<deps>` holding the tarballs as for `scripts/web-e2e.sh`, both inside the copy, and run from this directory the whole stand, one area or one scenario:
+
+```bash
+GRAVES_UPSTREAM_DIR='<upstream>' GRAVES_DEPS_DIR='<deps>' bash scripts/stand.sh
+GRAVES_UPSTREAM_DIR='<upstream>' GRAVES_DEPS_DIR='<deps>' bash scripts/stand.sh peer-closed
+GRAVES_UPSTREAM_DIR='<upstream>' GRAVES_DEPS_DIR='<deps>' bash scripts/stand.sh peer-closed/wake-closed-receiver.test.ts
+```
+
+`--batch k/N` runs the batch of a job, `--record` writes the measured seconds of the passed scenarios into `stand/durations.json`. `--plan N` prints the number of scenarios and the estimated seconds of every batch of N jobs without running a scenario; it builds the image of the stand when it is missing. `STAND_JOBS` sets the parallel containers, `STAND_TIMEOUT` the limit of a scenario in seconds (300), `STAND_TMP` the parent of the work directory (`/var/tmp`); `STAND_KEEP=1` keeps that directory after a passed run, a failed run keeps it and prints the log of every failed scenario as soon as it ends.

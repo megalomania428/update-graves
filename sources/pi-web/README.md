@@ -355,3 +355,19 @@ Any other answer to that request, a network error and an HTTP 200 without JSON g
   - A value that the rendering could not show, such as a number instead of a text, stays in its entry.
 
 The tests in `pi2lc/test/` run in the tests job of the recipe, and a failing test fails the job; by hand, run `npm ci && npm test` in `sources/pi-web/pi2lc`.
+
+## Stand
+
+`stand/` holds browser scenarios of pi-web built from the patched upstream tree on the Pi of the deps, with a stub of the Anthropic Messages API and without a human; `stand/README.md` lists them together with the checks of a past run that a later task ports.
+
+The tests jobs `tests-stand-<k>` run them in batches on the runner, outside the image of the tests section: `scripts/stand.sh` builds a local image of `node-builder` with Playwright and Chromium, builds pi-web and runs every scenario in a container of its own, two at a time.
+
+To run the stand by hand on `coder@coding`, use a copy of this repository with the patched upstream tree and `<deps>/pi/npm` holding the Pi tarball, both inside the copy, and run from this directory the whole stand, one area or one scenario:
+
+```bash
+GRAVES_UPSTREAM_DIR='<upstream>' GRAVES_DEPS_DIR='<deps>' bash scripts/stand.sh
+GRAVES_UPSTREAM_DIR='<upstream>' GRAVES_DEPS_DIR='<deps>' bash scripts/stand.sh warming
+GRAVES_UPSTREAM_DIR='<upstream>' GRAVES_DEPS_DIR='<deps>' bash scripts/stand.sh warming/dated-model-id.test.ts
+```
+
+With `--batch k/N` the script runs one batch of the jobs, with `--record` it stores the seconds of the passed scenarios in `stand/durations.json`. `--plan N` prints the number of scenarios and the estimated seconds of every batch of N jobs without running a scenario; it builds the image of the stand when it is missing. `STAND_JOBS`, `STAND_TIMEOUT` (300 s), `STAND_TMP` (`/var/tmp`) and `STAND_KEEP=1` set the parallel containers, the limit of a scenario, the parent of the work directory and keeping that directory after a pass; a failure keeps it and prints the log of every failed scenario as soon as it ends.

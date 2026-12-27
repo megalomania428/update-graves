@@ -4,6 +4,7 @@ upstream:
   ref: v0.69.0
   patch: 11
   patch_width: 3
+shared: [_shared/stand/**, _shared/helpers/podman-host.sh]
 # The tests job runs every check; the npm target only builds and packs.
 tests:
   image: ghcr.io/megalomania428/node-builder:latest
@@ -19,6 +20,13 @@ tests:
   steps:
     - bash scripts/build.sh test
     - bash scripts/web-e2e.sh
+  # The stand runs a container per scenario, so its batches run on the runner.
+  jobs:
+    - name: stand-1
+      host: true
+      timeout: 18
+      steps:
+        - bash scripts/stand.sh --batch 1/1
 targets:
   - name: npm
     image: ghcr.io/megalomania428/node-builder:latest

@@ -47,8 +47,10 @@ jobs:
           go -C golang build ./...
           go -C golang vet ./...
           go -C golang test -race -count=1 -timeout=300s ./...
-      - name: donutbrowser host tests
-        run: bash sources/donut/tests/host-test.sh
+      - name: podman host tests
+        run: bash _shared/tests/podman-host-test.sh
+      - name: stand library tests
+        run: bash _shared/tests/stand-lib-test.sh
       - name: batches tests
         run: |
           bash _shared/tests/batches-test.sh xray-core 5

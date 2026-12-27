@@ -4,6 +4,7 @@ upstream:
   ref: v1.202609.0
   patch: 25
   patch_width: 3
+shared: [_shared/stand/**, _shared/helpers/podman-host.sh]
 # The tests job runs every check on the Pi of the pi recipe; the npm target only builds
 # and packs.
 tests:
@@ -15,6 +16,13 @@ tests:
       target: npm
   steps:
     - bash scripts/build.sh test
+  # The stand runs a container per scenario, so its batches run on the runner.
+  jobs:
+    - name: stand-1
+      host: true
+      timeout: 18
+      steps:
+        - bash scripts/stand.sh --batch 1/1
 targets:
   - name: npm
     image: ghcr.io/megalomania428/node-builder:latest

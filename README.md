@@ -14,6 +14,8 @@ A declarative application builder for upstream projects with local patches. Go h
   - `_shared/_all/prepare.sh` installs packages common to all builds;
   - `_shared/helpers/batches.sh` holds the batch functions of `xray-core`, `duplicacy` and `rclone`;
   - `_shared/helpers/apk-signing.sh` aligns and signs the APKs of `happ` and `neo-backup`;
+  - `_shared/helpers/podman-host.sh` prepares rootless podman on the runner for `donut` and the stands;
+  - `_shared/stand/` runs the stands of `pi-subagents` and `pi-web` in containers, see «Stands of recipes» in `AGENTS.md`;
   - `_shared/modzip/` is the Go program that writes the file-based GOPROXY of `duplicacy`, `rclone` and `mongo-tools`.
 - `golang/cmd/graves/` – the `prepare`, `fetch`, `deps`, `build`, `upload` and `telegram` commands.
 - `.graves/` – ignored upstream clone or release asset, target downloads, published assets, release notes and the `github-actions` checkout with the release notes extensions.
@@ -76,12 +78,14 @@ tests:
   steps:
     - bash scripts/build.sh test
   # Optional more tests jobs, run in parallel with the tests job as tests-<name>.
-  # runner, timeout and image default to the section, the rest is shared from it.
+  # runner, timeout and image default to the section, the rest is shared from it;
+  # host: true runs the steps on the runner without the image of the section.
   jobs:
     - name: stand-1
+      host: true
       timeout: 12
       steps:
-        - bash scripts/stand.sh 1 2
+        - bash scripts/stand.sh --batch 1/2
 targets:
   - name: linux
     # Optional; defaults to ubuntu-24.04.
@@ -122,6 +126,7 @@ The optional list `tests.jobs` adds more tests jobs to the recipe, for example b
 
 - needs a `name` that matches `[a-z0-9][a-z0-9_-]*` and is unique in the list, and its own non-empty `steps`;
 - may set `runner`, `timeout` and `image`, which default to the values of the section;
+- may set `host: true` to run its steps on the runner without any image, since an omitted or empty `image` keeps the image of the section; `host: true` with a non-empty `image` is an error;
 - shares `patches`, `deps`, `downloads` and `cache` of the section, so these keys are errors in an item, as are `secrets`, `vars`, `jobs` and unknown keys.
 
 No target name starts with `tests-`, and no dependency names such a job. Every tests job runs on its own runner: it fetches the upstream with the shared patches, downloads or builds the dependencies by itself, gets no `GRAVES_OUT_DIR` and publishes nothing.

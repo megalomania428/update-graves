@@ -2,7 +2,7 @@
 set -euo pipefail
 # cspell:ignore subuid subgid subuids subgids usermod newuidmap newgidmap uidmap
 # cspell:ignore apparmor userns mktemp sysctl
-scripts="$(cd "$(dirname "${BASH_SOURCE[0]}")/../scripts" && pwd)"
+helpers="$(cd "$(dirname "${BASH_SOURCE[0]}")/../helpers" && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
 mkdir -p "${work}/bin"
@@ -107,7 +107,7 @@ for scenario in no-subuid no-subgid neither both ready; do
   fi
   echo 'podman info --format {{.Host.Security.Rootless}} {{.Store.GraphDriverName}}' \
     >>"${expected}"
-  bash "${scripts}/host.sh"
+  bash "${helpers}/podman-host.sh"
   diff -u "${expected}" "${CALLS}"
   for file in "${SUBUID_FILE}" "${SUBGID_FILE}"; do
     diff -u "${file}.expected" "${file}"
@@ -115,7 +115,7 @@ for scenario in no-subuid no-subgid neither both ready; do
   done
   # A repeated invocation must preserve both files and must not migrate again.
   : >"${CALLS}"
-  bash "${scripts}/host.sh"
+  bash "${helpers}/podman-host.sh"
   head -n 3 "${expected}" >"${dir}/warm-calls"
   tail -n 1 "${expected}" >>"${dir}/warm-calls"
   diff -u "${dir}/warm-calls" "${CALLS}"

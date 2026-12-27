@@ -22,6 +22,18 @@ Upstream repositories are studied and patched through local clones in `/workspac
 - For upstream patches, edit test sources only in `${W}/b` and include their changes in the corresponding generated patch; never edit test sources directly in `${W}/c` or the shared clone. Regenerate a changed patch through the workflow below, then apply the full patch set to a clean `c` and run the relevant tests there. For upstream work, dependency installs, builds and tests belong only in `c`, an additional working directory explicitly authorized by these project instructions. Patch files and recipe changes belong in the project worktree, not the shared upstream clone.
 - Reports must state failure causes, implementation findings, reasons for changed expectations, covered regression scenarios and commands with results. Respect task limits on long, heavy runs; explicitly report checks that were not run rather than claiming they passed.
 
+### Stands of recipes
+
+`sources/<name>/stand/` is the stand of a recipe: scenarios of whole runs of the application on the dependencies of its tests job, with a deterministic stub instead of a model and without a human. `scripts/stand.sh` of the recipe runs them, see «Stand» in the README of the recipe; the `tests-stand-<k>` jobs of `build.yaml` run them in batches on the runner, and `_shared/stand/` is the runner shared by the recipes.
+
+- Stand scenarios are tests: they are never deleted or skipped, and they are fixed together with the changes that break them, like the tests of the patches.
+- A task whose plan has a stand adds its scenarios to the stand of the recipe; a stand that lives only in the logs of a run does not close the task.
+- The frame of a stand is shared: a task adds scenarios and extends `stand/lib/`, `stand/extensions/` and `_shared/stand/`, it does not copy the frame into its run.
+- The limit on new tests above does not apply to the stand scenarios that a task plan asks for.
+- Scenarios wait for events, files and the state of the API; the only fixed wait is `observe()`, a named window in which something must not happen, no shorter than the time the event would take if it came.
+- `stand/durations.json` holds the measured seconds of every scenario, `scripts/stand.sh --record` updates it; a batch over 9 minutes gets one more `tests-stand-<k>` job unless one scenario makes it that long.
+- Stands run only on `coder@coding` and in CI.
+
 ## Generating patches
 
 ### Working directories and delegated roles
@@ -116,6 +128,7 @@ PATCH="${PWD}/sources/${NAME}/patches/NNN-<description>.patch"
 - The `tests` section of `sources/<name>/build.yaml` is the tests job `tests`; more parallel tests jobs, listed in `tests.jobs`, run as `tests-<name>`, and the builds wait for all of them.
   - An item runs with `GRAVES_TARGET=tests-<name>`.
   - An item has a `name` and its own `steps` and may set `runner`, `timeout` and `image`; `patches`, `deps`, `downloads` and `cache` stay in the section and are shared by all tests jobs.
+  - `host: true` runs the steps of an item on the runner without any image; without it an item with an omitted or empty `image` runs in the image of the section.
   - The full rules are in the description of `build.yaml` in `README.md`.
 - The split of the tests between the jobs and the parallelism inside a job belong to the recipe: graves only runs the declared jobs.
 - Before a recipe gets `tests.jobs`, its scripts that compare `GRAVES_TARGET` with `tests` have to handle every `tests-<name>` the same way.
