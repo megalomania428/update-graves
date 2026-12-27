@@ -1,6 +1,6 @@
 diff -ruN -x .git a/src/duplicacy_backupmanager.go b/src/duplicacy_backupmanager.go
---- a/src/duplicacy_backupmanager.go	2026-11-13 18:46:59.098864274 +0000
-+++ b/src/duplicacy_backupmanager.go	2026-11-13 20:49:03.278869115 +0000
+--- a/src/duplicacy_backupmanager.go	2026-12-27 16:25:00.448847088 +0000
++++ b/src/duplicacy_backupmanager.go	2026-12-27 16:25:00.496848275 +0000
 @@ -227,6 +227,9 @@
  	var totalModifiedFileSize int64    // total size of modified files
  	var uploadedModifiedFileSize int64 // portions that have been uploaded (including cache hits)
@@ -179,8 +179,8 @@ diff -ruN -x .git a/src/duplicacy_backupmanager.go b/src/duplicacy_backupmanager
  	return true
  }
 diff -ruN -x .git a/src/duplicacy_chunkoperator.go b/src/duplicacy_chunkoperator.go
---- a/src/duplicacy_chunkoperator.go	2026-11-13 18:46:59.098864274 +0000
-+++ b/src/duplicacy_chunkoperator.go	2026-11-13 20:49:03.278869115 +0000
+--- a/src/duplicacy_chunkoperator.go	2026-12-27 16:25:00.448847088 +0000
++++ b/src/duplicacy_chunkoperator.go	2026-12-27 16:25:00.496848275 +0000
 @@ -58,6 +58,15 @@
  	allowFailures bool           // Whether to fail on download error, or continue
  	NumberOfFailedChunks int64   // The number of chunks that can't be downloaded
@@ -307,7 +307,7 @@ diff -ruN -x .git a/src/duplicacy_chunkoperator.go b/src/duplicacy_chunkoperator
  	return
 diff -ruN -x .git a/src/duplicacy_progress.go b/src/duplicacy_progress.go
 --- a/src/duplicacy_progress.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_progress.go	2026-11-13 20:49:03.278869115 +0000
++++ b/src/duplicacy_progress.go	2026-12-27 16:25:00.500848373 +0000
 @@ -0,0 +1,115 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
@@ -426,7 +426,7 @@ diff -ruN -x .git a/src/duplicacy_progress.go b/src/duplicacy_progress.go
 +var ProgressFunction func(event ProgressEvent)
 diff -ruN -x .git a/src/duplicacy_progress_test.go b/src/duplicacy_progress_test.go
 --- a/src/duplicacy_progress_test.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_progress_test.go	2026-11-13 20:49:17.535209850 +0000
++++ b/src/duplicacy_progress_test.go	2026-12-27 16:25:00.500848373 +0000
 @@ -0,0 +1,2778 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
@@ -3207,8 +3207,8 @@ diff -ruN -x .git a/src/duplicacy_progress_test.go b/src/duplicacy_progress_test
 +	}
 +}
 diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotmanager.go
---- a/src/duplicacy_snapshotmanager.go	2026-11-13 18:46:59.102864375 +0000
-+++ b/src/duplicacy_snapshotmanager.go	2026-11-13 19:20:14.039640732 +0000
+--- a/src/duplicacy_snapshotmanager.go	2026-12-27 16:25:00.452847187 +0000
++++ b/src/duplicacy_snapshotmanager.go	2026-12-27 16:25:00.500848373 +0000
 @@ -191,6 +191,9 @@
  	snapshotCache *FileStorage
  
@@ -3296,7 +3296,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  	lastSaveTime := time.Now().Unix()
  
  	chunkChannel := make(chan int, threads)
-@@ -1185,6 +1216,10 @@
+@@ -1188,6 +1219,10 @@
  						} else {
  							verifiedChunksLock.Unlock()
  						}
@@ -3307,7 +3307,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  
  						downloadedChunkSize := atomic.AddInt64(&totalDownloadedChunkSize, int64(chunk.GetLength()))
  						downloadedChunks := atomic.AddInt64(&totalDownloadedChunks, 1)
-@@ -1211,6 +1246,11 @@
+@@ -1214,6 +1249,11 @@
  	wg.Wait()
  	manager.chunkOperator.WaitForCompletion()
  
@@ -3319,7 +3319,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  	if manager.chunkOperator.NumberOfFailedChunks > 0 {
  		LOG_ERROR("SNAPSHOT_VERIFY", "%d out of %d chunks are corrupted", manager.chunkOperator.NumberOfFailedChunks, len(*allChunkHashes))
  	} else {
-@@ -1444,6 +1484,7 @@
+@@ -1447,6 +1487,7 @@
  		manager.config.PutChunk(lastChunk)
  	}
  
@@ -3327,7 +3327,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  	if corruptedFiles > 0 {
  		LOG_WARN("SNAPSHOT_VERIFY", "Snapshot %s at revision %d contains %d corrupted files",
  			snapshot.ID, snapshot.Revision, corruptedFiles)
-@@ -1956,6 +1997,12 @@
+@@ -1959,6 +2000,12 @@
  
  	defer manager.useOperator(threads, true)()
  
@@ -3340,7 +3340,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  	prefPath := GetDuplicacyPreferencePath()
  	logDir := path.Join(prefPath, "logs")
  	err := os.MkdirAll(logDir, 0700)
-@@ -2223,6 +2270,9 @@
+@@ -2226,6 +2273,9 @@
  	}
  
  	if deleteOnly {
@@ -3350,7 +3350,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  		return true
  	}
  
-@@ -2321,6 +2371,9 @@
+@@ -2324,6 +2374,9 @@
  
  	if toBeDeleted == 0 && !exhaustive {
  		LOG_INFO("SNAPSHOT_NONE", "No snapshot to delete")
@@ -3360,7 +3360,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  		return false
  	}
  
-@@ -2418,10 +2471,20 @@
+@@ -2421,10 +2474,20 @@
  		manager.CleanSnapshotCache(nil, allSnapshots)
  	}
  	manager.chunkOperator.WaitForCompletion()

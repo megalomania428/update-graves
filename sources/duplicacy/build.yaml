@@ -1,25 +1,48 @@
-# cspell:ignore gomod freebsd riscv ppc
+# cspell:ignore gomod freebsd riscv ppc qemu aarch multiarch gilbertchen
 ---
 upstream:
   url: https://github.com/gilbertchen/duplicacy.git
   ref: c8530c4d0fd4b607fd3e0fd98db359f6d7a15a19
   version: 3.3.0
-  patch: 3
+  patch: 4
   patch_width: 3
 shared: [_shared/helpers/batches.sh, _shared/modzip/**]
+# The tests are split between the tests jobs by their measured time: tests runs the pack
+# p1 of ./src and the other Go and integration tests, tests-p2 the pack p2, the stress run
+# of a test of patch 002 and the arm64 checks under QEMU user mode.
 tests:
+  timeout: 10
   patches: &patches [patches]
+  downloads:
+    - repo: multiarch/qemu-user-static
+      tag: v7.2.0-1
+      asset: qemu-aarch64-static
+      sha256: dce64b2dc6b005485c7aa735a7ea39cb0006bf7e5badc28b324b2cd0c73d883f
+    - repo: gilbertchen/duplicacy
+      tag: v3.0.1
+      asset: duplicacy_linux_arm64_3.0.1
+      sha256: ba9ce79764a38e1db41ddffec9dfff19440ab4d1b93a4628eccc1c071f96347c
   cache:
     paths: ["~/go/pkg/mod", "~/.cache/go-build"]
     key_files: ["scripts/**", "patches/**"]
   steps:
     - bash scripts/build.sh prepare
     - bash scripts/build.sh batches
-    - bash scripts/build.sh test
+    - bash scripts/build.sh test p1
+    - bash scripts/build.sh others
+  jobs:
+    - name: p2
+      timeout: 10
+      steps:
+        - bash scripts/build.sh prepare
+        - bash scripts/build.sh test p2
+        - bash scripts/build.sh stress
+        - bash scripts/build.sh arm64
 # Every target renames the module in its fresh clone and restores the cache of the tests
 # job; gomod is separate, so a failed consumer check keeps the binaries published.
 targets:
   - name: bin-1
+    timeout: 10
     patches: *patches
     steps:
       - &prepare bash scripts/build.sh prepare
@@ -27,6 +50,7 @@ targets:
         PLATFORMS_LIST='linux/amd64 linux/arm64 linux/386'
         bash scripts/build.sh bin
   - name: bin-2
+    timeout: 10
     patches: *patches
     steps:
       - *prepare
@@ -34,6 +58,7 @@ targets:
         PLATFORMS_LIST='linux/arm linux/riscv64 linux/ppc64le'
         bash scripts/build.sh bin
   - name: bin-3
+    timeout: 10
     patches: *patches
     steps:
       - *prepare
@@ -41,6 +66,7 @@ targets:
         PLATFORMS_LIST='darwin/amd64 darwin/arm64 windows/amd64'
         bash scripts/build.sh bin
   - name: bin-4
+    timeout: 10
     patches: *patches
     steps:
       - *prepare

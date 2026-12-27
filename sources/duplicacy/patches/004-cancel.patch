@@ -1,6 +1,6 @@
 diff -ruN -x .git a/src/duplicacy_backupmanager.go b/src/duplicacy_backupmanager.go
---- a/src/duplicacy_backupmanager.go	2026-11-13 20:50:27.992894331 +0000
-+++ b/src/duplicacy_backupmanager.go	2026-11-13 20:50:33.873034947 +0000
+--- a/src/duplicacy_backupmanager.go	2026-12-27 16:25:00.708853516 +0000
++++ b/src/duplicacy_backupmanager.go	2026-12-27 16:25:00.740854307 +0000
 @@ -131,6 +131,11 @@
  func (manager *BackupManager) Backup(top string, quickMode bool, threads int, tag string,
  	showStatistics bool, shadowCopy bool, shadowCopyTimeout int, enumOnly bool, metadataChunkSize int, maximumInMemoryEntries int) bool {
@@ -221,7 +221,7 @@ diff -ruN -x .git a/src/duplicacy_backupmanager.go b/src/duplicacy_backupmanager
  			continue
 diff -ruN -x .git a/src/duplicacy_cancel.go b/src/duplicacy_cancel.go
 --- a/src/duplicacy_cancel.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_cancel.go	2026-11-13 20:50:33.873034947 +0000
++++ b/src/duplicacy_cancel.go	2026-12-27 16:25:00.740854307 +0000
 @@ -0,0 +1,145 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
@@ -370,7 +370,7 @@ diff -ruN -x .git a/src/duplicacy_cancel.go b/src/duplicacy_cancel.go
 +}
 diff -ruN -x .git a/src/duplicacy_cancel_test.go b/src/duplicacy_cancel_test.go
 --- a/src/duplicacy_cancel_test.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_cancel_test.go	2026-11-13 20:50:33.877035043 +0000
++++ b/src/duplicacy_cancel_test.go	2026-12-27 16:25:00.744854406 +0000
 @@ -0,0 +1,2692 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
@@ -3065,8 +3065,8 @@ diff -ruN -x .git a/src/duplicacy_cancel_test.go b/src/duplicacy_cancel_test.go
 +	}
 +}
 diff -ruN -x .git a/src/duplicacy_progress.go b/src/duplicacy_progress.go
---- a/src/duplicacy_progress.go	2026-11-13 20:50:27.992894331 +0000
-+++ b/src/duplicacy_progress.go	2026-11-13 20:50:33.877035043 +0000
+--- a/src/duplicacy_progress.go	2026-12-27 16:25:00.712853614 +0000
++++ b/src/duplicacy_progress.go	2026-12-27 16:25:00.744854406 +0000
 @@ -100,16 +100,17 @@
  // goroutines and the goroutine that runs the operation.  Set it before an operation and
  // don't change it while the operation runs.  It must return without waiting for the
@@ -3098,8 +3098,8 @@ diff -ruN -x .git a/src/duplicacy_progress.go b/src/duplicacy_progress.go
 +// returns, but not after that.
  var ProgressFunction func(event ProgressEvent)
 diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotmanager.go
---- a/src/duplicacy_snapshotmanager.go	2026-11-13 20:50:27.996894426 +0000
-+++ b/src/duplicacy_snapshotmanager.go	2026-11-13 20:50:33.881035138 +0000
+--- a/src/duplicacy_snapshotmanager.go	2026-12-27 16:25:00.716853714 +0000
++++ b/src/duplicacy_snapshotmanager.go	2026-12-27 16:25:00.744854406 +0000
 @@ -875,6 +875,11 @@
  func (manager *SnapshotManager) CheckSnapshots(snapshotID string, revisionsToCheck []int, tag string, showStatistics bool, showTabular bool,
  	checkFiles bool, checkChunks, searchFossils bool, resurrect bool, rewriteChunks bool, threads int, allowFailures bool) bool {
@@ -3136,7 +3136,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  
  			if checkFiles {
  				manager.DownloadSnapshotSequences(snapshot)
-@@ -1238,7 +1253,21 @@
+@@ -1241,7 +1256,21 @@
  		} ()
  	}
  
@@ -3158,7 +3158,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  		chunkChannel <- chunkIndex
  	}
  
-@@ -1997,6 +2026,12 @@
+@@ -2000,6 +2029,12 @@
  
  	defer manager.useOperator(threads, true)()
  
@@ -3171,7 +3171,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  	// The chunks to fossilize or delete come as a stream, so the totals are unknown
  	if ProgressFunction != nil {
  		ProgressFunction(ProgressEvent{Operation: ProgressOperationPrune, Kind: ProgressKindStart, TotalBytes: -1,
-@@ -2099,6 +2134,10 @@
+@@ -2102,6 +2137,10 @@
  	}
  
  	for _, id := range snapshotIDs {
@@ -3182,7 +3182,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  		var revisions []int
  		revisions, err = manager.ListSnapshotRevisions(id)
  		if err != nil {
-@@ -2109,6 +2148,9 @@
+@@ -2112,6 +2151,9 @@
  		sort.Ints(revisions)
  		var snapshots []*Snapshot
  		for _, revision := range revisions {
@@ -3192,7 +3192,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  			snapshot := manager.DownloadSnapshot(id, revision)
  			if snapshot != nil {
  				snapshots = append(snapshots, snapshot)
-@@ -2141,6 +2183,16 @@
+@@ -2144,6 +2186,16 @@
  	// Find fossil collections previously created, and delete fossils and temporary files in them if they are
  	// deletable.
  	for _, collectionName := range collections {
@@ -3209,7 +3209,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  
  		matched := collectionRegex.FindStringSubmatch(collectionName)
  		if matched == nil {
-@@ -2276,6 +2328,13 @@
+@@ -2279,6 +2331,13 @@
  		return true
  	}
  
@@ -3223,7 +3223,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  	toBeDeleted := 0
  
  	revisionMap := make(map[int]bool)
-@@ -2290,6 +2349,9 @@
+@@ -2293,6 +2352,9 @@
  
  	// Find the snapshots that need to be deleted
  	for id, snapshots := range allSnapshots {
@@ -3233,7 +3233,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  
  		if len(snapshotID) > 0 && id != snapshotID {
  			continue
-@@ -2508,6 +2570,11 @@
+@@ -2511,6 +2573,11 @@
  		}
  
  		for _, snapshot := range snapshots {
@@ -3245,7 +3245,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  			if !snapshot.Flag {
  				continue
  			}
-@@ -2525,6 +2592,9 @@
+@@ -2528,6 +2595,9 @@
  
  	for _, snapshots := range allSnapshots {
  		for _, snapshot := range snapshots {
@@ -3255,7 +3255,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  			if snapshot.Flag {
  				continue
  			}
-@@ -2539,6 +2609,12 @@
+@@ -2542,6 +2612,12 @@
  		}
  	}
  
@@ -3268,7 +3268,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  	for chunk, value := range targetChunks {
  		if value {
  			continue
-@@ -2581,6 +2657,11 @@
+@@ -2584,6 +2660,11 @@
  		}
  
  		for _, snapshot := range snapshots {
@@ -3280,7 +3280,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  			if snapshot.Flag {
  				LOG_INFO("SNAPSHOT_DELETE", "Deleting snapshot %s at revision %d", snapshot.ID, snapshot.Revision)
  				continue
-@@ -2594,7 +2675,14 @@
+@@ -2597,7 +2678,14 @@
  		}
  	}
  
@@ -3295,7 +3295,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  
  		isMetadata := dir == metadataDir
  
-@@ -2603,6 +2691,9 @@
+@@ -2606,6 +2694,9 @@
  		foundChunks := make(map[string]bool)
  
  		allFiles, _ := manager.ListAllFiles(manager.storage, dir)
@@ -3305,7 +3305,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  		uniqueFiles := make(map[string]bool)
  		for _, file := range allFiles {
  			if _, found := uniqueFiles[file]; found {
-@@ -2625,6 +2716,7 @@
+@@ -2628,6 +2719,7 @@
  				if exclusive {
  					// In exclusive mode, we assume no other restore operation is running concurrently.
  					manager.chunkOperator.Delete("", dir+file, isMetadata)
@@ -3313,7 +3313,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  					fmt.Fprintf(logFile, "Deleted temporary %s\n", dir+file)
  				} else {
  					collection.AddTemporary(dir + file)
-@@ -2646,6 +2738,7 @@
+@@ -2649,6 +2741,7 @@
  						}
  
  						manager.chunkOperator.Resurrect(chunk, dir+file)
@@ -3321,7 +3321,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  						fmt.Fprintf(logFile, "Found referenced fossil %s\n", dir+file)
  
  					} else {
-@@ -2657,6 +2750,7 @@
+@@ -2660,6 +2753,7 @@
  
  						if exclusive {
  							manager.chunkOperator.Delete(chunk, dir+file, isMetadata)
@@ -3329,7 +3329,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  						} else {
  							collection.AddFossil(dir + file)
  							LOG_DEBUG("FOSSIL_FIND", "Found unreferenced fossil %s", dir+file)
-@@ -2682,6 +2776,7 @@
+@@ -2685,6 +2779,7 @@
  				}
  
  				manager.fossilizeChunk(chunk, dir+file, isMetadata, exclusive)
@@ -3337,7 +3337,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  				if exclusive {
  					fmt.Fprintf(logFile, "Deleted chunk %s (exclusive mode)\n", chunk)
  				} else {
-@@ -2697,6 +2792,7 @@
+@@ -2700,6 +2795,7 @@
  
  				// This is a redundant chunk file (for instance D3/495A8D and D3/49/5A8D )
  				manager.chunkOperator.Delete(chunk, dir+file, isMetadata)

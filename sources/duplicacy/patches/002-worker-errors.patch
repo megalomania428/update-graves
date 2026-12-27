@@ -1,6 +1,6 @@
 diff -ruN -x .git a/duplicacy/duplicacy_main.go b/duplicacy/duplicacy_main.go
---- a/duplicacy/duplicacy_main.go	2026-11-13 11:20:55.590713852 +0000
-+++ b/duplicacy/duplicacy_main.go	2026-11-13 15:49:21.168116876 +0000
+--- a/duplicacy/duplicacy_main.go	2026-12-27 16:24:47.756533493 +0000
++++ b/duplicacy/duplicacy_main.go	2026-12-27 16:24:47.820535072 +0000
 @@ -2250,7 +2250,7 @@
  		},
  		cli.StringSliceFlag{
@@ -11,8 +11,8 @@ diff -ruN -x .git a/duplicacy/duplicacy_main.go b/duplicacy/duplicacy_main.go
  		},
  		cli.BoolFlag{
 diff -ruN -x .git a/src/duplicacy_backupmanager.go b/src/duplicacy_backupmanager.go
---- a/src/duplicacy_backupmanager.go	2026-11-13 11:20:55.414709759 +0000
-+++ b/src/duplicacy_backupmanager.go	2026-11-13 16:39:42.255754700 +0000
+--- a/src/duplicacy_backupmanager.go	2026-12-27 11:24:46.684570545 +0000
++++ b/src/duplicacy_backupmanager.go	2026-12-27 16:24:47.820535072 +0000
 @@ -131,6 +131,9 @@
  func (manager *BackupManager) Backup(top string, quickMode bool, threads int, tag string,
  	showStatistics bool, shadowCopy bool, shadowCopyTimeout int, enumOnly bool, metadataChunkSize int, maximumInMemoryEntries int) bool {
@@ -460,8 +460,8 @@ diff -ruN -x .git a/src/duplicacy_backupmanager.go b/src/duplicacy_backupmanager
  	for _, snapshot := range snapshots {
  		if revisionMap[snapshot.ID][snapshot.Revision] == false {
 diff -ruN -x .git a/src/duplicacy_benchmark.go b/src/duplicacy_benchmark.go
---- a/src/duplicacy_benchmark.go	2026-11-13 11:20:55.414709759 +0000
-+++ b/src/duplicacy_benchmark.go	2026-11-13 15:49:21.348119950 +0000
+--- a/src/duplicacy_benchmark.go	2026-12-27 11:24:46.688570638 +0000
++++ b/src/duplicacy_benchmark.go	2026-12-27 16:24:47.820535072 +0000
 @@ -14,6 +14,7 @@
  	"math/rand"
  	"os"
@@ -538,8 +538,8 @@ diff -ruN -x .git a/src/duplicacy_benchmark.go b/src/duplicacy_benchmark.go
  
  func Benchmark(localDirectory string, storage Storage, fileSize int64, chunkSize int, chunkCount int, uploadThreads int, downloadThreads int) bool {
 diff -ruN -x .git a/src/duplicacy_chunkdownloader.go b/src/duplicacy_chunkdownloader.go
---- a/src/duplicacy_chunkdownloader.go	2026-11-13 11:20:55.414709759 +0000
-+++ b/src/duplicacy_chunkdownloader.go	2026-11-13 15:49:21.352120019 +0000
+--- a/src/duplicacy_chunkdownloader.go	2026-12-27 11:24:46.688570638 +0000
++++ b/src/duplicacy_chunkdownloader.go	2026-12-27 16:24:47.820535072 +0000
 @@ -5,6 +5,7 @@
  package duplicacy
  
@@ -667,8 +667,8 @@ diff -ruN -x .git a/src/duplicacy_chunkdownloader.go b/src/duplicacy_chunkdownlo
  			downloader.numberOfDownloadingChunks++
  			downloader.numberOfActiveChunks++
 diff -ruN -x .git a/src/duplicacy_chunkoperator.go b/src/duplicacy_chunkoperator.go
---- a/src/duplicacy_chunkoperator.go	2026-11-13 11:20:55.418709852 +0000
-+++ b/src/duplicacy_chunkoperator.go	2026-11-13 15:49:21.368120292 +0000
+--- a/src/duplicacy_chunkoperator.go	2026-12-27 11:24:46.688570638 +0000
++++ b/src/duplicacy_chunkoperator.go	2026-12-27 16:24:47.824535172 +0000
 @@ -61,6 +61,7 @@
  	rewriteChunks bool           // Whether to rewrite corrupted chunks when erasure coding is enabled
  
@@ -845,8 +845,8 @@ diff -ruN -x .git a/src/duplicacy_chunkoperator.go b/src/duplicacy_chunkoperator
  	}
  
 diff -ruN -x .git a/src/duplicacy_config.go b/src/duplicacy_config.go
---- a/src/duplicacy_config.go	2026-11-13 11:20:55.418709852 +0000
-+++ b/src/duplicacy_config.go	2026-11-13 15:49:21.392120701 +0000
+--- a/src/duplicacy_config.go	2026-12-27 11:24:46.688570638 +0000
++++ b/src/duplicacy_config.go	2026-12-27 16:24:47.824535172 +0000
 @@ -85,8 +85,8 @@
  	FileKey []byte `json:"-"`
  
@@ -859,8 +859,8 @@ diff -ruN -x .git a/src/duplicacy_config.go b/src/duplicacy_config.go
  	// for RSA encryption
  	rsaPrivateKey *rsa.PrivateKey
 diff -ruN -x .git a/src/duplicacy_entry.go b/src/duplicacy_entry.go
---- a/src/duplicacy_entry.go	2026-11-13 11:20:55.418709852 +0000
-+++ b/src/duplicacy_entry.go	2026-11-13 15:49:21.436121453 +0000
+--- a/src/duplicacy_entry.go	2026-12-27 11:24:46.688570638 +0000
++++ b/src/duplicacy_entry.go	2026-12-27 16:24:47.824535172 +0000
 @@ -695,10 +695,18 @@
  }
  
@@ -927,8 +927,8 @@ diff -ruN -x .git a/src/duplicacy_entry.go b/src/duplicacy_entry.go
  
  	for i, j := 0, len(directoryList)-1; i < j; i, j = i+1, j-1 {
 diff -ruN -x .git a/src/duplicacy_entry_test.go b/src/duplicacy_entry_test.go
---- a/src/duplicacy_entry_test.go	2026-11-13 11:20:55.590713852 +0000
-+++ b/src/duplicacy_entry_test.go	2026-11-13 15:49:21.444121589 +0000
+--- a/src/duplicacy_entry_test.go	2026-12-27 16:24:47.760533591 +0000
++++ b/src/duplicacy_entry_test.go	2026-12-27 16:24:47.824535172 +0000
 @@ -181,7 +181,7 @@
  	for len(directories) > 0 {
  		directory := directories[len(directories)-1]
@@ -948,8 +948,8 @@ diff -ruN -x .git a/src/duplicacy_entry_test.go b/src/duplicacy_entry_test.go
  				t.Errorf("ListEntries(%s, %s) returned an error: %s", testDir, directory.Path, err)
  			}
 diff -ruN -x .git a/src/duplicacy_gcdstorage.go b/src/duplicacy_gcdstorage.go
---- a/src/duplicacy_gcdstorage.go	2026-11-13 11:20:55.422709945 +0000
-+++ b/src/duplicacy_gcdstorage.go	2026-11-13 15:49:21.484122273 +0000
+--- a/src/duplicacy_gcdstorage.go	2026-12-27 11:24:46.692570731 +0000
++++ b/src/duplicacy_gcdstorage.go	2026-12-27 16:24:47.824535172 +0000
 @@ -557,6 +557,17 @@
  
  		errorChannel := make(chan error)
@@ -1029,8 +1029,8 @@ diff -ruN -x .git a/src/duplicacy_gcdstorage.go b/src/duplicacy_gcdstorage.go
  					return nil, nil, err
  				case directory := <- directoryChannel:
 diff -ruN -x .git a/src/duplicacy_log.go b/src/duplicacy_log.go
---- a/src/duplicacy_log.go	2026-11-13 11:20:55.422709945 +0000
-+++ b/src/duplicacy_log.go	2026-11-13 15:49:21.488122341 +0000
+--- a/src/duplicacy_log.go	2026-12-27 11:24:46.692570731 +0000
++++ b/src/duplicacy_log.go	2026-12-27 16:24:47.828535270 +0000
 @@ -25,6 +25,11 @@
  	ASSERT = 4
  )
@@ -1103,8 +1103,8 @@ diff -ruN -x .git a/src/duplicacy_log.go b/src/duplicacy_log.go
  			os.Exit(otherExitCode)
  		}
 diff -ruN -x .git a/src/duplicacy_sambastorage.go b/src/duplicacy_sambastorage.go
---- a/src/duplicacy_sambastorage.go	2026-11-13 11:20:55.426710039 +0000
-+++ b/src/duplicacy_sambastorage.go	2026-11-13 15:49:21.492122409 +0000
+--- a/src/duplicacy_sambastorage.go	2026-12-27 11:24:46.696570825 +0000
++++ b/src/duplicacy_sambastorage.go	2026-12-27 16:24:47.828535270 +0000
 @@ -13,6 +13,7 @@
  	"path"
  	"time"
@@ -1123,8 +1123,8 @@ diff -ruN -x .git a/src/duplicacy_sambastorage.go b/src/duplicacy_sambastorage.g
  	if err != nil {
  		return nil, err
 diff -ruN -x .git a/src/duplicacy_snapshot.go b/src/duplicacy_snapshot.go
---- a/src/duplicacy_snapshot.go	2026-11-13 11:20:55.426710039 +0000
-+++ b/src/duplicacy_snapshot.go	2026-11-13 16:39:22.879266228 +0000
+--- a/src/duplicacy_snapshot.go	2026-12-27 11:24:46.696570825 +0000
++++ b/src/duplicacy_snapshot.go	2026-12-27 16:24:47.828535270 +0000
 @@ -63,9 +63,20 @@
  	files *[]Entry
  }
@@ -1201,8 +1201,8 @@ diff -ruN -x .git a/src/duplicacy_snapshot.go b/src/duplicacy_snapshot.go
  	// Normally if Version is 0 then the snapshot is created by CLI v2 but unfortunately CLI 3.0.1 does not set the
  	// version bit correctly when copying old backups.  So we need to check the first byte -- if it is '[' then it is
 diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotmanager.go
---- a/src/duplicacy_snapshotmanager.go	2026-11-13 11:20:55.426710039 +0000
-+++ b/src/duplicacy_snapshotmanager.go	2026-11-13 15:49:21.896129309 +0000
+--- a/src/duplicacy_snapshotmanager.go	2026-12-27 16:24:47.760533591 +0000
++++ b/src/duplicacy_snapshotmanager.go	2026-12-27 16:24:54.288694836 +0000
 @@ -294,6 +294,83 @@
  	}
  }
@@ -1324,26 +1324,42 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  	RunAtError = saveVerifiedChunks
  
  	LOG_INFO("SNAPSHOT_VERIFY", "Verifying %d chunks", len(*allChunkHashes))
-@@ -1084,47 +1155,50 @@
+@@ -1084,50 +1155,53 @@
  	wg.Add(threads)
  	for i := 0; i < threads; i++ {
  		go func() {
 -			defer CatchLogException()
-+			defer wg.Done()
- 
+-
 -			for {
 -				chunkIndex, ok := <- chunkChannel
 -				if !ok {
 -					wg.Done()
 -					return
 -				}
--
++			defer wg.Done()
+ 
 -				// The chunk must be read from the storage rather than the snapshot cache; that is the whole
 -				// point of verifying it
 -				chunk := manager.chunkOperator.DownloadFromStorage(chunkHashes[chunkIndex], chunkIndex, isMetadataChunks[chunkIndex])
 -				if chunk == nil {
 -					continue
 -				}
+-
+-				if !chunk.isBroken {
+-					chunkID := manager.config.GetChunkIDFromHash(chunkHashes[chunkIndex])
+-					verifiedChunksLock.Lock()
+-					now := time.Now().Unix()
+-					// Not verified with a wrong hash, so that -rewrite reads the chunk again
+-					if !chunk.hasWrongHash {
+-						verifiedChunks[chunkID] = now
+-					}
+-					if now > lastSaveTime + 5 * 60 {
+-						lastSaveTime = now
+-						verifiedChunksLock.Unlock()
+-						saveVerifiedChunks()
+-					} else {
+-						verifiedChunksLock.Unlock()
+-					}
 +			for chunkIndex := range chunkChannel {
 +				func() {
 +					// A panic is recorded by the operator and raised again by WaitForCompletion below; the loop goes
@@ -1352,32 +1368,22 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
 +					if manager.chunkOperator.failures.hasFailed() {
 +						return
 +					}
- 
--				if !chunk.isBroken {
--					chunkID := manager.config.GetChunkIDFromHash(chunkHashes[chunkIndex])
--					verifiedChunksLock.Lock()
--					now := time.Now().Unix()
--					verifiedChunks[chunkID] = now
--					if now > lastSaveTime + 5 * 60 {
--						lastSaveTime = now
--						verifiedChunksLock.Unlock()
--						saveVerifiedChunks()
--					} else {
--						verifiedChunksLock.Unlock()
++
 +					// The chunk must be read from the storage rather than the snapshot cache; that is the whole
 +					// point of verifying it
 +					chunk := manager.chunkOperator.DownloadFromStorage(chunkHashes[chunkIndex], chunkIndex, isMetadataChunks[chunkIndex])
 +					if chunk == nil {
 +						return
- 					}
- 
--					downloadedChunkSize := atomic.AddInt64(&totalDownloadedChunkSize, int64(chunk.GetLength()))
--					downloadedChunks := atomic.AddInt64(&totalDownloadedChunks, 1)
++					}
++
 +					if !chunk.isBroken {
 +						chunkID := manager.config.GetChunkIDFromHash(chunkHashes[chunkIndex])
 +						verifiedChunksLock.Lock()
 +						now := time.Now().Unix()
-+						verifiedChunks[chunkID] = now
++						// Not verified with a wrong hash, so that -rewrite reads the chunk again
++						if !chunk.hasWrongHash {
++							verifiedChunks[chunkID] = now
++						}
 +						if now > lastSaveTime+5*60 {
 +							lastSaveTime = now
 +							verifiedChunksLock.Unlock()
@@ -1385,7 +1391,9 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
 +						} else {
 +							verifiedChunksLock.Unlock()
 +						}
-+
+ 
+-					downloadedChunkSize := atomic.AddInt64(&totalDownloadedChunkSize, int64(chunk.GetLength()))
+-					downloadedChunks := atomic.AddInt64(&totalDownloadedChunks, 1)
 +						downloadedChunkSize := atomic.AddInt64(&totalDownloadedChunkSize, int64(chunk.GetLength()))
 +						downloadedChunks := atomic.AddInt64(&totalDownloadedChunks, 1)
  
@@ -1409,7 +1417,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  			}
  		} ()
  	}
-@@ -1477,6 +1551,10 @@
+@@ -1480,6 +1554,10 @@
  
  	LOG_DEBUG("PRINT_PARAMETERS", "id: %s, revision: %d, path: %s", snapshotID, revision, path)
  
@@ -1420,7 +1428,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  	var snapshot *Snapshot
  
  	if revision <= 0 {
-@@ -1522,11 +1600,8 @@
+@@ -1525,11 +1603,8 @@
  	LOG_DEBUG("DIFF_PARAMETERS", "top: %s, id: %s, revision: %v, path: %s, compareByHash: %t",
  		top, snapshotID, revisions, filePath, compareByHash)
  
@@ -1434,7 +1442,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  
  	var leftSnapshot *Snapshot
  	var rightSnapshot *Snapshot
-@@ -1540,15 +1615,22 @@
+@@ -1543,15 +1618,22 @@
  		if len(filePath) == 0 {
  			rightSnapshot = CreateEmptySnapshot(snapshotID)
  			localListingChannel := make(chan *Entry)
@@ -1459,7 +1467,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  
  		}
  	} else {
-@@ -1747,11 +1829,7 @@
+@@ -1750,11 +1832,7 @@
  	LOG_DEBUG("HISTORY_PARAMETERS", "top: %s, id: %s, revisions: %v, path: %s, showLocalHash: %t",
  		top, snapshotID, revisions, filePath, showLocalHash)
  
@@ -1472,7 +1480,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  
  	var err error
  
-@@ -1876,11 +1954,7 @@
+@@ -1879,11 +1957,7 @@
  		LOG_WARN("DELETE_OPTIONS", "Tags or retention policy will be ignored if at least one revision is specified")
  	}
  
@@ -1485,7 +1493,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  
  	prefPath := GetDuplicacyPreferencePath()
  	logDir := path.Join(prefPath, "logs")
-@@ -1894,14 +1968,14 @@
+@@ -1897,14 +1971,14 @@
  		LOG_ERROR("LOG_FILE", "Could not open log file %s: %v", logFileName, err)
  	}
  
@@ -1502,7 +1510,7 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  
  	// A retention policy is specified in the form 'interval:age', where both 'interval' and 'age' are numbers of
  	// days. A retention policy applies to a snapshot if the snapshot is older than the age.  For snapshots older
-@@ -2607,7 +2681,7 @@
+@@ -2610,7 +2684,7 @@
  		}
  
  		if entry.EndChunk < entry.StartChunk {
@@ -1512,8 +1520,8 @@ diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotman
  			return false
  		}
 diff -ruN -x .git a/src/duplicacy_swiftstorage.go b/src/duplicacy_swiftstorage.go
---- a/src/duplicacy_swiftstorage.go	2026-11-13 11:20:55.430710132 +0000
-+++ b/src/duplicacy_swiftstorage.go	2026-11-13 15:49:21.900129377 +0000
+--- a/src/duplicacy_swiftstorage.go	2026-12-27 11:24:46.700570918 +0000
++++ b/src/duplicacy_swiftstorage.go	2026-12-27 16:24:47.828535270 +0000
 @@ -113,7 +113,13 @@
  		arguments["protocol"] = "https"
  	}
@@ -1531,7 +1539,7 @@ diff -ruN -x .git a/src/duplicacy_swiftstorage.go b/src/duplicacy_swiftstorage.g
  	connection := swift.Connection{
 diff -ruN -x .git a/src/duplicacy_workererrors.go b/src/duplicacy_workererrors.go
 --- a/src/duplicacy_workererrors.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_workererrors.go	2026-11-13 17:20:09.938863330 +0000
++++ b/src/duplicacy_workererrors.go	2026-12-27 16:24:47.832535369 +0000
 @@ -0,0 +1,156 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
@@ -1691,7 +1699,7 @@ diff -ruN -x .git a/src/duplicacy_workererrors.go b/src/duplicacy_workererrors.g
 +}
 diff -ruN -x .git a/src/duplicacy_workererrors_copy_test.go b/src/duplicacy_workererrors_copy_test.go
 --- a/src/duplicacy_workererrors_copy_test.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_workererrors_copy_test.go	2026-11-13 15:49:21.904129445 +0000
++++ b/src/duplicacy_workererrors_copy_test.go	2026-12-27 16:24:47.832535369 +0000
 @@ -0,0 +1,506 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
@@ -2201,8 +2209,8 @@ diff -ruN -x .git a/src/duplicacy_workererrors_copy_test.go b/src/duplicacy_work
 +}
 diff -ruN -x .git a/src/duplicacy_workererrors_log_test.go b/src/duplicacy_workererrors_log_test.go
 --- a/src/duplicacy_workererrors_log_test.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_workererrors_log_test.go	2026-11-13 15:49:21.912129582 +0000
-@@ -0,0 +1,1040 @@
++++ b/src/duplicacy_workererrors_log_test.go	2026-12-27 16:24:47.832535369 +0000
+@@ -0,0 +1,1051 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
 +// Commercial use requires per-user licenses available from https://duplicacy.com
@@ -2878,13 +2886,24 @@ diff -ruN -x .git a/src/duplicacy_workererrors_log_test.go b/src/duplicacy_worke
 +	// The chunks with allowed failures, which only count a chunk that can't be downloaded
 +	checkFailedChunks := checkChunks
 +	checkFailedChunks.allowFailures = true
++	// The cases that fill the pool check with one thread: a second thread can take a chunk
++	// from the full pool before the deferred return of the first one logs CHUNK_BUFFER
++	checkChunksOneThread := checkChunks
++	checkChunksOneThread.threads = 1
++	checkFilesOneThread := checkFiles
++	checkFilesOneThread.threads = 1
 +	// The panics that the log function of a case raised in a deferred function of the check, which must not replace
 +	// the panic of the check
 +	var swallowed int32
-+	// fillPool fills the chunk pool, so that the next PutChunk logs CHUNK_BUFFER
++	// fillPool fills the chunk pool, so that the next PutChunk logs CHUNK_BUFFER; it stops
++	// without blocking when a worker of the check has filled the last slot first
 +	fillPool := func(config *Config) {
-+		for len(config.chunkPool) < cap(config.chunkPool) {
-+			config.chunkPool <- CreateChunk(config, true)
++		for {
++			select {
++			case config.chunkPool <- CreateChunk(config, true):
++			default:
++				return
++			}
 +		}
 +	}
 +	// panicsIn tells whether the function called its caller, such as ListRemoteFiles, directly or not; the other
@@ -3042,7 +3061,7 @@ diff -ruN -x .git a/src/duplicacy_workererrors_log_test.go b/src/duplicacy_worke
 +		{
 +			// The listing of the files fails with the chunk of the file sequence in hand, and the log function fills
 +			// the pool before that, so that the deferred return of the chunk to the full pool logs and panics
-+			name: "ListRemoteFilesPoolLog", args: checkFiles, want: false,
++			name: "ListRemoteFilesPoolLog", args: checkFilesOneThread, want: false,
 +			wantPanic: fileSequenceError,
 +			prepare: func(t *testing.T) *logErrorsRun {
 +				fixture := newWorkerErrorsFixture(t, false)
@@ -3069,7 +3088,7 @@ diff -ruN -x .git a/src/duplicacy_workererrors_log_test.go b/src/duplicacy_worke
 +		},
 +		{
 +			// The download of a chunk fails in a worker of the operator, which returns its chunk to a full pool
-+			name: "DownloadChunkPoolLog", args: checkChunks, want: false,
++			name: "DownloadChunkPoolLog", args: checkChunksOneThread, want: false,
 +			prepare: func(t *testing.T) *logErrorsRun {
 +				fixture, _, failedChunk := prepareFailedChunk(t)
 +				config := fixture.manager.config
@@ -3245,7 +3264,7 @@ diff -ruN -x .git a/src/duplicacy_workererrors_log_test.go b/src/duplicacy_worke
 +}
 diff -ruN -x .git a/src/duplicacy_workererrors_prune_test.go b/src/duplicacy_workererrors_prune_test.go
 --- a/src/duplicacy_workererrors_prune_test.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_workererrors_prune_test.go	2026-11-13 16:40:11.492490983 +0000
++++ b/src/duplicacy_workererrors_prune_test.go	2026-12-27 16:24:47.832535369 +0000
 @@ -0,0 +1,447 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
@@ -3696,7 +3715,7 @@ diff -ruN -x .git a/src/duplicacy_workererrors_prune_test.go b/src/duplicacy_wor
 +}
 diff -ruN -x .git a/src/duplicacy_workererrors_test.go b/src/duplicacy_workererrors_test.go
 --- a/src/duplicacy_workererrors_test.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_workererrors_test.go	2026-11-13 17:58:58.556210372 +0000
++++ b/src/duplicacy_workererrors_test.go	2026-12-27 16:24:47.836535468 +0000
 @@ -0,0 +1,2414 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial

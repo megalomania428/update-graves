@@ -1,0 +1,1282 @@
+diff -ruN -x .git a/duplicacy/duplicacy_main.go b/duplicacy/duplicacy_main.go
+--- a/duplicacy/duplicacy_main.go	2026-12-27 11:24:46.500566255 +0000
++++ b/duplicacy/duplicacy_main.go	2026-12-27 11:24:47.000577912 +0000
+@@ -204,7 +204,7 @@
+ 	for _, line := range strings.Split(string(output), "\n") {
+ 		line := strings.TrimSpace(line)
+ 		if line != "" {
+-			duplicacy.LOG_INFO("SCRIPT_OUTPUT", line)
++			duplicacy.LOG_INFO("SCRIPT_OUTPUT", "%s", line)
+ 		}
+ 	}
+ 
+diff -ruN -x .git a/go.mod b/go.mod
+--- a/go.mod	2026-12-27 11:24:46.532567002 +0000
++++ b/go.mod	2026-12-27 12:03:45.503959753 +0000
+@@ -16,7 +16,6 @@
+ 	github.com/gilbertchen/go-ole v1.2.0
+ 	github.com/gilbertchen/goamz v0.0.0-20170712012135-eada9f4e8cc2
+ 	github.com/gilbertchen/gopass v0.0.0-20170109162249-bf9dde6d0d2c
+-	github.com/gilbertchen/highwayhash v0.0.0-20221109044721-eeab1f4799d8
+ 	github.com/gilbertchen/keyring v0.0.0-20221004152639-1661cbebc508
+ 	github.com/gilbertchen/xattr v0.0.0-20160926155429-68e7a6806b01
+ 	github.com/klauspost/compress v1.16.3
+diff -ruN -x .git a/go.sum b/go.sum
+--- a/go.sum	2026-12-27 11:24:46.532567002 +0000
++++ b/go.sum	2026-12-27 12:03:45.503959753 +0000
+@@ -49,8 +49,6 @@
+ github.com/gilbertchen/goamz v0.0.0-20170712012135-eada9f4e8cc2/go.mod h1:AoxJeh8meXUrSWBLiq9BJvYMd9RAAGgEUU0gSkNedRY=
+ github.com/gilbertchen/gopass v0.0.0-20170109162249-bf9dde6d0d2c h1:0SR0aXvil/eQReU0olxp/j04B+Y/47fjDMotIxaAgKo=
+ github.com/gilbertchen/gopass v0.0.0-20170109162249-bf9dde6d0d2c/go.mod h1:HDsXH7AAfDsfYYX0te4zsNbnwVvZ2RtLEOCjN4y84jw=
+-github.com/gilbertchen/highwayhash v0.0.0-20221109044721-eeab1f4799d8 h1:ijgl4Y+OKCIFiCPk/Rf9tb6PrarVqitu5TynpyCmRK0=
+-github.com/gilbertchen/highwayhash v0.0.0-20221109044721-eeab1f4799d8/go.mod h1:0lQcVva56+L1PuUFXLOsJ6arJQaU0baIH8q+IegeBhg=
+ github.com/gilbertchen/keyring v0.0.0-20221004152639-1661cbebc508 h1:SqTyk5KkNXp7zTdTttIZSDcTrL5uau4K/2OpKvgBZVI=
+ github.com/gilbertchen/keyring v0.0.0-20221004152639-1661cbebc508/go.mod h1:w/pisxUZezf2XzU9Ewjphcf6q1mZtOzKPHhJiuc8cag=
+ github.com/gilbertchen/xattr v0.0.0-20160926155429-68e7a6806b01 h1:LqwS9qL6SrDkp0g0iwUkETrDdtB9gTKaIbSn9imUq5o=
+diff -ruN -x .git a/integration_tests/copy_test.sh b/integration_tests/copy_test.sh
+--- a/integration_tests/copy_test.sh	2026-12-27 11:24:46.536567094 +0000
++++ b/integration_tests/copy_test.sh	2026-12-27 11:24:47.000577912 +0000
+@@ -1,4 +1,5 @@
+ #!/bin/bash
++set -euo pipefail
+ 
+ 
+ . ./test_functions.sh
+diff -ruN -x .git a/integration_tests/fixed_test.sh b/integration_tests/fixed_test.sh
+--- a/integration_tests/fixed_test.sh	2026-12-27 11:24:46.536567094 +0000
++++ b/integration_tests/fixed_test.sh	2026-12-27 11:24:47.000577912 +0000
+@@ -1,4 +1,5 @@
+ #!/bin/bash
++set -euo pipefail
+ 
+ # Sanity test for the fixed-size chunking algorithm
+ 
+diff -ruN -x .git a/integration_tests/resume_test.sh b/integration_tests/resume_test.sh
+--- a/integration_tests/resume_test.sh	2026-12-27 11:24:46.536567094 +0000
++++ b/integration_tests/resume_test.sh	2026-12-27 11:24:47.000577912 +0000
+@@ -1,4 +1,5 @@
+ #!/bin/bash
++set -euo pipefail
+ 
+ 
+ . ./test_functions.sh
+@@ -9,28 +10,28 @@
+ ${DUPLICACY} init integration-tests $TEST_STORAGE -c  4 
+ 
+ # Create 10 small files
+-add_file file1 20
+-add_file file2 20
+-rm file3; touch file3
+-add_file file4 20
++add_file file1 200
++add_file file2 200
++rm -f file3; touch file3
++add_file file4 200
+ chmod u-r file4
+-add_file file5 20
+-add_file file6 20
+-add_file file7 20
+-add_file file8 20
+-add_file file9 20
+-add_file file10 20
++add_file file5 200
++add_file file6 200
++add_file file7 200
++add_file file8 200
++add_file file9 200
++add_file file10 200
+ 
+ # Fail at the 10th chunk
+-env DUPLICACY_FAIL_CHUNK=10 ${DUPLICACY} backup
++if env DUPLICACY_FAIL_CHUNK=10 "${DUPLICACY}" backup; then echo 'expected failure' >&2; exit 1; fi
+ 
+ # Try it again to test the multiple-resume case
+-env DUPLICACY_FAIL_CHUNK=5 ${DUPLICACY} backup
++if env DUPLICACY_FAIL_CHUNK=5 "${DUPLICACY}" backup; then echo 'expected failure' >&2; exit 1; fi
+ add_file file1 20
+ add_file file2 20
+ 
+ # Fail the backup before uploading the snapshot
+-env DUPLICACY_FAIL_SNAPSHOT=true ${DUPLICACY} backup
++if env DUPLICACY_FAIL_SNAPSHOT=true "${DUPLICACY}" backup; then echo 'expected failure' >&2; exit 1; fi
+ 
+ # Now complete the backup
+ ${DUPLICACY} backup
+diff -ruN -x .git a/integration_tests/sparse_test.sh b/integration_tests/sparse_test.sh
+--- a/integration_tests/sparse_test.sh	2026-12-27 11:24:46.536567094 +0000
++++ b/integration_tests/sparse_test.sh	2026-12-27 11:24:47.000577912 +0000
+@@ -1,4 +1,5 @@
+ #!/bin/bash
++set -euo pipefail
+ 
+ # Testing backup and restore of sparse files
+ 
+diff -ruN -x .git a/integration_tests/test.sh b/integration_tests/test.sh
+--- a/integration_tests/test.sh	2026-12-27 11:24:46.536567094 +0000
++++ b/integration_tests/test.sh	2026-12-27 11:24:47.000577912 +0000
+@@ -1,4 +1,5 @@
+ #!/bin/bash
++set -euo pipefail
+ 
+ 
+ . ./test_functions.sh
+diff -ruN -x .git a/integration_tests/test_functions.sh b/integration_tests/test_functions.sh
+--- a/integration_tests/test_functions.sh	2026-12-27 11:24:46.536567094 +0000
++++ b/integration_tests/test_functions.sh	2026-12-27 11:24:47.000577912 +0000
+@@ -1,4 +1,5 @@
+ #!/bin/bash
++set -euo pipefail
+ 
+ get_abs_filename() {
+   # $1 : relative filename
+@@ -19,7 +20,7 @@
+ DUPLICACY=$(get_abs_filename ../duplicacy_main)
+ 
+ # Base directory where test repositories will be created
+-TEST_ZONE=$HOME/DUPLICACY_TEST_ZONE
++TEST_ZONE="${TEST_ZONE:-$HOME/DUPLICACY_TEST_ZONE}"
+ # Test Repository
+ TEST_REPO=$TEST_ZONE/TEST_REPO
+ 
+diff -ruN -x .git a/integration_tests/threaded_test.sh b/integration_tests/threaded_test.sh
+--- a/integration_tests/threaded_test.sh	2026-12-27 11:24:46.540567188 +0000
++++ b/integration_tests/threaded_test.sh	2026-12-27 11:24:47.004578005 +0000
+@@ -1,4 +1,5 @@
+ #!/bin/bash
++set -euo pipefail
+ 
+ 
+ . ./test_functions.sh
+diff -ruN -x .git a/src/duplicacy_chunk.go b/src/duplicacy_chunk.go
+--- a/src/duplicacy_chunk.go	2026-12-27 11:24:46.540567188 +0000
++++ b/src/duplicacy_chunk.go	2026-12-27 16:24:40.748360509 +0000
+@@ -26,10 +26,11 @@
+ 	"github.com/klauspost/reedsolomon"
+ 	"github.com/klauspost/compress/zstd"
+ 
+-	// This is a fork of github.com/minio/highwayhash at 1.0.1 that computes incorrect hash on
+-	// arm64 machines.  We need this fork to be able to read the chunks created by Duplicacy
+-	// CLI 3.0.1 which unfortunately relies on incorrect hashes to determine if each shard is valid.
+-	wronghighwayhash "github.com/gilbertchen/highwayhash"
++	// This computes the incorrect hashes that the arm64 builds of Duplicacy CLI 3.0.0 and
++	// 3.0.1 wrote with github.com/minio/highwayhash at 1.0.1.  We need it to be able to read
++	// their chunks, which unfortunately rely on incorrect hashes to determine if each shard
++	// is valid.
++	wronghighwayhash "github.com/gilbertchen/duplicacy/src/internal/highwayhash"
+ 
+ )
+ 
+@@ -80,6 +81,9 @@
+ 	                // encryption, where a metadata chunk is not encrypted by RSA
+ 	
+ 	isBroken bool // Indicates the chunk did not download correctly. This is only used for -persist (allowFailures) mode
++
++	// Set when the chunk could only be read thanks to a wrong highwayhash
++	hasWrongHash bool
+ }
+ 
+ // Magic word to identify a duplicacy format encrypted file, plus a version number.
+@@ -159,6 +163,7 @@
+ 	chunk.size = 0
+ 	chunk.isMetadata = false
+ 	chunk.isBroken = false
++	chunk.hasWrongHash = false
+ }
+ 
+ // Write implements the Writer interface.
+@@ -530,17 +535,15 @@
+ 			matched := bytes.Compare(hasher.Sum(nil), encryptedBuffer.Bytes()[hashOffset + i * 32: hashOffset + (i + 1) * 32]) == 0
+ 
+ 			if !matched && runtime.GOARCH == "arm64" {
+-				hasher, err := wronghighwayhash.New(hashKey)
+-				if err == nil {
+-					_, err = hasher.Write(encryptedBuffer.Bytes()[start: start + shardSize])
+-					if err == nil {
+-						matched = bytes.Compare(hasher.Sum(nil), encryptedBuffer.Bytes()[hashOffset + i * 32: hashOffset + (i + 1) * 32]) == 0
+-						if matched && !wrongHashDetected {
+-							LOG_WARN("CHUNK_ERASURECODE", "Hash for shard %d was calculated with a wrong version of highwayhash", i)
+-							wrongHashDetected = true
+-							rewriteNeeded = true
+-						}
+-					}
++				shard := encryptedBuffer.Bytes()[start : start+shardSize]
++				storedHash := encryptedBuffer.Bytes()[hashOffset+i*32 : hashOffset+(i+1)*32]
++				matched = wronghighwayhash.Matches(hashKey, shard, storedHash)
++				if matched && !wrongHashDetected {
++					LOG_WARN("CHUNK_ERASURECODE",
++						"Hash for shard %d was calculated with a wrong version of highwayhash", i)
++					wrongHashDetected = true
++					chunk.hasWrongHash = true
++					rewriteNeeded = true
+ 				}
+ 			}
+ 
+diff -ruN -x .git a/src/duplicacy_chunk_highwayhash_test.go b/src/duplicacy_chunk_highwayhash_test.go
+--- a/src/duplicacy_chunk_highwayhash_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/src/duplicacy_chunk_highwayhash_test.go	2026-12-27 11:26:36.199131619 +0000
+@@ -0,0 +1,130 @@
++package duplicacy
++
++import (
++	"bytes"
++	"runtime"
++	"strings"
++	"testing"
++
++	wronghighwayhash "github.com/gilbertchen/duplicacy/src/internal/highwayhash"
++)
++
++func TestChunk_Decrypt(t *testing.T) {
++	const dataShards, parityShards = 5, 2
++	const wrongHashWarning = "was calculated with a wrong version of highwayhash"
++	key := []byte("duplicacydefault")
++	config := CreateConfig()
++	config.HashKey = key
++	config.IDKey = key
++	config.MinimumChunkSize = 100
++	config.CompressionLevel = DEFAULT_COMPRESSION_LEVEL
++	config.DataShards = dataShards
++	config.ParityShards = parityShards
++	plainData := make([]byte, 1000)
++	for i := range plainData {
++		plainData[i] = byte(i * 7)
++	}
++	// wrongHash gives the hash of a shard under the table of wronghighwayhash.Sums with
++	// the index table: 0 for the arm64 builds of Duplicacy 3.0.1, 1 for those of 3.0.0
++	wrongHash := func(table int) func(shard []byte) []byte {
++		return func(shard []byte) []byte {
++			sums, err := wronghighwayhash.Sums(make([]byte, 32), shard)
++			if err != nil {
++				t.Fatalf("Failed to compute the wrong hashes: %v", err)
++			}
++			return sums[table]
++		}
++	}
++	// Only arm64 checks the wrong hashes, as upstream does
++	arm64 := runtime.GOARCH == "arm64"
++	wrongHashWarnings := 0
++	if arm64 {
++		wrongHashWarnings = 1
++	}
++	type args struct {
++		shardHash    func(shard []byte) []byte // The hash stored for each shard; nil keeps it
++		corruptShard int                       // The index of the shard to corrupt, or -1
++	}
++	tests := []struct {
++		name                  string
++		args                  args
++		wantErr               bool
++		wantRewriteNeeded     bool
++		wantWrongHashWarnings int
++		wantRecovery          bool
++	}{
++		{name: "Intact", args: args{corruptShard: -1}},
++		{name: "CorruptShard", args: args{corruptShard: 1}, wantRewriteNeeded: true,
++			wantRecovery: true},
++		{name: "WrongHash301", args: args{shardHash: wrongHash(0), corruptShard: -1},
++			wantErr: !arm64, wantRewriteNeeded: arm64, wantWrongHashWarnings: wrongHashWarnings},
++		{name: "WrongHash300", args: args{shardHash: wrongHash(1), corruptShard: -1},
++			wantErr: !arm64, wantRewriteNeeded: arm64, wantWrongHashWarnings: wrongHashWarnings},
++		{name: "WrongHash301CorruptShard", args: args{shardHash: wrongHash(0), corruptShard: 1},
++			wantErr: !arm64, wantRewriteNeeded: arm64, wantWrongHashWarnings: wrongHashWarnings,
++			wantRecovery: arm64},
++	}
++	savedLogFunction := LogFunction
++	t.Cleanup(func() { LogFunction = savedLogFunction })
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			var warnings []string
++			LogFunction = func(level int, logID string, message string) {
++				if level == WARN && logID == "CHUNK_ERASURECODE" {
++					warnings = append(warnings, message)
++				}
++			}
++			chunk := CreateChunk(config, true)
++			chunk.Reset(true)
++			chunk.Write(plainData)
++			if err := chunk.Encrypt([]byte(""), "", false); err != nil {
++				t.Fatalf("Failed to encrypt the test data: %v", err)
++			}
++			encrypted := append([]byte(nil), chunk.GetBytes()...)
++			// The banner, the header, the hashes, the shards and the header again
++			shards := dataShards + parityShards
++			hashOffset := len(ERASURE_CODING_BANNER) + 14
++			dataOffset := hashOffset + shards*32
++			shardSize := (len(encrypted) - dataOffset - 14) / shards
++			for i := 0; i < shards && tt.args.shardHash != nil; i++ {
++				shard := encrypted[dataOffset+i*shardSize : dataOffset+(i+1)*shardSize]
++				copy(encrypted[hashOffset+i*32:hashOffset+(i+1)*32], tt.args.shardHash(shard))
++			}
++			if tt.args.corruptShard >= 0 {
++				encrypted[dataOffset+tt.args.corruptShard*shardSize] ^= 0xff
++			}
++			chunk.Reset(false)
++			chunk.Write(encrypted)
++			err, gotRewriteNeeded := chunk.Decrypt([]byte(""), "")
++			if (err != nil) != tt.wantErr {
++				t.Fatalf("Chunk.Decrypt() error = %v, wantErr %v", err, tt.wantErr)
++			}
++			if gotRewriteNeeded != tt.wantRewriteNeeded {
++				t.Errorf("Chunk.Decrypt() rewriteNeeded = %v, want %v", gotRewriteNeeded,
++					tt.wantRewriteNeeded)
++			}
++			gotWrongHashWarnings, gotRecovery := 0, false
++			for _, warning := range warnings {
++				if strings.Contains(warning, wrongHashWarning) {
++					gotWrongHashWarnings++
++					if warning != "Hash for shard 0 "+wrongHashWarning {
++						t.Errorf("Unexpected warning %q", warning)
++					}
++				}
++				if strings.HasPrefix(warning, "Recovering ") {
++					gotRecovery = true
++				}
++			}
++			if gotWrongHashWarnings != tt.wantWrongHashWarnings {
++				t.Errorf("%d warnings of a wrong highwayhash, want %d: %q", gotWrongHashWarnings,
++					tt.wantWrongHashWarnings, warnings)
++			}
++			if gotRecovery != tt.wantRecovery {
++				t.Errorf("Recovery = %v, want %v: %q", gotRecovery, tt.wantRecovery, warnings)
++			}
++			if !tt.wantErr && !bytes.Equal(chunk.GetBytes(), plainData) {
++				t.Errorf("The decrypted data differ from the original data")
++			}
++		})
++	}
++}
+diff -ruN -x .git a/src/duplicacy_chunkoperator_test.go b/src/duplicacy_chunkoperator_test.go
+--- a/src/duplicacy_chunkoperator_test.go	2026-12-27 11:24:46.544567281 +0000
++++ b/src/duplicacy_chunkoperator_test.go	2026-12-27 11:24:47.004578005 +0000
+@@ -19,7 +19,13 @@
+ 
+ 	rand.Seed(time.Now().UnixNano())
+ 	setTestingT(t)
+-	SetLoggingLevel(DEBUG)
++	// INFO instead of the upstream DEBUG keeps CI logs readable: the logging level is
++	// global, so DEBUG here leaked TRACE and DEBUG output into every later test.
++	// Switch back to DEBUG when investigating a failure of this test.
++	// Alternative: keep DEBUG and add "defer SetLoggingLevel(INFO)" right after it,
++	// which stops the leak into other tests but keeps the per-chunk DEBUG and TRACE
++	// output of this test.
++	SetLoggingLevel(INFO)
+ 
+ 	defer func() {
+ 		if r := recover(); r != nil {
+diff -ruN -x .git a/src/duplicacy_entry_test.go b/src/duplicacy_entry_test.go
+--- a/src/duplicacy_entry_test.go	2026-12-27 11:24:46.544567281 +0000
++++ b/src/duplicacy_entry_test.go	2026-12-27 11:24:47.004578005 +0000
+@@ -16,7 +16,7 @@
+ 	"bytes"
+ 	"encoding/json"
+ 
+-	"github.com/gilbertchen/xattr"
++	"github.com/pkg/xattr"
+     "github.com/vmihailenco/msgpack"
+ )
+ 
+@@ -273,7 +273,13 @@
+ 	for _, file := range DATA {
+ 		fullPath := filepath.Join(testDir, file)
+ 		if strings.Contains(file, "exclude") {
+-			xattr.Setxattr(fullPath, "com.apple.metadata:com_apple_backup_excludeItem", []byte("com.apple.backupd"))
++			name := "com.apple.metadata:com_apple_backup_excludeItem"
++			if runtime.GOOS == "linux" {
++				name = "user.duplicacy_exclude"
++			}
++			if err := xattr.Set(fullPath, name, []byte("com.apple.backupd")); err != nil {
++				t.Fatalf("Failed to set the exclude attribute on %s: %v", fullPath, err)
++			}
+ 		}
+ 	}
+ 
+diff -ruN -x .git a/src/duplicacy_snapshotmanager.go b/src/duplicacy_snapshotmanager.go
+--- a/src/duplicacy_snapshotmanager.go	2026-12-27 11:24:46.552567468 +0000
++++ b/src/duplicacy_snapshotmanager.go	2026-12-27 16:24:40.756360706 +0000
+@@ -1104,7 +1104,10 @@
+ 					chunkID := manager.config.GetChunkIDFromHash(chunkHashes[chunkIndex])
+ 					verifiedChunksLock.Lock()
+ 					now := time.Now().Unix()
+-					verifiedChunks[chunkID] = now
++					// Not verified with a wrong hash, so that -rewrite reads the chunk again
++					if !chunk.hasWrongHash {
++						verifiedChunks[chunkID] = now
++					}
+ 					if now > lastSaveTime + 5 * 60 {
+ 						lastSaveTime = now
+ 						verifiedChunksLock.Unlock()
+@@ -2693,6 +2696,11 @@
+ 		manager.config.PutChunk(newChunk)
+ 	}
+ 
++	// Not cached with a wrong hash, so that -rewrite reads the file from the storage
++	if manager.fileChunk.hasWrongHash {
++		return manager.fileChunk.GetBytes()
++	}
++
+ 	err = manager.snapshotCache.UploadFile(0, path, manager.fileChunk.GetBytes())
+ 	if err != nil {
+ 		LOG_WARN("DOWNLOAD_FILE_CACHE", "Failed to add the file %s to the snapshot cache: %v", path, err)
+diff -ruN -x .git a/src/duplicacy_utils_linux.go b/src/duplicacy_utils_linux.go
+--- a/src/duplicacy_utils_linux.go	2026-12-27 11:24:46.552567468 +0000
++++ b/src/duplicacy_utils_linux.go	2026-12-27 11:24:47.004578005 +0000
+@@ -8,6 +8,6 @@
+ )
+ 
+ func excludedByAttribute(attirbutes map[string][]byte) bool {
+-	_, ok := attirbutes["duplicacy_exclude"]
++	_, ok := attirbutes["user.duplicacy_exclude"]
+ 	return ok
+ }
+diff -ruN -x .git a/src/internal/highwayhash/LICENSE b/src/internal/highwayhash/LICENSE
+--- a/src/internal/highwayhash/LICENSE	1970-01-01 00:00:00.000000000 +0000
++++ b/src/internal/highwayhash/LICENSE	2026-12-27 12:03:33.523652052 +0000
+@@ -0,0 +1,202 @@
++
++                                 Apache License
++                           Version 2.0, January 2004
++                        http://www.apache.org/licenses/
++
++   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
++
++   1. Definitions.
++
++      "License" shall mean the terms and conditions for use, reproduction,
++      and distribution as defined by Sections 1 through 9 of this document.
++
++      "Licensor" shall mean the copyright owner or entity authorized by
++      the copyright owner that is granting the License.
++
++      "Legal Entity" shall mean the union of the acting entity and all
++      other entities that control, are controlled by, or are under common
++      control with that entity. For the purposes of this definition,
++      "control" means (i) the power, direct or indirect, to cause the
++      direction or management of such entity, whether by contract or
++      otherwise, or (ii) ownership of fifty percent (50%) or more of the
++      outstanding shares, or (iii) beneficial ownership of such entity.
++
++      "You" (or "Your") shall mean an individual or Legal Entity
++      exercising permissions granted by this License.
++
++      "Source" form shall mean the preferred form for making modifications,
++      including but not limited to software source code, documentation
++      source, and configuration files.
++
++      "Object" form shall mean any form resulting from mechanical
++      transformation or translation of a Source form, including but
++      not limited to compiled object code, generated documentation,
++      and conversions to other media types.
++
++      "Work" shall mean the work of authorship, whether in Source or
++      Object form, made available under the License, as indicated by a
++      copyright notice that is included in or attached to the work
++      (an example is provided in the Appendix below).
++
++      "Derivative Works" shall mean any work, whether in Source or Object
++      form, that is based on (or derived from) the Work and for which the
++      editorial revisions, annotations, elaborations, or other modifications
++      represent, as a whole, an original work of authorship. For the purposes
++      of this License, Derivative Works shall not include works that remain
++      separable from, or merely link (or bind by name) to the interfaces of,
++      the Work and Derivative Works thereof.
++
++      "Contribution" shall mean any work of authorship, including
++      the original version of the Work and any modifications or additions
++      to that Work or Derivative Works thereof, that is intentionally
++      submitted to Licensor for inclusion in the Work by the copyright owner
++      or by an individual or Legal Entity authorized to submit on behalf of
++      the copyright owner. For the purposes of this definition, "submitted"
++      means any form of electronic, verbal, or written communication sent
++      to the Licensor or its representatives, including but not limited to
++      communication on electronic mailing lists, source code control systems,
++      and issue tracking systems that are managed by, or on behalf of, the
++      Licensor for the purpose of discussing and improving the Work, but
++      excluding communication that is conspicuously marked or otherwise
++      designated in writing by the copyright owner as "Not a Contribution."
++
++      "Contributor" shall mean Licensor and any individual or Legal Entity
++      on behalf of whom a Contribution has been received by Licensor and
++      subsequently incorporated within the Work.
++
++   2. Grant of Copyright License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      copyright license to reproduce, prepare Derivative Works of,
++      publicly display, publicly perform, sublicense, and distribute the
++      Work and such Derivative Works in Source or Object form.
++
++   3. Grant of Patent License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      (except as stated in this section) patent license to make, have made,
++      use, offer to sell, sell, import, and otherwise transfer the Work,
++      where such license applies only to those patent claims licensable
++      by such Contributor that are necessarily infringed by their
++      Contribution(s) alone or by combination of their Contribution(s)
++      with the Work to which such Contribution(s) was submitted. If You
++      institute patent litigation against any entity (including a
++      cross-claim or counterclaim in a lawsuit) alleging that the Work
++      or a Contribution incorporated within the Work constitutes direct
++      or contributory patent infringement, then any patent licenses
++      granted to You under this License for that Work shall terminate
++      as of the date such litigation is filed.
++
++   4. Redistribution. You may reproduce and distribute copies of the
++      Work or Derivative Works thereof in any medium, with or without
++      modifications, and in Source or Object form, provided that You
++      meet the following conditions:
++
++      (a) You must give any other recipients of the Work or
++          Derivative Works a copy of this License; and
++
++      (b) You must cause any modified files to carry prominent notices
++          stating that You changed the files; and
++
++      (c) You must retain, in the Source form of any Derivative Works
++          that You distribute, all copyright, patent, trademark, and
++          attribution notices from the Source form of the Work,
++          excluding those notices that do not pertain to any part of
++          the Derivative Works; and
++
++      (d) If the Work includes a "NOTICE" text file as part of its
++          distribution, then any Derivative Works that You distribute must
++          include a readable copy of the attribution notices contained
++          within such NOTICE file, excluding those notices that do not
++          pertain to any part of the Derivative Works, in at least one
++          of the following places: within a NOTICE text file distributed
++          as part of the Derivative Works; within the Source form or
++          documentation, if provided along with the Derivative Works; or,
++          within a display generated by the Derivative Works, if and
++          wherever such third-party notices normally appear. The contents
++          of the NOTICE file are for informational purposes only and
++          do not modify the License. You may add Your own attribution
++          notices within Derivative Works that You distribute, alongside
++          or as an addendum to the NOTICE text from the Work, provided
++          that such additional attribution notices cannot be construed
++          as modifying the License.
++
++      You may add Your own copyright statement to Your modifications and
++      may provide additional or different license terms and conditions
++      for use, reproduction, or distribution of Your modifications, or
++      for any such Derivative Works as a whole, provided Your use,
++      reproduction, and distribution of the Work otherwise complies with
++      the conditions stated in this License.
++
++   5. Submission of Contributions. Unless You explicitly state otherwise,
++      any Contribution intentionally submitted for inclusion in the Work
++      by You to the Licensor shall be under the terms and conditions of
++      this License, without any additional terms or conditions.
++      Notwithstanding the above, nothing herein shall supersede or modify
++      the terms of any separate license agreement you may have executed
++      with Licensor regarding such Contributions.
++
++   6. Trademarks. This License does not grant permission to use the trade
++      names, trademarks, service marks, or product names of the Licensor,
++      except as required for reasonable and customary use in describing the
++      origin of the Work and reproducing the content of the NOTICE file.
++
++   7. Disclaimer of Warranty. Unless required by applicable law or
++      agreed to in writing, Licensor provides the Work (and each
++      Contributor provides its Contributions) on an "AS IS" BASIS,
++      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
++      implied, including, without limitation, any warranties or conditions
++      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
++      PARTICULAR PURPOSE. You are solely responsible for determining the
++      appropriateness of using or redistributing the Work and assume any
++      risks associated with Your exercise of permissions under this License.
++
++   8. Limitation of Liability. In no event and under no legal theory,
++      whether in tort (including negligence), contract, or otherwise,
++      unless required by applicable law (such as deliberate and grossly
++      negligent acts) or agreed to in writing, shall any Contributor be
++      liable to You for damages, including any direct, indirect, special,
++      incidental, or consequential damages of any character arising as a
++      result of this License or out of the use or inability to use the
++      Work (including but not limited to damages for loss of goodwill,
++      work stoppage, computer failure or malfunction, or any and all
++      other commercial damages or losses), even if such Contributor
++      has been advised of the possibility of such damages.
++
++   9. Accepting Warranty or Additional Liability. While redistributing
++      the Work or Derivative Works thereof, You may choose to offer,
++      and charge a fee for, acceptance of support, warranty, indemnity,
++      or other liability obligations and/or rights consistent with this
++      License. However, in accepting such obligations, You may act only
++      on Your own behalf and on Your sole responsibility, not on behalf
++      of any other Contributor, and only if You agree to indemnify,
++      defend, and hold each Contributor harmless for any liability
++      incurred by, or claims asserted against, such Contributor by reason
++      of your accepting any such warranty or additional liability.
++
++   END OF TERMS AND CONDITIONS
++
++   APPENDIX: How to apply the Apache License to your work.
++
++      To apply the Apache License to your work, attach the following
++      boilerplate notice, with the fields enclosed by brackets "[]"
++      replaced with your own identifying information. (Don't include
++      the brackets!)  The text should be enclosed in the appropriate
++      comment syntax for the file format. We also recommend that a
++      file or class name and description of purpose be included on the
++      same "printed page" as the copyright notice for easier
++      identification within third-party archives.
++
++   Copyright [yyyy] [name of copyright owner]
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
+diff -ruN -x .git a/src/internal/highwayhash/emulation.go b/src/internal/highwayhash/emulation.go
+--- a/src/internal/highwayhash/emulation.go	1970-01-01 00:00:00.000000000 +0000
++++ b/src/internal/highwayhash/emulation.go	2026-12-27 11:25:45.081934300 +0000
+@@ -0,0 +1,171 @@
++// Copyright (c) 2017 Minio Inc. All rights reserved.
++// Use of this source code is governed by a license that can be
++// found in the LICENSE file.
++
++// This file replaces highwayhash_arm64.go and highwayhash_arm64.s of
++// github.com/gilbertchen/highwayhash v0.0.0-20221109044721-eeab1f4799d8, a copy of
++// github.com/minio/highwayhash v1.0.1 under the Apache License 2.0 of the LICENSE
++// file: it repeats their arm64 assembly in Go, with the table that the official arm64
++// binaries of Duplicacy loaded instead of the data of zipperMerge.
++
++package highwayhash
++
++import (
++	"bytes"
++	"encoding/binary"
++	"sync"
++)
++
++// The arm64 assembly of github.com/minio/highwayhash v1.0.1 loads its 48-byte table
++// from the symbol zipperMerge, which is also the name of a Go function. The Go
++// toolchains of the official arm64 binaries of Duplicacy 3.0.1 and 3.0.0 resolved it
++// to the code of that function, so these binaries hashed the shards of their chunks
++// with these bytes instead of the table.
++var tables = [...][48]byte{
++	// Duplicacy 3.0.1 for Linux and macOS and 2.7.2 for macOS: the code of zipperMerge
++	{
++		0xe0, 0x07, 0x40, 0xf9, 0x01, 0x1c, 0x70, 0x92, 0xe2, 0x0b, 0x40, 0xf9,
++		0x43, 0x1c, 0x48, 0x92, 0x04, 0x1c, 0x58, 0x92, 0x45, 0x1c, 0x50, 0x92,
++		0x84, 0x00, 0x05, 0x8b, 0x05, 0x1c, 0x68, 0x92, 0x46, 0x1c, 0x60, 0x92,
++		0xc5, 0x00, 0x05, 0x8b, 0x06, 0x1c, 0x78, 0x92, 0xe7, 0x0f, 0x40, 0xf9,
++	},
++	// Duplicacy 3.0.0 for Linux and macOS: the ABI wrapper of zipperMerge
++	{
++		0xfe, 0x0f, 0x1d, 0xf8, 0xfd, 0x83, 0x1f, 0xf8, 0xfd, 0x23, 0x00, 0xd1,
++		0xe0, 0x1f, 0x40, 0xf9, 0xe1, 0x23, 0x40, 0xf9, 0xe2, 0x27, 0x40, 0xf9,
++		0xe3, 0x2b, 0x40, 0xf9, 0x19, 0xfe, 0xff, 0x97, 0xfd, 0xfb, 0x7f, 0xa9,
++		0xff, 0xc3, 0x00, 0x91, 0xc0, 0x03, 0x5f, 0xd6, 0x00, 0x00, 0x00, 0x00,
++	},
++}
++
++// The copied highwayhash.go and finalizeGeneric call update without a table, so the
++// table of the hash being computed is a package variable, and lock keeps it for the
++// whole hash.
++var (
++	lock  sync.Mutex
++	table = &tables[0]
++)
++
++// Sums returns the HighwayHash-256 checksums of data under key with every table, in
++// the order of tables. It returns a non-nil error if the key is not 32 bytes long.
++func Sums(key, data []byte) ([][]byte, error) {
++	lock.Lock()
++	defer lock.Unlock()
++	sums := make([][]byte, 0, len(tables))
++	for i := range tables {
++		table = &tables[i]
++		hasher, err := New(key)
++		if err != nil {
++			return nil, err
++		}
++		hasher.Write(data)
++		sums = append(sums, hasher.Sum(nil))
++	}
++	return sums, nil
++}
++
++// Matches reports whether sum is the checksum of data under key with any table.
++func Matches(key, data, sum []byte) bool {
++	sums, err := Sums(key, data)
++	if err != nil {
++		return false
++	}
++	for _, s := range sums {
++		if bytes.Equal(s, sum) {
++			return true
++		}
++	}
++	return false
++}
++
++func initialize(state *[16]uint64, key []byte) { initializeGeneric(state, key) }
++
++func finalize(out []byte, state *[16]uint64) { finalizeGeneric(out, state) }
++
++// update repeats the UPDATE macro of highwayhash_arm64.s for each 32-byte block of msg,
++// with the vector registers V0-V7 as 16-byte arrays and V28-V30 loaded from table.
++func update(state *[16]uint64, msg []byte) {
++	var v [8][16]byte
++	for i := range v {
++		binary.LittleEndian.PutUint64(v[i][0:], state[2*i])
++		binary.LittleEndian.PutUint64(v[i][8:], state[2*i+1])
++	}
++	var t28, t29, t30 [16]byte
++	copy(t28[:], table[0:16])
++	copy(t29[:], table[16:32])
++	copy(t30[:], table[32:48])
++	for ; len(msg) >= 32; msg = msg[32:] {
++		var m1, m2 [16]byte
++		copy(m1[:], msg[0:16])
++		copy(m2[:], msg[16:32])
++		v[2] = add2(v[2], m1)
++		v[3] = add2(v[3], m2)
++		v[2] = add2(v[2], v[4])
++		v[3] = add2(v[3], v[5])
++		v10 := tbl(t29, v[0], v[1])
++		v11 := tbl(t30, v[2], v[3])
++		v12 := umull(v11, v10, false)
++		v13 := umull(v11, v10, true)
++		v[0] = add2(v[0], v[6])
++		v[1] = add2(v[1], v[7])
++		v15 := tbl(t29, v[2], v[3])
++		v14 := tbl(t30, v[0], v[1])
++		v[4] = xor(v[4], v12)
++		v[5] = xor(v[5], v13)
++		v16 := umull(v15, v14, false)
++		v17 := umull(v15, v14, true)
++		v[0] = add2(v[0], tbl(t28, v[2]))
++		v[1] = add2(v[1], tbl(t28, v[3]))
++		v[2] = add2(v[2], tbl(t28, v[0]))
++		v[3] = add2(v[3], tbl(t28, v[1]))
++		v[6] = xor(v[6], v16)
++		v[7] = xor(v[7], v17)
++	}
++	for i := range v {
++		state[2*i] = binary.LittleEndian.Uint64(v[i][0:])
++		state[2*i+1] = binary.LittleEndian.Uint64(v[i][8:])
++	}
++}
++
++// tbl is VTBL: each byte of idx selects a byte of the registers regs taken together,
++// and an index past their end gives 0.
++func tbl(idx [16]byte, regs ...[16]byte) (r [16]byte) {
++	for i, x := range idx {
++		if int(x) < 16*len(regs) {
++			r[i] = regs[int(x)/16][int(x)%16]
++		}
++	}
++	return
++}
++
++// add2 is VADD on two 64-bit lanes.
++func add2(a, b [16]byte) (r [16]byte) {
++	for i := 0; i < 16; i += 8 {
++		sum := binary.LittleEndian.Uint64(a[i:]) + binary.LittleEndian.Uint64(b[i:])
++		binary.LittleEndian.PutUint64(r[i:], sum)
++	}
++	return
++}
++
++// xor is VEOR.
++func xor(a, b [16]byte) (r [16]byte) {
++	for i := range r {
++		r[i] = a[i] ^ b[i]
++	}
++	return
++}
++
++// umull is VUMULL of the low two 32-bit lanes of m and n or, with hi, VUMULL2 of the
++// high two, into two 64-bit lanes.
++func umull(m, n [16]byte, hi bool) (r [16]byte) {
++	o := 0
++	if hi {
++		o = 8
++	}
++	for l := 0; l < 2; l++ {
++		x := binary.LittleEndian.Uint32(m[o+4*l:])
++		y := binary.LittleEndian.Uint32(n[o+4*l:])
++		binary.LittleEndian.PutUint64(r[8*l:], uint64(x)*uint64(y))
++	}
++	return
++}
+diff -ruN -x .git a/src/internal/highwayhash/emulation_test.go b/src/internal/highwayhash/emulation_test.go
+--- a/src/internal/highwayhash/emulation_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/src/internal/highwayhash/emulation_test.go	2026-12-27 11:26:13.662603356 +0000
+@@ -0,0 +1,73 @@
++package highwayhash
++
++import (
++	"encoding/hex"
++	"testing"
++
++	minio "github.com/minio/highwayhash"
++)
++
++// The shards and their hashes are taken from chunks with erasure coding that the
++// official duplicacy_linux_arm64_3.0.1 and duplicacy_linux_arm64_3.0.0 wrote under QEMU.
++const (
++	shard301Small = "4c5a34"
++	sum301Small   = "3ca89555cbb0f56b0c848693cba34e3463ea9f2f32939885a25fc8815fdcf6d8"
++	shard301Eight = "4c5a342006000000"
++	sum301Eight   = "9de5394e902835ae034984432f076b7898e75a16369fe956a5557c0b8636d2c5"
++	shard301Large = "4c5a342039010000f158a966696c65302e62696ece000186a0ce6b30e224cd01" +
++		"a4a0d940643732656431626530626332663935643161616438643331336132383333" +
++		"62643362623136356132393463346334383331646439393966363663333461"
++	sum301Large   = "0fe7ee2bb8d1efa42b6e76d2ffd7b30f23b2e97fddd2d14c18d134b29b77a3dd"
++	shard300Small = "4c5a34"
++	sum300Small   = "72375b1ee812bb65cb2b15307ffbadd151057365bfb7873eb2e2bc1519761d18"
++	shard300Large = "4c5a342039010000f158a966696c65302e62696ece000186a0ce6b30e3cfcd01" +
++		"a4a0d940643732656431626530626332663935643161616438643331336132383333" +
++		"62643362623136356132393463346334383331646439393966363663333461"
++	sum300Large = "e7a0ca97c03d391b997b14f640fa7bc04b65cf3edc323c433c3123f488d94332"
++)
++
++func TestMatches(t *testing.T) {
++	decode := func(s string) []byte {
++		b, err := hex.DecodeString(s)
++		if err != nil {
++			t.Fatalf("Invalid hex %q: %v", s, err)
++		}
++		return b
++	}
++	key := make([]byte, 32)
++	flipped := decode(sum301Small)
++	flipped[len(flipped)-1] ^= 1
++	correct := minio.Sum(decode(shard301Large), key)
++	type args struct {
++		key  []byte
++		data []byte
++		sum  []byte
++	}
++	tests := []struct {
++		name string
++		args args
++		want bool
++	}{
++		{name: "Duplicacy301Small", args: args{key, decode(shard301Small), decode(sum301Small)},
++			want: true},
++		{name: "Duplicacy301Eight", args: args{key, decode(shard301Eight), decode(sum301Eight)},
++			want: true},
++		{name: "Duplicacy301Large", args: args{key, decode(shard301Large), decode(sum301Large)},
++			want: true},
++		{name: "Duplicacy300Small", args: args{key, decode(shard300Small), decode(sum300Small)},
++			want: true},
++		{name: "Duplicacy300Large", args: args{key, decode(shard300Large), decode(sum300Large)},
++			want: true},
++		{name: "WrongSum", args: args{key, decode(shard301Small), flipped}, want: false},
++		{name: "CorrectSum", args: args{key, decode(shard301Large), correct[:]}, want: false},
++		{name: "ShortKey", args: args{key[:31], decode(shard301Small), decode(sum301Small)},
++			want: false},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			if got := Matches(tt.args.key, tt.args.data, tt.args.sum); got != tt.want {
++				t.Errorf("Matches() = %v, want %v", got, tt.want)
++			}
++		})
++	}
++}
+diff -ruN -x .git a/src/internal/highwayhash/highwayhash.go b/src/internal/highwayhash/highwayhash.go
+--- a/src/internal/highwayhash/highwayhash.go	1970-01-01 00:00:00.000000000 +0000
++++ b/src/internal/highwayhash/highwayhash.go	2026-12-27 12:03:33.527652155 +0000
+@@ -0,0 +1,225 @@
++// Copyright (c) 2017 Minio Inc. All rights reserved.
++// Use of this source code is governed by a license that can be
++// found in the LICENSE file.
++
++// Package highwayhash implements the pseudo-random-function (PRF) HighwayHash.
++// HighwayHash is a fast hash function designed to defend hash-flooding attacks
++// or to authenticate short-lived messages.
++//
++// HighwayHash is not a general purpose cryptographic hash function and does not
++// provide (strong) collision resistance.
++package highwayhash
++
++import (
++	"encoding/binary"
++	"errors"
++	"hash"
++)
++
++const (
++	// Size is the size of HighwayHash-256 checksum in bytes.
++	Size = 32
++	// Size128 is the size of HighwayHash-128 checksum in bytes.
++	Size128 = 16
++	// Size64 is the size of HighwayHash-64 checksum in bytes.
++	Size64 = 8
++)
++
++var errKeySize = errors.New("highwayhash: invalid key size")
++
++// New returns a hash.Hash computing the HighwayHash-256 checksum.
++// It returns a non-nil error if the key is not 32 bytes long.
++func New(key []byte) (hash.Hash, error) {
++	if len(key) != Size {
++		return nil, errKeySize
++	}
++	h := &digest{size: Size}
++	copy(h.key[:], key)
++	h.Reset()
++	return h, nil
++}
++
++// New128 returns a hash.Hash computing the HighwayHash-128 checksum.
++// It returns a non-nil error if the key is not 32 bytes long.
++func New128(key []byte) (hash.Hash, error) {
++	if len(key) != Size {
++		return nil, errKeySize
++	}
++	h := &digest{size: Size128}
++	copy(h.key[:], key)
++	h.Reset()
++	return h, nil
++}
++
++// New64 returns a hash.Hash computing the HighwayHash-64 checksum.
++// It returns a non-nil error if the key is not 32 bytes long.
++func New64(key []byte) (hash.Hash64, error) {
++	if len(key) != Size {
++		return nil, errKeySize
++	}
++	h := new(digest64)
++	h.size = Size64
++	copy(h.key[:], key)
++	h.Reset()
++	return h, nil
++}
++
++// Sum computes the HighwayHash-256 checksum of data.
++// It panics if the key is not 32 bytes long.
++func Sum(data, key []byte) [Size]byte {
++	if len(key) != Size {
++		panic(errKeySize)
++	}
++	var state [16]uint64
++	initialize(&state, key)
++	if n := len(data) & (^(Size - 1)); n > 0 {
++		update(&state, data[:n])
++		data = data[n:]
++	}
++	if len(data) > 0 {
++		var block [Size]byte
++		offset := copy(block[:], data)
++		hashBuffer(&state, &block, offset)
++	}
++	var hash [Size]byte
++	finalize(hash[:], &state)
++	return hash
++}
++
++// Sum128 computes the HighwayHash-128 checksum of data.
++// It panics if the key is not 32 bytes long.
++func Sum128(data, key []byte) [Size128]byte {
++	if len(key) != Size {
++		panic(errKeySize)
++	}
++	var state [16]uint64
++	initialize(&state, key)
++	if n := len(data) & (^(Size - 1)); n > 0 {
++		update(&state, data[:n])
++		data = data[n:]
++	}
++	if len(data) > 0 {
++		var block [Size]byte
++		offset := copy(block[:], data)
++		hashBuffer(&state, &block, offset)
++	}
++	var hash [Size128]byte
++	finalize(hash[:], &state)
++	return hash
++}
++
++// Sum64 computes the HighwayHash-64 checksum of data.
++// It panics if the key is not 32 bytes long.
++func Sum64(data, key []byte) uint64 {
++	if len(key) != Size {
++		panic(errKeySize)
++	}
++	var state [16]uint64
++	initialize(&state, key)
++	if n := len(data) & (^(Size - 1)); n > 0 {
++		update(&state, data[:n])
++		data = data[n:]
++	}
++	if len(data) > 0 {
++		var block [Size]byte
++		offset := copy(block[:], data)
++		hashBuffer(&state, &block, offset)
++	}
++	var hash [Size64]byte
++	finalize(hash[:], &state)
++	return binary.LittleEndian.Uint64(hash[:])
++}
++
++type digest64 struct{ digest }
++
++func (d *digest64) Sum64() uint64 {
++	state := d.state
++	if d.offset > 0 {
++		hashBuffer(&state, &d.buffer, d.offset)
++	}
++	var hash [8]byte
++	finalize(hash[:], &state)
++	return binary.LittleEndian.Uint64(hash[:])
++}
++
++type digest struct {
++	state [16]uint64 // v0 | v1 | mul0 | mul1
++
++	key, buffer [Size]byte
++	offset      int
++
++	size int
++}
++
++func (d *digest) Size() int { return d.size }
++
++func (d *digest) BlockSize() int { return Size }
++
++func (d *digest) Reset() {
++	initialize(&d.state, d.key[:])
++	d.offset = 0
++}
++
++func (d *digest) Write(p []byte) (n int, err error) {
++	n = len(p)
++	if d.offset > 0 {
++		remaining := Size - d.offset
++		if n < remaining {
++			d.offset += copy(d.buffer[d.offset:], p)
++			return
++		}
++		copy(d.buffer[d.offset:], p[:remaining])
++		update(&d.state, d.buffer[:])
++		p = p[remaining:]
++		d.offset = 0
++	}
++	if nn := len(p) & (^(Size - 1)); nn > 0 {
++		update(&d.state, p[:nn])
++		p = p[nn:]
++	}
++	if len(p) > 0 {
++		d.offset = copy(d.buffer[d.offset:], p)
++	}
++	return
++}
++
++func (d *digest) Sum(b []byte) []byte {
++	state := d.state
++	if d.offset > 0 {
++		hashBuffer(&state, &d.buffer, d.offset)
++	}
++	var hash [Size]byte
++	finalize(hash[:d.size], &state)
++	return append(b, hash[:d.size]...)
++}
++
++func hashBuffer(state *[16]uint64, buffer *[32]byte, offset int) {
++	var block [Size]byte
++	mod32 := (uint64(offset) << 32) + uint64(offset)
++	for i := range state[:4] {
++		state[i] += mod32
++	}
++	for i := range state[4:8] {
++		t0 := uint32(state[i+4])
++		t0 = (t0 << uint(offset)) | (t0 >> uint(32-offset))
++
++		t1 := uint32(state[i+4] >> 32)
++		t1 = (t1 << uint(offset)) | (t1 >> uint(32-offset))
++
++		state[i+4] = (uint64(t1) << 32) | uint64(t0)
++	}
++
++	mod4 := offset & 3
++	remain := offset - mod4
++
++	copy(block[:], buffer[:remain])
++	if offset >= 16 {
++		copy(block[28:], buffer[offset-4:])
++	} else if mod4 != 0 {
++		last := uint32(buffer[remain])
++		last += uint32(buffer[remain+mod4>>1]) << 8
++		last += uint32(buffer[offset-1]) << 16
++		binary.LittleEndian.PutUint32(block[16:], last)
++	}
++	update(state, block[:])
++}
+diff -ruN -x .git a/src/internal/highwayhash/highwayhash_generic.go b/src/internal/highwayhash/highwayhash_generic.go
+--- a/src/internal/highwayhash/highwayhash_generic.go	1970-01-01 00:00:00.000000000 +0000
++++ b/src/internal/highwayhash/highwayhash_generic.go	2026-12-27 12:03:33.531652257 +0000
+@@ -0,0 +1,161 @@
++// Copyright (c) 2017 Minio Inc. All rights reserved.
++// Use of this source code is governed by a license that can be
++// found in the LICENSE file.
++
++package highwayhash
++
++import (
++	"encoding/binary"
++)
++
++const (
++	v0   = 0
++	v1   = 4
++	mul0 = 8
++	mul1 = 12
++)
++
++var (
++	init0 = [4]uint64{0xdbe6d5d5fe4cce2f, 0xa4093822299f31d0, 0x13198a2e03707344, 0x243f6a8885a308d3}
++	init1 = [4]uint64{0x3bd39e10cb0ef593, 0xc0acf169b5f18a8c, 0xbe5466cf34e90c6c, 0x452821e638d01377}
++)
++
++func initializeGeneric(state *[16]uint64, k []byte) {
++	var key [4]uint64
++
++	key[0] = binary.LittleEndian.Uint64(k[0:])
++	key[1] = binary.LittleEndian.Uint64(k[8:])
++	key[2] = binary.LittleEndian.Uint64(k[16:])
++	key[3] = binary.LittleEndian.Uint64(k[24:])
++
++	copy(state[mul0:], init0[:])
++	copy(state[mul1:], init1[:])
++
++	for i, k := range key {
++		state[v0+i] = init0[i] ^ k
++	}
++
++	key[0] = key[0]>>32 | key[0]<<32
++	key[1] = key[1]>>32 | key[1]<<32
++	key[2] = key[2]>>32 | key[2]<<32
++	key[3] = key[3]>>32 | key[3]<<32
++
++	for i, k := range key {
++		state[v1+i] = init1[i] ^ k
++	}
++}
++
++func updateGeneric(state *[16]uint64, msg []byte) {
++	for len(msg) > 0 {
++		// add message
++		state[v1+0] += binary.LittleEndian.Uint64(msg)
++		state[v1+1] += binary.LittleEndian.Uint64(msg[8:])
++		state[v1+2] += binary.LittleEndian.Uint64(msg[16:])
++		state[v1+3] += binary.LittleEndian.Uint64(msg[24:])
++
++		// v1 += mul0
++		state[v1+0] += state[mul0+0]
++		state[v1+1] += state[mul0+1]
++		state[v1+2] += state[mul0+2]
++		state[v1+3] += state[mul0+3]
++
++		state[mul0+0] ^= uint64(uint32(state[v1+0])) * (state[v0+0] >> 32)
++		state[mul0+1] ^= uint64(uint32(state[v1+1])) * (state[v0+1] >> 32)
++		state[mul0+2] ^= uint64(uint32(state[v1+2])) * (state[v0+2] >> 32)
++		state[mul0+3] ^= uint64(uint32(state[v1+3])) * (state[v0+3] >> 32)
++
++		// v0 += mul1
++		state[v0+0] += state[mul1+0]
++		state[v0+1] += state[mul1+1]
++		state[v0+2] += state[mul1+2]
++		state[v0+3] += state[mul1+3]
++
++		state[mul1+0] ^= uint64(uint32(state[v0+0])) * (state[v1+0] >> 32)
++		state[mul1+1] ^= uint64(uint32(state[v0+1])) * (state[v1+1] >> 32)
++		state[mul1+2] ^= uint64(uint32(state[v0+2])) * (state[v1+2] >> 32)
++		state[mul1+3] ^= uint64(uint32(state[v0+3])) * (state[v1+3] >> 32)
++
++		zipperMerge(state[v1+0], state[v1+1], &state[v0+0], &state[v0+1])
++		zipperMerge(state[v1+2], state[v1+3], &state[v0+2], &state[v0+3])
++
++		zipperMerge(state[v0+0], state[v0+1], &state[v1+0], &state[v1+1])
++		zipperMerge(state[v0+2], state[v0+3], &state[v1+2], &state[v1+3])
++		msg = msg[32:]
++	}
++}
++
++func finalizeGeneric(out []byte, state *[16]uint64) {
++	var perm [4]uint64
++	var tmp [32]byte
++	runs := 4
++	if len(out) == 16 {
++		runs = 6
++	} else if len(out) == 32 {
++		runs = 10
++	}
++	for i := 0; i < runs; i++ {
++		perm[0] = state[v0+2]>>32 | state[v0+2]<<32
++		perm[1] = state[v0+3]>>32 | state[v0+3]<<32
++		perm[2] = state[v0+0]>>32 | state[v0+0]<<32
++		perm[3] = state[v0+1]>>32 | state[v0+1]<<32
++
++		binary.LittleEndian.PutUint64(tmp[0:], perm[0])
++		binary.LittleEndian.PutUint64(tmp[8:], perm[1])
++		binary.LittleEndian.PutUint64(tmp[16:], perm[2])
++		binary.LittleEndian.PutUint64(tmp[24:], perm[3])
++
++		update(state, tmp[:])
++	}
++
++	switch len(out) {
++	case 8:
++		binary.LittleEndian.PutUint64(out, state[v0+0]+state[v1+0]+state[mul0+0]+state[mul1+0])
++	case 16:
++		binary.LittleEndian.PutUint64(out, state[v0+0]+state[v1+2]+state[mul0+0]+state[mul1+2])
++		binary.LittleEndian.PutUint64(out[8:], state[v0+1]+state[v1+3]+state[mul0+1]+state[mul1+3])
++	case 32:
++		h0, h1 := reduceMod(state[v0+0]+state[mul0+0], state[v0+1]+state[mul0+1], state[v1+0]+state[mul1+0], state[v1+1]+state[mul1+1])
++		binary.LittleEndian.PutUint64(out[0:], h0)
++		binary.LittleEndian.PutUint64(out[8:], h1)
++
++		h0, h1 = reduceMod(state[v0+2]+state[mul0+2], state[v0+3]+state[mul0+3], state[v1+2]+state[mul1+2], state[v1+3]+state[mul1+3])
++		binary.LittleEndian.PutUint64(out[16:], h0)
++		binary.LittleEndian.PutUint64(out[24:], h1)
++	}
++}
++
++func zipperMerge(v0, v1 uint64, d0, d1 *uint64) {
++	m0 := v0 & (0xFF << (2 * 8))
++	m1 := (v1 & (0xFF << (7 * 8))) >> 8
++	m2 := ((v0 & (0xFF << (5 * 8))) + (v1 & (0xFF << (6 * 8)))) >> 16
++	m3 := ((v0 & (0xFF << (3 * 8))) + (v1 & (0xFF << (4 * 8)))) >> 24
++	m4 := (v0 & (0xFF << (1 * 8))) << 32
++	m5 := v0 << 56
++
++	*d0 += m0 + m1 + m2 + m3 + m4 + m5
++
++	m0 = (v0 & (0xFF << (7 * 8))) + (v1 & (0xFF << (2 * 8)))
++	m1 = (v0 & (0xFF << (6 * 8))) >> 8
++	m2 = (v1 & (0xFF << (5 * 8))) >> 16
++	m3 = ((v1 & (0xFF << (3 * 8))) + (v0 & (0xFF << (4 * 8)))) >> 24
++	m4 = (v1 & 0xFF) << 48
++	m5 = (v1 & (0xFF << (1 * 8))) << 24
++
++	*d1 += m3 + m2 + m5 + m1 + m4 + m0
++}
++
++// reduce v = [v0, v1, v2, v3] mod the irreducible polynomial x^128 + x^2 + x
++func reduceMod(v0, v1, v2, v3 uint64) (r0, r1 uint64) {
++	v3 &= 0x3FFFFFFFFFFFFFFF
++
++	r0, r1 = v2, v3
++
++	v3 = (v3 << 1) | (v2 >> (64 - 1))
++	v2 <<= 1
++	r1 = (r1 << 2) | (r0 >> (64 - 2))
++	r0 <<= 2
++
++	r0 ^= v0 ^ v2
++	r1 ^= v1 ^ v3
++	return
++}
