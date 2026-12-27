@@ -559,6 +559,8 @@ function dump (s: AnyStand): void {
   console.log('PARENT FILE:', s.parentText().slice(-3000))
   console.log('PEER EVENTS:', JSON.stringify(jsonLines(s.peerLog)).slice(0, 3000))
   console.log('RPC LOG:', JSON.stringify(jsonLines(s.rpcFile)).slice(-3000))
+  const settle = jsonLines(`${s.audit}.settle.jsonl`)
+  if (settle.length > 0) console.log('SETTLE LOG:', JSON.stringify(settle).slice(-3000))
   console.log('LOG:', s.logText().split('\n').filter((line) => !line.includes('incoming request') &&
     !line.includes('request completed')).join('\n').slice(-3000))
 }

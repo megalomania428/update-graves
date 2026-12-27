@@ -100,7 +100,7 @@ stand_tarball() {
   printf '%s\n' "${found[0]}"
 }
 stand_main() {
-  local batch=all record='' plan='' selectors=() files=() number=0 failed=0 start
+  local batch=all record='' plan='' selectors=() files=() number=0 failed=() start
   STAND_DIR="$1/stand"
   STAND_ROOT="${1%/sources/*}"
   shift
@@ -165,7 +165,7 @@ stand_main() {
     local done_file="${stand_work}/runs/${index}/done" file seconds rc
     if [[ ! -f "${done_file}" ]]; then
       echo "FAIL ${files[index - 1]}: no result"
-      failed=1
+      failed+=("${files[index - 1]}")
       continue
     fi
     IFS=$'\t' read -r file seconds rc <"${done_file}"
@@ -174,7 +174,7 @@ stand_main() {
       printf '%s\t%s\n' "${file}" "${seconds}" >>"${stand_work}/durations.tsv"
     else
       echo "FAIL ${file} ${seconds} s rc=${rc}, log above"
-      failed=1
+      failed+=("${file}")
     fi
   done
   if [[ -n "${record}" ]]; then
@@ -182,8 +182,10 @@ stand_main() {
       record "${STAND_DIR}" "${stand_work}/durations.tsv"
   fi
   echo "stand: ${number} scenarios in $(($(date +%s) - start)) s"
-  if [[ "${failed}" != 0 ]]; then
-    stand_fail "failed, logs in ${stand_work}/runs"
+  if [[ "${#failed[@]}" != 0 ]]; then
+    # The work directory is gone with a CI job, so the logs to read are the printed ones.
+    stand_fail "failed: ${failed[*]}; their logs are in the «FAIL … log:» blocks above" \
+      "and, for a local run, in ${stand_work}/runs"
   fi
   if [[ "${STAND_KEEP:-}" != 1 ]]; then
     rm -rf "${stand_work}"

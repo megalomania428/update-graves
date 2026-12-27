@@ -33,8 +33,10 @@ void test('a child stopped inside the settle delay tells the parent once', async
     const stopped = await s.web('POST', `/api/sessions/${String(child.id)}/stop`, { cwd: s.work })
     assert.equal(stopped.status, 200)
     assert.ok(!settleEvents(s).includes('settle-fired'), 'the stop came while the settle timer was held')
-    assert.equal(notices(s).length, 0, 'the stop answered before the parent heard of the child')
     const answer = await waitFor('the parent to be told', () => notices(s)[0], 30_000)
+    // The close does not wait for its notice, which can reach the parent before the
+    // response of the stop; the held timer shows that the notice is the one of the stop.
+    assert.ok(!settleEvents(s).includes('settle-fired'), 'the stop told the parent')
     const text = String(answer.content[0].text)
     assert.match(text, /stopped working \(idle\)/)
     assert.match(text, /--- SUBSESSION REPORT:/)
