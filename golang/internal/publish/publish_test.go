@@ -4,13 +4,16 @@ package publish
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	ci "github.com/megalomania428/go-lib-ci"
 	"github.com/megalomania428/update-graves/golang/internal/manifest"
@@ -89,6 +92,28 @@ func TestPublisher_Destinations(t *testing.T) {
 		t.Fatal("repository format")
 	}
 }
+
+// stubGitHubClient points new clients at a test server and keeps retry pauses short.
+func stubGitHubClient(t *testing.T, url string) {
+	t.Helper()
+	original := newGitHubClient
+	newGitHubClient = func(opts ...ci.GitHubOption) (*ci.GitHubClient, error) {
+		return ci.NewGitHubClient(
+			append(
+				opts,
+				ci.WithGitHubAPIBaseURL(url),
+				ci.WithGitHubUploadBaseURL(url),
+				ci.WithGitHubNoProgressBar(true),
+				ci.WithGitHubBackoff(ci.BackoffOptions{
+					MaxRetriesTime: -1,
+					BackoffInitial: time.Millisecond,
+					BackoffStep:    time.Millisecond,
+					BackoffCap:     time.Millisecond,
+				}),
+			)...)
+	}
+	t.Cleanup(func() { newGitHubClient = original })
+}
 func TestPublisher_Ensure(t *testing.T) {
 	ctx := context.Background()
 	calls, uploads := 0, 0
@@ -147,18 +172,7 @@ func TestPublisher_Ensure(t *testing.T) {
 		}),
 	)
 	defer server.Close()
-	original := newGitHubClient
-	newGitHubClient = func(opts ...ci.GitHubOption) (*ci.GitHubClient, error) {
-		return ci.NewGitHubClient(
-			append(
-				opts,
-				ci.WithGitHubAPIBaseURL(server.URL),
-				ci.WithGitHubUploadBaseURL(server.URL),
-				ci.WithGitHubNoProgressBar(true),
-				ci.WithGitHubBackoff(ci.BackoffOptions{MaxRetriesTime: -1}),
-			)...)
-	}
-	t.Cleanup(func() { newGitHubClient = original })
+	stubGitHubClient(t, server.URL)
 	t.Setenv("GH_TOKEN", "self-token")
 	t.Setenv("RELEASES_TOKEN", "external-token")
 	t.Setenv("GITHUB_HEAD_REF", "feature")
@@ -249,6 +263,80 @@ func TestPublisher_Ensure(t *testing.T) {
 	if err := p.Upload(ctx); err == nil || uploads != 4 ||
 		!strings.Contains(err.Error(), "differs from draft destination") {
 		t.Fatalf("%d %v", uploads, err)
+	}
+}
+func TestPublisher_Upload(t *testing.T) {
+	tests := []struct {
+		name     string
+		failures int
+		want     string
+		wantErr  bool
+	}{
+		{
+			name:     "retry replaces a partial asset",
+			failures: 1,
+			want:     "GET POST GET DELETE POST",
+		},
+		{
+			name:     "permanent failure stops after three retries",
+			failures: math.MaxInt,
+			want:     "GET POST GET DELETE POST GET DELETE POST GET DELETE POST",
+			wantErr:  true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests []string
+			uploads, partial := 0, false
+			server := httptest.NewServer(
+				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requests = append(requests, r.Method)
+					switch r.Method {
+					case http.MethodGet:
+						assets := `[]`
+						if partial {
+							assets = `[{"id":7,"name":"app.tgz"}]`
+						}
+						_, _ = io.WriteString(w, assets)
+					case http.MethodDelete:
+						if !strings.HasSuffix(r.URL.Path, "/releases/assets/7") {
+							t.Errorf("deleted %s", r.URL.Path)
+						}
+						partial = false
+						w.WriteHeader(http.StatusNoContent)
+					case http.MethodPost:
+						body, err := io.ReadAll(r.Body)
+						if err != nil || string(body) != "payload" || partial {
+							t.Errorf("upload %q over partial=%t: %v", body, partial, err)
+						}
+						uploads++
+						if partial = uploads <= tt.failures; partial {
+							w.WriteHeader(http.StatusBadGateway)
+							return
+						}
+						_, _ = io.WriteString(w, `{"id":8}`)
+					}
+				}),
+			)
+			defer server.Close()
+			stubGitHubClient(t, server.URL)
+			t.Setenv("GH_TOKEN", "self-token")
+			t.Setenv("GRAVES_RELEASE_ID", "22")
+			t.Setenv("GRAVES_RELEASE_REPO", "owner/current")
+			p := &Publisher{Root: t.TempDir(), Repo: "owner/current", Mode: "draft"}
+			dir := filepath.Join(p.Root, ".graves", "out")
+			if err := errors.Join(os.MkdirAll(dir, 0o755), os.WriteFile(
+				filepath.Join(dir, "app.tgz"), []byte("payload"), 0o644)); err != nil {
+				t.Fatal(err)
+			}
+			err := p.Upload(context.Background())
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("error %v, want error %t", err, tt.wantErr)
+			}
+			if got := strings.Join(requests, " "); got != tt.want {
+				t.Fatalf("requests %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 func TestFiles(t *testing.T) {

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	ci "github.com/megalomania428/go-lib-ci"
 	"github.com/megalomania428/update-graves/golang/internal/manifest"
@@ -194,7 +195,8 @@ func (p *Publisher) Upload(ctx context.Context) error {
 		}
 		for _, file := range files {
 			if _, err := c.UploadAsset(ctx, ci.WithAssetRelease(id), ci.WithAssetPath(file),
-				ci.WithAssetReplace(true)); err != nil {
+				ci.WithAssetReplace(true), ci.WithAssetRetries(3),
+				ci.WithAssetResponseTimeout(33*time.Second)); err != nil {
 				return err
 			}
 		}

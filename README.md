@@ -275,7 +275,9 @@ Draft builds share the `v999` draft of the current repository, except a recipe w
 
 `prepare` creates one draft per destination repository of the selected recipes and passes its ID and repository to every build entry of the matrix as `release_id` and `release_repo`, and upload checks that the repository of its entry is the draft destination of the recipe.
 
-Identical asset names are replaced, while unrelated and older assets remain until manually removed. Drafts never publish to Telegram. Each successful matrix job uploads its own artifacts; a failed job uploads nothing, other successful jobs remain published and the workflow stays red. Release notes do not add a partial-build notice.
+Identical asset names are replaced, while unrelated and older assets remain until manually removed. An upload that fails with a network error, a timeout, a rate limit or a 5xx is retried up to three times, and every retry replaces the partially uploaded asset. A pause requested by GitHub is not capped by the retry count, so an upload may wait until the job times out.
+
+Drafts never publish to Telegram. Each successful matrix job uploads its own artifacts; a job that fails before the upload uploads nothing, other successful jobs remain published and the workflow stays red. A failed upload is not rolled back: files uploaded earlier remain, and the last one may be left partial. Release notes do not add a partial-build notice.
 
 The build workflow runs `prepare`, then one call of `.github/workflows/pipeline.yaml` per selected application from a matrix, then `telegram`.
 
@@ -325,7 +327,9 @@ At the deadline or on cancellation during a call, the container is removed with 
 
 Optional notes environment overrides: `LLM_API=openai-responses`, `LLM_EFF=true`, `LLM_RSN=true`, `LLM_CTX=1000000`, `LLM_MAX=131072`, `LLM_LVL=max`, `NOTES_IMAGE=ghcr.io/megalomania428/review-pi_dev:latest`, `NOTES_TIMEOUT=25`, `NOTES_EXTENSIONS` (unset) and `LLM_RETRIES=111`, used only with the extensions.
 
-Telegram uses one Rich Message with Markdown and embedded documents, not links to release assets. Each file up to 50 MiB is attached; larger files and files beyond the 50-document limit are logged for manual upload. If no target produced assets, no post is sent and the job fails. Permanent API rejection gets one retry with fallback text and the same documents; network/5xx/429 errors use the client's normal retries. Any final failure keeps the job red. Telegram and real GitHub publication require live credentials; local checks use dry-run or mock servers.
+Telegram uses one Rich Message with Markdown and embedded documents, not links to release assets. Each file up to 50 MiB is attached; larger files and files beyond the 50-document limit are logged for manual upload. If no target produced assets, no post is sent and the job fails.
+
+Permanent API rejection gets one retry with fallback text and the same documents. The client itself retries only a 429 or a connection that was never established: after a lost response or a 5xx the post may already be delivered. Any final failure keeps the job red. Telegram and real GitHub publication require live credentials; local checks use dry-run or mock servers.
 
 ## Local development
 
