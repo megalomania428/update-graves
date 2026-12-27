@@ -11,7 +11,7 @@ import * as http from 'node:http'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import {
-  filesUnder, freePort, required, startPiWeb, stopChild, waitFor, type Loose
+  filesUnder, freePort, required, startPiWeb, stopChild, waitFor, type Loose, type PiWeb
 } from '../../../../_shared/stand/helpers.ts'
 
 export {
@@ -30,6 +30,15 @@ const PI_ROOT = required('STAND_PI_ROOT')
 const PACKAGE = required('STAND_PACKAGE')
 const EXTENSIONS = path.join(import.meta.dirname, '..', 'extensions')
 export const PROVIDER = path.join(EXTENSIONS, 'provider.ts')
+export const STAND_EXTENSIONS = EXTENSIONS
+// The test fixtures of the patched pi-subagents tree the stand loads.
+export const PACKAGE_FIXTURES = path.join(PACKAGE, 'test', 'fixtures')
+// Extensions of the harness of this repository, loaded by their path from its root; the
+// stand checks a change of them the next time the tests of pi-subagents run.
+const HARNESS_EXTENSIONS = path.join(import.meta.dirname, '..', '..', '..', '..', 'harness',
+  'pi-dev', 'extensions')
+export const WARMUP_WAITING = path.join(HARNESS_EXTENSIONS, 'warmup-waiting.ts')
+export const COMPACT_CONTEXT = path.join(HARNESS_EXTENSIONS, 'compact-context.ts')
 
 export function jsonLines (file: string): Entry[] {
   if (!fs.existsSync(file)) return []
@@ -97,15 +106,37 @@ export interface Dirs {
   rpcFile: string
 }
 
+// An agent of the profile: its name, more lines of its front matter and its prompt.
+export interface AgentSpec {
+  name: string
+  extra?: string[]
+  body?: string
+}
+
 export interface ProfileOptions {
   subagents?: boolean
   terminal?: boolean
+  // Prompt cache warming as the scenarios of hosted children need it: costs and cache
+  // times of both models, cacheWarming idle and warmup-waiting.ts.
+  warming?: boolean
+  // false switches compaction off, a number keeps that many recent tokens.
+  compaction?: false | number
+  extensions?: string[]
+  // Added to the agents web-worker and web-open, or replacing the agent of its name.
+  agents?: AgentSpec[]
+  // More providers of models.json, such as the summary model of a pruned fork.
+  models?: Entry
+  // The config.json of the subagent extension.
+  subagentConfig?: Entry
+  // More environment of the session daemon of pi-web only, such as a preload.
+  daemonEnv?: NodeJS.ProcessEnv
 }
 
-// The profile of the stand: the provider and the two extensions of the stand, the agents
-// of the scenarios, a registered project for pi-web, and pi-subagents when asked for.
+// The profile of the stand: the provider and the extensions of the stand, the agents of
+// the scenarios, a registered project for pi-web, and pi-subagents when asked for.
 // Children of a terminal Pi are separate Pi processes, so their agents name the provider.
-export function makeDirs ({ subagents = true, terminal = false }: ProfileOptions = {}): Dirs {
+export function makeDirs (options: ProfileOptions = {}): Dirs {
+  const { subagents = true, terminal = false } = options
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'stand-'))
   const at = (name: string): string => path.join(root, name)
   for (const name of ['home', 'agent/agents', 'data', 'sessions', 'work', 'outside',
@@ -125,24 +156,58 @@ export function makeDirs ({ subagents = true, terminal = false }: ProfileOptions
   }
   fs.writeFileSync(path.join(dirs.work, 'fixture.txt'), 'fixture content')
   fs.writeFileSync(at('web-config.json'), '{}\n')
+  const compaction = options.compaction ?? (terminal ? false : 100)
+  const warming = options.warming === true
+  if (warming) fs.writeFileSync(`${dirs.audit}.no-cache-usage`, '')
   fs.writeFileSync(path.join(dirs.agentDir, 'settings.json'), JSON.stringify({
     defaultProvider: 'web-fixture',
     defaultModel: 'parent',
-    compaction: terminal ? { enabled: false } : { enabled: true, keepRecentTokens: 100 },
+    compaction: compaction === false
+      ? { enabled: false }
+      : { enabled: true, keepRecentTokens: compaction },
     retry: { enabled: false },
+    ...(warming ? { cacheWarming: 'idle' } : {}),
     ...(subagents ? { packages: [PACKAGE] } : {}),
-    extensions: [PROVIDER, path.join(EXTENSIONS, 'rpc-driver.ts'),
-      path.join(EXTENSIONS, 'peer-event-log.ts')]
+    // A path named twice loads once: warming already brings warmup-waiting.ts.
+    extensions: [...new Set([PROVIDER, path.join(EXTENSIONS, 'rpc-driver.ts'),
+      path.join(EXTENSIONS, 'peer-event-log.ts'), path.join(EXTENSIONS, 'session-holds.ts'),
+      ...(warming ? [WARMUP_WAITING] : []), ...(options.extensions ?? [])])]
   }))
-  const agent = (name: string, extra: string[]): void => {
+  // Warming decides by the price of a missed cache, so both models get a cost here.
+  const cost = { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 }
+  const promptCache = { short: 15, long: 15 }
+  const providers: Entry = {
+    ...(warming
+      ? {
+          'web-fixture': {
+            modelOverrides: { parent: { cost, promptCache }, worker: { cost, promptCache } }
+          }
+        }
+      : {}),
+    ...(options.models ?? {})
+  }
+  if (Object.keys(providers).length > 0) {
+    fs.writeFileSync(path.join(dirs.agentDir, 'models.json'), JSON.stringify({ providers }))
+  }
+  if (options.subagentConfig !== undefined) {
+    const configDir = path.join(dirs.agentDir, 'extensions', 'subagent')
+    fs.mkdirSync(configDir, { recursive: true })
+    fs.writeFileSync(path.join(configDir, 'config.json'), JSON.stringify(options.subagentConfig))
+  }
+  const agent = ({ name, extra = [], body }: AgentSpec): void => {
     const lines = ['---', `name: ${name}`, 'description: stand worker',
       'model: web-fixture/worker', ...extra, ...(terminal ? [`extensions: ${PROVIDER}`] : []),
       'inheritGlobalContext: false', 'inheritProjectContext: false', 'inheritSkills: false',
-      '---', `You are ${name}.`]
+      '---', body ?? `You are ${name}.`]
     fs.writeFileSync(path.join(dirs.agentDir, 'agents', `${name}.md`), lines.join('\n'))
   }
-  agent('web-worker', ['tools: read'])
-  agent('web-open', [])
+  const agents: AgentSpec[] = [{ name: 'web-worker', extra: ['tools: read'] }, { name: 'web-open' }]
+  for (const spec of options.agents ?? []) {
+    const at = agents.findIndex((known) => known.name === spec.name)
+    if (at === -1) agents.push(spec)
+    else agents[at] = spec
+  }
+  for (const spec of agents) agent(spec)
   const now = new Date().toISOString()
   fs.writeFileSync(path.join(dirs.dataDir, 'pi-package-dismissals.json'), JSON.stringify({
     dismissals: [{ profileDir: dirs.agentDir, packageId: '@jmfederico/pi-relay', dismissedAt: now }]
@@ -191,6 +256,10 @@ export interface WebStand extends Parent {
   web: (method: string, route: string, body?: unknown) => Promise<Reply>
   prompt: (id: string, text: string) => Promise<Reply>
   active: () => Promise<number>
+  // The session daemon over its socket, as pi-subagents reaches it.
+  sessiond: (method: string, route: string, body?: unknown) => Promise<Reply>
+  // Stops both processes of pi-web and starts them again on the same port and data.
+  restart: () => Promise<void>
 }
 
 export interface TerminalPi {
@@ -235,9 +304,11 @@ export async function webBoot (options: ProfileOptions = {}): Promise<WebStand> 
   }
   const web = async (method: string, route: string, body?: unknown): Promise<Reply> =>
     await request({ port }, method, route, body)
-  const piWeb = await startPiWeb(WEB_ROOT, d.work, env, path.join(d.root, 'pi-web.log'),
-    async () => (await web('GET', '/api/sessiond/health')).status)
-  const stop = piWeb.stop
+  const start = async (): Promise<PiWeb> => await startPiWeb(WEB_ROOT, d.work, env,
+    path.join(d.root, 'pi-web.log'), async () => (await web('GET', '/api/sessiond/health')).status,
+    { ...env, ...(options.daemonEnv ?? {}) })
+  let piWeb = await start()
+  const stop = async (): Promise<void> => await piWeb.stop()
   try {
     const created = await web('POST', '/api/sessions', { cwd: d.work })
     assert.ok(created.status >= 200 && created.status < 300,
@@ -260,8 +331,16 @@ export async function webBoot (options: ProfileOptions = {}): Promise<WebStand> 
         assert.equal(reply.status, 200, `prompt accepted: ${JSON.stringify(reply.body)}`)
       },
       active: async () => Number((await web('GET', '/api/sessiond/health')).body.activeSessions),
+      sessiond: async (method, route, body) => await request({ socketPath }, method, route, body),
+      restart: async () => {
+        const old = piWeb
+        await old.stop()
+        // A failed start stops what it started; the stop of the stand then has nothing left.
+        piWeb = { logText: old.logText, stop: async () => {} }
+        piWeb = await start()
+      },
       parentText: () => fs.existsSync(parentFile) ? fs.readFileSync(parentFile, 'utf8') : '',
-      logText: piWeb.logText,
+      logText: () => piWeb.logText(),
       stop
     }
   } catch (error) {

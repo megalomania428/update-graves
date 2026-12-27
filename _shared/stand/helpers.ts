@@ -95,12 +95,14 @@ export async function startPiWeb (
   cwd: string,
   env: NodeJS.ProcessEnv,
   logFile: string,
-  probe: () => Promise<number>
+  probe: () => Promise<number>,
+  // The session daemon alone may get more, such as a preload of the stand.
+  daemonEnv: NodeJS.ProcessEnv = env
 ): Promise<PiWeb> {
   const log = fs.openSync(logFile, 'a')
   const processes = ['sessiond.js', 'index.js'].map((name) =>
     spawn(process.execPath, [path.join(webRoot, 'dist', 'server', name)],
-      { cwd, env, stdio: ['ignore', log, log] }))
+      { cwd, env: name === 'sessiond.js' ? daemonEnv : env, stdio: ['ignore', log, log] }))
   const logText = (): string => fs.readFileSync(logFile, 'utf8')
   const stop = async (): Promise<void> => {
     for (const child of processes) await stopChild(child)
