@@ -3,10 +3,16 @@ set -euo pipefail
 # cspell:ignore ldflags trimpath goproxy modzip
 # cspell:ignore duplicacy gilbertchen xargs GOARCH lzma gomod endgroup GOARM riscv ppc
 # cspell:ignore GOFLAGS GOMODCACHE GONOSUMDB GOSUMDB modcacherw modcache qemu aarch
-# cspell:ignore urandom sftp logf highwayhash ERASURECODE reread
+# cspell:ignore urandom sftp logf highwayhash ERASURECODE reread rclone Rclone
 MODULE='duplicacy.invalid/v3'
 MODZIP_DIR="${GRAVES_SOURCE_DIR:?}/../../_shared/modzip"
 EXTRA_DIR="${GRAVES_SOURCE_DIR:?}/extra-modules"
+# The patched rclone module: the GOPROXY archive of its release, downloaded through
+# downloads of build.yaml, and the replace that prepare adds, since the patches leave
+# go.mod and go.sum intact
+RCLONE_PROXY='rclone-1_76_0-p003-goproxy'
+RCLONE_REQUIRE='github.com/rclone/rclone@v1.76.0'
+RCLONE_REPLACE='github.com/rclone/rclone=rclone.invalid@v1.76.0-p003'
 # <GOOS>/<GOARCH> of the release binaries
 # shellcheck disable=SC2034 # read by _shared/helpers/batches.sh
 PLATFORMS=(
@@ -32,14 +38,18 @@ declare -A SRC_PACKS=(
     TestBackupManager_CopySnapshots_Cancel TestBackupManager_CopySnapshots_LogErrors
     TestBackupManager_Restore_LogErrors TestCatchLogException
     TestCatchLogException_Embedding TestChunkBasic TestChunkChecksum TestChunkMaker
-    TestChunkOperator TestChunk_Decrypt TestCleanStorage TestCreateStorage
-    TestDependencies_Embedding TestDownloadConfig TestEntryEncoding
+    TestChunkOperator TestChunkOperator_DownloadChunk TestChunk_Decrypt TestCleanStorage
+    TestCreateRcloneStorage TestCreateStorage TestDependencies_Rclone
+    TestDependencies_Embedding TestDownloadConfig TestEntryEncoding TestErrorCause_Rclone
     TestEntryExcludeByAttribute TestEntryList TestEntryOrder TestEntrySort
-    TestErasureCoding TestGCDStorage_ListFiles TestGetPassword TestIsDeletable
+    TestErasureCoding TestGCDStorage_ListFiles TestGetPassword TestImportEffects_Rclone
+    TestIsDeletable
     TestListEntries TestMatchPattern TestMetadataChunkNesting TestPersistRestore
     TestPruneAndResurrect TestPruneGhostSnapshots TestPruneMultipleHost
     TestPruneNewSnapshots TestPruneSingleHost TestPruneSingleRepository
-    TestPruneWithFossils TestPruneWithInactiveHost TestRedirectStandardLog
+    TestPruneWithFossils TestPruneWithInactiveHost TestRcloneStorage_DownloadFile
+    TestRcloneStorage_GetFileInfo TestRcloneStorage_IsFastListing
+    TestRcloneStorage_ListFiles TestRcloneStorage_NotImplemented TestRedirectStandardLog
     TestSavePassword TestSnapshotManager_CheckSnapshots_LogErrors
     TestSnapshotManager_PruneSnapshots_LogErrors TestSnapshot_ListLocalFiles
     TestStandardLog_Embedding TestStorage TestWorkerErrorsBackupChunkUpload
@@ -84,6 +94,23 @@ step_fail() {
     echo "::error::${STAGE}: ${STEP} failed after $((SECONDS - STEP_START))s"
   fi
   exit "${code}"
+}
+# rclone_proxy unpacks the rclone archive once into GRAVES_DOWNLOADS_DIR, which fetch
+# recreates, and points go at it; RCLONE_PROXY_DIR is the unpacked proxy.
+rclone_proxy() {
+  RCLONE_PROXY_DIR="${GRAVES_DOWNLOADS_DIR:?}/${RCLONE_PROXY}"
+  if [[ ! -d "${RCLONE_PROXY_DIR}" ]]; then
+    local unpack
+    unpack="$(mktemp -d -p "${GRAVES_DOWNLOADS_DIR}")"
+    tar -C "${unpack}" -xf "${GRAVES_DOWNLOADS_DIR}/${RCLONE_PROXY}.txz"
+    mv -T "${unpack}/${RCLONE_PROXY}" "${RCLONE_PROXY_DIR}"
+    rm -rf "${unpack}"
+  fi
+  # go mod tidy needs go.mod of segmentio/go-env, which proxy.golang.org lacks:
+  # extra-modules has it
+  GOPROXY="file://${RCLONE_PROXY_DIR},file://${EXTRA_DIR}"
+  export GOPROXY="${GOPROXY},https://proxy.golang.org,direct"
+  export GONOSUMDB='rclone.invalid'
 }
 # pick_platforms and check_batches use the PLATFORMS table above.
 # shellcheck source=/dev/null
@@ -149,6 +176,11 @@ prepare)
   grep -rlZ --include='*.go' 'github.com/gilbertchen/duplicacy/src' . |
     xargs -0 sed -i "s#github.com/gilbertchen/duplicacy/src#${MODULE}/src#g"
   step_end
+  step_begin 'rclone module'
+  rclone_proxy
+  go mod edit -require="${RCLONE_REQUIRE}" -replace="${RCLONE_REPLACE}"
+  go mod tidy
+  step_end
   ;;
 batches)
   step_begin 'platform batches'
@@ -163,6 +195,7 @@ test)
     exit 1
   fi
   cd "${GRAVES_UPSTREAM_DIR:?}"
+  rclone_proxy
   step_begin 'packs of ./src'
   check_src_packs
   step_end
@@ -172,6 +205,7 @@ test)
   ;;
 others)
   cd "${GRAVES_UPSTREAM_DIR:?}"
+  rclone_proxy
   step_begin 'go test ./src/internal/...'
   go test -count=1 ./src/internal/...
   step_end
@@ -193,6 +227,7 @@ others)
   ;;
 stress)
   cd "${GRAVES_UPSTREAM_DIR:?}"
+  rclone_proxy
   # A return of the race in the test of patch 002 hangs a run for 60 s and fails the step
   step_begin 'stress of DownloadChunkPoolLog'
   go test -count=300 \
@@ -201,6 +236,7 @@ stress)
   ;;
 arm64)
   cd "${GRAVES_UPSTREAM_DIR:?}"
+  rclone_proxy
   qemu="${GRAVES_DOWNLOADS_DIR:?}/qemu-aarch64-static"
   chmod +x "${qemu}"
   step_begin 'go test ./src/internal/... on arm64'
@@ -315,6 +351,7 @@ bin)
   step_end
   mkdir -p "${OUT_DIR}"
   cd "${GRAVES_UPSTREAM_DIR:?}"
+  rclone_proxy
   sha="$(git rev-parse --short HEAD)"
   for platform in "${SELECTED[@]}"; do
     os="${platform%/*}"
@@ -357,6 +394,7 @@ gomod)
   GO_VERSION="v${GRAVES_VERSION:?}"
   mkdir -p "${OUT_DIR}"
   cd "${GRAVES_UPSTREAM_DIR:?}"
+  rclone_proxy
   step_begin 'clean tree'
   rm -rf duplicacy_paper.pdf images integration_tests
   git status --short
@@ -379,8 +417,11 @@ gomod)
     printf 'module consumer.invalid\n\ngo 1.26.0\n\nrequire %s %s\n' "${MODULE}" \
       "${GO_VERSION}" >go.mod
     printf 'package consumer\n\nimport _ "%s/src"\n' "${MODULE}" >consumer.go
-    export GOPROXY="file://${work}/${proxy},https://proxy.golang.org,direct"
-    export GONOSUMDB='duplicacy.invalid' GOSUMDB='sum.golang.org'
+    # go ignores the replace of a dependency, so the consumer repeats it
+    go mod edit -require="${RCLONE_REQUIRE}" -replace="${RCLONE_REPLACE}"
+    GOPROXY="file://${work}/${proxy},file://${RCLONE_PROXY_DIR}"
+    export GOPROXY="${GOPROXY},https://proxy.golang.org,direct"
+    export GONOSUMDB='duplicacy.invalid,rclone.invalid' GOSUMDB='sum.golang.org'
     export GOFLAGS="${GOFLAGS:-} -mod=mod -modcacherw" GOMODCACHE="${check}/modcache"
     go mod tidy
     go build ./...

@@ -1,0 +1,1278 @@
+diff -ruN -x .git a/src/duplicacy_chunkoperator.go b/src/duplicacy_chunkoperator.go
+--- a/src/duplicacy_chunkoperator.go	2026-12-26 07:59:28.013380661 +0000
++++ b/src/duplicacy_chunkoperator.go	2026-12-26 07:59:28.189384913 +0000
+@@ -5,6 +5,7 @@
+ package duplicacy
+ 
+ import (
++	"errors"
+ 	"io"
+ 	"sync"
+ 	"sync/atomic"
+@@ -516,7 +517,7 @@
+ 		if err != nil {
+ 			_, isHubic := operator.storage.(*HubicStorage)
+ 			// Retry on EOF or if it is a Hubic backend as it may return 404 even when the chunk exists
+-			if (err == io.ErrUnexpectedEOF || isHubic) && downloadAttempt < MaxDownloadAttempts {
++			if (errors.Is(err, io.ErrUnexpectedEOF) || isHubic) && downloadAttempt < MaxDownloadAttempts {
+ 				LOG_WARN("DOWNLOAD_RETRY", "Failed to download the chunk %s: %v; retrying", chunkID, err)
+ 				chunk.Reset(false)
+ 				chunk.isMetadata = task.isMetadata
+diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
+--- a/src/duplicacy_rclone_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/src/duplicacy_rclone_test.go	2026-12-26 19:22:25.742965369 +0000
+@@ -0,0 +1,912 @@
++// Copyright (c) Acrosync LLC. All rights reserved.
++// Free for personal use and commercial trial
++// Commercial use requires per-user licenses available from https://duplicacy.com
++
++package duplicacy
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"reflect"
++	"runtime"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	_ "github.com/rclone/rclone/backend/local"
++	_ "github.com/rclone/rclone/backend/memory"
++	"github.com/rclone/rclone/backend/overview"
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/config/configmap"
++	"github.com/rclone/rclone/fs/object"
++)
++
++// rcloneTestFiles are the files of the storages of newRcloneTestStorage.
++var rcloneTestFiles = map[string]string{
++	"config":                   "config content",
++	"chunks/ab/cdef":           "chunk content",
++	"snapshots/repo/1":         "revision 1",
++	"snapshots/repo/2":         "revision 22",
++	"snapshots/repo/old/3":     "revision 3",
++	"snapshots/repo/old/day/4": "revision 4",
++	"snapshots/stray":          "stray file",
++	"nested/a/b/file":          "deep",
++}
++
++// rcloneTestBuckets numbers the buckets of the memory backend, which all file systems of the process
++// share.
++var rcloneTestBuckets int32
++
++func rcloneTestBucket() string {
++	return fmt.Sprintf("duplicacy-test-%d", atomic.AddInt32(&rcloneTestBuckets, 1))
++}
++
++// rcloneTestRecord holds what the backend duplicacytest got.
++var rcloneTestRecord struct {
++	sync.Mutex
++	storageName  string
++	contextCalls int
++	fsName       string
++	greeting     string
++	contexts     []context.Context
++}
++
++func resetRcloneTestRecord() {
++	rcloneTestRecord.Lock()
++	defer rcloneTestRecord.Unlock()
++	rcloneTestRecord.storageName = ""
++	rcloneTestRecord.contextCalls = 0
++	rcloneTestRecord.fsName = ""
++	rcloneTestRecord.greeting = ""
++	rcloneTestRecord.contexts = nil
++}
++
++func recordRcloneTestContext(ctx context.Context) {
++	rcloneTestRecord.Lock()
++	defer rcloneTestRecord.Unlock()
++	rcloneTestRecord.contexts = append(rcloneTestRecord.contexts, ctx)
++}
++
++// rcloneTestError is the error of the backend duplicacytest for listing the directory "fail".
++type rcloneTestError struct {
++	dir string
++}
++
++func (err *rcloneTestError) Error() string { return "test failure of listing " + err.dir }
++
++// rcloneTestCloseError, unless nil, is the error of closing the readers of the objects of the backend
++// duplicacytest.
++var rcloneTestCloseError error
++
++var errRcloneTestClose = errors.New("test failure of closing")
++
++// rcloneTestOpenError and rcloneTestReadError, unless nil, are the errors of opening the objects of the
++// backend duplicacytest and of reading them.
++var rcloneTestOpenError, rcloneTestReadError error
++
++var errRcloneTestOpen = errors.New("test failure of opening")
++
++// errRcloneTestFind is the error of the backend duplicacytest for finding the object "fail".
++var errRcloneTestFind = errors.New("test failure of finding")
++
++// rcloneTestObject is an object of the backend duplicacytest.
++type rcloneTestObject struct {
++	fs.Object
++}
++
++// rcloneTestReader is a reader whose Read fails with rcloneTestReadError, unless nil, and whose Close
++// returns rcloneTestCloseError.
++type rcloneTestReader struct {
++	io.ReadCloser
++}
++
++func (reader rcloneTestReader) Read(p []byte) (int, error) {
++	if rcloneTestReadError != nil {
++		return 0, rcloneTestReadError
++	}
++	return reader.ReadCloser.Read(p)
++}
++
++func (reader rcloneTestReader) Close() error {
++	reader.ReadCloser.Close()
++	return rcloneTestCloseError
++}
++
++func (o *rcloneTestObject) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
++	recordRcloneTestContext(ctx)
++	if rcloneTestOpenError != nil {
++		return nil, rcloneTestOpenError
++	}
++	reader, err := o.Object.Open(ctx, options...)
++	if err != nil {
++		return nil, err
++	}
++	return rcloneTestReader{ReadCloser: reader}, nil
++}
++
++// rcloneTestFs is a memory file system that records the contexts of its calls and has no ListR.
++type rcloneTestFs struct {
++	fs.Fs
++}
++
++func (f *rcloneTestFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
++	recordRcloneTestContext(ctx)
++	if dir == "fail" {
++		return nil, &rcloneTestError{dir: dir}
++	}
++	return f.Fs.List(ctx, dir)
++}
++
++func (f *rcloneTestFs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
++	recordRcloneTestContext(ctx)
++	if remote == "fail" {
++		return nil, errRcloneTestFind
++	}
++	object, err := f.Fs.NewObject(ctx, remote)
++	if err != nil {
++		return nil, err
++	}
++	return &rcloneTestObject{Object: object}, nil
++}
++
++func (f *rcloneTestFs) Features() *fs.Features {
++	features := *f.Fs.Features()
++	features.ListR = nil
++	return &features
++}
++
++func newRcloneTestFs(ctx context.Context, name string, root string, config configmap.Mapper) (fs.Fs, error) {
++	memory, err := fs.Find("memory")
++	if err != nil {
++		return nil, err
++	}
++	greeting, _ := config.Get("greeting")
++	rcloneTestRecord.Lock()
++	rcloneTestRecord.fsName = name
++	rcloneTestRecord.greeting = greeting
++	rcloneTestRecord.contexts = append(rcloneTestRecord.contexts, ctx)
++	rcloneTestRecord.Unlock()
++	inner, err := memory.NewFs(ctx, name, root, configmap.Simple{})
++	if inner == nil {
++		return nil, err
++	}
++	return &rcloneTestFs{Fs: inner}, err
++}
++
++var registerRcloneTestBackendOnce sync.Once
++
++// registerRcloneTestBackend registers the backend duplicacytest: a memory file system with the option
++// greeting, "hello" by default.
++func registerRcloneTestBackend() {
++	registerRcloneTestBackendOnce.Do(func() {
++		fs.Register(&fs.RegInfo{
++			Name:        "duplicacytest",
++			Description: "Memory file system that records its calls",
++			NewFs:       newRcloneTestFs,
++			Options:     []fs.Option{{Name: "greeting", Help: "Test option.", Default: "hello"}},
++			Overview:    &overview.BackendConfig{},
++		})
++	})
++}
++
++// newRcloneTestStorage creates a storage on a new root of backend with rcloneTestFiles; on local it
++// also has the empty directory "empty".
++func newRcloneTestStorage(t *testing.T, backend string) *RcloneStorage {
++	t.Helper()
++	registerRcloneTestBackend()
++	root := rcloneTestBucket()
++	if backend == "local" {
++		root = t.TempDir()
++	}
++	storage, err := CreateRcloneStorage("default", backend, root, nil, 1)
++	if err != nil {
++		t.Fatalf("CreateRcloneStorage(%s) error = %v", backend, err)
++	}
++	ctx := context.Background()
++	if err := storage.fs.Mkdir(ctx, ""); err != nil {
++		t.Fatalf("Mkdir of the root of %s: %v", backend, err)
++	}
++	for name, content := range rcloneTestFiles {
++		info := object.NewStaticObjectInfo(name, time.Now(), int64(len(content)), true, nil, nil)
++		if _, err := storage.fs.Put(ctx, strings.NewReader(content), info); err != nil {
++			t.Fatalf("Put %s to %s: %v", name, backend, err)
++		}
++	}
++	if backend == "local" {
++		if err := storage.fs.Mkdir(ctx, "empty"); err != nil {
++			t.Fatalf("Mkdir empty: %v", err)
++		}
++	}
++	return storage
++}
++
++func TestCreateRcloneStorage(t *testing.T) {
++	type contextKey struct{}
++	tests := []struct {
++		name            string
++		backend         string
++		root            func(t *testing.T) string
++		options         configmap.Simple
++		threads         int
++		env             map[string]string
++		setup           func(t *testing.T)
++		contextFunction func(storageName string) (ctx context.Context, fsName string)
++		wantErr         bool
++		wantIs          error
++		check           func(t *testing.T, storage *RcloneStorage)
++	}{
++		{
++			name:    "memory with the defaults of rclone://",
++			backend: "memory",
++			root:    func(t *testing.T) string { return rcloneTestBucket() },
++			threads: 4,
++			check: func(t *testing.T, storage *RcloneStorage) {
++				if !storage.CacheNeeded || !storage.IsCacheNeeded() {
++					t.Errorf("IsCacheNeeded() = false, want true")
++				}
++				if storage.StrongConsistent || storage.IsStrongConsistent() {
++					t.Errorf("IsStrongConsistent() = true, want false")
++				}
++				if !storage.IsMoveFileImplemented() {
++					t.Errorf("IsMoveFileImplemented() = false, want true")
++				}
++				if !reflect.DeepEqual(storage.readLevels, []int{0}) || storage.writeLevel != 0 {
++					t.Errorf("nesting levels = %v, %d, want [0], 0", storage.readLevels, storage.writeLevel)
++				}
++				if storage.DerivedStorage != Storage(storage) {
++					t.Errorf("DerivedStorage is not the storage itself")
++				}
++				if storage.numberOfThreads != 4 {
++					t.Errorf("numberOfThreads = %d, want 4", storage.numberOfThreads)
++				}
++				if name := storage.fs.Name(); name != "archive" {
++					t.Errorf("fs name = %q, want the storage name archive", name)
++				}
++				storage.CacheNeeded, storage.StrongConsistent = false, true
++				if storage.IsCacheNeeded() || !storage.IsStrongConsistent() {
++					t.Errorf("IsCacheNeeded() = %v and IsStrongConsistent() = %v, want the fields false and true",
++						storage.IsCacheNeeded(), storage.IsStrongConsistent())
++				}
++			},
++		},
++		{
++			name:    "threads below one",
++			backend: "memory",
++			root:    func(t *testing.T) string { return rcloneTestBucket() },
++			threads: 0,
++			check: func(t *testing.T, storage *RcloneStorage) {
++				if storage.numberOfThreads != 1 {
++					t.Errorf("numberOfThreads = %d, want 1", storage.numberOfThreads)
++				}
++			},
++		},
++		{
++			name:    "default of an option, environment and value of the program ignored",
++			backend: "duplicacytest",
++			root:    func(t *testing.T) string { return rcloneTestBucket() },
++			threads: 1,
++			env:     map[string]string{"RCLONE_GREETING": "env", "RCLONE_DUPLICACYTEST_GREETING": "env", "RCLONE_CONFIG_ARCHIVE_GREETING": "env", "RCLONE_CONFIG_DEFAULT_GREETING": "env"},
++			// as the flag --duplicacytest-greeting of an rclone program does
++			setup: func(t *testing.T) {
++				info, err := fs.Find("duplicacytest")
++				if err != nil {
++					t.Fatal(err)
++				}
++				option := info.Options.Get("greeting")
++				option.Value = "program"
++				t.Cleanup(func() { option.Value = nil })
++			},
++			check: func(t *testing.T, storage *RcloneStorage) {
++				if rcloneTestRecord.greeting != "hello" {
++					t.Errorf("greeting = %q, want the default hello", rcloneTestRecord.greeting)
++				}
++			},
++		},
++		{
++			name:    "option over its default",
++			backend: "duplicacytest",
++			root:    func(t *testing.T) string { return rcloneTestBucket() },
++			options: configmap.Simple{"greeting": "hi"},
++			threads: 1,
++			check: func(t *testing.T, storage *RcloneStorage) {
++				if rcloneTestRecord.greeting != "hi" {
++					t.Errorf("greeting = %q, want hi", rcloneTestRecord.greeting)
++				}
++			},
++		},
++		{
++			name:    "consumer context without cancellation and fs name",
++			backend: "duplicacytest",
++			root:    func(t *testing.T) string { return rcloneTestBucket() },
++			threads: 1,
++			contextFunction: func(storageName string) (context.Context, string) {
++				rcloneTestRecord.Lock()
++				rcloneTestRecord.storageName = storageName
++				rcloneTestRecord.contextCalls++
++				rcloneTestRecord.Unlock()
++				ctx, cancel := context.WithCancel(context.WithValue(context.Background(), contextKey{}, "consumer"))
++				cancel()
++				return ctx, "session"
++			},
++			check: func(t *testing.T, storage *RcloneStorage) {
++				if _, _, err := storage.ListFiles(0, "snapshots/"); err != nil {
++					t.Errorf("ListFiles() after the cancellation error = %v", err)
++				}
++				if _, _, _, err := storage.GetFileInfo(0, "config"); err != nil {
++					t.Errorf("GetFileInfo() after the cancellation error = %v", err)
++				}
++				chunk := CreateChunk(CreateConfig(), true)
++				chunk.Reset(false)
++				if err := storage.DownloadFile(0, "config", chunk); err != nil {
++					t.Errorf("DownloadFile() after the cancellation error = %v", err)
++				}
++				rcloneTestRecord.Lock()
++				defer rcloneTestRecord.Unlock()
++				if rcloneTestRecord.storageName != "archive" || rcloneTestRecord.contextCalls != 1 {
++					t.Errorf("RcloneContextFunction got %q in %d calls, want archive in one",
++						rcloneTestRecord.storageName, rcloneTestRecord.contextCalls)
++				}
++				if rcloneTestRecord.fsName != "session" || storage.fs.Name() != "session" {
++					t.Errorf("fs name = %q, want session", rcloneTestRecord.fsName)
++				}
++				// NewFs, List, NewObject of GetFileInfo and of DownloadFile, and Open
++				if len(rcloneTestRecord.contexts) != 5 {
++					t.Errorf("the backend got %d contexts, want 5", len(rcloneTestRecord.contexts))
++				}
++				for i, ctx := range rcloneTestRecord.contexts {
++					if ctx.Value(contextKey{}) != "consumer" || ctx.Err() != nil || ctx.Done() != nil {
++						t.Errorf("context %d: value %v, error %v, want the consumer context without cancellation",
++							i, ctx.Value(contextKey{}), ctx.Err())
++					}
++				}
++			},
++		},
++		{
++			name:    "nil context and empty fs name",
++			backend: "duplicacytest",
++			root:    func(t *testing.T) string { return rcloneTestBucket() },
++			threads: 1,
++			contextFunction: func(storageName string) (context.Context, string) {
++				return nil, ""
++			},
++			check: func(t *testing.T, storage *RcloneStorage) {
++				rcloneTestRecord.Lock()
++				defer rcloneTestRecord.Unlock()
++				if rcloneTestRecord.fsName != "archive" {
++					t.Errorf("fs name = %q, want the storage name archive", rcloneTestRecord.fsName)
++				}
++				if len(rcloneTestRecord.contexts) == 0 || rcloneTestRecord.contexts[0].Err() != nil {
++					t.Errorf("NewFs got no usable context")
++				}
++			},
++		},
++		{
++			name:    "missing local root",
++			backend: "local",
++			root:    func(t *testing.T) string { return filepath.Join(t.TempDir(), "missing") },
++			threads: 1,
++			check: func(t *testing.T, storage *RcloneStorage) {
++				files, _, err := storage.ListFiles(0, "")
++				if err != nil || len(files) != 0 {
++					t.Errorf("ListFiles() = %v, %v, want no files and no error", files, err)
++				}
++			},
++		},
++		{
++			name:    "local root is a file",
++			backend: "local",
++			root: func(t *testing.T) string {
++				file := filepath.Join(t.TempDir(), "file")
++				if err := os.WriteFile(file, []byte("file"), 0644); err != nil {
++					t.Fatal(err)
++				}
++				return file
++			},
++			threads: 1,
++			wantErr: true,
++			wantIs:  fs.ErrorIsFile,
++		},
++		{
++			name:    "unknown backend",
++			backend: "duplicacy-missing-backend",
++			root:    func(t *testing.T) string { return "" },
++			threads: 1,
++			contextFunction: func(storageName string) (context.Context, string) {
++				rcloneTestRecord.Lock()
++				rcloneTestRecord.contextCalls++
++				rcloneTestRecord.Unlock()
++				return nil, ""
++			},
++			wantErr: true,
++		},
++	}
++	registerRcloneTestBackend()
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			saved := RcloneContextFunction
++			t.Cleanup(func() { RcloneContextFunction = saved })
++			RcloneContextFunction = tt.contextFunction
++			for name, value := range tt.env {
++				t.Setenv(name, value)
++			}
++			if tt.setup != nil {
++				tt.setup(t)
++			}
++			resetRcloneTestRecord()
++			gotStorage, err := CreateRcloneStorage("archive", tt.backend, tt.root(t), tt.options, tt.threads)
++			if (err != nil) != tt.wantErr {
++				t.Fatalf("CreateRcloneStorage() error = %v, wantErr %v", err, tt.wantErr)
++			}
++			if tt.wantIs != nil && !errors.Is(err, tt.wantIs) {
++				t.Errorf("CreateRcloneStorage() error = %v, want it to wrap %v", err, tt.wantIs)
++			}
++			if tt.wantErr {
++				if gotStorage != nil {
++					t.Errorf("CreateRcloneStorage() = %v with an error, want nil", gotStorage)
++				}
++				if tt.contextFunction != nil && rcloneTestRecord.contextCalls != 1 {
++					t.Errorf("RcloneContextFunction called %d times, want 1", rcloneTestRecord.contextCalls)
++				}
++				return
++			}
++			if tt.backend == "duplicacytest" {
++				ctx := context.Background()
++				if err := gotStorage.fs.Mkdir(ctx, ""); err != nil {
++					t.Fatal(err)
++				}
++				info := object.NewStaticObjectInfo("config", time.Now(), 6, true, nil, nil)
++				if _, err := gotStorage.fs.Put(ctx, strings.NewReader("config"), info); err != nil {
++					t.Fatal(err)
++				}
++			}
++			tt.check(t, gotStorage)
++		})
++	}
++}
++
++func TestRcloneStorage_ListFiles(t *testing.T) {
++	tests := []struct {
++		name    string
++		backend string
++		dir     string
++		want    map[string]int64
++		wantErr bool
++	}{
++		{name: "root", backend: "memory", dir: "",
++			want: map[string]int64{"chunks/": 0, "config": 14, "nested/": 0, "snapshots/": 0}},
++		{name: "root", backend: "local", dir: "",
++			want: map[string]int64{"chunks/": 0, "config": 14, "empty/": 0, "nested/": 0, "snapshots/": 0}},
++		{name: "snapshots only subdirectories", backend: "memory", dir: "snapshots/", want: map[string]int64{"repo/": 0}},
++		{name: "snapshots only subdirectories", backend: "local", dir: "snapshots/", want: map[string]int64{"repo/": 0}},
++		{name: "revisions", backend: "memory", dir: "snapshots/repo/", want: map[string]int64{"1": 10, "2": 11}},
++		{name: "revisions", backend: "local", dir: "snapshots/repo/", want: map[string]int64{"1": 10, "2": 11}},
++		{name: "below a snapshot id", backend: "memory", dir: "snapshots/repo/old/",
++			want: map[string]int64{"3": 10, "day/": 0}},
++		{name: "below a snapshot id", backend: "local", dir: "snapshots/repo/old/",
++			want: map[string]int64{"3": 10, "day/": 0}},
++		{name: "chunks one level", backend: "memory", dir: "chunks/", want: map[string]int64{"ab/": 0}},
++		{name: "chunks one level", backend: "local", dir: "chunks/", want: map[string]int64{"ab/": 0}},
++		{name: "chunk subdirectory", backend: "memory", dir: "chunks/ab/", want: map[string]int64{"cdef": 13}},
++		{name: "chunk subdirectory", backend: "local", dir: "chunks/ab/", want: map[string]int64{"cdef": 13}},
++		{name: "nested without slash", backend: "memory", dir: "nested/a", want: map[string]int64{"b/": 0}},
++		{name: "nested without slash", backend: "local", dir: "nested/a", want: map[string]int64{"b/": 0}},
++		{name: "empty directory", backend: "local", dir: "empty/", want: map[string]int64{}},
++		{name: "missing directory", backend: "memory", dir: "missing/", want: map[string]int64{}},
++		{name: "missing directory", backend: "local", dir: "missing/", want: map[string]int64{}},
++		{name: "object named as the directory", backend: "memory", dir: "config/", want: map[string]int64{}},
++		{name: "object named as the directory", backend: "local", dir: "config/", wantErr: true},
++		{name: "backend failure", backend: "duplicacytest", dir: "fail/", wantErr: true},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name+" on "+tt.backend, func(t *testing.T) {
++			storage := newRcloneTestStorage(t, tt.backend)
++			gotFiles, gotSizes, err := storage.ListFiles(0, tt.dir)
++			if (err != nil) != tt.wantErr {
++				t.Fatalf("ListFiles() error = %v, wantErr %v", err, tt.wantErr)
++			}
++			if tt.wantErr {
++				return
++			}
++			if len(gotFiles) != len(gotSizes) {
++				t.Fatalf("ListFiles() = %d files and %d sizes", len(gotFiles), len(gotSizes))
++			}
++			got := map[string]int64{}
++			for i, file := range gotFiles {
++				got[file] = gotSizes[i]
++			}
++			if len(got) != len(gotFiles) || !reflect.DeepEqual(got, tt.want) {
++				t.Errorf("ListFiles() = %v, %v, want %v", gotFiles, gotSizes, tt.want)
++			}
++		})
++	}
++}
++
++func TestRcloneStorage_GetFileInfo(t *testing.T) {
++	tests := []struct {
++		name      string
++		backend   string
++		filePath  string
++		wantExist bool
++		wantIsDir bool
++		wantSize  int64
++		wantErr   bool
++	}{
++		{name: "file", backend: "memory", filePath: "config", wantExist: true, wantSize: 14},
++		{name: "file", backend: "local", filePath: "config", wantExist: true, wantSize: 14},
++		{name: "nested file", backend: "memory", filePath: "chunks/ab/cdef", wantExist: true, wantSize: 13},
++		{name: "nested file", backend: "local", filePath: "chunks/ab/cdef", wantExist: true, wantSize: 13},
++		{name: "directory without directories", backend: "memory", filePath: "snapshots/repo"},
++		{name: "directory", backend: "local", filePath: "snapshots/repo", wantExist: true, wantIsDir: true},
++		{name: "empty directory", backend: "local", filePath: "empty", wantExist: true, wantIsDir: true},
++		{name: "missing", backend: "memory", filePath: "missing"},
++		{name: "missing", backend: "local", filePath: "missing"},
++		{name: "missing in a missing directory", backend: "memory", filePath: "nested/missing/file"},
++		{name: "missing in a missing directory", backend: "local", filePath: "nested/missing/file"},
++		{name: "under an object named as the directory", backend: "memory", filePath: "config/file"},
++		// Windows reports a path under a file as not found
++		{name: "under an object named as the directory", backend: "local", filePath: "config/file",
++			wantErr: runtime.GOOS != "windows"},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name+" on "+tt.backend, func(t *testing.T) {
++			storage := newRcloneTestStorage(t, tt.backend)
++			gotExist, gotIsDir, gotSize, err := storage.GetFileInfo(0, tt.filePath)
++			if (err != nil) != tt.wantErr {
++				t.Fatalf("GetFileInfo() error = %v, wantErr %v", err, tt.wantErr)
++			}
++			if gotExist != tt.wantExist || gotIsDir != tt.wantIsDir || gotSize != tt.wantSize {
++				t.Errorf("GetFileInfo() = %v, %v, %v, want %v, %v, %v",
++					gotExist, gotIsDir, gotSize, tt.wantExist, tt.wantIsDir, tt.wantSize)
++			}
++		})
++	}
++}
++
++func TestRcloneStorage_DownloadFile(t *testing.T) {
++	tests := []struct {
++		name     string
++		backend  string
++		filePath string
++		openErr  error
++		readErr  error
++		closeErr error
++		want     string
++		wantIs   error
++	}{
++		{name: "file", backend: "memory", filePath: "config", want: "config content"},
++		{name: "file", backend: "local", filePath: "config", want: "config content"},
++		{name: "nested file", backend: "memory", filePath: "chunks/ab/cdef", want: "chunk content"},
++		{name: "nested file", backend: "local", filePath: "chunks/ab/cdef", want: "chunk content"},
++		{name: "missing", backend: "memory", filePath: "missing", wantIs: fs.ErrorObjectNotFound},
++		{name: "missing", backend: "local", filePath: "missing", wantIs: fs.ErrorObjectNotFound},
++		{name: "directory", backend: "memory", filePath: "snapshots/repo", wantIs: fs.ErrorObjectNotFound},
++		{name: "directory", backend: "local", filePath: "snapshots/repo", wantIs: fs.ErrorIsDir},
++		{name: "read with a failed close", backend: "duplicacytest", filePath: "config",
++			closeErr: errRcloneTestClose, wantIs: errRcloneTestClose},
++		{name: "failed open", backend: "duplicacytest", filePath: "config",
++			openErr: errRcloneTestOpen, wantIs: errRcloneTestOpen},
++		{name: "failed read", backend: "duplicacytest", filePath: "config",
++			readErr: io.ErrUnexpectedEOF, wantIs: io.ErrUnexpectedEOF},
++		{name: "file", backend: "duplicacytest", filePath: "config", want: "config content"},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name+" on "+tt.backend, func(t *testing.T) {
++			storage := newRcloneTestStorage(t, tt.backend)
++			rcloneTestOpenError, rcloneTestReadError, rcloneTestCloseError = tt.openErr, tt.readErr, tt.closeErr
++			t.Cleanup(func() { rcloneTestOpenError, rcloneTestReadError, rcloneTestCloseError = nil, nil, nil })
++			chunk := CreateChunk(CreateConfig(), true)
++			chunk.Reset(false)
++			err := storage.DownloadFile(0, tt.filePath, chunk)
++			if tt.wantIs != nil {
++				if !errors.Is(err, tt.wantIs) {
++					t.Errorf("DownloadFile() error = %v, want it to wrap %v", err, tt.wantIs)
++				}
++				return
++			}
++			if err != nil {
++				t.Fatalf("DownloadFile() error = %v", err)
++			}
++			if got := string(chunk.GetBytes()); got != tt.want {
++				t.Errorf("DownloadFile() read %q, want %q", got, tt.want)
++			}
++		})
++	}
++}
++
++func TestRcloneStorage_IsFastListing(t *testing.T) {
++	tests := []struct {
++		name    string
++		backend string
++		want    bool
++	}{
++		{name: "memory has ListR", backend: "memory", want: true},
++		{name: "local has no ListR", backend: "local", want: false},
++		{name: "duplicacytest has no ListR", backend: "duplicacytest", want: false},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			storage := newRcloneTestStorage(t, tt.backend)
++			if got := storage.IsFastListing(); got != tt.want {
++				t.Errorf("IsFastListing() = %v, want %v", got, tt.want)
++			}
++		})
++	}
++}
++
++// rcloneTestTree records the directories and the contents of the files under dir of the file system.
++func rcloneTestTree(t *testing.T, f fs.Fs, dir string, tree map[string]string) {
++	t.Helper()
++	ctx := context.Background()
++	entries, err := f.List(ctx, dir)
++	if err != nil {
++		t.Fatalf("List(%q) error = %v", dir, err)
++	}
++	for _, entry := range entries {
++		switch entry := entry.(type) {
++		case fs.Directory:
++			tree[entry.Remote()+"/"] = ""
++			rcloneTestTree(t, f, entry.Remote(), tree)
++		case fs.Object:
++			reader, err := entry.Open(ctx)
++			if err != nil {
++				t.Fatalf("Open(%s) error = %v", entry.Remote(), err)
++			}
++			content, err := io.ReadAll(reader)
++			reader.Close()
++			if err != nil {
++				t.Fatalf("reading %s: %v", entry.Remote(), err)
++			}
++			tree[entry.Remote()] = string(content)
++		}
++	}
++}
++
++func TestRcloneStorage_NotImplemented(t *testing.T) {
++	for _, backend := range []string{"memory", "local"} {
++		t.Run(backend, func(t *testing.T) {
++			storage := newRcloneTestStorage(t, backend)
++			before := map[string]string{}
++			rcloneTestTree(t, storage.fs, "", before)
++			tests := []struct {
++				name string
++				call func() error
++			}{
++				{name: "UploadFile", call: func() error { return storage.UploadFile(0, "new", []byte("new")) }},
++				{name: "UploadFile over a file", call: func() error {
++					return storage.UploadFile(0, "config", []byte("changed"))
++				}},
++				{name: "DeleteFile", call: func() error { return storage.DeleteFile(0, "config") }},
++				{name: "MoveFile", call: func() error { return storage.MoveFile(0, "config", "moved") }},
++				{name: "CreateDirectory", call: func() error { return storage.CreateDirectory(0, "new/") }},
++			}
++			for _, tt := range tests {
++				t.Run(tt.name, func(t *testing.T) {
++					if err := tt.call(); !errors.Is(err, errRcloneNotImplemented) {
++						t.Errorf("%s() error = %v, want it to wrap %v", tt.name, err, errRcloneNotImplemented)
++					}
++				})
++			}
++			after := map[string]string{}
++			rcloneTestTree(t, storage.fs, "", after)
++			if !reflect.DeepEqual(after, before) {
++				t.Errorf("the storage after the calls = %v, want %v", after, before)
++			}
++		})
++	}
++}
++
++// TestErrorCause_Rclone checks that an error of rclone returned by the storage stays the cause of the
++// Exception of LOG_ERROR with it.
++func TestErrorCause_Rclone(t *testing.T) {
++	tests := []struct {
++		name  string
++		run   func(t *testing.T) error
++		check func(err error) bool
++	}{
++		{
++			name: "listing failure of the backend",
++			run: func(t *testing.T) error {
++				_, _, err := newRcloneTestStorage(t, "duplicacytest").ListFiles(0, "fail/")
++				return err
++			},
++			check: func(err error) bool {
++				var target *rcloneTestError
++				return errors.As(err, &target) && target.dir == "fail"
++			},
++		},
++		{
++			name: "missing object",
++			run: func(t *testing.T) error {
++				return newRcloneTestStorage(t, "memory").DownloadFile(0, "missing", CreateChunk(CreateConfig(), true))
++			},
++			check: func(err error) bool { return errors.Is(err, fs.ErrorObjectNotFound) },
++		},
++		{
++			name: "failure of finding the object of GetFileInfo",
++			run: func(t *testing.T) error {
++				_, _, _, err := newRcloneTestStorage(t, "duplicacytest").GetFileInfo(0, "fail")
++				return err
++			},
++			check: func(err error) bool { return errors.Is(err, errRcloneTestFind) },
++		},
++		{
++			name: "root is a file",
++			run: func(t *testing.T) error {
++				file := filepath.Join(t.TempDir(), "file")
++				if err := os.WriteFile(file, []byte("file"), 0644); err != nil {
++					t.Fatal(err)
++				}
++				_, err := CreateRcloneStorage("default", "local", file, nil, 1)
++				return err
++			},
++			check: func(err error) bool { return errors.Is(err, fs.ErrorIsFile) },
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			saveWorkerErrorsGlobals(t)
++			collectWorkerErrorsLogs()
++			err := tt.run(t)
++			if err == nil {
++				t.Fatalf("the operation succeeded, want an error")
++			}
++			outcome := runWorkerErrorsOperation(t, func() bool {
++				LOG_ERROR("RCLONE_TEST", "Failed: %v", err)
++				return true
++			})
++			expectWorkerErrorsException(t, outcome, "RCLONE_TEST")
++			if cause := outcome.recovered.(Exception).Unwrap(); !tt.check(cause) {
++				t.Errorf("Exception.Err = %v, want the error of rclone in it", cause)
++			}
++		})
++	}
++}
++
++// TestDependencies_Rclone checks that the library imports no rclone backend and not fs/log, whose
++// init sets the logger of rclone, on every system of the binaries of the recipe.
++func TestDependencies_Rclone(t *testing.T) {
++	// go list -deps sees only the files of its GOOS
++	packages := map[string]bool{}
++	for _, goos := range []string{"linux", "darwin", "windows", "freebsd"} {
++		command := exec.Command("go", "list", "-deps", ".")
++		command.Env = append(os.Environ(), "GOOS="+goos)
++		output, err := command.Output()
++		if err != nil {
++			t.Fatalf("GOOS=%s go list -deps: %v", goos, err)
++		}
++		for _, name := range strings.Fields(string(output)) {
++			packages[name] = true
++		}
++	}
++	tests := []struct {
++		name string
++		pkg  string
++		want bool
++	}{
++		{name: "rclone fs", pkg: "github.com/rclone/rclone/fs", want: true},
++		{name: "configmap", pkg: "github.com/rclone/rclone/fs/config/configmap", want: true},
++		{name: "fs/log", pkg: "github.com/rclone/rclone/fs/log", want: false},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			if got := packages[tt.pkg]; got != tt.want {
++				t.Errorf("%s in the dependencies = %v, want %v", tt.pkg, got, tt.want)
++			}
++		})
++	}
++	t.Run("backends", func(t *testing.T) {
++		for name := range packages {
++			// fs reads the descriptions of the backends from backend/overview, which registers none
++			if strings.HasPrefix(name, "github.com/rclone/rclone/backend/") &&
++				name != "github.com/rclone/rclone/backend/overview" {
++				t.Errorf("%s in the dependencies, want no backend of rclone", name)
++			}
++		}
++	})
++}
++
++// downloadRetryStorage fails the first failures calls of DownloadFile with err, every call if failures
++// is negative.
++type downloadRetryStorage struct {
++	*faultStorage
++	err      error
++	failures int32
++	calls    int32
++}
++
++func (storage *downloadRetryStorage) DownloadFile(threadIndex int, filePath string, chunk *Chunk) error {
++	if call := atomic.AddInt32(&storage.calls, 1); storage.failures < 0 || call <= storage.failures {
++		return storage.err
++	}
++	return storage.faultStorage.DownloadFile(threadIndex, filePath, chunk)
++}
++
++func TestChunkOperator_DownloadChunk(t *testing.T) {
++	tests := []struct {
++		name      string
++		err       error
++		failures  int32
++		wantCalls int32
++		wantRetry bool
++		wantErr   bool
++	}{
++		{name: "wrapped unexpected EOF once", err: fmt.Errorf("Failed to read: %w", io.ErrUnexpectedEOF),
++			failures: 1, wantCalls: 2, wantRetry: true},
++		{name: "unexpected EOF once", err: io.ErrUnexpectedEOF, failures: 1, wantCalls: 2, wantRetry: true},
++		{name: "wrapped unexpected EOF always", err: fmt.Errorf("Failed to read: %w", io.ErrUnexpectedEOF),
++			failures: -1, wantCalls: 4, wantRetry: true, wantErr: true},
++		{name: "other error", err: errors.New("other failure"), failures: 1, wantCalls: 1, wantErr: true},
++	}
++	content := bytes.Repeat([]byte("rclone"), 100)
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			saveWorkerErrorsGlobals(t)
++			logs := collectWorkerErrorsLogs()
++			raw, err := CreateFileStorage(t.TempDir(), false, 2)
++			if err != nil {
++				t.Fatalf("CreateFileStorage: %v", err)
++			}
++			for _, dir := range []string{"chunks", "snapshots"} {
++				raw.CreateDirectory(0, dir)
++			}
++			storage := &downloadRetryStorage{faultStorage: newFaultStorage(raw), err: tt.err, failures: tt.failures}
++			raw.DerivedStorage = storage
++
++			config := CreateConfig()
++			config.MinimumChunkSize = 100
++			config.chunkPool = make(chan *Chunk, 10)
++			chunk := CreateChunk(config, true)
++			chunk.Reset(true)
++			chunk.Write(content)
++			hash := chunk.GetHash()
++
++			operator := CreateChunkOperator(config, storage, nil, false, false, 1, false)
++			operator.UploadCompletionFunc = func(chunk *Chunk, chunkIndex int, skipped bool, chunkSize int, uploadSize int) {}
++			operator.Upload(chunk, 0, false)
++			operator.WaitForCompletion()
++
++			var downloaded []byte
++			outcomes := []workerErrorsOutcome{runWorkerErrorsOperation(t, func() bool {
++				downloaded = operator.Download(hash, 0, false).GetBytes()
++				return true
++			})}
++			outcomes = append(outcomes, runWorkerErrorsOperation(t, func() bool { operator.Stop(); return true }))
++
++			if got := atomic.LoadInt32(&storage.calls); got != tt.wantCalls {
++				t.Errorf("DownloadFile was called %d times, want %d", got, tt.wantCalls)
++			}
++			if got := strings.Contains(logs.String(), "WARN DOWNLOAD_RETRY "); got != tt.wantRetry {
++				t.Errorf("DOWNLOAD_RETRY logged = %v, want %v:\n%s", got, tt.wantRetry, logs.String())
++			}
++			if tt.wantErr {
++				raised := 0
++				for _, outcome := range outcomes {
++					if outcome.recovered != nil {
++						expectWorkerErrorsException(t, outcome, "DOWNLOAD_CHUNK")
++						raised++
++					}
++				}
++				if raised == 0 {
++					t.Errorf("no Exception DOWNLOAD_CHUNK, want one")
++				}
++				return
++			}
++			for i, outcome := range outcomes {
++				if outcome.recovered != nil {
++					t.Fatalf("operation %d panicked with %v", i, outcome.recovered)
++				}
++			}
++			if !bytes.Equal(downloaded, content) {
++				t.Errorf("Download() returned %d bytes, want the %d uploaded ones", len(downloaded), len(content))
++			}
++		})
++	}
++}
+diff -ruN -x .git a/src/duplicacy_rclone_unix_test.go b/src/duplicacy_rclone_unix_test.go
+--- a/src/duplicacy_rclone_unix_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/src/duplicacy_rclone_unix_test.go	2026-12-26 07:23:19.084869868 +0000
+@@ -0,0 +1,121 @@
++// Copyright (c) Acrosync LLC. All rights reserved.
++// Free for personal use and commercial trial
++// Commercial use requires per-user licenses available from https://duplicacy.com
++
++//go:build unix
++
++package duplicacy
++
++import (
++	"bytes"
++	"errors"
++	"fmt"
++	"log"
++	"log/slog"
++	"os"
++	"os/exec"
++	"os/signal"
++	"strconv"
++	"strings"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/rclone/rclone/fs"
++)
++
++// rcloneImportChildMode selects the check of runRcloneImportChild in the child process.
++const rcloneImportChildMode = "DUPLICACY_RCLONE_IMPORT_CHILD"
++
++// runRcloneImportChild checks the state of the process right after the initialization of the packages
++// and exits with the code 0 if it is as without rclone or 1 otherwise. A signal that kills the process
++// by default must kill it.
++func runRcloneImportChild(mode string) {
++	switch {
++	case mode == "slog":
++		if handler := fmt.Sprintf("%T", slog.Default().Handler()); handler != "*slog.defaultHandler" {
++			fmt.Printf("slog.Default() has the handler %s\n", handler)
++			os.Exit(1)
++		}
++	case mode == "logger":
++		var output bytes.Buffer
++		log.SetOutput(&output)
++		fs.Logf(nil, "rclone logger marker")
++		log.SetOutput(os.Stderr)
++		if !strings.Contains(output.String(), "rclone logger marker") {
++			fmt.Printf("the logger of rclone doesn't write to the standard log: %q\n", output.String())
++			os.Exit(1)
++		}
++	case strings.HasPrefix(mode, "signal/"):
++		number, err := strconv.Atoi(strings.TrimPrefix(mode, "signal/"))
++		if err != nil {
++			fmt.Printf("bad mode %s\n", mode)
++			os.Exit(1)
++		}
++		if err := syscall.Kill(os.Getpid(), syscall.Signal(number)); err != nil {
++			fmt.Printf("kill: %v\n", err)
++			os.Exit(1)
++		}
++		time.Sleep(10 * time.Second)
++		fmt.Printf("the signal %d was handled\n", number)
++		os.Exit(1)
++	}
++	os.Exit(0)
++}
++
++// TestImportEffects_Rclone checks in a child process of the test binary, which imports the library and
++// the backends local and memory, that slog.Default, the logger of rclone and the handlers of SIGINT and
++// SIGTERM stay as without rclone.
++func TestImportEffects_Rclone(t *testing.T) {
++	if mode := os.Getenv(rcloneImportChildMode); mode != "" {
++		runRcloneImportChild(mode)
++		return
++	}
++	tests := []struct {
++		name   string
++		mode   string
++		signal syscall.Signal
++	}{
++		{name: "slog.Default", mode: "slog"},
++		{name: "logger of rclone", mode: "logger"},
++		{name: "SIGINT", mode: "signal/2", signal: syscall.SIGINT},
++		{name: "SIGTERM", mode: "signal/15", signal: syscall.SIGTERM},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			command := exec.Command(os.Args[0], "-test.run=^TestImportEffects_Rclone$")
++			// rclone reads RCLONE_* at the initialization, RCLONE_LOG_LEVEL would hide the marker
++			command.Env = []string{rcloneImportChildMode + "=" + tt.mode}
++			for _, variable := range os.Environ() {
++				if !strings.HasPrefix(variable, "RCLONE_") && !strings.HasPrefix(variable, rcloneImportChildMode+"=") {
++					command.Env = append(command.Env, variable)
++				}
++			}
++			var output bytes.Buffer
++			command.Stdout, command.Stderr = &output, &output
++			if tt.signal != 0 {
++				// A shell starts a background job with SIGINT ignored: Go keeps it ignored and exec
++				// passes that to the child, while exec resets a signal that the test handles to its
++				// default. Go always handles SIGTERM, so the step changes nothing for it
++				received := make(chan os.Signal, 1)
++				signal.Notify(received, tt.signal)
++				defer signal.Stop(received)
++			}
++			err := command.Run()
++			if tt.signal == 0 {
++				if err != nil {
++					t.Errorf("child %s: %v\n%s", tt.mode, err, output.String())
++				}
++				return
++			}
++			var exitError *exec.ExitError
++			if !errors.As(err, &exitError) {
++				t.Fatalf("child %s: %v, want it killed by %v\n%s", tt.mode, err, tt.signal, output.String())
++			}
++			status, ok := exitError.Sys().(syscall.WaitStatus)
++			if !ok || !status.Signaled() || status.Signal() != tt.signal {
++				t.Errorf("child %s exited with %v, want it killed by %v\n%s", tt.mode, err, tt.signal, output.String())
++			}
++		})
++	}
++}
+diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage.go
+--- a/src/duplicacy_rclonestorage.go	1970-01-01 00:00:00.000000000 +0000
++++ b/src/duplicacy_rclonestorage.go	2026-12-26 07:23:11.924690048 +0000
+@@ -0,0 +1,213 @@
++// Copyright (c) Acrosync LLC. All rights reserved.
++// Free for personal use and commercial trial
++// Commercial use requires per-user licenses available from https://duplicacy.com
++
++package duplicacy
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"strings"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/config/configmap"
++)
++
++// RcloneContextFunction, unless nil, returns the base context and the name of the rclone file system
++// of the storage named storageName. CreateRcloneStorage calls it once: the backend gets the context
++// without its cancellation, a nil context stands for context.Background() and an empty name for
++// storageName.
++var RcloneContextFunction func(storageName string) (ctx context.Context, fsName string)
++
++// errRcloneNotImplemented is the cause of the errors of the operations that RcloneStorage doesn't
++// implement yet.
++var errRcloneNotImplemented = errors.New("not implemented for rclone storages")
++
++// RcloneStorage is a storage on a file system of an rclone backend. It never touches the global state
++// of rclone: the logger, the signal handlers and the accounting belong to the program.
++type RcloneStorage struct {
++	StorageBase
++
++	// CacheNeeded and StrongConsistent are returned by IsCacheNeeded and IsStrongConsistent.
++	CacheNeeded      bool
++	StrongConsistent bool
++
++	fs              fs.Fs
++	ctx             context.Context
++	numberOfThreads int
++}
++
++// rcloneDefaults returns the default values of the options of a backend, never the values that the
++// program set, for example from the flags of rclone.
++type rcloneDefaults fs.Options
++
++func (options rcloneDefaults) Get(key string) (value string, ok bool) {
++	if option := fs.Options(options).Get(key); option != nil {
++		defaultOption := *option
++		defaultOption.Value = nil
++		return defaultOption.String(), true
++	}
++	return "", false
++}
++
++// CreateRcloneStorage opens root on the rclone backend named backend, which must be registered in the
++// process. The options of the backend are the given options over its defaults, which neither the rclone
++// config file nor the RCLONE_* environment variables change. The global configuration of rclone that
++// fs.GetConfig returns for the context, such as --links or --no-check-certificate, still applies: rclone
++// fills it from the RCLONE_* variables of its global flags, and the program may replace it with
++// fs.AddConfig in the context of RcloneContextFunction. storageName is the name of the duplicacy
++// storage. A root that is an existing file is an error.
++func CreateRcloneStorage(storageName string, backend string, root string, options configmap.Simple,
++	threads int) (storage *RcloneStorage, err error) {
++	var ctx context.Context
++	fsName := ""
++	if RcloneContextFunction != nil {
++		ctx, fsName = RcloneContextFunction(storageName)
++	}
++	if ctx == nil {
++		ctx = context.Background()
++	}
++	if fsName == "" {
++		fsName = storageName
++	}
++	ctx = context.WithoutCancel(ctx)
++
++	info, err := fs.Find(backend)
++	if err != nil {
++		return nil, fmt.Errorf("Failed to find the rclone backend %s: %w", backend, err)
++	}
++
++	config := configmap.New()
++	config.AddGetter(options, configmap.PriorityNormal)
++	config.AddGetter(rcloneDefaults(info.Options), configmap.PriorityDefault)
++	// A root that is a file gives a file system of its parent together with fs.ErrorIsFile
++	f, err := info.NewFs(ctx, fsName, root, config)
++	if err != nil {
++		return nil, fmt.Errorf("Failed to open the rclone storage %s at %s: %w", backend, root, err)
++	}
++
++	if threads < 1 {
++		threads = 1
++	}
++	storage = &RcloneStorage{
++		CacheNeeded:     true,
++		fs:              f,
++		ctx:             ctx,
++		numberOfThreads: threads,
++	}
++	storage.DerivedStorage = storage
++	storage.SetDefaultNestingLevels([]int{0}, 0)
++	return storage, nil
++}
++
++// ListFiles return the list of files and subdirectories under 'dir', one level deep. Subdirectories
++// end with '/' and have the size 0, 'snapshots' gives only subdirectories and 'snapshots/<id>' only
++// files. A missing directory has no entries.
++func (storage *RcloneStorage) ListFiles(threadIndex int, dir string) (files []string, sizes []int64, err error) {
++	dir = strings.TrimSuffix(dir, "/")
++	entries, err := storage.fs.List(storage.ctx, dir)
++	if errors.Is(err, fs.ErrorDirNotFound) {
++		return nil, nil, nil
++	}
++	if err != nil {
++		return nil, nil, fmt.Errorf("Failed to list the directory %s: %w", dir, err)
++	}
++
++	prefix := ""
++	if dir != "" {
++		prefix = dir + "/"
++	}
++	for _, entry := range entries {
++		name := strings.TrimPrefix(entry.Remote(), prefix)
++		switch entry.(type) {
++		case fs.Directory:
++			if strings.HasPrefix(dir, "snapshots/") && !strings.Contains(strings.TrimPrefix(dir, "snapshots/"), "/") {
++				continue
++			}
++			files = append(files, name+"/")
++			sizes = append(sizes, 0)
++		case fs.Object:
++			if dir == "snapshots" {
++				continue
++			}
++			files = append(files, name)
++			sizes = append(sizes, entry.Size())
++		}
++	}
++	return files, sizes, nil
++}
++
++// DeleteFile deletes the file or directory at 'filePath'.
++func (storage *RcloneStorage) DeleteFile(threadIndex int, filePath string) (err error) {
++	return fmt.Errorf("Failed to delete the file %s: %w", filePath, errRcloneNotImplemented)
++}
++
++// MoveFile renames the file.
++func (storage *RcloneStorage) MoveFile(threadIndex int, from string, to string) (err error) {
++	return fmt.Errorf("Failed to move the file %s to %s: %w", from, to, errRcloneNotImplemented)
++}
++
++// CreateDirectory creates a new directory.
++func (storage *RcloneStorage) CreateDirectory(threadIndex int, dir string) (err error) {
++	return fmt.Errorf("Failed to create the directory %s: %w", dir, errRcloneNotImplemented)
++}
++
++// GetFileInfo returns the information about the file or directory at 'filePath'. A missing object is
++// reported with exist false and no error; only backends that keep directories, like local, report a
++// directory.
++func (storage *RcloneStorage) GetFileInfo(threadIndex int, filePath string) (exist bool, isDir bool, size int64, err error) {
++	object, err := storage.fs.NewObject(storage.ctx, filePath)
++	switch {
++	case err == nil:
++		return true, false, object.Size(), nil
++	case errors.Is(err, fs.ErrorIsDir):
++		return true, true, 0, nil
++	case errors.Is(err, fs.ErrorObjectNotFound), errors.Is(err, fs.ErrorDirNotFound):
++		return false, false, 0, nil
++	}
++	return false, false, 0, fmt.Errorf("Failed to get the information about %s: %w", filePath, err)
++}
++
++// DownloadFile reads the file at 'filePath' into the chunk.
++func (storage *RcloneStorage) DownloadFile(threadIndex int, filePath string, chunk *Chunk) (err error) {
++	object, err := storage.fs.NewObject(storage.ctx, filePath)
++	if err != nil {
++		return fmt.Errorf("Failed to find the file %s: %w", filePath, err)
++	}
++	reader, err := object.Open(storage.ctx)
++	if err != nil {
++		return fmt.Errorf("Failed to open the file %s: %w", filePath, err)
++	}
++	if _, err = io.Copy(chunk, reader); err != nil {
++		reader.Close()
++		return fmt.Errorf("Failed to read the file %s: %w", filePath, err)
++	}
++	// Some backends, like ftp, report a failed transfer only on closing
++	if err = reader.Close(); err != nil {
++		return fmt.Errorf("Failed to close the file %s: %w", filePath, err)
++	}
++	return nil
++}
++
++// UploadFile writes 'content' to the file at 'filePath'.
++func (storage *RcloneStorage) UploadFile(threadIndex int, filePath string, content []byte) (err error) {
++	return fmt.Errorf("Failed to upload the file %s: %w", filePath, errRcloneNotImplemented)
++}
++
++// If a local snapshot cache is needed for the storage to avoid downloading/uploading chunks too often when
++// managing snapshots.
++func (storage *RcloneStorage) IsCacheNeeded() bool { return storage.CacheNeeded }
++
++// If the 'MoveFile' method is implemented.
++func (storage *RcloneStorage) IsMoveFileImplemented() bool { return true }
++
++// If the storage can guarantee strong consistency.
++func (storage *RcloneStorage) IsStrongConsistent() bool { return storage.StrongConsistent }
++
++// If the storage supports fast listing of files names: the backend has ListR.
++func (storage *RcloneStorage) IsFastListing() bool { return storage.fs.Features().ListR != nil }
++
++// Enable the test mode.
++func (storage *RcloneStorage) EnableTestMode() {}
