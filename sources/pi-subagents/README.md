@@ -179,7 +179,7 @@ If one of them fails, retain the log and rerun the unchanged tests job to tell a
 
 ## Stand
 
-`stand/` holds scenarios of whole runs of pi-subagents on the pi-web and Pi of the deps, with a deterministic provider and without a human; `stand/README.md` lists them together with the scenarios of past runs that later tasks port.
+`stand/` holds scenarios of whole runs of pi-subagents on the pi-web and Pi of the deps, with a deterministic provider and without a human; `stand/README.md` lists them together with their sources in past runs.
 
 The tests jobs `tests-stand-<k>` run them in batches on the runner, outside the image of the tests section: `scripts/stand.sh` builds a local image of `node-builder` with tmux, installs pi-web and Pi into one prefix and runs every scenario in a container of its own, four at a time.
 
@@ -191,4 +191,4 @@ GRAVES_UPSTREAM_DIR='<upstream>' GRAVES_DEPS_DIR='<deps>' bash scripts/stand.sh 
 GRAVES_UPSTREAM_DIR='<upstream>' GRAVES_DEPS_DIR='<deps>' bash scripts/stand.sh peer-closed/wake-closed-receiver.test.ts
 ```
 
-`--batch k/N` runs the batch of a job, `--record` writes the measured seconds of the passed scenarios into `stand/durations.json`. `--plan N` prints the number of scenarios and the estimated seconds of every batch of N jobs without running a scenario; it builds the image of the stand when it is missing. `STAND_JOBS` sets the parallel containers, `STAND_TIMEOUT` the limit of a scenario in seconds (300), `STAND_TMP` the parent of the work directory (`/var/tmp`); `STAND_KEEP=1` keeps that directory after a passed run, a failed run keeps it and prints the log of every failed scenario as soon as it ends.
+`--batch k/N` runs the batch of a job, `--record` writes the measured seconds of the passed scenarios into `stand/durations.json`. `--plan N` prints the number of scenarios and the estimated seconds of every batch of N jobs without running a scenario; it builds the image of the stand when it is missing. `STAND_JOBS` sets the parallel containers, `STAND_TIMEOUT` the limit of a scenario in seconds (300), `STAND_TMP` the parent of the work directory (`/var/tmp`), `STAND_CPUS` the CPUs of every scenario, such as `0-1` to repeat a small runner on a large host; `STAND_KEEP=1` keeps that directory after a passed run, a failed run keeps it and prints the log of every failed scenario as soon as it ends.

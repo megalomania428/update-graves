@@ -8,6 +8,7 @@ import {
   addressFiles, guard, newSession, peerCards, peerEventsOf, readAddress, rpcOf, sameFile,
   waitFor, webBoot
 } from '../lib/stand.ts'
+import { requestIdOf } from '../lib/peer.ts'
 import { askOf, repliedOnce } from './helpers.ts'
 
 void test('a question opens the closed receiver of the same daemon', async () => {
@@ -28,8 +29,7 @@ void test('a question opens the closed receiver of the same daemon', async () =>
     assert.ok(stopped.status >= 200 && stopped.status < 300, 'the runtime of A is stopped')
     await waitFor('the runtime of A is gone', async () => (await s.active()) === activeBefore - 1, 30_000)
     const asked = await rpcOf(s, B.id, 'peerAsk', askOf(A.id, 'S1'))
-    assert.equal(asked.success, true, JSON.stringify(asked))
-    const requestId = String(asked.data.requestId)
+    const requestId = requestIdOf(asked)
     await repliedOnce(s, B.id, requestId, A.id, 'B')
     assert.equal(await s.active(), activeBefore, 'the daemon opened A again')
     assert.equal(peerCards(A.file, requestId).length, 1, 'one card of the question in the file of A')

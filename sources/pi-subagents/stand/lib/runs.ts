@@ -9,8 +9,8 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { classify } from '../../../../harness/pi-dev/extensions/warmup-waiting.ts'
 import {
-  eventsOf, jsonLines, sameFile, sessionStatus, waitFor, type AnyStand, type Dirs, type Entry,
-  type Loose, type WebStand
+  eventsOf, jsonLines, rpc, sameFile, sessionStatus, waitFor, type AnyStand, type Dirs,
+  type Entry, type Loose, type WebStand
 } from './stand.ts'
 
 // The prompt that makes the parent of the provider call the subagent tool with params.
@@ -61,6 +61,11 @@ export function parentAnswers (d: Dirs, marker: string): Entry[] {
   return answersOf(d, 'parent').filter((line) => JSON.stringify(line.content).includes(marker))
 }
 
+// The text of an answer of the audit, without its tool calls.
+export function answerText (line: Entry): string {
+  return line.content.map((part: Entry) => part.text ?? '').join('\n')
+}
+
 export function notices (d: Dirs): Entry[] {
   return parentAnswers(d, 'PARENT_NOTIFIED')
 }
@@ -73,19 +78,24 @@ export function doneLines (d: Dirs): Entry[] {
 export async function sessionsOf (s: WebStand): Promise<Entry[]> {
   const reply = await s.web('GET', `/api/sessions?cwd=${encodeURIComponent(s.work)}`)
   assert.equal(reply.status, 200, `the sessions are listed: ${JSON.stringify(reply.body)}`)
-  return reply.body as Entry[]
+  const sessions = reply.body as Entry[]
+  for (const session of sessions) {
+    assert.ok(typeof session.id === 'string' && session.id !== '',
+      `a listed session has an id: ${JSON.stringify(session)}`)
+  }
+  return sessions
 }
 
 // pi-web names the parent by the path it gave the stand; a path of another form of the
 // same file counts as well.
-function isParentFile (s: WebStand, file: unknown): boolean {
+function isParentFile (parentFile: string, file: unknown): boolean {
   if (typeof file !== 'string') return false
-  if (file === s.parentFile) return true
-  return fs.existsSync(file) && fs.existsSync(s.parentFile) && sameFile(file, s.parentFile)
+  if (file === parentFile) return true
+  return fs.existsSync(file) && fs.existsSync(parentFile) && sameFile(file, parentFile)
 }
 
-export async function childrenOf (s: WebStand): Promise<Entry[]> {
-  return (await sessionsOf(s)).filter((session) => isParentFile(s, session.parentSessionPath))
+export async function childrenOf (s: WebStand, parentFile = s.parentFile): Promise<Entry[]> {
+  return (await sessionsOf(s)).filter((session) => isParentFile(parentFile, session.parentSessionPath))
 }
 
 export function ledgerDir (d: Dirs): string {
@@ -118,17 +128,38 @@ export function waitingOf (s: AnyStand): string {
 // The run id of a spawn or resume reply of the RPC.
 export function runIdOf (reply: Loose): string | undefined {
   const data = reply?.data
-  const id = data?.details?.runId ?? data?.details?.asyncId ?? data?.runId ?? data?.id
-  return id === undefined || id === null ? undefined : String(id)
+  const id: unknown = data?.details?.runId ?? data?.details?.asyncId ?? data?.runId ?? data?.id
+  if (id === undefined || id === null) return undefined
+  assert.ok(typeof id === 'string' && id !== '', `the run id is a string: ${JSON.stringify(reply)}`)
+  return id
 }
 
 export function completeEvents (d: Dirs, runId?: string): Entry[] {
   return eventsOf(d, 'subagent:async-complete').filter((data) =>
-    runId === undefined || String(data.runId ?? data.id) === runId)
+    runId === undefined || (data.runId ?? data.id) === runId)
 }
 
 export async function awaitEvent (d: Dirs, runId: string, timeoutMs?: number): Promise<Entry> {
   return await waitFor(`the completion event of ${runId}`, () => completeEvents(d, runId)[0], timeoutMs)
+}
+
+// A caller-owned run by its id and the reference the RPC takes: the session of the child
+// in pi-web, the run itself in a terminal Pi.
+export interface OwnedChild {
+  runId: string
+  ref: string
+}
+
+export async function spawnOwned (s: AnyStand, task: string): Promise<OwnedChild> {
+  const known = new Set(s.mode === 'web' ? (await childrenOf(s)).map((child) => String(child.id)) : [])
+  const spawned = await rpc(s, 'spawn', { agent: 'web-open', task, callerOwned: true })
+  assert.equal(spawned.success, true, `spawn: ${JSON.stringify(spawned)}`)
+  const runId = runIdOf(spawned)
+  assert.ok(runId !== undefined && runId !== '', 'the spawn reply carries a run id')
+  if (s.mode === 'terminal') return { runId, ref: runId }
+  const child = await waitFor('the child session', async () =>
+    (await childrenOf(s)).find((session) => !known.has(String(session.id))))
+  return { runId, ref: String(child.id) }
 }
 
 // The records the chat of the parent shows: in pi-web the custom messages of its file,

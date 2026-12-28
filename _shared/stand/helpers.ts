@@ -130,7 +130,7 @@ export async function startPiWeb (
         last = error instanceof Error ? error.message : String(error)
         return undefined
       }
-    }, 30_000)
+    })
   } catch (error) {
     await stop()
     // The scenario directory is not printed by CI, so the log goes into the error.

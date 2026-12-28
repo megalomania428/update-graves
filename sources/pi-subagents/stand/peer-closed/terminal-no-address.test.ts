@@ -8,7 +8,8 @@ import {
   addressFiles, guard, hasAssistant, newSession, observe, peerCards, rpcOf, terminalPi,
   waitFor, webBoot
 } from '../lib/stand.ts'
-import { askOf, peerReplies } from './helpers.ts'
+import { peerReplies, requestIdOf } from '../lib/peer.ts'
+import { askOf } from './helpers.ts'
 
 // An open by the daemon and the answer of A take a few seconds; ten leave room for a
 // slow runner.
@@ -31,8 +32,7 @@ void test('the daemon does not open a closed terminal session', async () => {
     const B = await newSession(s, 'PLAINTEXT a turn of B')
     const activeBefore = await s.active()
     const asked = await rpcOf(s, B.id, 'peerAsk', askOf(A.id, 'S3'))
-    assert.equal(asked.success, true, JSON.stringify(asked))
-    const requestId = String(asked.data.requestId)
+    const requestId = requestIdOf(asked)
     await observe(TERMINAL_OPEN_WINDOW_MS)
     assert.deepEqual(peerReplies(s, B.id), [], 'no peer-reply in B')
     const pending = await rpcOf(s, B.id, 'peerPending', {})

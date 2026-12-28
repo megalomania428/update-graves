@@ -6,8 +6,9 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { test } from 'node:test'
 import {
-  checkReplyEvent, observe, peerCards, stopTmux, tmuxPi, tmuxShared, waitFor
+  checkReplyEvent, observe, stopTmux, tmuxPi, tmuxShared, waitFor
 } from '../lib/stand.ts'
+import { requestCards, requestIdOf } from '../lib/peer.ts'
 
 // A repeated reply would follow the first one within seconds.
 const SECOND_REPLY_WINDOW_MS = 2500
@@ -21,9 +22,7 @@ void test('an interview question between two interactive Pi in tmux', async () =
     const question = `STAND_ASK_S3 ${randomUUID()}`
     const interview = { questions: [{ id: 'q1', question: 'Which way should the task go?' }] }
     const reply = await A.rpc('peerAsk', { to: B.id, reason: 'interview_request', message: question, interview })
-    assert.ok(reply.success === true && reply.data?.requestId !== undefined,
-      `a reply with requestId: ${JSON.stringify(reply)}`)
-    const requestId = String(reply.data.requestId)
+    const requestId = requestIdOf(reply)
     await waitFor('the peer-reply event of A', () => A.events('subagent:peer-reply')[0])
       .catch((error) => {
         console.log(`PANE b:\n${B.pane()}`)
@@ -45,7 +44,7 @@ void test('an interview question between two interactive Pi in tmux', async () =
     })
     console.log(`PANE b:\n${screen}\nPANE a:\n${A.pane()}`)
     assert.ok(B.file !== undefined, 'B has a session file')
-    assert.equal(peerCards(B.file, requestId).length, 1, 'one card in the file of B')
+    assert.equal(requestCards(B.file, requestId).length, 1, 'one card in the file of B')
     assert.ok(!fs.existsSync(path.join(shared.tempRoot, 'supervisor-channels', `peer-${B.id}`,
       'replies', `${requestId}.json`)), 'the reply file is removed')
     assert.deepEqual(B.events('subagent:peer-reply'), [], 'no peer-reply in B')

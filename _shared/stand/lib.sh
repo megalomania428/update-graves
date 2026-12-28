@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# cspell:ignore userns Containerfile
+# cspell:ignore userns Containerfile cpus taskset
 # The runner of the stands of recipes, sourced by scripts/stand.sh of a recipe, which
 # sets STAND_NAME and STAND_CONTAINERFILE, optionally STAND_CONTEXT, the directory the
 # Containerfile copies from, defines stand_prepare and calls stand_main with the recipe
@@ -13,7 +13,8 @@
 # The stand tests the upstream tree and the deps of the job, GRAVES_UPSTREAM_DIR and
 # GRAVES_DEPS_DIR, which have to lie inside the repository mounted into the containers.
 # STAND_JOBS defaults to 4, STAND_TIMEOUT to 300 s per scenario, STAND_TMP to /var/tmp;
-# STAND_KEEP=1 keeps the work directory of a passed run.
+# STAND_KEEP=1 keeps the work directory of a passed run. STAND_CPUS, a list like 0-1,
+# pins every scenario to those CPUs to repeat a small runner on a large host.
 stand_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 stand_fail() {
   echo "stand: $*" >&2
@@ -45,10 +46,12 @@ stand_build_image() {
 }
 # node --test passes with a skipped test or with none at all; a scenario does not.
 stand_scenario() {
-  local file="$1" number="$2" run rc=0 start seconds
+  local file="$1" number="$2" run rc=0 start seconds pin=()
   run="${stand_work}/runs/${number}"
   mkdir -p "${run}/home" "${run}/tmp"
   local name="${STAND_NAME}-$$-${number}"
+  # Set inside the container: the runtime resets the affinity a container inherits.
+  [[ -z "${STAND_CPUS:-}" ]] || pin=(taskset -c "${STAND_CPUS}")
   start="$(date +%s)"
   # A hung scenario ends long before the job limit, with the preparation and two rounds
   # of the pool inside it, so its log still reaches the output of the job.
@@ -56,7 +59,7 @@ stand_scenario() {
     podman run --rm --init --userns=keep-id --network=none --name "${name}" \
     -v "${STAND_ROOT}:${STAND_ROOT}" -v "${stand_work}:${stand_work}" -w "${STAND_DIR}" \
     -e "HOME=${run}/home" -e "TMPDIR=${run}/tmp" "${STAND_SCENARIO_ENV[@]}" \
-    "${stand_image}" node --experimental-strip-types --test \
+    "${stand_image}" "${pin[@]}" node --experimental-strip-types --test \
     --test-reporter=spec --test-reporter-destination=stdout \
     --test-reporter=tap --test-reporter-destination="${run}/tap.txt" \
     "${file}" >"${run}/log.txt" 2>&1 || rc=$?

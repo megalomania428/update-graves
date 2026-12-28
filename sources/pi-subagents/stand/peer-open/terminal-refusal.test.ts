@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { filesUnder, guard, rpc, terminalBoot } from '../lib/stand.ts'
+import { errorMessage } from './helpers.ts'
 
 void test('a terminal Pi refuses peerOpen and declares it in ping', async () => {
   const s = await terminalBoot()
@@ -10,7 +11,7 @@ void test('a terminal Pi refuses peerOpen and declares it in ping', async () => 
     const before = filesUnder(s.sessionsDir)
     const reply = await rpc(s, 'peerOpen', { message: '/rpc peerOpener' })
     assert.equal(reply.success, false)
-    assert.ok(String(reply.error?.message ?? '').includes('works only inside PI WEB'), JSON.stringify(reply))
+    assert.ok(errorMessage(reply).includes('works only inside PI WEB'), JSON.stringify(reply))
     assert.deepEqual(filesUnder(s.sessionsDir), before, 'no files in the session directory of the terminal Pi')
     const ping = await rpc(s, 'ping')
     assert.equal(ping.success, true)

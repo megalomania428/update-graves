@@ -5,7 +5,8 @@ import { test } from 'node:test'
 import {
   hasAssistant, jsonLines, makeDirs, observe, peerCards, terminalPi, waitFor, type TerminalPi
 } from '../lib/stand.ts'
-import { askOf, peerReplies, repliedOnce } from './helpers.ts'
+import { peerReplies, requestIdOf } from '../lib/peer.ts'
+import { askOf, repliedOnce } from './helpers.ts'
 
 // Nothing can answer while A is closed; a reply would mean the question reached
 // something else, which happens within seconds.
@@ -23,8 +24,7 @@ void test('a question waits for the start of the terminal receiver on its file',
     const B = await terminalPi(d)
     started.push(B)
     const asked = await B.rpc('peerAsk', askOf(A.id, 'S4'))
-    assert.equal(asked.success, true, JSON.stringify(asked))
-    const requestId = String(asked.data.requestId)
+    const requestId = requestIdOf(asked)
     await observe(CLOSED_RECEIVER_WINDOW_MS)
     assert.deepEqual(peerReplies(d, B.id), [], 'no peer-reply while A is closed')
     const again = await terminalPi(d, { session: A.file })

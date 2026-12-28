@@ -27,12 +27,14 @@ void test('a run timeout wakes the parent with a failed report', async () => {
     assert.match(text, /web-open, pi-subagents run/)
     assert.match(text, /--- SUBSESSION REPORT:/)
     assert.match(text, /web-open failed – Subagent timed out after 2000ms\./)
-    const waited = Date.now() - heldAt
-    assert.ok(waited >= 1000 && waited < 20000,
-      `the child was aborted by its timeout: ${waited} ms after it began to hold`)
+    // The limit counts from the launch, so the time from the hold has no lower bound; the
+    // audit dates the answer, whatever the delay of its reading.
+    const sinceLaunch = Number(answer.at) - startedAt
+    const waited = Number(answer.at) - heldAt
+    assert.ok(sinceLaunch >= RUN_TIMEOUT_MS && waited < 20000,
+      `the child was aborted by its timeout: ${sinceLaunch} ms after the launch, ${waited} ms after its hold`)
     const child = (await childrenOf(s))[0]
     assert.equal((await sessionStatus(s, String(child.id))).isStreaming, false, 'the aborted child is idle')
-    assert.ok(Date.now() > startedAt)
     // A new turn of the aborted child is not limited by the timeout of the launch.
     await parentIdle(s)
     await s.send(`CONTINUE#${String(child.id)} CONTINUED turn`)

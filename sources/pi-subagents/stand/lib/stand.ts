@@ -287,6 +287,18 @@ function auditOf (d: Dirs): Pick<Parent, 'auditLines' | 'answers'> {
   }
 }
 
+// pi-web names a created session by its id and its file; a reply without them must not
+// turn into the text `undefined`.
+function createdSession (reply: Reply): { id: string, file: string } {
+  const text = JSON.stringify(reply.body)
+  assert.ok(reply.status >= 200 && reply.status < 300, `session created: ${text}`)
+  const id: unknown = reply.body?.id
+  const file: unknown = reply.body?.path
+  assert.ok(typeof id === 'string' && id !== '', `the created session has an id: ${text}`)
+  assert.ok(typeof file === 'string' && file !== '', `the created session has a file: ${text}`)
+  return { id, file }
+}
+
 // An isolated pi-web: its own data directory, socket, port and profile, with a parent
 // session made as the browser makes one, whose file Pi writes on its first turn.
 export async function webBoot (options: ProfileOptions = {}): Promise<WebStand> {
@@ -310,11 +322,8 @@ export async function webBoot (options: ProfileOptions = {}): Promise<WebStand> 
   let piWeb = await start()
   const stop = async (): Promise<void> => await piWeb.stop()
   try {
-    const created = await web('POST', '/api/sessions', { cwd: d.work })
-    assert.ok(created.status >= 200 && created.status < 300,
-      `the parent session is created: ${JSON.stringify(created.body)}`)
-    const parentId = String(created.body.id)
-    const parentFile = String(created.body.path)
+    const { id: parentId, file: parentFile } =
+      createdSession(await web('POST', '/api/sessions', { cwd: d.work }))
     const prompt = async (id: string, text: string): Promise<Reply> =>
       await web('POST', `/api/sessions/${id}/prompt`, { cwd: d.work, text })
     return {
@@ -330,7 +339,11 @@ export async function webBoot (options: ProfileOptions = {}): Promise<WebStand> 
         const reply = await prompt(parentId, text)
         assert.equal(reply.status, 200, `prompt accepted: ${JSON.stringify(reply.body)}`)
       },
-      active: async () => Number((await web('GET', '/api/sessiond/health')).body.activeSessions),
+      active: async () => {
+        const count: unknown = (await web('GET', '/api/sessiond/health')).body.activeSessions
+        assert.ok(typeof count === 'number', `the daemon counts its sessions: ${String(count)}`)
+        return count
+      },
       sessiond: async (method, route, body) => await request({ socketPath }, method, route, body),
       restart: async () => {
         const old = piWeb
@@ -391,7 +404,8 @@ export async function terminalPi (d: Dirs, { session }: { session?: string } = {
       const reply = await command({ type: 'get_state' }).catch(() => undefined)
       return reply?.success === true ? reply.data as Entry : undefined
     }, 60_000)
-    const id = String(state.sessionId)
+    const id: unknown = state.sessionId
+    assert.ok(typeof id === 'string' && id !== '', 'the terminal Pi names its session')
     const send = async (text: string): Promise<void> => {
       const reply = await command({ type: 'prompt', message: text })
       assert.ok(reply.success, `prompt accepted: ${JSON.stringify(reply)}`)
@@ -429,6 +443,10 @@ export async function terminalBoot (options: ProfileOptions = {}): Promise<Termi
   }
 }
 
+export function rpcLines (d: Dirs, sessionId: string, method: string): Entry[] {
+  return jsonLines(d.rpcFile).filter((line) => line.sessionId === sessionId && line.method === method)
+}
+
 // `/rpc <method> <json>` is a command of the rpc-driver extension: the reply lands in
 // the RPC log of the stand under the session id, without a model turn.
 async function rpcVia (
@@ -438,11 +456,10 @@ async function rpcVia (
   method: string,
   params: unknown
 ): Promise<Loose> {
-  const known = (line: Entry): boolean => line.sessionId === sessionId && line.method === method
-  const before = jsonLines(d.rpcFile).filter(known).length
+  const before = rpcLines(d, sessionId, method).length
   await send(`/rpc ${method}${params === undefined ? '' : ` ${JSON.stringify(params)}`}`)
   const line = await waitFor(`the reply of ${method} of ${sessionId}`,
-    () => jsonLines(d.rpcFile).filter(known)[before])
+    () => rpcLines(d, sessionId, method)[before])
   return line.reply
 }
 
@@ -488,15 +505,27 @@ export function checkReplyEvent (event: Entry, expected: Entry): void {
   }
 }
 
+// A session of pi-web without a prompt, so Pi has not written its file yet.
+export async function createSession (s: WebStand): Promise<{ id: string, file: string }> {
+  return createdSession(await s.web('POST', '/api/sessions', { cwd: s.work }))
+}
+
 // A plain session of pi-web whose file Pi has written after its first prompt.
 export async function newSession (s: WebStand, text: string): Promise<{ id: string, file: string }> {
-  const created = await s.web('POST', '/api/sessions', { cwd: s.work })
-  assert.ok(created.status >= 200 && created.status < 300,
-    `session created: ${JSON.stringify(created.body)}`)
-  const id = String(created.body.id)
-  const file = String(created.body.path)
-  await plainTurn(s, id, file, text)
-  return { id, file }
+  const session = await createSession(s)
+  await plainTurn(s, session.id, session.file, text)
+  return session
+}
+
+// A fork of a session file, made by the session manager of the Pi of the stand.
+export async function forkSession (d: Dirs, file: string): Promise<{ id: string, file: string }> {
+  const { SessionManager } = await import(path.join(PI_ROOT, 'dist', 'index.js'))
+  const forked = SessionManager.forkFrom(file, d.work, path.dirname(file))
+  const id: unknown = forked.getSessionId()
+  const forkFile: unknown = forked.getSessionFile()
+  assert.ok(typeof id === 'string' && id !== '', 'the fork has an id')
+  assert.ok(typeof forkFile === 'string' && forkFile !== '', 'the fork has a file')
+  return { id, file: forkFile }
 }
 
 // The status of a session as the browser polls it.
@@ -557,6 +586,9 @@ export function readAddress (d: Dirs, id: string, name: string): Entry {
 
 function dump (s: AnyStand): void {
   console.log('PARENT FILE:', s.parentText().slice(-3000))
+  const answers = s.auditLines().map(({ model, event, hold, lastUser, content, at }) =>
+    ({ model, event, hold, lastUser: lastUser?.slice(0, 200), content, at }))
+  console.log('AUDIT:', JSON.stringify(answers).slice(-3000))
   console.log('PEER EVENTS:', JSON.stringify(jsonLines(s.peerLog)).slice(0, 3000))
   console.log('RPC LOG:', JSON.stringify(jsonLines(s.rpcFile)).slice(-3000))
   const settle = jsonLines(`${s.audit}.settle.jsonl`)
@@ -622,7 +654,9 @@ export interface TmuxPi {
   name: string
   id: string
   file: string | undefined
+  rpcFile: string
   pane: () => string
+  type: (text: string) => Promise<void>
   rpc: (method: string, params: unknown) => Promise<Loose>
   events: (channel: string) => Entry[]
 }
@@ -678,12 +712,15 @@ export async function tmuxPi (name: string, shared: TmuxShared, extraArgs: strin
       .catch(onFailure)
     tmux('send-keys', '-t', name, 'Enter')
   }
-  const id = String(started.sessionId)
+  const id: unknown = started.sessionId
+  assert.ok(typeof id === 'string' && id !== '', `the session of ${name} has an id`)
   return {
     name,
     id,
     file: started.sessionFile,
+    rpcFile: d.rpcFile,
     pane,
+    type,
     rpc: async (method, params) => await rpcVia(d, id, type, method, params).catch(onFailure),
     events: (channel) => peerEventsOf(d, undefined, channel)
   }

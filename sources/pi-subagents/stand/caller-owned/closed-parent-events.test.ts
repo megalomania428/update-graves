@@ -5,8 +5,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { guard, jsonLines, observe, rpc, sessionStatus, waitFor, webBoot } from '../lib/stand.ts'
 import {
-  awaitEvent, childrenOf, completeEvents, doneLines, launch, notices, parentCalls, reloadParent,
-  release, runIdOf, stopRuntime, waitForHold
+  awaitEvent, childrenOf, completeEvents, doneLines, launch, notices, parentAnswers, parentCalls,
+  parentIdle, reloadParent, release, runIdOf, stopRuntime, waitForHold
 } from '../lib/runs.ts'
 import {
   CLOSED_PARENT_WINDOW_MS, DUPLICATE_WINDOW_MS, SETTLE_WINDOW_MS, cut, eventsWhileClosed,
@@ -51,6 +51,9 @@ void test('caller-owned events stay one per run with the parent closed, busy or 
     await childIdle(childId)
     await s.send('STORE# reopen again')
     const event2 = await awaitEvent(s, run2)
+    // The event comes from the watcher and may be ahead of the turn of the prompt.
+    await waitFor('both STORE# turns', () => parentAnswers(s, 'STORED').length >= 2)
+    await parentIdle(s)
     await observe(DUPLICATE_WINDOW_MS)
     assert.equal(completeEvents(s, run1).length, 1, 'one event for run 1')
     assert.equal(completeEvents(s, run2).length, 1, 'one event for run 2')

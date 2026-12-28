@@ -13,11 +13,12 @@ import {
 import { awaitedBoot } from './helpers.ts'
 
 // Run timeouts and checkpoint leads of the launches: the checkpoint is armed only with
-// at least one second of run time before it, and the reasons name the timeouts.
-const FIRST_TIMEOUT_MS = 8000
+// at least one second of run time before it, so the timeouts leave the child seconds to
+// take its task; the reasons name the timeouts.
+const FIRST_TIMEOUT_MS = 14_000
 const FIRST_CHECKPOINT_MS = 6500
 const SHORT_TIMEOUT_MS = 2000
-const WAITING_TIMEOUT_MS = 9000
+const WAITING_TIMEOUT_MS = 15_000
 const WAITING_CHECKPOINT_MS = 7500
 
 // The checkpoint steer queues in the session of the child while its held turn streams.
@@ -83,8 +84,8 @@ void test('the checkpoint and the run timeout of asynchronous and waiting childr
     assert.match(fs.readFileSync(String(waiter.path), 'utf8'), /Deadline checkpoint from the runner/,
       'the checkpoint is in the session of the very child the call waits for')
     const reported = await waitFor('the tool result of the waiting call', () => doneLines(s)[before])
-    assert.match(JSON.stringify(reported.content), /Subagent timed out after 9000ms\./)
-    assert.equal(ledgerOf(s, String(waiter.id)).launchResult?.error, 'Subagent timed out after 9000ms.')
+    assert.match(JSON.stringify(reported.content), /Subagent timed out after 15000ms\./)
+    assert.equal(ledgerOf(s, String(waiter.id)).launchResult?.error, 'Subagent timed out after 15000ms.')
     assert.equal(ledgerOf(s, String(waiter.id)).launchResult?.outcome, 'failed')
     assert.ok(holds(s, 'ckpt').length === 1 &&
       (await childrenOf(s)).filter((session) => !known.has(String(session.id))).length === 1,

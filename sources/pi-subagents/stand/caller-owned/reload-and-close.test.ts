@@ -4,8 +4,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { bothModes, observe, rpc, sessionStatus, waitFor } from '../lib/stand.ts'
 import {
-  awaitEvent, childrenOf, completeEvents, parentCalls, reloadParent, release, runIdOf,
-  stopRuntime, visibleRecords, waitForHold
+  awaitEvent, childrenOf, completeEvents, parentAnswers, parentCalls, parentIdle, reloadParent,
+  release, runIdOf, stopRuntime, visibleRecords, waitForHold
 } from '../lib/runs.ts'
 import { DUPLICATE_WINDOW_MS } from './helpers.ts'
 
@@ -37,6 +37,9 @@ void test('a caller-owned run that ends after a reload or a close gives one even
         (await sessionStatus(s, second)).isStreaming === false)
       await s.send('STORE# reopen')
       await awaitEvent(s, run2)
+      // The event comes from the watcher and may be ahead of the turn of the prompt.
+      await waitFor('the STORE# turn', () => parentAnswers(s, 'STORED').length >= 1)
+      await parentIdle(s)
       await observe(DUPLICATE_WINDOW_MS)
       assert.equal(completeEvents(s, run2).length, 1, 'exactly one event after the reopening')
       assert.equal(parentCalls(s), 1, 'only the STORE# prompt reached the parent model')
