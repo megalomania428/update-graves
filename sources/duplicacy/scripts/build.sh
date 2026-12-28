@@ -49,7 +49,11 @@ declare -A SRC_PACKS=(
     TestPruneNewSnapshots TestPruneSingleHost TestPruneSingleRepository
     TestPruneWithFossils TestPruneWithInactiveHost TestRcloneStorage_DownloadFile
     TestRcloneStorage_GetFileInfo TestRcloneStorage_IsFastListing
-    TestRcloneStorage_ListFiles TestRcloneStorage_NotImplemented TestRedirectStandardLog
+    TestBackupCycle_Rclone TestBackupFaults_Rclone TestRcloneRateLimits_Rclone
+    TestRcloneStorage_CreateDirectory TestRcloneStorage_DeleteFile
+    TestRcloneStorage_ListFiles TestRcloneStorage_MoveFile
+    TestRcloneStorage_UploadFile TestRcloneStorage_UploadFile_LeftTemporary
+    TestRedirectStandardLog TestStorage_Rclone
     TestSavePassword TestSnapshotManager_CheckSnapshots_LogErrors
     TestSnapshotManager_PruneSnapshots_LogErrors TestSnapshot_ListLocalFiles
     TestStandardLog_Embedding TestStorage TestWorkerErrorsBackupChunkUpload
