@@ -85,6 +85,7 @@ export function required (name: string): string {
 export interface PiWeb {
   logText: () => string
   stop: () => Promise<void>
+  restartDaemon: () => Promise<void>
 }
 
 // Starts the session daemon and the web process of a built pi-web and waits until the
@@ -100,47 +101,66 @@ export async function startPiWeb (
   daemonEnv: NodeJS.ProcessEnv = env
 ): Promise<PiWeb> {
   const log = fs.openSync(logFile, 'a')
-  const processes = ['sessiond.js', 'index.js'].map((name) =>
+  const start = (name: string, childEnv: NodeJS.ProcessEnv): ChildProcess =>
     spawn(process.execPath, [path.join(webRoot, 'dist', 'server', name)],
-      { cwd, env: name === 'sessiond.js' ? daemonEnv : env, stdio: ['ignore', log, log] }))
+      { cwd, env: childEnv, stdio: ['ignore', log, log] })
+  let daemon = start('sessiond.js', daemonEnv)
+  const web = start('index.js', env)
   const logText = (): string => fs.readFileSync(logFile, 'utf8')
   const stop = async (): Promise<void> => {
-    for (const child of processes) await stopChild(child)
+    await stopChild(daemon)
+    await stopChild(web)
     fs.closeSync(log)
   }
-  let last = 'no answer yet'
+  const exited = (child: ChildProcess): boolean =>
+    child.exitCode !== null || child.signalCode !== null
+  const ready = async (): Promise<void> => {
+    let last = 'no answer yet'
+    try {
+      await waitFor('the web process and the session daemon', async () => {
+        if (exited(daemon) || exited(web)) {
+          throw new Error(`pi-web exited: ${logText().slice(-3000)}`)
+        }
+        try {
+          let timer: NodeJS.Timeout | undefined
+          const limit = new Promise<never>((resolve, reject) => {
+            timer = setTimeout(() => { // DevSkim: ignore DS172411
+              reject(new Error(`no answer in ${PROBE_LIMIT_MS} ms`))
+            }, PROBE_LIMIT_MS)
+          })
+          const status = await Promise.race([probe(), limit])
+            .finally(() => clearTimeout(timer))
+          last = `HTTP ${status}`
+          return status === 200
+        } catch (error) {
+          last = error instanceof Error ? error.message : String(error)
+          return undefined
+        }
+      })
+    } catch (error) {
+      // The scenario directory is not printed by CI, so the log goes into the error.
+      const message = error instanceof Error ? error.message : String(error)
+      if (message.startsWith('pi-web exited')) throw error
+      const tail = logText().slice(-3000)
+      throw new Error(`${message}; last probe: ${last}; pi-web log: ${tail}`,
+        { cause: error })
+    }
+  }
   try {
-    await waitFor('the web process and the session daemon', async () => {
-      for (const child of processes) {
-        if (child.exitCode === null) continue
-        throw new Error(`pi-web exited: ${logText().slice(-3000)}`)
-      }
-      try {
-        let timer: NodeJS.Timeout | undefined
-        const limit = new Promise<never>((resolve, reject) => {
-          timer = setTimeout(() => { // DevSkim: ignore DS172411
-            reject(new Error(`no answer in ${PROBE_LIMIT_MS} ms`))
-          }, PROBE_LIMIT_MS)
-        })
-        const status = await Promise.race([probe(), limit])
-          .finally(() => clearTimeout(timer))
-        last = `HTTP ${status}`
-        return status === 200
-      } catch (error) {
-        last = error instanceof Error ? error.message : String(error)
-        return undefined
-      }
-    })
+    await ready()
   } catch (error) {
     await stop()
-    // The scenario directory is not printed by CI, so the log goes into the error.
-    const message = error instanceof Error ? error.message : String(error)
-    if (message.startsWith('pi-web exited')) throw error
-    const tail = logText().slice(-3000)
-    throw new Error(`${message}; last probe: ${last}; pi-web log: ${tail}`,
-      { cause: error })
+    throw error
   }
-  return { logText, stop }
+  const restartDaemon = async (): Promise<void> => {
+    const previous = daemon
+    await stopChild(previous)
+    await waitFor('the previous session daemon to exit', () => exited(previous),
+      STOP_GRACE_MS)
+    daemon = start('sessiond.js', daemonEnv)
+    await ready()
+  }
+  return { logText, stop, restartDaemon }
 }
 
 // Every file under dir in sorted order, none when dir does not exist yet.

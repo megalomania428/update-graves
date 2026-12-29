@@ -362,12 +362,17 @@ The tests in `pi2lc/test/` run in the tests job of the recipe, and a failing tes
 
 The tests jobs `tests-stand-<k>` run them in batches on the runner, outside the image of the tests section: `scripts/stand.sh` builds a local image of `node-builder` with Playwright and Chromium, builds pi-web and runs every scenario in a container of its own, two at a time.
 
-To run the stand by hand on `coder@coding`, use a copy of this repository with the patched upstream tree and `<deps>/pi/npm` holding the Pi tarball, both inside the copy, and run from this directory the whole stand, one area or one scenario:
+To run the stand by hand on `coder@coding`, use a copy of this repository. Keep the patched upstream tree and `<deps>/pi/npm` with the Pi tarball inside the copy. From this directory, run the whole stand, one batch, one area or one scenario:
 
 ```bash
 GRAVES_UPSTREAM_DIR='<upstream>' GRAVES_DEPS_DIR='<deps>' bash scripts/stand.sh
+GRAVES_UPSTREAM_DIR='<upstream>' GRAVES_DEPS_DIR='<deps>' bash scripts/stand.sh --batch 1/2
 GRAVES_UPSTREAM_DIR='<upstream>' GRAVES_DEPS_DIR='<deps>' bash scripts/stand.sh warming
 GRAVES_UPSTREAM_DIR='<upstream>' GRAVES_DEPS_DIR='<deps>' bash scripts/stand.sh warming/dated-model-id.test.ts
 ```
 
-With `--batch k/N` the script runs one batch of the jobs, with `--record` it stores the seconds of the passed scenarios in `stand/durations.json`. `--plan N` prints the number of scenarios and the estimated seconds of every batch of N jobs without running a scenario; it builds the image of the stand when it is missing. `STAND_JOBS`, `STAND_TIMEOUT` (300 s), `STAND_TMP` (`/var/tmp`) and `STAND_KEEP=1` set the parallel containers, the limit of a scenario, the parent of the work directory and keeping that directory after a pass; a failure keeps it and prints the log of every failed scenario as soon as it ends.
+In `--batch k/N`, `k` is the batch number and `N` is the number of stand jobs in `build.yaml`. `--record` stores seconds of passed scenarios in `stand/durations.json`. `--plan N` estimates each batch without running scenarios; it builds the image if needed.
+
+`STAND_CPUS=0-1` pins each scenario to two CPUs inside its container. It does not pin the preparation steps. `STAND_JOBS` sets the number of parallel containers and `STAND_TIMEOUT` the limit of a scenario (300 s by default).
+
+`STAND_TMP` sets the parent of the work directory (`/var/tmp` by default) and `STAND_KEEP=1` retains it after a pass. A failure keeps the directory and prints the failed scenario's log.
