@@ -42,6 +42,8 @@ export interface Stub {
   dated: boolean
   journal: Entry[]
   held: () => number
+  holdReplyTo?: string
+  releaseReply?: () => void
   close: () => Promise<void>
 }
 
@@ -137,13 +139,30 @@ async function startStub (): Promise<Stub> {
         res.once('close', () => held.delete(res))
         return
       }
-      send('content_block_stop', { index: 0 })
-      send('message_delta', {
-        delta: { stop_reason: ask ? 'tool_use' : warm ? 'max_tokens' : 'end_turn', stop_sequence: null },
-        usage: { ...USAGE, output_tokens: 5 }
-      })
-      send('message_stop', {})
-      res.end()
+      const finish = (): void => {
+        send('content_block_stop', { index: 0 })
+        send('message_delta', {
+          delta: {
+            stop_reason: ask ? 'tool_use' : warm ? 'max_tokens' : 'end_turn',
+            stop_sequence: null
+          },
+          usage: { ...USAGE, output_tokens: 5 }
+        })
+        send('message_stop', {})
+        res.end()
+      }
+      if (kind === 'plain' && lastUser === stub.holdReplyTo) {
+        // Observe the active turn before ending this one reply on demand.
+        stub.holdReplyTo = undefined
+        held.add(res)
+        res.once('close', () => held.delete(res))
+        stub.releaseReply = () => {
+          stub.releaseReply = undefined
+          finish()
+        }
+        return
+      }
+      finish()
     })
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve)) // DevSkim: ignore DS162092
@@ -170,7 +189,8 @@ export interface Stand {
   stub: Stub
   project: Project
   api: (method: string, route: string, body?: unknown) => Promise<Reply>
-  freshSession: (name: string, text: string, projectName?: string) => Promise<Session>
+  freshSession: (name: string, text: string, projectName?: string,
+    turnTimeout?: number) => Promise<Session>
   freshQuestion: (name: string, text: string) => Promise<Session>
   status: (s: Session) => Promise<Entry>
   warmList: () => Promise<Entry[]>
@@ -308,11 +328,11 @@ export async function boot (projectNames: string[] = ['p1'],
     }
     // The status may still be idle right after the prompt is accepted, so a turn ends
     // with a new answer in the session file and the session idle again.
-    const turn = async (s: Session, text: string): Promise<void> => {
+    const turn = async (s: Session, text: string, turnTimeout?: number): Promise<void> => {
       const before = answers(s)
       await send(s, text)
       await waitFor(`the answer to «${text}»`, async () =>
-        answers(s) > before && (await status(s)).isStreaming === false)
+        answers(s) > before && (await status(s)).isStreaming === false, turnTimeout)
     }
     const fresh = async (name: string, projectName: string,
       setup: (s: Session) => Promise<void>): Promise<Session> => {
@@ -337,8 +357,8 @@ export async function boot (projectNames: string[] = ['p1'],
       entries,
       send,
       turn,
-      freshSession: async (name, text, projectName = 'p1') =>
-        await fresh(name, projectName, async (s) => await turn(s, text)),
+      freshSession: async (name, text, projectName = 'p1', turnTimeout) =>
+        await fresh(name, projectName, async (s) => await turn(s, text, turnTimeout)),
       freshQuestion: async (name, text) => await fresh(name, 'p1', async (s) => {
         await send(s, text)
         await waitFor(`an open question in sess-${name}`, async () => {
@@ -365,11 +385,13 @@ export async function boot (projectNames: string[] = ['p1'],
 }
 
 // Runs the body of a scenario with a browser and always stops the browser and pi-web.
-export async function withBrowser (s: Stand, body: (page: Page) => Promise<void>): Promise<void> {
+export async function withBrowser (s: Stand, body: (page: Page) => Promise<void>,
+  beforeNavigation?: (page: Page) => void | Promise<void>): Promise<void> {
   let browser: Browser | undefined
   try {
     browser = await chromium.launch()
     const page = await browser.newPage({ viewport: { width: 1500, height: 950 } })
+    await beforeNavigation?.(page)
     await page.goto(s.base)
     await page.getByRole('button', { name: 'Show Actions' }).first().waitFor()
     await body(page)

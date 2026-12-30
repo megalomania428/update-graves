@@ -35,8 +35,9 @@ export async function closeWarming (page: Page): Promise<void> {
   await dialog(page).waitFor({ state: 'detached' })
 }
 
-export async function waitWarm (s: Stand, session: Session): Promise<void> {
-  await waitFor(`warming at ${session.id}`, async () => containsSession(await s.warmList(), session))
+export async function waitWarm (s: Stand, session: Session, timeout?: number): Promise<void> {
+  await waitFor(`warming at ${session.id}`, async () =>
+    containsSession(await s.warmList(), session), timeout)
 }
 
 export function containsSession (items: Entry[], session: Session): boolean {
@@ -185,9 +186,10 @@ export async function withSelectedRefresh (page: Page, session: Session, id: str
 }
 
 export async function clickSessionPost (page: Page, s: Stand, session: Session,
-  suffix: string, button: Locator): Promise<Response> {
+  suffix: string, button: Locator, timeout?: number): Promise<Response> {
   const [response] = await Promise.all([
-    page.waitForResponse((r) => isSessionRequest(r.request(), s, session, 'POST', suffix)),
+    page.waitForResponse((r) =>
+      isSessionRequest(r.request(), s, session, 'POST', suffix), { timeout }),
     button.click()
   ])
   assert.ok(response.ok(), `${suffix} for ${session.id}: HTTP ${response.status()}`)
@@ -195,8 +197,8 @@ export async function clickSessionPost (page: Page, s: Stand, session: Session,
 }
 
 export async function stopByClick (page: Page, s: Stand, session: Session,
-  button: Locator): Promise<void> {
-  const response = await clickSessionPost(page, s, session, STOP_WARMING, button)
+  button: Locator, timeout?: number): Promise<void> {
+  const response = await clickSessionPost(page, s, session, STOP_WARMING, button, timeout)
   const body: Entry = await response.json()
   assert.equal(body.stopped, true, `stop ${session.id}: ${JSON.stringify(body)}`)
 }

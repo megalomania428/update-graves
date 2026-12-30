@@ -358,7 +358,7 @@ The tests in `pi2lc/test/` run in the tests job of the recipe, and a failing tes
 
 ## Stand
 
-`stand/` holds browser scenarios of pi-web built from the patched upstream tree on the Pi of the deps, with a stub of the Anthropic Messages API and without a human; `stand/README.md` lists them together with the checks of a past run that a later task ports.
+`stand/` holds browser scenarios of pi-web built from the patched upstream tree on the Pi of the deps, with a stub of the Anthropic Messages API and without a human; `stand/README.md` maps them to the checks in the original run.
 
 The tests jobs `tests-stand-<k>` run them in batches on the runner, outside the image of the tests section: `scripts/stand.sh` builds a local image of `node-builder` with Playwright and Chromium, builds pi-web and runs every scenario in a container of its own, two at a time.
 
@@ -366,7 +366,7 @@ To run the stand by hand on `coder@coding`, use a copy of this repository. Keep 
 
 ```bash
 GRAVES_UPSTREAM_DIR='<upstream>' GRAVES_DEPS_DIR='<deps>' bash scripts/stand.sh
-GRAVES_UPSTREAM_DIR='<upstream>' GRAVES_DEPS_DIR='<deps>' bash scripts/stand.sh --batch 1/2
+GRAVES_UPSTREAM_DIR='<upstream>' GRAVES_DEPS_DIR='<deps>' bash scripts/stand.sh --batch '1/<N>'
 GRAVES_UPSTREAM_DIR='<upstream>' GRAVES_DEPS_DIR='<deps>' bash scripts/stand.sh warming
 GRAVES_UPSTREAM_DIR='<upstream>' GRAVES_DEPS_DIR='<deps>' bash scripts/stand.sh warming/dated-model-id.test.ts
 ```
