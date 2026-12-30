@@ -50,6 +50,9 @@ declare -A SRC_PACKS=(
     TestPruneWithFossils TestPruneWithInactiveHost TestRcloneStorage_DownloadFile
     TestRcloneStorage_GetFileInfo TestRcloneStorage_IsFastListing
     TestBackupCycle_Rclone TestBackupFaults_Rclone TestRcloneRateLimits_Rclone
+    TestCreateStorage_RcloneOptions TestCreateStorage_RcloneSFTP TestRcloneErrors_Rclone
+    Test_isRcloneOptionObscured Test_rcloneOptions_Set Test_rcloneOptions_mask
+    Test_readRcloneOptions
     TestRcloneStorage_CreateDirectory TestRcloneStorage_DeleteFile
     TestRcloneStorage_ListFiles TestRcloneStorage_MoveFile
     TestRcloneStorage_UploadFile TestRcloneStorage_UploadFile_LeftTemporary

@@ -1,6 +1,6 @@
 diff -ruN -x .git a/duplicacy/duplicacy_rclone.go b/duplicacy/duplicacy_rclone.go
 --- a/duplicacy/duplicacy_rclone.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/duplicacy/duplicacy_rclone.go	2026-12-28 02:21:07.670258444 +0000
++++ b/duplicacy/duplicacy_rclone.go	2026-12-29 17:21:41.238255492 +0000
 @@ -0,0 +1,64 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
@@ -68,7 +68,7 @@ diff -ruN -x .git a/duplicacy/duplicacy_rclone.go b/duplicacy/duplicacy_rclone.g
 +func (handler rcloneLogHandler) WithGroup(name string) slog.Handler { return handler }
 diff -ruN -x .git a/duplicacy/duplicacy_rclone_test.go b/duplicacy/duplicacy_rclone_test.go
 --- a/duplicacy/duplicacy_rclone_test.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/duplicacy/duplicacy_rclone_test.go	2026-12-27 21:56:51.269164947 +0000
++++ b/duplicacy/duplicacy_rclone_test.go	2026-12-29 17:21:41.238255492 +0000
 @@ -0,0 +1,71 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
@@ -143,7 +143,7 @@ diff -ruN -x .git a/duplicacy/duplicacy_rclone_test.go b/duplicacy/duplicacy_rcl
 +}
 diff -ruN -x .git a/duplicacy/duplicacy_rclone_unix_test.go b/duplicacy/duplicacy_rclone_unix_test.go
 --- a/duplicacy/duplicacy_rclone_unix_test.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/duplicacy/duplicacy_rclone_unix_test.go	2026-12-28 02:21:15.582451517 +0000
++++ b/duplicacy/duplicacy_rclone_unix_test.go	2026-12-29 17:21:41.238255492 +0000
 @@ -0,0 +1,117 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
@@ -263,8 +263,8 @@ diff -ruN -x .git a/duplicacy/duplicacy_rclone_unix_test.go b/duplicacy/duplicac
 +	}
 +}
 diff -ruN -x .git a/src/duplicacy_chunkoperator.go b/src/duplicacy_chunkoperator.go
---- a/src/duplicacy_chunkoperator.go	2026-12-27 20:00:16.071695313 +0000
-+++ b/src/duplicacy_chunkoperator.go	2026-12-27 20:00:16.207698762 +0000
+--- a/src/duplicacy_chunkoperator.go	2026-12-29 17:21:41.146253182 +0000
++++ b/src/duplicacy_chunkoperator.go	2026-12-29 17:21:41.238255492 +0000
 @@ -5,6 +5,7 @@
  package duplicacy
  
@@ -282,10 +282,154 @@ diff -ruN -x .git a/src/duplicacy_chunkoperator.go b/src/duplicacy_chunkoperator
  				LOG_WARN("DOWNLOAD_RETRY", "Failed to download the chunk %s: %v; retrying", chunkID, err)
  				chunk.Reset(false)
  				chunk.isMetadata = task.isMetadata
+diff -ruN -x .git a/src/duplicacy_embedding_test.go b/src/duplicacy_embedding_test.go
+--- a/src/duplicacy_embedding_test.go	2026-12-29 17:21:41.166253684 +0000
++++ b/src/duplicacy_embedding_test.go	2026-12-29 20:17:57.666150970 +0000
+@@ -326,12 +326,58 @@
+ // that an entry without an error leaves the error of the Exception nil.  It also checks
+ // that with RunInBackground an SFTP storage logs in with the password of the preference.
+ func TestCreateStorage(t *testing.T) {
++	// The directory of the URL of a case on local, the only one in its parent
++	localDir := ""
++	localURL := func(t *testing.T, name string) string {
++		localDir = filepath.Join(t.TempDir(), name)
++		if err := os.Mkdir(localDir, 0700); err != nil {
++			t.Fatal(err)
++		}
++		// The second slash makes the root absolute
++		return "rclone://local/" + localDir
++	}
+ 	// A random password, so that no other process can log in to the SFTP server of a case
+ 	randomBytes := make([]byte, 16)
+ 	if _, err := rand.Read(randomBytes); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	sftpPassword := fmt.Sprintf("%x", randomBytes)
++	// checkRclone returns a check that an rclone storage writes and reads the file
++	checkRclone := func(file string) func(t *testing.T, storage Storage) {
++		return func(t *testing.T, storage Storage) {
++			if _, ok := storage.(*RcloneStorage); !ok {
++				t.Fatalf("CreateStorage() = %#v, want an rclone storage", storage)
++			}
++			if err := storage.UploadFile(0, file, []byte("content")); err != nil {
++				t.Fatalf("UploadFile() = %v", err)
++			}
++			chunk := CreateChunk(CreateConfig(), true)
++			if err := storage.DownloadFile(0, file, chunk); err != nil || string(chunk.GetBytes()) != "content" {
++				t.Errorf("DownloadFile() = %v, read %q", err, chunk.GetBytes())
++			}
++		}
++	}
++	checkLocal := func(t *testing.T, storage Storage) {
++		checkRclone("file")(t, storage)
++		if _, err := os.Stat(filepath.Join(localDir, "file")); err != nil {
++			t.Errorf("no file in the directory of the URL: %v", err)
++		}
++		if entries, err := os.ReadDir(filepath.Dir(localDir)); err != nil || len(entries) != 1 {
++			t.Errorf("ReadDir() of the parent = %v, %v, want only %s", entries, err, localDir)
++		}
++	}
++	// checkText returns a check that the error has the text want but not the text hidden, unless empty
++	checkText := func(want string, hidden string) func(url string, err error) string {
++		return func(url string, err error) string {
++			if err == nil || !strings.Contains(err.Error(), want) {
++				return fmt.Sprintf("the text is without %q", want)
++			}
++			if hidden != "" && strings.Contains(err.Error(), hidden) {
++				return fmt.Sprintf("the text has %q", hidden)
++			}
++			return ""
++		}
++	}
+ 	type args struct {
+ 		preference    Preference
+ 		resetPassword bool
+@@ -439,6 +485,53 @@
+ 			},
+ 		},
+ 		{
++			name:         "rclone local",
++			args:         args{preference: Preference{Name: "default"}, threads: 1},
++			url:          func(t *testing.T) string { return localURL(t, "d") },
++			checkStorage: checkLocal,
++		},
++		{
++			name:         "rclone local with characters of a URL",
++			args:         args{preference: Preference{Name: "default"}, threads: 1},
++			url:          func(t *testing.T) string { return localURL(t, "a b@c%20d") },
++			checkStorage: checkLocal,
++		},
++		{
++			name: "rclone memory with an empty path",
++			args: args{preference: Preference{Name: "default"}, threads: 1},
++			url:  func(t *testing.T) string { return "rclone://memory/" },
++			// The first directory is the bucket
++			checkStorage: checkRclone(rcloneTestBucket() + "/file"),
++		},
++		{
++			name:         "rclone memory without a slash",
++			args:         args{preference: Preference{Name: "default"}, threads: 1},
++			url:          func(t *testing.T) string { return "rclone://memory" },
++			checkStorage: checkRclone(rcloneTestBucket() + "/file"),
++		},
++		{
++			name:        "rclone backend that isn't registered",
++			args:        args{preference: Preference{Name: "default"}, threads: 1},
++			url:         func(t *testing.T) string { return "rclone://duplicacy-missing-backend/path" },
++			wantMessage: "Failed to load the rclone storage at %s: ",
++			check:       checkText("rclone backend duplicacy-missing-backend", ""),
++		},
++		{
++			name:        "rclone path with a line feed",
++			args:        args{preference: Preference{Name: "default"}, threads: 1},
++			url:         func(t *testing.T) string { return "rclone://memory/bucket\npath" },
++			wantMessage: "Failed to load the rclone storage at %s: ",
++			check:       checkText("control character", ""),
++		},
++		{
++			name: "rclone with a wrong value of an option",
++			args: args{preference: Preference{Name: "default",
++				Keys: map[string]string{"rclone_copy_links": "SECRETVALUE"}}, threads: 1},
++			url:         func(t *testing.T) string { return "rclone://local/" + t.TempDir() },
++			wantMessage: "Failed to load the rclone storage at %s: ",
++			check:       checkText("copy_links", "SECRETVALUE"),
++		},
++		{
+ 			name: "unrecognizable URL",
+ 			args: args{preference: Preference{Name: "default"}, threads: 1},
+ 			url: func(t *testing.T) string {
+@@ -456,6 +549,7 @@
+ 	for _, tt := range tests {
+ 		t.Run(tt.name, func(t *testing.T) {
+ 			saveWorkerErrorsGlobals(t)
++			unsetRcloneTestOptions(t)
+ 			savedRunInBackground := RunInBackground
+ 			t.Cleanup(func() {
+ 				RunInBackground = savedRunInBackground
+@@ -498,6 +592,19 @@
+ 	}
+ }
+ 
++// unsetRcloneTestOptions unsets for a test the variables of the rclone options that the
++// environment of the developer has.
++func unsetRcloneTestOptions(t *testing.T) {
++	for _, variable := range os.Environ() {
++		name, _, _ := strings.Cut(variable, "=")
++		if strings.HasPrefix(name, "DUPLICACY_") && strings.Contains(name, "RCLONE_") {
++			// t.Setenv restores the variable after the test; the variable must be absent
++			t.Setenv(name, "")
++			os.Unsetenv(name)
++		}
++	}
++}
++
+ // TestDownloadConfig checks that DownloadConfig returns an error of the storage itself, so
+ // that errors.Is finds it, and that the errors of a wrong password, a corrupt config and an
+ // invalid RSA public key wrap the errors that they are made of, with the text as before.
 diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 --- a/src/duplicacy_rclone_test.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_rclone_test.go	2026-12-28 02:21:07.678258640 +0000
-@@ -0,0 +1,1637 @@
++++ b/src/duplicacy_rclone_test.go	2026-12-29 20:17:57.686151455 +0000
+@@ -0,0 +1,1936 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
 +// Commercial use requires per-user licenses available from https://duplicacy.com
@@ -315,6 +459,7 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +	"github.com/rclone/rclone/backend/overview"
 +	"github.com/rclone/rclone/fs"
 +	"github.com/rclone/rclone/fs/config/configmap"
++	"github.com/rclone/rclone/fs/config/obscure"
 +	"github.com/rclone/rclone/fs/object"
 +)
 +
@@ -345,6 +490,7 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +	contextCalls int
 +	fsName       string
 +	greeting     string
++	config       configmap.Mapper
 +	contexts     []context.Context
 +	puts         []string
 +	mkdirs       []string
@@ -357,6 +503,7 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +	rcloneTestRecord.contextCalls = 0
 +	rcloneTestRecord.fsName = ""
 +	rcloneTestRecord.greeting = ""
++	rcloneTestRecord.config = nil
 +	rcloneTestRecord.contexts = nil
 +	rcloneTestRecord.puts = nil
 +	rcloneTestRecord.mkdirs = nil
@@ -478,6 +625,9 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +	if remote == "fail" {
 +		return nil, errRcloneTestFind
 +	}
++	if remote == "marker" {
++		return nil, fmt.Errorf("the marker of a directory: %w", fs.ErrorNotAFile)
++	}
 +	object, err := f.Fs.NewObject(ctx, remote)
 +	if err != nil {
 +		return nil, err
@@ -577,6 +727,7 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +	rcloneTestRecord.Lock()
 +	rcloneTestRecord.fsName = name
 +	rcloneTestRecord.greeting = greeting
++	rcloneTestRecord.config = config
 +	rcloneTestRecord.contexts = append(rcloneTestRecord.contexts, ctx)
 +	rcloneTestRecord.Unlock()
 +	inner, err := info.NewFs(ctx, name, root, configmap.Simple{})
@@ -588,7 +739,8 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +
 +var registerRcloneTestBackendOnce sync.Once
 +
-+// registerRcloneTestBackend registers the test backends with the option greeting, "hello" by default:
++// registerRcloneTestBackend registers the test backends with the option greeting, "hello" by default, the
++// password pass, the secret token and the list words:
 +// duplicacytest on memory, which can copy a file on the server but not move it, and duplicacytestlocal
 +// on local, which can move it but not copy it and shows a file while it is being written.
 +func registerRcloneTestBackend() {
@@ -600,7 +752,12 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +				NewFs: func(ctx context.Context, name string, root string, config configmap.Mapper) (fs.Fs, error) {
 +					return newRcloneTestFs(ctx, backend, name, root, config)
 +				},
-+				Options:  []fs.Option{{Name: "greeting", Help: "Test option.", Default: "hello"}},
++				Options: []fs.Option{
++					{Name: "greeting", Help: "Test option.", Default: "hello"},
++					{Name: "pass", Help: "Test password.", IsPassword: true},
++					{Name: "token", Help: "Test token.", Sensitive: true},
++					{Name: "words", Help: "Test list.", Default: fs.CommaSepList{}},
++				},
 +				Overview: &overview.BackendConfig{},
 +			})
 +		}
@@ -812,6 +969,18 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +			},
 +		},
 +		{
++			name:    "local disk needs no cache",
++			backend: "local",
++			root:    func(t *testing.T) string { return t.TempDir() },
++			threads: 1,
++			check: func(t *testing.T, storage *RcloneStorage) {
++				if storage.IsCacheNeeded() || !storage.IsStrongConsistent() {
++					t.Errorf("IsCacheNeeded() = %v and IsStrongConsistent() = %v, want false and true",
++						storage.IsCacheNeeded(), storage.IsStrongConsistent())
++				}
++			},
++		},
++		{
 +			name:    "missing local root",
 +			backend: "local",
 +			root:    func(t *testing.T) string { return filepath.Join(t.TempDir(), "missing") },
@@ -1009,6 +1178,8 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +		{name: "directory without directories", backend: "memory", filePath: "snapshots/repo"},
 +		{name: "directory", backend: "local", filePath: "snapshots/repo", wantExist: true, wantIsDir: true},
 +		{name: "empty directory", backend: "local", filePath: "empty", wantExist: true, wantIsDir: true},
++		{name: "directory reported as not a file", backend: "duplicacytest", filePath: "marker", wantExist: true,
++			wantIsDir: true},
 +		{name: "missing", backend: "memory", filePath: "missing"},
 +		{name: "missing", backend: "local", filePath: "missing"},
 +		{name: "missing in a missing directory", backend: "memory", filePath: "nested/missing/file"},
@@ -1539,25 +1710,47 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +	}
 +}
 +
-+// TestStorage_Rclone runs the storage tests of upstream on the adapter.
++// TestStorage_Rclone runs the storage tests of upstream on the adapter, which rclone:// opens. The storage of
++// TestCleanStorage has files before the test, and none of them may stay.
 +func TestStorage_Rclone(t *testing.T) {
 +	tests := []struct {
-+		name string
-+		run  func(t *testing.T)
++		name  string
++		files []string
++		run   func(t *testing.T)
 +	}{
 +		{name: "TestStorage", run: TestStorage},
-+		{name: "TestCleanStorage", run: TestCleanStorage},
++		{name: "TestCleanStorage", run: TestCleanStorage,
++			files: []string{"config", "chunks/ab/cd/ef", "chunks/ab/cd/ff.fsl", "chunks/01", "snapshots/repository/1"}},
 +	}
-+	for _, storageName := range []string{"rclone-memory", "rclone-local"} {
++	for _, backend := range []string{"memory", "local"} {
 +		for _, tt := range tests {
-+			t.Run(tt.name+" on "+storageName, func(t *testing.T) {
++			t.Run(tt.name+" on "+backend, func(t *testing.T) {
 +				saveWorkerErrorsGlobals(t)
 +				saved := *testStorageName
 +				t.Cleanup(func() { *testStorageName = saved })
-+				*testStorageName = storageName
-+				// The tests use a directory of os.TempDir(), which also names the bucket of memory
++				root := rcloneTestBucket()
++				if backend == "local" {
++					root = t.TempDir()
++				}
++				*testStorageName = "rclone://" + backend + "/" + root
++				// The tests make a directory in os.TempDir()
 +				t.Setenv("TMPDIR", t.TempDir())
++				storage, err := CreateRcloneStorage("default", backend, root, nil, 1)
++				if err != nil {
++					t.Fatal(err)
++				}
++				for _, file := range tt.files {
++					if err := storage.UploadFile(0, file, []byte("content")); err != nil {
++						t.Fatal(err)
++					}
++				}
 +				tt.run(t)
++				if len(tt.files) == 0 {
++					return
++				}
++				if left := rcloneTestContents(t, storage); len(left) != 0 {
++					t.Errorf("the files %v are left, want none", left)
++				}
 +			})
 +		}
 +	}
@@ -1783,6 +1976,256 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +	}
 +}
 +
++func Test_isRcloneOptionObscured(t *testing.T) {
++	tests := []struct {
++		backend    string
++		option     string
++		isPassword bool
++		want       bool
++	}{
++		{backend: "sftp", option: "pass", isPassword: true, want: true},
++		{backend: "sftp", option: "host"},
++		{backend: "fichier", option: "file_password", isPassword: true},
++		{backend: "fichier", option: "folder_password", isPassword: true},
++		{backend: "internxt", option: "pass", isPassword: true, want: true},
++		{backend: "internxt", option: "mnemonic", want: true},
++	}
++	for _, tt := range tests {
++		t.Run(tt.backend+"."+tt.option, func(t *testing.T) {
++			option := &fs.Option{Name: tt.option, IsPassword: tt.isPassword}
++			if got := isRcloneOptionObscured(tt.backend, option); got != tt.want {
++				t.Errorf("isRcloneOptionObscured() = %v, want %v", got, tt.want)
++			}
++		})
++	}
++}
++
++// Test_rcloneOptions_Set checks that a backend reads the option that it has changed, also from several
++// goroutines, and that RcloneOptionFunction gets each change once and in the order of the changes.
++func Test_rcloneOptions_Set(t *testing.T) {
++	registerRcloneTestBackend()
++	saved := RcloneOptionFunction
++	t.Cleanup(func() { RcloneOptionFunction = saved })
++	for _, hook := range []bool{false, true} {
++		t.Run(fmt.Sprintf("with RcloneOptionFunction %t", hook), func(t *testing.T) {
++			var lock sync.Mutex
++			got := map[string]int{}
++			last := ""
++			// The call for "first" doesn't return until release is called
++			entered := make(chan string, 2)
++			released := make(chan struct{})
++			release := sync.OnceFunc(func() { close(released) })
++			defer release()
++			RcloneOptionFunction = nil
++			if hook {
++				RcloneOptionFunction = func(storageName string, option string, value string) {
++					lock.Lock()
++					got[storageName+" "+option+" "+value]++
++					last = value
++					lock.Unlock()
++					if value == "first" || value == "second" {
++						entered <- value
++					}
++					if value == "first" {
++						<-released
++					}
++				}
++			}
++			resetRcloneTestRecord()
++			given := configmap.Simple{"token": "old", "greeting": "hi"}
++			if _, err := CreateRcloneStorage("archive", "duplicacytest", rcloneTestBucket(), given, 1); err != nil {
++				t.Fatal(err)
++			}
++			config := rcloneTestRecord.config
++			config.Set("token", "new")
++			config.Set("token", "new")
++			if value, _ := config.Get("token"); value != "new" {
++				t.Errorf("Get(token) = %q, want new", value)
++			}
++			if value, _ := config.Get("greeting"); value != "hi" {
++				t.Errorf("Get(greeting) = %q, want hi", value)
++			}
++			if given["token"] != "old" {
++				t.Errorf("the options of the caller have changed to %v", given)
++			}
++			var workers sync.WaitGroup
++			for i := 0; i < 8; i++ {
++				workers.Add(1)
++				go func() {
++					defer workers.Done()
++					config.Set("words", fmt.Sprint(i))
++					config.Get("words")
++				}()
++			}
++			workers.Wait()
++			lock.Lock()
++			// A program that saves each change must end up with the value that the backend uses
++			if value, _ := config.Get("words"); hook && last != value {
++				t.Errorf("RcloneOptionFunction got %q last, want %q", last, value)
++			}
++			if want := 1; hook && got["archive token new"] != want || !hook && len(got) != 0 {
++				t.Errorf("RcloneOptionFunction got %v, want archive token new %d time", got, want)
++			}
++			lock.Unlock()
++			if !hook {
++				return
++			}
++			expect := func(want string) {
++				t.Helper()
++				select {
++				case value := <-entered:
++					if value != want {
++						t.Fatalf("RcloneOptionFunction got %q, want %q", value, want)
++					}
++				case <-time.After(10 * time.Second):
++					t.Fatalf("RcloneOptionFunction hasn't got %q", want)
++				}
++			}
++			workers.Add(2)
++			set := func(value string) {
++				defer workers.Done()
++				config.Set("words", value)
++			}
++			go set("first")
++			expect("first")
++			go set("second")
++			// A second call, if it didn't wait for the first one, would come at once
++			select {
++			case value := <-entered:
++				t.Fatalf("RcloneOptionFunction got %q before the first call returned", value)
++			case <-time.After(time.Second):
++			}
++			release()
++			expect("second")
++			workers.Wait()
++		})
++	}
++}
++
++func Test_rcloneOptions_mask(t *testing.T) {
++	obscured, err := obscure.Obscure("secret word")
++	if err != nil {
++		t.Fatal(err)
++	}
++	obscuredAddress, err := obscure.Obscure("http://user:abc@host")
++	if err != nil {
++		t.Fatal(err)
++	}
++	tests := []struct {
++		name    string
++		options configmap.Simple
++		set     map[string]string
++		text    string
++		want    string
++	}{
++		{name: "no options", text: "failure", want: "failure"},
++		{name: "value", options: configmap.Simple{"greeting": "good day"}, text: "a good day b", want: "a *** b"},
++		{name: "short value of a public option", options: configmap.Simple{"greeting": "a"}, text: "a cat", want: "a cat"},
++		{name: "three characters of a public option", options: configmap.Simple{"greeting": "ден"},
++			text: "a ден", want: "a ден"},
++		{name: "short value of a secret option", options: configmap.Simple{"token": "x1"}, text: "a x1", want: "a ***"},
++		{name: "empty value", options: configmap.Simple{"token": ""}, text: "a b", want: "a b"},
++		{name: "obscured and plain password", options: configmap.Simple{"pass": obscured},
++			text: obscured + " of secret word", want: "*** of ***"},
++		{name: "quoted and escaped value", options: configmap.Simple{"greeting": "a \"b\"/c"},
++			text: `"a \"b\"/c" a+%22b%22%2Fc a%20%22b%22%2Fc`, want: `"***" *** ***`},
++		{name: "value inside another one", options: configmap.Simple{"greeting": "good", "words": "good day"},
++			text: "good day, good", want: "***, ***"},
++		{name: "element of a list", options: configmap.Simple{"words": "first,second"}, text: "bad second", want: "bad ***"},
++		{name: "fields of a token", options: configmap.Simple{
++			"token": `{"access_token":"access1","token_type":"Bearer","refresh_token":"refresh1"}`},
++			text: "Bearer access1 refresh1", want: "Bearer *** ***"},
++		{name: "short fields of a token", options: configmap.Simple{
++			"token": `{"access_token":"x1","refresh_token":"y2"}`}, text: "a x1 y2", want: "a *** ***"},
++		{name: "short password of an address", options: configmap.Simple{"greeting": "http://user:abc@host"},
++			text: "a abc", want: "a ***"},
++		{name: "word of a secret phrase", options: configmap.Simple{"token": "a few words"},
++			text: "a table of words, few", want: "a table of ***, ***"},
++		{name: "short password of an obscured address", options: configmap.Simple{"pass": obscuredAddress},
++			text: "a abc", want: "a ***"},
++		{name: "changed token", options: configmap.Simple{"token": "old1"}, set: map[string]string{"token": "new1"},
++			text: "old1 new1", want: "*** ***"},
++		{name: "address", options: configmap.Simple{"greeting": "http://user:word@host/path?sig=query"},
++			text: `Get "http://user:***@host/path/file?sig=query": word`, want: `Get "http://user:***@host/path/file?***": ***`},
++	}
++	registerRcloneTestBackend()
++	info, err := fs.Find("duplicacytest")
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			options := newRcloneOptions("default", info, tt.options)
++			for name, value := range tt.set {
++				options.Set(name, value)
++			}
++			original := errors.New(tt.text)
++			masked := options.mask(original)
++			if masked.Error() != tt.want {
++				t.Errorf("mask() = %q, want %q", masked, tt.want)
++			}
++			if !errors.Is(masked, original) {
++				t.Errorf("errors.Is() doesn't find the original error")
++			}
++			if options.mask(nil) != nil {
++				t.Errorf("mask(nil) is an error")
++			}
++		})
++	}
++}
++
++// TestRcloneErrors_Rclone checks that no method of the storage shows the value of an option in its error and
++// that the error still wraps that of the backend. Every error of the test backend has the text of the option.
++func TestRcloneErrors_Rclone(t *testing.T) {
++	registerRcloneTestBackend()
++	const secret = "test failure"
++	tests := []struct {
++		name   string
++		faults map[string]error
++		wantIs error
++		run    func(storage *RcloneStorage) error
++	}{
++		{name: "ListFiles", run: func(storage *RcloneStorage) error {
++			_, _, err := storage.ListFiles(0, "fail")
++			return err
++		}},
++		{name: "GetFileInfo", wantIs: errRcloneTestFind, run: func(storage *RcloneStorage) error {
++			_, _, _, err := storage.GetFileInfo(0, "fail")
++			return err
++		}},
++		{name: "DownloadFile", wantIs: errRcloneTestFind, run: func(storage *RcloneStorage) error {
++			return storage.DownloadFile(0, "fail", CreateChunk(CreateConfig(), true))
++		}},
++		{name: "DeleteFile", wantIs: errRcloneTestFind, run: func(storage *RcloneStorage) error {
++			return storage.DeleteFile(0, "fail")
++		}},
++		{name: "MoveFile", wantIs: errRcloneTestFind, run: func(storage *RcloneStorage) error {
++			return storage.MoveFile(0, "fail", "target")
++		}},
++		{name: "UploadFile", faults: map[string]error{"Put": errRcloneTestWrite}, wantIs: errRcloneTestWrite,
++			run: func(storage *RcloneStorage) error { return storage.UploadFile(0, "file", []byte("content")) }},
++		{name: "CreateDirectory", faults: map[string]error{"Mkdir": errRcloneTestWrite}, wantIs: errRcloneTestWrite,
++			run: func(storage *RcloneStorage) error { return storage.CreateDirectory(0, "directory") }},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			storage, err := CreateRcloneStorage("default", "duplicacytestlocal", t.TempDir(),
++				configmap.Simple{"greeting": secret}, 1)
++			if err != nil {
++				t.Fatal(err)
++			}
++			setRcloneTestFaults(t, tt.faults, false)
++			err = tt.run(storage)
++			if err == nil || strings.Contains(err.Error(), secret) || !strings.Contains(err.Error(), "***") {
++				t.Errorf("error = %v, want one with *** instead of the value", err)
++			}
++			if tt.wantIs != nil && !errors.Is(err, tt.wantIs) {
++				t.Errorf("error = %v, want it to wrap %v", err, tt.wantIs)
++			}
++		})
++	}
++}
++
 +// TestDependencies_Rclone checks that the library imports no rclone backend and not fs/log, whose
 +// init sets the logger of rclone, on every system of the binaries of the recipe.
 +func TestDependencies_Rclone(t *testing.T) {
@@ -1925,8 +2368,8 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +}
 diff -ruN -x .git a/src/duplicacy_rclone_unix_test.go b/src/duplicacy_rclone_unix_test.go
 --- a/src/duplicacy_rclone_unix_test.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_rclone_unix_test.go	2026-12-27 20:00:16.207698762 +0000
-@@ -0,0 +1,121 @@
++++ b/src/duplicacy_rclone_unix_test.go	2026-12-29 20:17:57.670151068 +0000
+@@ -0,0 +1,341 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
 +// Commercial use requires per-user licenses available from https://duplicacy.com
@@ -1941,17 +2384,237 @@ diff -ruN -x .git a/src/duplicacy_rclone_unix_test.go b/src/duplicacy_rclone_uni
 +	"fmt"
 +	"log"
 +	"log/slog"
++	"net"
 +	"os"
 +	"os/exec"
 +	"os/signal"
++	"path/filepath"
++	"reflect"
 +	"strconv"
 +	"strings"
 +	"syscall"
 +	"testing"
 +	"time"
 +
++	_ "github.com/rclone/rclone/backend/sftp"
 +	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/config/configmap"
++	"github.com/rclone/rclone/fs/config/obscure"
 +)
++
++// setRcloneTestOptions sets the environment and the keyring of a test of the options. The other variables of
++// rclone storages are absent.
++func setRcloneTestOptions(t *testing.T, environment map[string]string, keyring map[string]string) *workerErrorsLogs {
++	logs := setKeyringTestGlobals(t)
++	unsetRcloneTestOptions(t)
++	for name, value := range environment {
++		t.Setenv(name, value)
++	}
++	KeyringGet = func(key string) (string, error) {
++		if value, found := keyring[key]; found {
++			return value, nil
++		}
++		return "", errKeyringTest
++	}
++	KeyringSet = func(key string, value string) error {
++		return errKeyringTest
++	}
++	return logs
++}
++
++// TestCreateStorage_RcloneOptions checks where CreateStorage finds the options of an rclone storage, that it
++// asks for nothing and that it stores nothing.
++func TestCreateStorage_RcloneOptions(t *testing.T) {
++	registerRcloneTestBackend()
++	tests := []struct {
++		name        string
++		storageName string
++		keys        map[string]string
++		environment map[string]string
++		keyring     map[string]string
++		// want has the plain values of the options, without the default of greeting
++		want map[string]string
++	}{
++		{name: "nothing set", storageName: "default", want: map[string]string{}},
++		{name: "keys", storageName: "default", keys: map[string]string{"rclone_greeting": "hi", "rclone_pass": "word"},
++			want: map[string]string{"greeting": "hi", "pass": "word"}},
++		{name: "keys without the storage name", storageName: "offsite", keys: map[string]string{"rclone_greeting": "hi"},
++			want: map[string]string{"greeting": "hi"}},
++		{name: "keys with the storage name first", storageName: "offsite",
++			keys: map[string]string{"rclone_greeting": "hi", "offsite_rclone_greeting": "hey"},
++			want: map[string]string{"greeting": "hey"}},
++		{name: "environment over keys", storageName: "default", keys: map[string]string{"rclone_greeting": "hi"},
++			environment: map[string]string{"DUPLICACY_RCLONE_GREETING": "hey", "DUPLICACY_RCLONE_PASS": "word"},
++			want:        map[string]string{"greeting": "hey", "pass": "word"}},
++		{name: "environment with the storage name", storageName: "offsite",
++			environment: map[string]string{"DUPLICACY_OFFSITE_RCLONE_GREETING": "hey", "DUPLICACY_RCLONE_PASS": "word"},
++			want:        map[string]string{"greeting": "hey"}},
++		{name: "keyring", storageName: "default", keyring: map[string]string{"rclone_pass": "word"},
++			want: map[string]string{"pass": "word"}},
++		{name: "keyring with the storage name", storageName: "offsite",
++			keyring: map[string]string{"rclone_greeting": "hi", "offsite_rclone_pass": "word"},
++			want:    map[string]string{"pass": "word"}},
++		{name: "keys over the keyring", storageName: "default", keys: map[string]string{"rclone_pass": "word"},
++			keyring: map[string]string{"rclone_pass": "other"}, want: map[string]string{"pass": "word"}},
++	}
++	for _, tt := range tests {
++		for _, background := range []bool{false, true} {
++			t.Run(fmt.Sprintf("%s, background %t", tt.name, background), func(t *testing.T) {
++				logs := setRcloneTestOptions(t, tt.environment, tt.keyring)
++				stored := false
++				KeyringSet = func(key string, value string) error {
++					stored = true
++					return nil
++				}
++				RunInBackground = background
++				setKeyringTestInput(t, "typed\ntyped\n")
++				savedStdout := os.Stdout
++				t.Cleanup(func() { os.Stdout = savedStdout })
++				stdout, err := os.Create(filepath.Join(t.TempDir(), "stdout"))
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer stdout.Close()
++				os.Stdout = stdout
++				resetRcloneTestRecord()
++				preference := Preference{Name: tt.storageName, Keys: tt.keys,
++					StorageURL: "rclone://duplicacytest/" + rcloneTestBucket()}
++				outcome := runWorkerErrorsOperation(t, func() bool { return CreateStorage(preference, false, 1) != nil })
++				os.Stdout = savedStdout
++				if outcome.recovered != nil || !outcome.result {
++					t.Fatalf("CreateStorage() panicked with %#v, log:\n%s", outcome.recovered, logs)
++				}
++				got := map[string]string{}
++				for _, name := range []string{"greeting", "pass", "token", "words"} {
++					value, _ := rcloneTestRecord.config.Get(name)
++					if name == "pass" && value != "" {
++						if value == tt.want[name] {
++							t.Errorf("the password isn't obscured")
++						}
++						if value, err = obscure.Reveal(value); err != nil {
++							t.Errorf("Reveal() error = %v", err)
++						}
++					}
++					if value != "" && !(name == "greeting" && value == "hello") {
++						got[name] = value
++					}
++				}
++				if !reflect.DeepEqual(got, tt.want) {
++					t.Errorf("the backend got %v, want %v", got, tt.want)
++				}
++				if offset, err := os.Stdin.Seek(0, 1); err != nil || offset != 0 {
++					t.Errorf("CreateStorage() has read %d bytes of the input, %v", offset, err)
++				}
++				if output, err := os.ReadFile(stdout.Name()); err != nil || len(output) != 0 {
++					t.Errorf("CreateStorage() has printed %q, %v", output, err)
++				}
++				if stored {
++					t.Errorf("CreateStorage() has stored an option in the keyring")
++				}
++			})
++		}
++	}
++}
++
++// Test_readRcloneOptions checks that the options that a backend reads without describing
++// them are read and hidden like the others and that ask_password reaches no backend.
++func Test_readRcloneOptions(t *testing.T) {
++	sftp, err := fs.Find("sftp")
++	if err != nil {
++		t.Fatal(err)
++	}
++	backend := func(name string) *fs.RegInfo { return &fs.RegInfo{Name: name} }
++	tests := []struct {
++		name        string
++		info        *fs.RegInfo
++		keys        map[string]string
++		environment map[string]string
++		keyring     map[string]string
++		want        configmap.Simple
++		// text is an error of the storage and masked is what it shows
++		text   string
++		masked string
++	}{
++		{name: "jottacloud", info: backend("jottacloud"),
++			keys:        map[string]string{"rclone_tokenURL": "http://host/token", "rclone_device": "Jotta"},
++			environment: map[string]string{"DUPLICACY_RCLONE_CONFIGVERSION": "1"},
++			keyring:     map[string]string{"rclone_mountpoint": "Archive"},
++			want: configmap.Simple{"configVersion": "1", "tokenURL": "http://host/token",
++				"device": "Jotta", "mountpoint": "Archive"},
++			text: "1 of 11 in Jotta", masked: "1 of 11 in ***"},
++		{name: "internxt", info: backend("internxt"),
++			environment: map[string]string{"DUPLICACY_RCLONE_TOKEN": `{"access_token":"x1"}`},
++			keys:        map[string]string{"rclone_client_secret": "s2"},
++			want:        configmap.Simple{"token": `{"access_token":"x1"}`, "client_secret": "s2"},
++			text:        `x1, s2 and {"access_token":"x1"}`, masked: "***, *** and ***"},
++		{name: "pikpak", info: backend("pikpak"),
++			keys: map[string]string{"rclone_token": "t1", "rclone_captcha_token": "c2",
++				"rclone_user_id": "u3"},
++			want: configmap.Simple{"token": "t1", "captcha_token": "c2", "user_id": "u3"},
++			text: "t1 c2 u3", masked: "*** *** ***"},
++		{name: "kdrive", info: backend("kdrive"),
++			keys: map[string]string{"rclone_client_secret": "s2", "rclone_client_credentials": "1"},
++			want: configmap.Simple{"client_secret": "s2", "client_credentials": "1"},
++			text: "s2 1", masked: "*** 1"},
++		{name: "union", info: backend("union"), keys: map[string]string{"rclone_remotes": "/a /b"},
++			want: configmap.Simple{"remotes": "/a /b"}, text: "in /a /b", masked: "in ***"},
++		{name: "ask_password in the environment", info: sftp,
++			environment: map[string]string{"DUPLICACY_RCLONE_ASK_PASSWORD": "true"},
++			want:        configmap.Simple{}},
++		{name: "ask_password in the keys", info: sftp,
++			keys: map[string]string{"rclone_ask_password": "true"}, want: configmap.Simple{}},
++		{name: "ask_password in the keyring", info: sftp,
++			keyring: map[string]string{"rclone_ask_password": "true"}, want: configmap.Simple{}},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			setRcloneTestOptions(t, tt.environment, tt.keyring)
++			options, err := readRcloneOptions(Preference{Name: "default", Keys: tt.keys}, tt.info)
++			if err != nil || !reflect.DeepEqual(options, tt.want) {
++				t.Fatalf("readRcloneOptions() = %v, %v, want %v", options, err, tt.want)
++			}
++			masked := newRcloneOptions("default", tt.info, options).mask(errors.New(tt.text))
++			if got := fmt.Sprint(masked); tt.text != "" && got != tt.masked {
++				t.Errorf("mask() = %q, want %q", got, tt.masked)
++			}
++		})
++	}
++}
++
++// TestCreateStorage_RcloneSFTP checks that the plain password of the keys logs in to an SFTP server.
++func TestCreateStorage_RcloneSFTP(t *testing.T) {
++	logs := setRcloneTestOptions(t, nil, nil)
++	host, port, err := net.SplitHostPort(startSFTPServer(t, "user", "secret word"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	// The test server runs no commands, which the detection of the shell needs
++	keys := map[string]string{"rclone_host": host, "rclone_port": port, "rclone_user": "user",
++		"rclone_pass": "secret word", "rclone_shell_type": "none"}
++	info, err := fs.Find("sftp")
++	if err != nil {
++		t.Fatal(err)
++	}
++	preference := Preference{Name: "default", StorageURL: "rclone://sftp/" + t.TempDir(), Keys: keys}
++	options, err := readRcloneOptions(preference, info)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if plain, err := obscure.Reveal(options["pass"]); err != nil || plain != "secret word" {
++		t.Errorf("Reveal() of the option pass = %q, %v, want the password of the keys", plain, err)
++	}
++	outcome := runWorkerErrorsOperation(t, func() bool {
++		storage := CreateStorage(preference, false, 1)
++		if err := storage.UploadFile(0, "chunks/ab/cdef", []byte("content")); err != nil {
++			t.Errorf("UploadFile() error = %v", err)
++		}
++		exist, _, size, err := storage.GetFileInfo(0, "chunks/ab/cdef")
++		return err == nil && exist && size == 7
++	})
++	if outcome.recovered != nil || !outcome.result {
++		t.Errorf("the storage failed: %#v (result %t), log:\n%s", outcome.recovered, outcome.result, logs)
++	}
++}
 +
 +// rcloneImportChildMode selects the check of runRcloneImportChild in the child process.
 +const rcloneImportChildMode = "DUPLICACY_RCLONE_IMPORT_CHILD"
@@ -1993,7 +2656,7 @@ diff -ruN -x .git a/src/duplicacy_rclone_unix_test.go b/src/duplicacy_rclone_uni
 +}
 +
 +// TestImportEffects_Rclone checks in a child process of the test binary, which imports the library and
-+// the backends local and memory, that slog.Default, the logger of rclone and the handlers of SIGINT and
++// the backends local, memory and sftp, that slog.Default, the logger of rclone and the handlers of SIGINT and
 +// SIGTERM stay as without rclone.
 +func TestImportEffects_Rclone(t *testing.T) {
 +	if mode := os.Getenv(rcloneImportChildMode); mode != "" {
@@ -2048,10 +2711,312 @@ diff -ruN -x .git a/src/duplicacy_rclone_unix_test.go b/src/duplicacy_rclone_uni
 +		})
 +	}
 +}
+diff -ruN -x .git a/src/duplicacy_rcloneoptions.go b/src/duplicacy_rcloneoptions.go
+--- a/src/duplicacy_rcloneoptions.go	1970-01-01 00:00:00.000000000 +0000
++++ b/src/duplicacy_rcloneoptions.go	2026-12-29 20:17:57.662150873 +0000
+@@ -0,0 +1,298 @@
++// Copyright (c) Acrosync LLC. All rights reserved.
++// Free for personal use and commercial trial
++// Commercial use requires per-user licenses available from https://duplicacy.com
++
++package duplicacy
++
++import (
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/url"
++	"slices"
++	"sort"
++	"strconv"
++	"strings"
++	"sync"
++	"unicode"
++	"unicode/utf8"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/config/configmap"
++	"github.com/rclone/rclone/fs/config/obscure"
++)
++
++const (
++	rcloneScheme      = "rclone://"
++	rcloneKeyPrefix   = "rclone_"
++	rcloneTokenOption = "token"
++)
++
++// RcloneOptionFunction, set before a storage is created, gets every option that rclone
++// changes, such as a renewed token, obscured if a password. The calls for a storage come
++// in order from any goroutine and must not use it.
++var RcloneOptionFunction func(storageName string, option string, value string)
++
++// rcloneObscuredOptions lists the options that rclone v1.76.0 reveals without marking
++// them as passwords (true) and those that it marks but uses as they are (false).
++var rcloneObscuredOptions = map[string]bool{
++	"fichier.file_password":   false,
++	"fichier.folder_password": false,
++	"internxt.mnemonic":       true,
++}
++
++// rcloneOAuthOptions are those that oauthutil of rclone reads for every OAuth backend.
++var rcloneOAuthOptions = fs.Options{
++	{Name: "client_id", Sensitive: true},
++	{Name: "client_secret", Sensitive: true},
++	{Name: "auth_url"},
++	{Name: "token_url"},
++	{Name: "client_credentials"},
++}
++
++// rcloneUndescribedOptions lists by backend the options that rclone v1.76.0 reads to open
++// or use a storage but doesn't describe. Sensitive marks the secret ones.
++var rcloneUndescribedOptions = map[string]fs.Options{
++	"internxt": append(fs.Options{{Name: "token", Sensitive: true}}, rcloneOAuthOptions...),
++	"jottacloud": {
++		{Name: "configVersion"},
++		{Name: "tokenURL"},
++		{Name: "device"},
++		{Name: "mountpoint"},
++	},
++	"kdrive": {
++		{Name: "client_secret", Sensitive: true},
++		{Name: "client_credentials"},
++	},
++	"pikpak": append(fs.Options{
++		{Name: "token", Sensitive: true},
++		{Name: "captcha_token", Sensitive: true},
++		{Name: "user_id", Sensitive: true},
++	}, rcloneOAuthOptions...),
++	"union": {{Name: "remotes"}},
++}
++
++// rcloneOptionsOf returns the described and the undescribed options of a backend.
++func rcloneOptionsOf(info *fs.RegInfo) fs.Options {
++	return slices.Concat(info.Options, rcloneUndescribedOptions[info.Name])
++}
++
++// isRcloneOptionObscured tells whether the backend expects the option obscured.
++func isRcloneOptionObscured(backend string, option *fs.Option) bool {
++	if obscured, found := rcloneObscuredOptions[backend+"."+option.Name]; found {
++		return obscured
++	}
++	return option.IsPassword
++}
++
++// rcloneOptions holds the options of a storage, which several goroutines read and change.
++type rcloneOptions struct {
++	storageName string
++	info        *fs.RegInfo
++
++	setLock sync.Mutex // Keeps the calls of RcloneOptionFunction in the order of the changes
++
++	lock   sync.Mutex // Guards the maps
++	values map[string]string
++	hidden map[string]bool // The texts that mask removes from the errors
++}
++
++func newRcloneOptions(storageName string, info *fs.RegInfo,
++	values configmap.Simple) *rcloneOptions {
++	options := &rcloneOptions{
++		storageName: storageName,
++		info:        info,
++		values:      map[string]string{},
++		hidden:      map[string]bool{},
++	}
++	for name, value := range values {
++		options.values[name] = value
++		options.hide(name, value)
++	}
++	return options
++}
++
++// Get implements configmap.Getter.
++func (options *rcloneOptions) Get(name string) (value string, ok bool) {
++	options.lock.Lock()
++	defer options.lock.Unlock()
++	value, ok = options.values[name]
++	return value, ok
++}
++
++// Set implements configmap.Setter. Without the new value a backend would return to the
++// token that the storage was created with, which a service with single-use tokens
++// rejects.
++func (options *rcloneOptions) Set(name string, value string) {
++	options.setLock.Lock()
++	defer options.setLock.Unlock()
++	options.lock.Lock()
++	old, found := options.values[name]
++	options.values[name] = value
++	options.hide(name, value)
++	options.lock.Unlock()
++	if RcloneOptionFunction != nil && (!found || old != value) {
++		RcloneOptionFunction(options.storageName, name, value)
++	}
++}
++
++// hide adds the option and its parts to the texts that mask removes. Up to three
++// characters of a public option stay, since they would spoil other words. An unknown
++// option is secret.
++func (options *rcloneOptions) hide(name string, value string) {
++	least := 4
++	option := rcloneOptionsOf(options.info).Get(name)
++	wholes, parts := []string{value}, []string{}
++	if option == nil || option.IsPassword || option.Sensitive {
++		least = 1
++	}
++	if option != nil && isRcloneOptionObscured(options.info.Name, option) {
++		if plain, err := obscure.Reveal(value); err == nil {
++			wholes = append(wholes, plain)
++		}
++	}
++	fields, phrase := []string{}, []string{}
++	isSeparator := func(r rune) bool { return r == ',' || r == ' ' }
++	for _, whole := range wholes {
++		if option != nil {
++			switch option.Default.(type) {
++			case fs.CommaSepList, fs.SpaceSepList:
++				parts = append(parts, strings.FieldsFunc(whole, isSeparator)...)
++			}
++		}
++		// The error of a mnemonic names its wrong word, and no word is shorter
++		if words := strings.Fields(whole); least == 1 && len(words) > 1 {
++			phrase = append(phrase, words...)
++		}
++		if name == rcloneTokenOption {
++			// The second pair is the format of old versions of rclone
++			var token struct {
++				AccessToken     string `json:"access_token"`
++				RefreshToken    string `json:"refresh_token"`
++				OldAccessToken  string `json:"AccessToken"`
++				OldRefreshToken string `json:"RefreshToken"`
++			}
++			if json.Unmarshal([]byte(whole), &token) == nil {
++				fields = append(fields, token.AccessToken, token.RefreshToken, token.OldAccessToken,
++					token.OldRefreshToken)
++			}
++		}
++		// net/http shows an address without the password but with the query
++		if address, err := url.Parse(whole); err == nil && address.Host != "" {
++			password, _ := address.User.Password()
++			fields = append(fields, password)
++			parts = append(parts, address.RawQuery)
++			for _, values := range address.Query() {
++				parts = append(parts, values...)
++			}
++		}
++	}
++	add := func(texts []string, least int) {
++		for _, text := range texts {
++			if utf8.RuneCountInString(text) < least {
++				continue
++			}
++			quoted := strconv.Quote(text)
++			options.hidden[text] = true
++			options.hidden[quoted[1:len(quoted)-1]] = true
++			options.hidden[url.QueryEscape(text)] = true
++			options.hidden[url.PathEscape(text)] = true
++		}
++	}
++	add(wholes, least)
++	add(fields, 1)
++	add(phrase, 3)
++	add(parts, least)
++}
++
++// rcloneMaskedError is an error whose text doesn't show the values of the options. Unwrap
++// returns the original error, so errors.Is and errors.As work as before.
++type rcloneMaskedError struct {
++	text string
++	err  error
++}
++
++func (err *rcloneMaskedError) Error() string { return err.text }
++
++func (err *rcloneMaskedError) Unwrap() error { return err.err }
++
++// mask returns err with *** instead of the values of the options in its text.
++func (options *rcloneOptions) mask(err error) error {
++	if err == nil {
++		return nil
++	}
++	options.lock.Lock()
++	hidden := make([]string, 0, len(options.hidden))
++	for text := range options.hidden {
++		hidden = append(hidden, text)
++	}
++	options.lock.Unlock()
++	// The replacer prefers the first match, and a value may be a part of another one
++	sort.Slice(hidden, func(i, j int) bool { return len(hidden[i]) > len(hidden[j]) })
++	pairs := make([]string, 0, 2*len(hidden))
++	for _, text := range hidden {
++		pairs = append(pairs, text, "***")
++	}
++	text := err.Error()
++	masked := strings.NewReplacer(pairs...).Replace(text)
++	if masked == text {
++		return err
++	}
++	return &rcloneMaskedError{text: masked, err: err}
++}
++
++// createRcloneURLStorage opens the storage rclone://<backend>/<root> of the preference.
++// The root goes to the backend as it is, so that an absolute path needs a second slash.
++func createRcloneURLStorage(preference Preference, threads int) (storage *RcloneStorage,
++	err error) {
++	if strings.ContainsFunc(preference.StorageURL, unicode.IsControl) {
++		return nil, errors.New("the URL has a control character")
++	}
++	address := strings.TrimPrefix(preference.StorageURL, rcloneScheme)
++	backend, root, _ := strings.Cut(address, "/")
++	info, err := fs.Find(backend)
++	if err != nil {
++		return nil, fmt.Errorf("Failed to find the rclone backend %s: %w", backend, err)
++	}
++
++	options, err := readRcloneOptions(preference, info)
++	if err != nil {
++		return nil, err
++	}
++	return CreateRcloneStorage(preference.Name, backend, root, options, threads)
++}
++
++// readRcloneOptions returns the options that are set for the storage, as the backend
++// expects them. It never asks for a missing one, since rclone checks the required ones
++// itself, and never lets a backend ask.
++func readRcloneOptions(preference Preference, info *fs.RegInfo) (options configmap.Simple,
++	err error) {
++	options = configmap.Simple{}
++	all := rcloneOptionsOf(info)
++	for i := range all {
++		option := &all[i]
++		// With it ftp and sftp ask for the password in the terminal
++		if option.Name == "ask_password" {
++			continue
++		}
++		key := rcloneKeyPrefix + option.Name
++		value := GetPasswordFromPreference(preference, key)
++		if value == "" {
++			if preference.Name != "default" {
++				key = preference.Name + "_" + key
++			}
++			value = keyringGet(key)
++		}
++		if value == "" {
++			continue
++		}
++		if isRcloneOptionObscured(info.Name, option) {
++			if value, err = obscure.Obscure(value); err != nil {
++				return nil, fmt.Errorf("Failed to obscure the rclone option %s: %w", option.Name, err)
++			}
++		}
++		options[option.Name] = value
++	}
++
++	return options, nil
++}
 diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage.go
 --- a/src/duplicacy_rclonestorage.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_rclonestorage.go	2026-12-28 02:21:07.674258542 +0000
-@@ -0,0 +1,340 @@
++++ b/src/duplicacy_rclonestorage.go	2026-12-29 18:50:18.893243123 +0000
+@@ -0,0 +1,356 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
 +// Commercial use requires per-user licenses available from https://duplicacy.com
@@ -2082,7 +3047,8 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +var RcloneContextFunction func(storageName string) (ctx context.Context, fsName string)
 +
 +// RcloneStorage is a storage on a file system of an rclone backend. It never touches the global state
-+// of rclone: the logger, the signal handlers and the accounting belong to the program.
++// of rclone: the logger, the signal handlers and the accounting belong to the program. The texts of its
++// errors don't show the values of the options.
 +type RcloneStorage struct {
 +	StorageBase
 +
@@ -2091,6 +3057,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +	StrongConsistent bool
 +
 +	fs              fs.Fs
++	options         *rcloneOptions
 +	ctx             context.Context
 +	numberOfThreads int
 +}
@@ -2149,20 +3116,27 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +	}
 +
 +	config := configmap.New()
-+	config.AddGetter(options, configmap.PriorityNormal)
++	values := newRcloneOptions(storageName, info, options)
++	config.AddGetter(values, configmap.PriorityNormal)
++	config.AddSetter(values)
 +	config.AddGetter(rcloneDefaults(info.Options), configmap.PriorityDefault)
 +	// A root that is a file gives a file system of its parent together with fs.ErrorIsFile
 +	f, err := info.NewFs(ctx, fsName, root, config)
 +	if err != nil {
-+		return nil, fmt.Errorf("Failed to open the rclone storage %s at %s: %w", backend, root, err)
++		return nil, values.mask(fmt.Errorf("Failed to open the rclone storage %s at %s: %w", backend, root, err))
 +	}
 +
 +	if threads < 1 {
 +		threads = 1
 +	}
++	// rclone doesn't describe the consistency of a backend, so only the local disk counts as consistent
++	isLocal := f.Features().IsLocal
 +	storage = &RcloneStorage{
-+		CacheNeeded:     true,
++		CacheNeeded:      !isLocal,
++		StrongConsistent: isLocal,
++
 +		fs:              f,
++		options:         values,
 +		ctx:             ctx,
 +		numberOfThreads: threads,
 +	}
@@ -2175,6 +3149,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +// end with '/' and have the size 0, 'snapshots' gives only subdirectories and 'snapshots/<id>' only
 +// files. A missing directory has no entries.
 +func (storage *RcloneStorage) ListFiles(threadIndex int, dir string) (files []string, sizes []int64, err error) {
++	defer func() { err = storage.options.mask(err) }()
 +	dir = strings.TrimSuffix(dir, "/")
 +	entries, err := storage.fs.List(storage.ctx, dir)
 +	if errors.Is(err, fs.ErrorDirNotFound) {
@@ -2216,6 +3191,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +
 +// DeleteFile deletes the file or the empty directory at 'filePath'. A missing one is not an error.
 +func (storage *RcloneStorage) DeleteFile(threadIndex int, filePath string) (err error) {
++	defer func() { err = storage.options.mask(err) }()
 +	file, err := storage.fs.NewObject(storage.ctx, filePath)
 +	if err == nil {
 +		err = file.Remove(storage.ctx)
@@ -2231,6 +3207,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +// MoveFile renames the file and replaces an existing file at 'to' if the backend does so. A missing file
 +// at 'from' is an error.
 +func (storage *RcloneStorage) MoveFile(threadIndex int, from string, to string) (err error) {
++	defer func() { err = storage.options.mask(err) }()
 +	// Copying a file over itself and removing the source would destroy it
 +	if path.Clean(from) == path.Clean(to) {
 +		return nil
@@ -2278,6 +3255,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +// CreateDirectory creates a new directory. An existing one is not an error, and nothing is done on a
 +// backend that can't keep an empty directory.
 +func (storage *RcloneStorage) CreateDirectory(threadIndex int, dir string) (err error) {
++	defer func() { err = storage.options.mask(err) }()
 +	if !storage.fs.Features().CanHaveEmptyDirectories {
 +		return nil
 +	}
@@ -2291,11 +3269,12 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +// reported with exist false and no error; only backends that keep directories, like local, report a
 +// directory.
 +func (storage *RcloneStorage) GetFileInfo(threadIndex int, filePath string) (exist bool, isDir bool, size int64, err error) {
++	defer func() { err = storage.options.mask(err) }()
 +	file, err := storage.fs.NewObject(storage.ctx, filePath)
 +	switch {
 +	case err == nil:
 +		return true, false, file.Size(), nil
-+	case errors.Is(err, fs.ErrorIsDir):
++	case errors.Is(err, fs.ErrorIsDir), errors.Is(err, fs.ErrorNotAFile):
 +		return true, true, 0, nil
 +	case errors.Is(err, fs.ErrorObjectNotFound), errors.Is(err, fs.ErrorDirNotFound):
 +		return false, false, 0, nil
@@ -2305,6 +3284,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +
 +// DownloadFile reads the file at 'filePath' into the chunk.
 +func (storage *RcloneStorage) DownloadFile(threadIndex int, filePath string, chunk *Chunk) (err error) {
++	defer func() { err = storage.options.mask(err) }()
 +	file, err := storage.fs.NewObject(storage.ctx, filePath)
 +	if err != nil {
 +		return fmt.Errorf("Failed to find the file %s: %w", filePath, err)
@@ -2334,6 +3314,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +// that is moved to 'filePath': an interrupted upload would otherwise leave an incomplete chunk that later
 +// backups take for an uploaded one.
 +func (storage *RcloneStorage) UploadFile(threadIndex int, filePath string, content []byte) (err error) {
++	defer func() { err = storage.options.mask(err) }()
 +	features := storage.fs.Features()
 +	if features.PartialUploads && features.Move != nil {
 +		letters := "abcdefghijklmnopqrstuvwxyz"
@@ -2392,9 +3373,29 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +
 +// EnableTestMode does nothing: the storage has no retries or client of its own to test.
 +func (storage *RcloneStorage) EnableTestMode() {}
+diff -ruN -x .git a/src/duplicacy_storage.go b/src/duplicacy_storage.go
+--- a/src/duplicacy_storage.go	2026-12-29 17:21:41.170253785 +0000
++++ b/src/duplicacy_storage.go	2026-12-29 18:50:18.893243123 +0000
+@@ -402,6 +402,16 @@
+ 		return fileStorage
+ 	}
+ 
++	// The root may have any characters, which the expression below would cut
++	if strings.HasPrefix(storageURL, rcloneScheme) {
++		rcloneStorage, err := createRcloneURLStorage(preference, threads)
++		if err != nil {
++			LOG_ERROR("STORAGE_CREATE", "Failed to load the rclone storage at %s: %v", storageURL, err)
++			return nil
++		}
++		return rcloneStorage
++	}
++
+ 	// Added \! to matched[2] because OneDrive drive ids contain ! (e.g. "b!xxx")
+ 	urlRegex := regexp.MustCompile(`^([\w-]+)://([\w\-@\.\!]+@)?([^/]+)(/(.+))?`)
+ 
 diff -ruN -x .git a/src/duplicacy_storage_test.go b/src/duplicacy_storage_test.go
---- a/src/duplicacy_storage_test.go	2026-12-27 20:00:15.771687704 +0000
-+++ b/src/duplicacy_storage_test.go	2026-12-27 22:39:48.266763789 +0000
+--- a/src/duplicacy_storage_test.go	2026-12-29 17:21:40.954248362 +0000
++++ b/src/duplicacy_storage_test.go	2026-12-29 18:50:18.901243315 +0000
 @@ -15,6 +15,7 @@
  	"path"
  	"runtime/debug"
@@ -2403,15 +3404,12 @@ diff -ruN -x .git a/src/duplicacy_storage_test.go b/src/duplicacy_storage_test.g
  	"testing"
  	"time"
  
-@@ -42,6 +43,15 @@
+@@ -42,6 +43,12 @@
  		return storage, err
  	}
  
-+	if backend, found := strings.CutPrefix(*testStorageName, "rclone-"); found {
-+		storage, err := CreateRcloneStorage("default", backend, localStoragePath, nil, threads)
-+		if err != nil {
-+			return nil, err
-+		}
++	if strings.HasPrefix(*testStorageName, "rclone://") {
++		storage := CreateStorage(Preference{Name: "default", StorageURL: *testStorageName}, false, threads).(*RcloneStorage)
 +		storage.SetDefaultNestingLevels([]int{2, 3}, 2)
 +		return storage, nil
 +	}
