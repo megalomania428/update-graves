@@ -13,6 +13,7 @@ Scenarios of whole runs of pi-subagents on the pi-web and Pi of the deps of the 
 - `extensions/` – the provider, `rpc-driver.ts`, `peer-event-log.ts` and `session-holds.ts` that every profile of the stand loads, and the preloads of the session daemon `delay-adopt.cjs` and `settle-hold.cjs` that a profile passes to the daemon only.
 - Profiles of the scenarios of hosted children load `warmup-waiting.ts` and `compact-context.ts` from `harness/pi-dev/extensions/` by their path from the root of the repository. `shared` of `build.yaml` takes only paths under `_shared/`, so a change of these extensions is checked by this stand the next time the tests of pi-subagents run.
 - `frame/` – checks of the frame itself, such as a repeated turn of a session; they come from no past run and are not in the table below.
+- `peer-lifecycle/damaged-reply.test.ts` – a question whose reply file is damaged, up to its expiry; it comes from the run `20261230-01-fs-rules-peers`, had no source to port and is not in the table below.
 - `<area>/<name>.test.ts` – one scenario per file, run in a container of its own; `<area>/helpers.ts` – parts shared inside an area.
 - `durations.json` – the measured seconds of every scenario, the input of `--batch`.
 

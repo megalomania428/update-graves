@@ -10,13 +10,13 @@ Patched build of [pi-subagents](https://github.com/nicobailon/pi-subagents), dis
 The versions of this recipe and the releases it requires are listed only here; the rest of this README refers to this section. They come from `upstream.ref`, `upstream.patch` and `upstream.patch_width` of `build.yaml`, and the `TAG4REL` command of the root `README.md` names the same tag.
 
 - Upstream: `v0.69.0`.
-- Release: package version `0.69.0-p011`, tag `pi-subagents-v0.69.0p011`, asset `pi-subagents-0_69_0-p011.tgz`.
-- Pull requests and manual builds: `0.69.0-p011.dev.<run>.<attempt>` in the shared `v999` draft.
+- Release: package version `0.69.0-p012`, tag `pi-subagents-v0.69.0p012`, asset `pi-subagents-0_69_0-p012.tgz`.
+- Pull requests and manual builds: `0.69.0-p012.dev.<run>.<attempt>` in the shared `v999` draft.
 - Requires Pi `0.85.1`; PI WEB hosting needs `@raven428/pi-web` `1.202609.0-p025` or later of the [`pi-web` recipe](../pi-web/README.md#versions), running on Pi of the [`pi` recipe](../pi/README.md#versions) `p003` or later.
 - Asset URL for the commands of this README:
 
 ```bash
-PI_SUBAGENTS_URL='https://github.com/megalomania428/update-graves/releases/download/pi-subagents-v0.69.0p011/pi-subagents-0_69_0-p011.tgz'
+PI_SUBAGENTS_URL='https://github.com/megalomania428/update-graves/releases/download/pi-subagents-v0.69.0p012/pi-subagents-0_69_0-p012.tgz'
 ```
 
 ## Installation
@@ -150,7 +150,9 @@ Then add the absolute path `<npm root -g>/@raven428/pi-subagents` to `packages` 
     - Optional `ttlMs` of all three, from a minute to 30 days and a week by default, sets `expiresAt`; an expired message or note is removed unread, an expired question comes as `subagent:peer-reply` with `status: "expired"`.
     - The sender keeps them in `outbox/` of its channel `peer-<sender session id>` and follows them after a reload or reopening too, so a reply that came meanwhile still comes as the event.
     - RPC `peerPending` answers the pending requests of the calling session, `peerCancel` (`requestId`) cancels one; a message already taken, a question whose reply came first and an expired request get `invalid_state`, and the reply or expiry of a question still comes as the event; a receiver that dies while delivering a message or note delivers it again, even past its expiry within 31 days.
-    - A reply to a cancelled or expired question fails with the reason and reaches nobody: the first of a reply, a cancellation and an expiry creates `replies/<id>.json`, the others find it there; on a file system without hard links two of them within a moment may both succeed, the later replacing the earlier.
+    - A reply to a cancelled or expired question fails with the reason and reaches nobody: the first of a reply, a cancellation and an expiry creates `replies/<id>.json`, the others find it there. A damaged reply file stays, and its question ends at its expiry with an event naming the file.
+    - Supported are local file systems of Linux and macOS with hard links. Only `ENOENT` counts as a missing file. `EACCES`, `EBUSY`, `EPERM`, `EIO` and `EAGAIN` are retried for about 85 ms; a failure that stays, like any other code at once, is logged with its path and code and fails the operation or waits for the next poll.
+    - `peerPending` lists outbox entries it cannot read in `unreadable`; a cancellation or reply already written stands when removing its files fails, and the process tries again every five seconds. A directory that could not be flushed to disk after the file got its name is only logged.
     - Sessions watching the channel root remove files of `peer-*` channels older than 31 days, but not a request without `expiresAt`; a sender closed longer than that gets no event for its request.
 
 ## Tests

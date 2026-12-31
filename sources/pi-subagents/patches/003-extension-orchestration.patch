@@ -1,6 +1,6 @@
 diff -ruN -x .git a/docs/configuration.md b/docs/configuration.md
---- a/docs/configuration.md	2026-12-25 20:42:34.069235659 +0000
-+++ b/docs/configuration.md	2026-12-25 20:42:34.165237981 +0000
+--- a/docs/configuration.md	2026-12-30 17:10:42.326957755 +0000
++++ b/docs/configuration.md	2026-12-30 17:10:42.450960792 +0000
 @@ -522,7 +522,8 @@
      "stopRun": "auto",
      "steerRun": "auto",
@@ -21,8 +21,8 @@ diff -ruN -x .git a/docs/configuration.md b/docs/configuration.md
  
  ```json
 diff -ruN -x .git a/docs/extension-api.md b/docs/extension-api.md
---- a/docs/extension-api.md	2026-12-25 20:42:33.029210503 +0000
-+++ b/docs/extension-api.md	2026-12-25 20:42:34.165237981 +0000
+--- a/docs/extension-api.md	2026-12-30 17:10:41.394934928 +0000
++++ b/docs/extension-api.md	2026-12-30 18:33:34.636280932 +0000
 @@ -114,7 +114,7 @@
  });
  ```
@@ -39,7 +39,7 @@ diff -ruN -x .git a/docs/extension-api.md b/docs/extension-api.md
 +- `peerOpen` (`message`, optional `cwd`) opens an independent top-level PI WEB session through the `peer.open` action and answers `text`, `sessionId`, `sessionFile`, and `cwd`; `peerOpener` answers `{ sessionId, sessionFile }` of the session that opened this one, or `null`. See [PI WEB peer sessions](tool-reference.md#pi-web-peer-sessions).
 +- `peerMessage` and `peerNote` queue a request of the code for the peer session `to` and answer `{ requestId }`. See [Peer code messages](tool-reference.md#peer-code-messages).
 +- `peerAsk` (`to`, `reason`, `message`, optional `interview`) queues a question for the model of the peer session `to` and answers `{ requestId }`; the reply comes as `events.peerReply`. See [Peer questions](tool-reference.md#peer-questions).
-+- `peerMessage`, `peerNote` and `peerAsk` take an optional `ttlMs`, an integer from 60000 (a minute) to 2592000000 (30 days), a week by default. `peerPending` answers `{ requests }`, the pending requests of the calling session, and `peerCancel` (`requestId`) cancels one. See [Pending peer requests](tool-reference.md#pending-peer-requests).
++- `peerMessage`, `peerNote` and `peerAsk` take an optional `ttlMs`, an integer from 60000 (a minute) to 2592000000 (30 days), a week by default. `peerPending` answers `{ requests }`, the pending requests of the calling session, with `unreadable: [{ file, error }]` when entries cannot be read, and `peerCancel` (`requestId`) cancels one. See [Pending peer requests](tool-reference.md#pending-peer-requests).
  - `status` keeps targeted and rich requests on the executor-backed path. A request with no `id`, `runId`, `dir`, `index`, `view`, or `lines` may use the restored in-memory projections and a short summary; when the live state is missing, stale, session-mismatched, or not restored, it falls back to normal executor status. Status `view`, `lines`, and `index` are forwarded for targeted transcript/fleet requests. Successful replies retain `text`, `details`, `fleet`, and `asyncSnapshot`; the short summary intentionally omits canonical filesystem details, wait subscriptions, and budget annotations.
  
  Capability advertisements on `ping`:
@@ -56,8 +56,8 @@ diff -ruN -x .git a/docs/extension-api.md b/docs/extension-api.md
  Structured delegation progress updates carry `runId` as soon as foreground execution allocates it, so a caller can retain the package-owned revival target even if its own tool turn is interrupted before the terminal response. Foreground `details.results[]` rows also include a numeric `index` that is unique within the run and stable across partial progress snapshots and the final result; use `(runId, index)` instead of row position to correlate single, counted parallel, and chain children.
  
 diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
---- a/docs/tool-reference.md	2026-12-25 20:42:34.069235659 +0000
-+++ b/docs/tool-reference.md	2026-12-25 23:20:09.942112065 +0000
+--- a/docs/tool-reference.md	2026-12-30 17:10:42.326957755 +0000
++++ b/docs/tool-reference.md	2026-12-31 00:28:24.356276655 +0000
 @@ -92,7 +92,7 @@
  |-------|------|---------|-------------|
  | `agent` | string | - | One direct child or agent-management target. Workflow child agents are set inside `runs.run` or `runs.all`. |
@@ -82,11 +82,11 @@ diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
  
  - `view: "fleet"` is an optional read-only active-run surface with transcript commands; it does not add steering or stop controls.
  - `view: "transcript"` tails the selected run's live `output-<index>.log` or persisted session transcript, with `lines` capped at 500.
-+- `view: "turns"` returns the last `turns` turns of one child from its session file in `details.turns`: tool times and outcomes (`ok`, `error`, `running` for a call open now, `pending` for a call without a result that is not open: not started yet or waiting for the rest of a parallel batch), parallel batches marked `approximate`, cuts marked `… (truncated)`. Status of one async run also returns `details.activity`.
++- `view: "turns"` returns the last `turns` turns of one child from its session file in `details.turns`: tool times and outcomes (`ok`, `error`, `running` for a call open now, `pending` for a call without a result that is not open: not started yet or waiting for the rest of a parallel batch), parallel batches marked `approximate`, cuts marked `… (truncated)`, lines of the file that are not JSON counted in `damaged`. Status of one async run also returns `details.activity`.
  - Nested status shows the root/parent path, nested children, session/artifact paths when known, and nested control commands.
  - Inside child-safe fanout mode, bare `status` requires an id when no local foreground run is active, so children cannot enumerate unrelated top-level async runs.
  - Bare `interrupt` still targets only the visible top-level run; interrupting a nested run requires its explicit nested id.
-@@ -481,6 +483,100 @@
+@@ -481,6 +483,103 @@
  
  Inline status counts active current-session work and Herdr project panes. Use Herdr itself or the project-pane API to focus or close project panes.
  
@@ -170,26 +170,29 @@ diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
 +
 +## Pending peer requests
 +
-+Requests that RPC `peerMessage`, `peerNote` and `peerAsk` queue stay on disk until they are delivered, answered, cancelled or expired (`ping` `capabilities.peerLifecycle`); a restart of either session loses none of them. A receiver takes a message or note by renaming its file to `.taking-<id>.json` before delivering it; one that dies in between, or could not remove the file before it closed, delivers it again when it runs again, even past its expiry if within the 31 days below. A listener that throws on a message or note had its delivery.
++Requests that RPC `peerMessage`, `peerNote` and `peerAsk` queue stay on disk until they are delivered, answered, cancelled or expired (`ping` `capabilities.peerLifecycle`); a restart of either session loses none of them. A receiver takes a message or note by renaming its file to `.taking-<id>.json` before delivering it; one whose process dies in between, or before a failed removal of the file succeeds, delivers it again when it runs again, even past its expiry if within the 31 days below. A listener that throws on a message or note had its delivery.
 +
 +- Each request expires `ttlMs` after it was sent, a week by default; `ttlMs` is an integer from 60000 (a minute) to 2592000000 (30 days), otherwise `invalid_params`. The request file carries the time as `expiresAt`.
 +- The sending session keeps each request in `outbox/` of its own channel `peer-<sender session id>` and follows it every 250 ms while any waits, after a reload or reopening too.
 +  - A message or note is done once its receiver took it; an expired one is removed unread, without an event.
 +  - A question is done once its reply comes as `subagent:peer-reply`; at its expiry the event comes with `status: "expired"`, unless a reply came first. A question whose request is gone without a reply, as when its sender died while sending it, expires at once.
-+  - The event comes once; only a session that dies right as it emits the event gets it again when it runs again.
++  - The event comes once; only a session whose process dies as it emits the event, or before a failed removal of the outbox entry succeeds, gets it again when it runs again.
 +- RPC `peerPending` answers `{ requests }`, the pending requests of the calling session, oldest first, each with `requestId`, `to`, `kind` (`message`, `note` or `ask`), `reason` of a question, `createdAt` and `expiresAt`.
++  - An outbox entry that cannot be read or is damaged comes in `unreadable: [{ file, error }]` next to `requests`; an outbox that cannot be read at all gets `execution_failed`.
 +- RPC `peerCancel` (`requestId`) cancels a pending request of the calling session and answers `{ requestId, cancelled: true }`.
 +  - An unknown request, or one of another session, gets `not_found`; one whose entry in the outbox cannot be read for now gets `execution_failed` and stays pending; a message or note its receiver already took, a question whose reply came first and a request past its `expiresAt` get `invalid_state`, and the reply or expiry of a question still comes as the event. While the sending session runs, a request that already ended this way gets `invalid_state` too; after it reopens, `not_found`.
 +- A cancelled or expired question leaves the receiver's pending requests without a word; `subagent_supervisor` `reply` to it fails with `No pending supervisor request found for replyTo '<id>': its sender cancelled it…` or `…: it expired…`, and nothing reaches the sender. The receiving session knows the reason for its last 256 ended requests while it runs; after it reopens, the text may end after the id.
-+- The first of a reply, a cancellation and an expiry wins: each creates `replies/<id>.json` only if it does not exist yet. On a file system without hard links two of them within a moment may both succeed, the later file replacing the earlier one.
++- The first of a reply, a cancellation and an expiry wins: each creates `replies/<id>.json` only if it does not exist yet. A damaged reply file stays; `peerCancel` of its question gets `execution_failed`, and at the expiry the event comes with `status: "expired"` and a `message` naming the file.
++  - A question whose reply file cannot be read because of a file system failure waits past its expiry too, until a read succeeds.
++- The channels need a local Linux or macOS file system with hard links. Only `ENOENT` counts as a missing file. `EACCES`, `EBUSY`, `EPERM`, `EIO` and `EAGAIN` are retried for about 85 ms; a failure that stays, like any other code at once, is logged with the path and code and fails the operation or waits for the next poll. A cancellation or reply that was already written stands even if removing its files fails; this process tries again every five seconds. A directory that could not be flushed to disk after the file got its name is only logged.
 +- Every session that watches the channel root removes files of `peer-*` channels older than 31 days, a request without `expiresAt` excepted. A sending session closed longer than that after a request gets no event for it when it opens again: its outbox entry and the reply are gone.
 +
  ## Orca progress tabs (experimental observer)
  
  Orca progress tabs are a global, opt-in observer, not an agent runner. Enable them in the extension config:
 diff -ruN -x .git a/src/extension/control-notices.ts b/src/extension/control-notices.ts
---- a/src/extension/control-notices.ts	2026-12-25 20:42:33.053211083 +0000
-+++ b/src/extension/control-notices.ts	2026-12-25 20:42:34.169238078 +0000
+--- a/src/extension/control-notices.ts	2026-12-30 17:10:41.418935516 +0000
++++ b/src/extension/control-notices.ts	2026-12-30 17:10:42.454960890 +0000
 @@ -10,6 +10,8 @@
  	asyncDir?: string;
  	childIntercomTarget?: string;
@@ -209,8 +212,8 @@ diff -ruN -x .git a/src/extension/control-notices.ts b/src/extension/control-not
  }
  
 diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
---- a/src/extension/index.ts	2026-12-25 20:42:34.069235659 +0000
-+++ b/src/extension/index.ts	2026-12-25 22:33:53.268413930 +0000
+--- a/src/extension/index.ts	2026-12-30 17:10:42.326957755 +0000
++++ b/src/extension/index.ts	2026-12-30 18:33:34.644281125 +0000
 @@ -47,9 +47,12 @@
  import { registerPromptTemplateDelegationBridge } from "../slash/prompt-template-bridge.ts";
  import { registerMainWatchdog } from "../watchdog/register-main.ts";
@@ -262,7 +265,7 @@ diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
 +			}
 +			return requestId;
 +		},
-+		peerPending: (senderId) => supervisorChannel.peerPending(senderId),
++		peerPending: (senderId, unreadable) => supervisorChannel.peerPending(senderId, unreadable),
 +		peerCancel: (senderId, requestId) => supervisorChannel.cancelPeer(senderId, requestId),
  	});
  
@@ -306,8 +309,8 @@ diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
  		supervisorChannel.activateTransport();
  	});
 diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
---- a/src/extension/rpc.ts	2026-12-25 20:42:33.053211083 +0000
-+++ b/src/extension/rpc.ts	2026-12-25 20:42:34.169238078 +0000
+--- a/src/extension/rpc.ts	2026-12-30 17:10:41.422935615 +0000
++++ b/src/extension/rpc.ts	2026-12-30 18:33:34.636280932 +0000
 @@ -7,6 +7,7 @@
  import { reconcileAsyncRun } from "../runs/background/stale-run-reconciler.ts";
  import type { SubagentParamsLike } from "../runs/foreground/subagent-executor.ts";
@@ -316,7 +319,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  import {
  	type AsyncJobStep,
  	type Details,
-@@ -15,13 +16,29 @@
+@@ -15,13 +16,30 @@
  	DIRS,
  	SUBAGENT_ASYNC_COMPLETE_EVENT,
  	SUBAGENT_CHILD_STATUS_EVENT,
@@ -340,13 +343,14 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
 +	type PeerOutboxEntry,
 +	type PeerRequestInput,
 +	type PeerSendInput,
++	type UnreadablePeerRequest,
 +} from "../intercom/native-supervisor-channel.ts";
 +import { ensureSessionFileWritten } from "../intercom/peer-sender.ts";
 +import { isPeerNoteLevel } from "../intercom/supervisor-ui.ts";
  import { normalizePublicSubagentExecution } from "./public-execution.ts";
  import { ASYNC_STATUS_SNAPSHOT_KIND, ASYNC_STATUS_SNAPSHOT_VERSION, buildAsyncStatusSnapshotForState } from "../runs/background/async-status-snapshot.ts";
  import { isStoppableAsyncStatusStep, resolveAsyncStatusChild, stopStoppableAsyncStatusChildren, type ResolvedAsyncStatusChild } from "../runs/shared/child-identity.ts";
-@@ -31,7 +48,7 @@
+@@ -31,7 +49,7 @@
  export const SUBAGENT_RPC_READY_EVENT = "subagents:rpc:v1:ready";
  export const SUBAGENT_RPC_REPLY_EVENT_PREFIX = "subagents:rpc:v1:reply:";
  
@@ -355,7 +359,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  export type SubagentRpcMethod = typeof SUBAGENT_RPC_METHODS[number];
  
  export interface SubagentRpcRequestEnvelope {
-@@ -172,7 +189,14 @@
+@@ -172,7 +190,14 @@
  	goal?: unknown;
  }
  
@@ -371,7 +375,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  
  function buildFleetStatus(
  	state: SubagentState | undefined,
-@@ -317,6 +341,17 @@
+@@ -317,6 +342,17 @@
  	now?: () => number;
  	/** Native live state, projected into the optional public fleet-status capability. */
  	state?: SubagentState;
@@ -382,14 +386,14 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
 +	 * and `peerAsk`); without it messages and notes are queued unfollowed and `peerAsk` is unavailable.
 +	 */
 +	peerAsk?: (input: PeerSendInput) => string;
-+	/** The pending requests of the session `senderId` to its peers (RPC `peerPending`). */
-+	peerPending?: (senderId: string) => PeerOutboxEntry[];
++	/** The pending requests of the session `senderId` to its peers (RPC `peerPending`); entries it cannot read go to `unreadable`. */
++	peerPending?: (senderId: string, unreadable: UnreadablePeerRequest[]) => PeerOutboxEntry[];
 +	/** Cancels a pending request of the session `senderId` (RPC `peerCancel`). */
 +	peerCancel?: (senderId: string, requestId: string) => PeerCancelResult;
  }
  
  class SubagentRpcError extends Error {
-@@ -400,6 +435,7 @@
+@@ -400,6 +436,7 @@
  	const output: StatusRpcParams = normalizeTargetParamsFromRecord(input);
  	if (input.view !== undefined) output.view = input.view as StatusRpcParams["view"];
  	if (input.lines !== undefined) output.lines = input.lines as number;
@@ -397,7 +401,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  	return output;
  }
  
-@@ -409,7 +445,8 @@
+@@ -409,7 +446,8 @@
  		|| params.dir !== undefined
  		|| params.index !== undefined
  		|| params.view !== undefined
@@ -407,7 +411,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
  function canUseInMemoryStatus(state: SubagentState | undefined, sessionId: string | undefined): state is SubagentState {
-@@ -456,6 +493,15 @@
+@@ -456,6 +494,15 @@
  			launchResolvedExtensions: { version: 1, source: "launch-resolved" },
  			runtimeAcknowledgedExtensions: { version: 1, source: "child-runtime", event: "subagent:acknowledge-extension" },
  			processTerminalProof: { version: 1, lifecycleArtifactVersion: SUBAGENT_LIFECYCLE_ARTIFACT_VERSION },
@@ -423,7 +427,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  		},
  		events: {
  			ready: SUBAGENT_RPC_READY_EVENT,
-@@ -464,6 +510,10 @@
+@@ -464,6 +511,10 @@
  			asyncComplete: SUBAGENT_ASYNC_COMPLETE_EVENT,
  			childStatus: SUBAGENT_CHILD_STATUS_EVENT,
  			processTerminal: SUBAGENT_PROCESS_TERMINAL_EVENT,
@@ -434,7 +438,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  		},
  		session: sessionData(ctx),
  	};
-@@ -511,8 +561,19 @@
+@@ -511,8 +562,19 @@
  	return output;
  }
  
@@ -455,7 +459,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  	const normalized = normalizePublicSubagentExecution(input);
  	if (!normalized.ok) throw new SubagentRpcError("invalid_params", normalized.error);
  	if (normalized.params.action !== undefined) {
-@@ -521,7 +582,8 @@
+@@ -521,7 +583,8 @@
  	if (input.async === false) {
  		throw new SubagentRpcError("invalid_params", "RPC spawn only supports detached async launches; omit async or set async: true.");
  	}
@@ -465,7 +469,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
  function steerParams(params: unknown): SubagentParamsLike {
-@@ -550,12 +612,194 @@
+@@ -550,12 +613,194 @@
  		throw new SubagentRpcError("invalid_params", "RPC resume output must be a non-empty path.");
  	if (input.outputMode !== undefined && input.outputMode !== "file-only")
  		throw new SubagentRpcError("invalid_params", "RPC resume supports only file-only output mode.");
@@ -661,7 +665,7 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
  function stopAsyncRun(
-@@ -765,6 +1009,29 @@
+@@ -765,6 +1010,31 @@
  	if (request.method === "resume") {
  		return executeChecked(options, ctx, request.requestId, request.method, resumeParams(request.params));
  	}
@@ -680,7 +684,9 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
 +	if (request.method === "peerPending") {
 +		assertRecordParams(request.params, request.method);
 +		if (!options.peerPending) throw new SubagentRpcError("unsupported_method", "RPC peerPending is not available in this runtime.");
-+		return { requests: options.peerPending(peerSenderId(ctx, request.method)) };
++		const unreadable: UnreadablePeerRequest[] = [];
++		const requests = options.peerPending(peerSenderId(ctx, request.method), unreadable);
++		return { requests, ...(unreadable.length > 0 ? { unreadable } : {}) };
 +	}
 +	if (request.method === "peerCancel") return cancelPeer(ctx, request.params, options);
 +	if (request.method === "peerAsk") {
@@ -692,8 +698,8 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
 diff -ruN -x .git a/src/extension/schemas.ts b/src/extension/schemas.ts
---- a/src/extension/schemas.ts	2026-12-25 20:42:34.069235659 +0000
-+++ b/src/extension/schemas.ts	2026-12-25 20:42:34.169238078 +0000
+--- a/src/extension/schemas.ts	2026-12-30 17:10:42.326957755 +0000
++++ b/src/extension/schemas.ts	2026-12-30 17:10:42.458960988 +0000
 @@ -304,12 +304,13 @@
  	index: Type.Optional(Type.Integer({ minimum: 0, description: "Zero-based child/transcript index." })),
  	childId: Type.Optional(Type.String({ minLength: 1, maxLength: 256, description: "Child-scoped stop identity." })),
@@ -712,8 +718,8 @@ diff -ruN -x .git a/src/extension/schemas.ts b/src/extension/schemas.ts
  	steeringRecovery: Type.Optional(Type.Boolean({ description: "steer: pause/revive after missed acknowledgment; default true in direct steer mode, forced false by extension RPC for exact ownership." })),
  	additional: Type.Optional(Type.Integer({ minimum: 1, description: "grant-spawn-budget: root interactive parent + native user confirmation only; total grants capped at original configured cap." })),
 diff -ruN -x .git a/src/extension/steering-notices.ts b/src/extension/steering-notices.ts
---- a/src/extension/steering-notices.ts	2026-12-25 20:42:33.057211179 +0000
-+++ b/src/extension/steering-notices.ts	2026-12-25 20:42:34.169238078 +0000
+--- a/src/extension/steering-notices.ts	2026-12-30 17:10:41.422935615 +0000
++++ b/src/extension/steering-notices.ts	2026-12-30 17:10:42.458960988 +0000
 @@ -7,6 +7,8 @@
  	source?: "async";
  	asyncDir?: string;
@@ -731,9 +737,9 @@ diff -ruN -x .git a/src/extension/steering-notices.ts b/src/extension/steering-n
 +	}, { triggerTurn: input.details.callerOwned !== true });
  }
 diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/native-supervisor-channel.ts
---- a/src/intercom/native-supervisor-channel.ts	2026-12-25 20:42:34.069235659 +0000
-+++ b/src/intercom/native-supervisor-channel.ts	2026-12-25 23:49:12.855861434 +0000
-@@ -2,13 +2,19 @@
+--- a/src/intercom/native-supervisor-channel.ts	2026-12-30 17:10:42.326957755 +0000
++++ b/src/intercom/native-supervisor-channel.ts	2026-12-31 00:30:48.291676186 +0000
+@@ -2,13 +2,37 @@
  import * as fs from "node:fs";
  import * as path from "node:path";
  import type { AgentToolResult } from "@earendil-works/pi-agent-core";
@@ -744,6 +750,24 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 -import { INTERCOM_DETACH_REQUEST_EVENT, POLL_INTERVAL_MS, TEMP_ROOT_DIR, type ControlEvent, type IntercomEventBus, type SubagentState } from "../shared/types.ts";
 +import { INTERCOM_DETACH_REQUEST_EVENT, POLL_INTERVAL_MS, SUBAGENT_PEER_MESSAGE_EVENT, SUBAGENT_PEER_REPLY_EVENT, SUBAGENT_PEER_REQUEST_EVENT, SUBAGENT_SUPERVISOR_REQUEST_EVENT, TEMP_ROOT_DIR, type ControlEvent, type IntercomEventBus, type SubagentState } from "../shared/types.ts";
  import { writeAtomicJson } from "../shared/atomic-json.ts";
++import {
++	attemptFile,
++	createJsonDurably,
++	FileFailure,
++	fileFailure,
++	fileGone,
++	fileMtimeMs,
++	filePass,
++	isDamagedFile,
++	isLeftoverFile,
++	isMissingFile,
++	readJsonFile,
++	removeFile,
++	removeFileEventually,
++	runFile,
++	withDirectory,
++	writeJsonDurably,
++} from "../shared/durable-files.ts";
  import { shouldUseNativeFsWatch } from "../shared/watch-strategy.ts";
 +import { ensureSessionFileWritten, peerSenderLines, verifyPeerSender, type PeerSender } from "./peer-sender.ts";
  import {
@@ -755,7 +779,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	SUPERVISOR_REQUEST_MESSAGE_TYPE,
  	SUPERVISOR_REPLY_ENTRY_TYPE,
  	supervisorReplyHint,
-@@ -19,15 +25,33 @@
+@@ -19,15 +43,33 @@
  const SUPERVISOR_CHANNEL_ROOT = path.join(TEMP_ROOT_DIR, "supervisor-channels");
  const REQUESTS_DIR = "requests";
  const REPLIES_DIR = "replies";
@@ -789,7 +813,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  
  export type SupervisorRequestState = "pending" | "resolved" | "unknown";
  
-@@ -35,6 +59,8 @@
+@@ -35,6 +77,8 @@
  export type SupervisorRequestObserver = (request: { id: string; reason: SupervisorReason }) => void;
  
  let supervisorRequestObserver: SupervisorRequestObserver | undefined;
@@ -798,7 +822,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  
  /** The host of this child session wants to learn of its waiting requests; `undefined` removes the observer. */
  export function setSupervisorRequestObserver(observer: SupervisorRequestObserver | undefined): void {
-@@ -57,6 +83,12 @@
+@@ -57,6 +101,12 @@
  	toolCallId?: string;
  	childTarget?: string;
  	interview?: unknown;
@@ -811,7 +835,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  }
  
  interface PendingSupervisorRequest extends SupervisorRequest {
-@@ -75,8 +107,16 @@
+@@ -75,8 +125,16 @@
  	requestId: string;
  	createdAt: number;
  	message: string;
@@ -828,7 +852,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  interface ContactSupervisorParams {
  	reason: SupervisorReason;
  	message?: string;
-@@ -98,6 +138,8 @@
+@@ -98,6 +156,8 @@
  	/** Retained scheduled states for the current runtime owner, never foreign owners. */
  	getCurrentOwnerStates?: () => Iterable<SubagentState>;
  	platform?: NodeJS.Platform;
@@ -837,7 +861,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	watch?: SupervisorWatch;
  	timers?: Pick<typeof globalThis, "setInterval" | "clearInterval" | "setImmediate" | "clearImmediate">;
  }
-@@ -128,6 +170,218 @@
+@@ -128,6 +188,184 @@
  	fs.mkdirSync(path.join(channelDir, REPLIES_DIR), { recursive: true, mode: 0o700 });
  }
  
@@ -862,80 +886,47 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +
 +/** The address files in `dir`, none when it is missing; throws when it cannot be read. */
 +function peerAddressFiles(dir: string): string[] {
-+	let entries: fs.Dirent[];
-+	try {
-+		entries = fs.readdirSync(dir, { withFileTypes: true });
-+	} catch (error) {
-+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-+		throw error;
-+	}
-+	return entries
++	return readDirectoryEntries(dir)
 +		.filter((entry) => entry.isFile() && PEER_ADDRESS_FILE_PATTERN.test(entry.name))
 +		.map((entry) => path.join(dir, entry.name));
 +}
-+
-+const PEER_ADDRESS_WRITE_ATTEMPTS = 10;
 +
 +/** Record where this session runs under PI WEB; every start writes a new file and drops the older ones. */
 +export function writePeerSessionAddress(address: PeerSessionAddress): void {
 +	const dir = resolvePeerAddressDir(address.sessionId);
 +	const file = path.join(dir, `address-${Date.now()}-${process.pid}.json`);
-+	for (let attempt = 1; ; attempt++) {
-+		try {
-+			fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-+			writeAtomicJson(file, address);
-+			break;
-+		} catch (error) {
-+			// Cleanup that judged the old empty directory stale may remove it at any step of the mkdir and the write;
-+			// writing again recreates it, and a recreated directory is fresh for every later cleanup.
-+			if ((error as NodeJS.ErrnoException).code !== "ENOENT" || attempt >= PEER_ADDRESS_WRITE_ATTEMPTS) throw error;
-+		}
-+	}
-+	for (const older of peerAddressFiles(dir)) {
-+		if (older !== file) fs.rmSync(older, { force: true });
++	writeJsonDurably("write the PI WEB address", file, address);
++	// The address is written by now: readers take the latest one, so an older one may stay.
++	for (const older of attemptFile(() => peerAddressFiles(dir)) ?? []) {
++		if (older !== file) removeFileEventually(older);
 +	}
 +}
 +
 +/**
 + * The latest address the session `sessionId` recorded, or undefined when there is none, it names another session or it
-+ * expired; an address that cannot be read is logged, so that a question that opens nothing says why.
++ * expired; an address that cannot be read or is damaged is logged, so that a question that opens nothing says why.
 + */
 +export function readPeerSessionAddress(sessionId: string, nowMs = Date.now()): PeerSessionAddress | undefined {
-+	try {
-+		return readLatestPeerSessionAddress(sessionId, nowMs);
-+	} catch (error) {
-+		console.error(`[pi-subagents] Could not read the PI WEB address of session ${sessionId}:`, error);
-+		return undefined;
-+	}
++	return attemptFile(() => readLatestPeerSessionAddress(sessionId, nowMs));
 +}
 +
 +function readLatestPeerSessionAddress(sessionId: string, nowMs: number): PeerSessionAddress | undefined {
 +	let latest: { file: string; mtimeMs: number } | undefined;
 +	for (const file of peerAddressFiles(resolvePeerAddressDir(sessionId))) {
-+		try {
-+			const { mtimeMs } = fs.statSync(file);
-+			if (!latest || mtimeMs > latest.mtimeMs) latest = { file, mtimeMs };
-+		} catch (error) {
-+			// Its session or cleanup removes it meanwhile.
-+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-+		}
++		// Its session or cleanup may remove it meanwhile.
++		const mtimeMs = fileMtimeMs(file);
++		if (mtimeMs !== undefined && (!latest || mtimeMs > latest.mtimeMs)) latest = { file, mtimeMs };
 +	}
 +	// An address its session has not renewed for that long is not used, whether or not cleanup removed it yet.
 +	if (!latest || nowMs - latest.mtimeMs > PEER_FILE_RETENTION_MS) return undefined;
-+	let parsed: Partial<PeerSessionAddress> | null;
-+	try {
-+		parsed = JSON.parse(fs.readFileSync(latest.file, "utf-8")) as Partial<PeerSessionAddress> | null;
-+	} catch (error) {
-+		// A file removed meanwhile or not JSON is no address; one that cannot be read is a failure.
-+		if ((error as NodeJS.ErrnoException).code === "ENOENT" || error instanceof SyntaxError) return undefined;
-+		throw error;
-+	}
++	const address = readJsonFile<PeerSessionAddress>("read the PI WEB address", latest.file, (value) => {
++		const { sessionId: recorded, cwd, sessionFile, dataDir } = value;
++		if (typeof recorded !== "string" || typeof cwd !== "string" || !cwd) return undefined;
++		if (typeof sessionFile !== "string" || !sessionFile || typeof dataDir !== "string" || !dataDir) return undefined;
++		return { sessionId: recorded, cwd, sessionFile, dataDir };
++	});
 +	// The directory name holds a sanitized id, so the file must name exactly the session asked for.
-+	if (!parsed || parsed.sessionId !== sessionId) return undefined;
-+	if (typeof parsed.cwd !== "string" || !parsed.cwd) return undefined;
-+	if (typeof parsed.sessionFile !== "string" || !parsed.sessionFile) return undefined;
-+	if (typeof parsed.dataDir !== "string" || !parsed.dataDir) return undefined;
-+	return { sessionId, cwd: parsed.cwd, sessionFile: parsed.sessionFile, dataDir: parsed.dataDir };
++	return address?.sessionId === sessionId ? address : undefined;
 +}
 +
 +/**
@@ -945,15 +936,15 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +export function removePeerSessionAddress(sessionId: string): void {
 +	if (!sessionId) return;
 +	for (const file of peerAddressFiles(resolvePeerAddressDir(sessionId))) {
-+		let recorded: unknown;
++		let recorded: string | undefined;
 +		try {
-+			recorded = (JSON.parse(fs.readFileSync(file, "utf-8")) as { sessionId?: unknown } | null)?.sessionId;
++			recorded = readJsonFile("read the PI WEB address", file, (value) => (typeof value.sessionId === "string" ? value.sessionId : undefined));
 +		} catch (error) {
-+			// A file that is gone or is not JSON names no session; one that cannot be read may still name this one.
-+			if ((error as NodeJS.ErrnoException).code === "ENOENT" || error instanceof SyntaxError) continue;
++			// A damaged file, logged by now, names no session; one that cannot be read may still name this one.
++			if (isDamagedFile(error)) continue;
 +			throw error;
 +		}
-+		if (recorded === sessionId) fs.rmSync(file, { force: true });
++		if (recorded === sessionId) removeFile(file);
 +	}
 +}
 +
@@ -1011,7 +1002,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +		...("ask" in input && input.ask.interview !== undefined ? { interview: input.ask.interview } : {}),
 +		...("delivery" in input ? { peerDelivery: input.delivery } : {}),
 +	};
-+	// Measured as `writeAtomicJson` writes the file.
++	// Measured as `writeJsonDurably` writes the file.
 +	const serialized = JSON.stringify(request, null, 2);
 +	if (Buffer.byteLength(serialized, "utf-8") > MAX_MESSAGE_BYTES) throw new Error("Peer request is too large.");
 +	const outboxFile = input.senderId ? outboxPath(input.senderId, requestId) : undefined;
@@ -1024,17 +1015,16 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +			createdAt,
 +			expiresAt,
 +		};
-+		fs.mkdirSync(path.dirname(outboxFile), { recursive: true, mode: 0o700 });
-+		writeAtomicJson(outboxFile, entry);
++		writeJsonDurably("write the pending peer request", outboxFile, entry);
 +	}
 +	try {
 +		const channelDir = resolvePeerChannelDir(input.to);
-+		ensureSupervisorChannelDir(channelDir);
-+		writeAtomicJson(requestPath(channelDir, requestId), request);
++		runFile("create the peer channel", channelDir, () => withDirectory(() => ensureSupervisorChannelDir(channelDir)));
++		writeJsonDurably("write the peer request", requestPath(channelDir, requestId), request);
 +	} catch (error) {
 +		// A request that was never written must not wait in the outbox.
 +		if (outboxFile) removeRequestFile(outboxFile);
-+		throw error;
++		throw fileFailure("write the peer request", resolvePeerChannelDir(input.to), error);
 +	}
 +	return requestId;
 +}
@@ -1056,7 +1046,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  function requestPath(channelDir: string, requestId: string): string {
  	return path.join(channelDir, REQUESTS_DIR, `${safeSegment(requestId)}.json`);
  }
-@@ -136,6 +390,173 @@
+@@ -136,6 +374,149 @@
  	return path.join(channelDir, REPLIES_DIR, `${safeSegment(requestId)}.json`);
  }
  
@@ -1068,10 +1058,13 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +	return path.join(peerOutboxDir(senderId), `${safeSegment(requestId)}.json`);
 +}
 +
++/** The outbox entry in `file`, undefined when it is missing; throws when it cannot be read or is damaged. */
 +function readPeerOutboxEntry(file: string): PeerOutboxEntry | undefined {
-+	try {
-+		const parsed = JSON.parse(fs.readFileSync(file, "utf-8")) as Partial<PeerOutboxEntry>;
++	return readJsonFile<PeerOutboxEntry>("read the pending peer request", file, (value) => {
++		const parsed = value as Partial<PeerOutboxEntry>;
 +		if (typeof parsed.requestId !== "string" || !parsed.requestId || typeof parsed.to !== "string" || !parsed.to) return undefined;
++		// Only a file named after its request counts: the request is found by that name.
++		if (`${safeSegment(parsed.requestId)}.json` !== path.basename(file)) return undefined;
 +		if (parsed.kind !== "message" && parsed.kind !== "note" && parsed.kind !== "ask") return undefined;
 +		if (typeof parsed.createdAt !== "number" || typeof parsed.expiresAt !== "number" || !Number.isFinite(parsed.expiresAt)) return undefined;
 +		return {
@@ -1082,70 +1075,41 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +			createdAt: parsed.createdAt,
 +			expiresAt: parsed.expiresAt,
 +		};
-+	} catch {
-+		return undefined;
-+	}
++	});
 +}
 +
-+/** The pending requests of the session `senderId` to its peers, oldest first. */
-+export function listPeerOutbox(senderId: string): PeerOutboxEntry[] {
++/** An outbox entry that cannot be read or is damaged. */
++export interface UnreadablePeerRequest {
++	file: string;
++	error: string;
++}
++
++/**
++ * The pending requests of the session `senderId` to its peers, oldest first; an entry that cannot be read goes to
++ * `unreadable` and hides no other. Throws when the outbox itself cannot be read.
++ */
++export function listPeerOutbox(senderId: string, unreadable: UnreadablePeerRequest[] = []): PeerOutboxEntry[] {
 +	const dir = peerOutboxDir(senderId);
 +	const entries: PeerOutboxEntry[] = [];
-+	for (const entry of readDirectoryEntries(dir) ?? []) {
-+		if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
-+		const parsed = readPeerOutboxEntry(path.join(dir, entry.name));
-+		// Only a file named after its request counts: the request is found by that name.
-+		if (parsed && `${safeSegment(parsed.requestId)}.json` === entry.name) entries.push(parsed);
++	for (const entry of readDirectoryEntries(dir)) {
++		const file = path.join(dir, entry.name);
++		// A leftover belongs to a request that is done.
++		if (!entry.isFile() || !entry.name.endsWith(".json") || isLeftoverFile(file)) continue;
++		try {
++			const parsed = readPeerOutboxEntry(file);
++			if (parsed) entries.push(parsed);
++		} catch (error) {
++			if (!(error instanceof FileFailure)) throw error;
++			unreadable.push({ file, error: error.message });
++		}
 +	}
 +	return entries.sort((left, right) => left.createdAt - right.createdAt);
 +}
 +
 +/** Whether `outbox/` of the session `senderId` surely holds no request: a failed read or an unreadable entry says no. */
 +function peerOutboxEmpty(senderId: string): boolean {
-+	const entries = readDirectoryEntries(peerOutboxDir(senderId));
++	const entries = attemptFile(() => readDirectoryEntries(peerOutboxDir(senderId)));
 +	return entries !== undefined && !entries.some((entry) => entry.name.endsWith(".json"));
-+}
-+
-+/** Create `file` holding `value` unless it exists; false when another writer came first. */
-+function createJsonExclusive(file: string, value: object): boolean {
-+	fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-+	const temp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${randomUUID()}.tmp`);
-+	try {
-+		writeJsonDurably(temp, value);
-+		// A hard link never replaces an existing file, unlike the rename of `writeAtomicJson`.
-+		fs.linkSync(temp, file);
-+		return true;
-+	} catch (error) {
-+		const code = (error as NodeJS.ErrnoException).code;
-+		if (code === "EEXIST") return false;
-+		// A file system without hard links (`PI_SUBAGENTS_TEMP_ROOT` may point anywhere): the written file is renamed
-+		// unless the name is taken, so a reader never meets it half written; two writers within that check may both win,
-+		// the later one replacing the earlier file.
-+		// Windows reports one, such as FAT, as EISDIR (libuv maps ERROR_INVALID_FUNCTION so); a fresh file gets it from nothing else.
-+		if (code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "ENOSYS" || code === "EISDIR") {
-+			if (fs.existsSync(file)) return false;
-+			fs.renameSync(temp, file);
-+			return true;
-+		}
-+		throw error;
-+	} finally {
-+		fs.rmSync(temp, { force: true });
-+	}
-+}
-+
-+/** Create `file` exclusively with `value`, flushed to disk: once it has its name, its content must outlive a crash. */
-+function writeJsonDurably(file: string, value: object): void {
-+	const fd = fs.openSync(file, "wx", 0o600);
-+	try {
-+		fs.writeFileSync(fd, JSON.stringify(value, null, 2), "utf-8");
-+		fs.fsyncSync(fd);
-+	} catch (error) {
-+		fs.closeSync(fd);
-+		// A half written file of its own must not hold the name.
-+		fs.rmSync(file, { force: true });
-+		throw error;
-+	}
-+	fs.closeSync(fd);
 +}
 +
 +/** End a peer question with a marker in place of its reply; nothing when a reply or another marker came first. */
@@ -1157,7 +1121,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +		message: end === "cancelled" ? "The sender cancelled the request." : "The request expired before a reply.",
 +		...(end === "cancelled" ? { cancelled: true as const } : { expired: true as const }),
 +	};
-+	return createJsonExclusive(replyPath(channelDir, requestId), marker) ? marker : undefined;
++	return createJsonDurably("end the peer question", replyPath(channelDir, requestId), marker) ? marker : undefined;
 +}
 +
 +function peerReplyEnd(reply: SupervisorReply | undefined): PeerRequestEnd {
@@ -1180,9 +1144,10 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 + */
 +export function cancelPeerRequest(senderId: string, requestId: string, now = Date.now()): PeerCancelResult {
 +	const outboxFile = outboxPath(senderId, requestId);
++	// The entry of a request that is done, left to remove.
++	if (isLeftoverFile(outboxFile)) return "not-found";
++	// A read failing otherwise than with ENOENT throws and leaves the request where it is: the caller tries again.
 +	const entry = readPeerOutboxEntry(outboxFile);
-+	// A read failing otherwise than with ENOENT leaves the request where it is: the caller tries again.
-+	if (!entry && !fileGone(outboxFile)) throw new Error(`Failed to read the pending peer request ${requestId}; try again.`);
 +	if (!entry || entry.requestId !== requestId) return "not-found";
 +	const channelDir = resolvePeerChannelDir(entry.to);
 +	const requestFile = requestPath(channelDir, requestId);
@@ -1197,9 +1162,9 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +		// The receiver removes a message or note before it takes it: whoever removes the file first wins.
 +		let removed = true;
 +		try {
-+			fs.unlinkSync(requestFile);
++			runFile("withdraw the peer request", requestFile, () => fs.unlinkSync(requestFile));
 +		} catch (error) {
-+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
++			if (!isMissingFile(error)) throw error;
 +			removed = false;
 +		}
 +		removeRequestFile(outboxFile);
@@ -1214,23 +1179,34 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +	return "cancelled";
 +}
 +
-+/** The reply in `file` to the request `requestId`; nothing while there is no such reply. */
++/**
++ * The reply in `file` to the request `requestId`; nothing while there is no such reply. Throws when the file cannot be
++ * read or is damaged.
++ */
 +function readPeerReply(file: string, requestId: string): SupervisorReply | undefined {
-+	// A stat while the reply is not there yet; the file is read only once it exists.
-+	if (!fs.existsSync(file)) return undefined;
-+	try {
-+		const parsed = JSON.parse(fs.readFileSync(file, "utf-8")) as Partial<SupervisorReply>;
-+		if (parsed.type !== "subagent.supervisor.reply" || parsed.requestId !== requestId || typeof parsed.message !== "string") return undefined;
++	const reply = readJsonFile<SupervisorReply>("read the peer reply", file, (value) => {
++		const parsed = value as Partial<SupervisorReply>;
++		if (parsed.type !== "subagent.supervisor.reply" || typeof parsed.message !== "string") return undefined;
++		if (typeof parsed.requestId !== "string" || `${safeSegment(parsed.requestId)}.json` !== path.basename(file)) return undefined;
 +		return parsed as SupervisorReply;
-+	} catch {
-+		return undefined;
-+	}
++	});
++	return reply?.requestId === requestId ? reply : undefined;
 +}
 +
  function reasonHeading(reason: SupervisorReason): string {
  	if (reason === "interview_request") return "Subagent requests a structured supervisor interview.";
  	if (reason === "progress_update") return "Subagent progress update.";
-@@ -293,10 +714,35 @@
+@@ -286,76 +667,94 @@
+ 	pi.registerTool(tool);
+ }
+ 
++/** The request in `file`, undefined when it is missing; throws when it cannot be read or is damaged. */
+ function parseRequestFile(file: string, channelDir: string): PendingSupervisorRequest | undefined {
+-	try {
+-		const parsed = JSON.parse(fs.readFileSync(file, "utf-8")) as Partial<SupervisorRequest>;
++	return readJsonFile<PendingSupervisorRequest>("read the supervisor request", file, (value) => {
++		const parsed = value as Partial<SupervisorRequest>;
+ 		if (parsed.type !== "subagent.supervisor.request") return undefined;
  		if (typeof parsed.id !== "string" || !parsed.id) return undefined;
  		if (parsed.reason !== "need_decision" && parsed.reason !== "interview_request" && parsed.reason !== "progress_update") return undefined;
  		if (typeof parsed.message !== "string" || (!parsed.message.trim() && parsed.reason !== "interview_request")) return undefined;
@@ -1266,7 +1242,89 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  			channelDir,
  			requestFile: file,
  		};
-@@ -363,10 +809,12 @@
+-	} catch {
+-		return undefined;
+-	}
++	});
+ }
+ 
+ function listRequestFiles(channelDirs?: string[]): Array<{ channelDir: string; file: string }> {
+ 	if (!channelDirs) {
+-		try {
+-			channelDirs = fs.readdirSync(SUPERVISOR_CHANNEL_ROOT, { withFileTypes: true })
+-				.filter(entry => entry.isDirectory()).map(entry => path.join(SUPERVISOR_CHANNEL_ROOT, entry.name));
+-		} catch (error) {
+-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+-			throw error;
+-		}
++		channelDirs = readDirectoryEntries(SUPERVISOR_CHANNEL_ROOT)
++			.filter(entry => entry.isDirectory()).map(entry => path.join(SUPERVISOR_CHANNEL_ROOT, entry.name));
+ 	}
+ 	const files: Array<{ channelDir: string; file: string }> = [];
+ 	for (const channelDir of channelDirs) {
+ 		const requestsDir = path.join(channelDir, REQUESTS_DIR);
+-		let requestEntries: fs.Dirent[];
+-		try {
+-			requestEntries = fs.readdirSync(requestsDir, { withFileTypes: true });
+-		} catch {
+-			continue;
+-		}
+-		for (const requestEntry of requestEntries) {
++		// A channel that cannot be read for now does not hide the others.
++		for (const requestEntry of attemptFile(() => readDirectoryEntries(requestsDir)) ?? []) {
+ 			if (requestEntry.isFile() && requestEntry.name.endsWith(".json")) files.push({ channelDir, file: path.join(requestsDir, requestEntry.name) });
+ 		}
+ 	}
+ 	return files;
+ }
+ 
+-function readDirectoryEntries(dir: string): fs.Dirent[] | undefined {
++/** The entries of `dir`, none when it is missing; throws when it cannot be read. */
++function readDirectoryEntries(dir: string): fs.Dirent[] {
+ 	try {
+-		return fs.readdirSync(dir, { withFileTypes: true });
++		return runFile("read the directory", dir, () => fs.readdirSync(dir, { withFileTypes: true }));
+ 	} catch (error) {
+-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+-		return undefined;
++		if (isMissingFile(error)) return [];
++		throw error;
+ 	}
+ }
+ 
+ function directoryMtimeMs(dir: string): number {
+-	try {
+-		return fs.statSync(dir).mtimeMs;
+-	} catch {
+-		return 0;
+-	}
++	return fileMtimeMs(dir) ?? 0;
+ }
+ 
++/** Remove `dir`; false when something is in it. */
+ function removeEmptyDirectory(dir: string): boolean {
+ 	try {
+-		fs.rmdirSync(dir);
+-		return true;
++		return runFile("remove the empty directory", dir, () => {
++			try {
++				fs.rmdirSync(dir);
++				return true;
++			} catch (error) {
++				const code = (error as NodeJS.ErrnoException).code;
++				if (code === "ENOTEMPTY" || code === "EEXIST") return false;
++				throw error;
++			}
++		});
+ 	} catch (error) {
+-		const code = (error as NodeJS.ErrnoException).code;
+-		if (code === "ENOENT") return true;
+-		if (code === "ENOTEMPTY" || code === "EEXIST" || code === "EPERM" || code === "EBUSY") return false;
++		if (isMissingFile(error)) return true;
+ 		throw error;
+ 	}
+ }
+@@ -363,41 +762,78 @@
  function removeStaleEmptySupervisorChannel(channelDir: string, nowMs: number): boolean {
  	const requestsDir = path.join(channelDir, REQUESTS_DIR);
  	const repliesDir = path.join(channelDir, REPLIES_DIR);
@@ -1279,12 +1337,13 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	);
  	if (nowMs - newestKnownMtimeMs < STALE_EMPTY_CHANNEL_AGE_MS) return false;
  
-@@ -374,13 +822,62 @@
- 	if (!requestEntries || requestEntries.length > 0) return false;
- 	const replyEntries = readDirectoryEntries(repliesDir);
- 	if (!replyEntries || replyEntries.length > 0) return false;
-+	const outboxEntries = readDirectoryEntries(outboxDir);
-+	if (!outboxEntries || outboxEntries.length > 0) return false;
+-	const requestEntries = readDirectoryEntries(requestsDir);
+-	if (!requestEntries || requestEntries.length > 0) return false;
+-	const replyEntries = readDirectoryEntries(repliesDir);
+-	if (!replyEntries || replyEntries.length > 0) return false;
++	for (const dir of [requestsDir, repliesDir, outboxDir]) {
++		if (readDirectoryEntries(dir).length > 0) return false;
++	}
  
 +	if (!removeEmptyDirectory(outboxDir)) return false;
  	if (!removeEmptyDirectory(requestsDir)) return false;
@@ -1293,88 +1352,81 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	return true;
  }
  
+-function cleanupStaleEmptySupervisorChannels(nowMs = Date.now()): number {
+-	let channelEntries: fs.Dirent[];
+-	try {
+-		channelEntries = fs.readdirSync(SUPERVISOR_CHANNEL_ROOT, { withFileTypes: true });
+-	} catch (error) {
+-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+-		throw error;
 +/** Files of a peer channel older than any request may live: expired requests and replies of sessions that never open again. */
 +function removeExpiredPeerFiles(channelDir: string, nowMs: number): void {
 +	for (const dir of [REQUESTS_DIR, REPLIES_DIR, OUTBOX_DIR]) {
-+		for (const entry of readDirectoryEntries(path.join(channelDir, dir)) ?? []) {
++		for (const entry of attemptFile(() => readDirectoryEntries(path.join(channelDir, dir))) ?? []) {
 +			if (!entry.isFile()) continue;
 +			const file = path.join(channelDir, dir, entry.name);
-+			try {
-+				if (nowMs - fs.statSync(file).mtimeMs <= PEER_FILE_RETENTION_MS) continue;
++			// A later pass tries a file that failed again; another runtime may take or remove one meanwhile.
++			attemptFile(() => {
++				if (nowMs - (fileMtimeMs(file) ?? nowMs) <= PEER_FILE_RETENTION_MS) return;
 +				if (dir === REQUESTS_DIR && entry.name.endsWith(".json")) {
 +					// A request written without `expiresAt` by other code waits however long it takes.
-+					const expiresAt = (JSON.parse(fs.readFileSync(file, "utf-8")) as { expiresAt?: unknown }).expiresAt;
-+					if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) continue;
++					const expiresAt = readJsonFile("read the supervisor request", file, (value) => value)?.expiresAt;
++					if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return;
 +				}
-+				fs.rmSync(file, { force: true });
-+			} catch {
-+				// Another runtime may take or remove the file meanwhile.
-+			}
++				removeFile(file);
++			});
 +		}
 +	}
 +}
 +
 +/** Addresses their sessions have not renewed for longer than any request lives, and the directories they leave empty. */
 +export function cleanupExpiredPeerAddresses(nowMs = Date.now()): void {
-+	let entries: fs.Dirent[];
-+	try {
-+		entries = fs.readdirSync(PEER_ADDRESS_ROOT, { withFileTypes: true });
-+	} catch (error) {
-+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-+		throw error;
-+	}
-+	for (const entry of entries) {
++	for (const entry of readDirectoryEntries(PEER_ADDRESS_ROOT)) {
 +		if (!entry.isDirectory()) continue;
 +		const dir = path.join(PEER_ADDRESS_ROOT, entry.name);
-+		try {
-+			// A session that has not started for that long is not opened by a question any more.
-+			for (const file of peerAddressFiles(dir)) {
-+				if (nowMs - fs.statSync(file).mtimeMs > PEER_FILE_RETENTION_MS) fs.rmSync(file, { force: true });
++		// A later pass looks again at a directory that failed.
++		attemptFile(() => {
++			for (const address of readDirectoryEntries(dir)) {
++				// A session that has not started for that long is not opened by a question any more; a temporary file that
++				// old was left by a start that died.
++				if (!address.isFile() || (!PEER_ADDRESS_FILE_PATTERN.test(address.name) && !address.name.endsWith(".tmp"))) continue;
++				const file = path.join(dir, address.name);
++				attemptFile(() => {
++					if (nowMs - (fileMtimeMs(file) ?? nowMs) > PEER_FILE_RETENTION_MS) removeFile(file);
++				});
 +			}
 +			// A start that finds the directory gone writes it again.
 +			if (nowMs - directoryMtimeMs(dir) >= STALE_EMPTY_CHANNEL_AGE_MS) removeEmptyDirectory(dir);
-+		} catch {
-+			// Its session writes or drops its addresses meanwhile; a later pass looks again.
-+		}
-+	}
++		});
+ 	}
 +}
-+
- function cleanupStaleEmptySupervisorChannels(nowMs = Date.now()): number {
- 	let channelEntries: fs.Dirent[];
- 	try {
-@@ -394,7 +891,9 @@
- 	for (const entry of channelEntries) {
+ 
++function cleanupStaleEmptySupervisorChannels(nowMs = Date.now()): number {
+ 	let removed = 0;
+-	for (const entry of channelEntries) {
++	for (const entry of readDirectoryEntries(SUPERVISOR_CHANNEL_ROOT)) {
  		if (!entry.isDirectory()) continue;
- 		try {
+-		try {
 -			if (removeStaleEmptySupervisorChannel(path.join(SUPERVISOR_CHANNEL_ROOT, entry.name), nowMs)) removed++;
+-		} catch {
+-			// Cleanup is opportunistic; active writers can race with us and will be picked up by a later pass.
+-		}
++		// Cleanup is opportunistic; a channel that failed or has an active writer is picked up by a later pass.
++		attemptFile(() => {
 +			const channelDir = path.join(SUPERVISOR_CHANNEL_ROOT, entry.name);
 +			if (entry.name.startsWith("peer-")) removeExpiredPeerFiles(channelDir, nowMs);
 +			if (removeStaleEmptySupervisorChannel(channelDir, nowMs)) removed++;
- 		} catch {
- 			// Cleanup is opportunistic; active writers can race with us and will be picked up by a later pass.
- 		}
-@@ -452,12 +951,56 @@
++		});
  	}
+ 	return removed;
+ }
+@@ -444,11 +880,30 @@
+ 	remembered.child.updatedAt = updatedAt;
  }
  
-+/** Remove `file` if it is there; false when the removal failed. */
-+function removeFileReported(file: string): boolean {
-+	try {
-+		fs.rmSync(file, { force: true });
-+		return true;
-+	} catch {
-+		return false;
-+	}
-+}
-+
-+/** Whether `file` is surely gone: a stat failing otherwise than with ENOENT says no. */
-+function fileGone(file: string): boolean {
-+	try {
-+		fs.statSync(file);
-+		return false;
-+	} catch (error) {
-+		return (error as NodeJS.ErrnoException).code === "ENOENT";
-+	}
++/** Remove a file of a request that is done: what the request came to stands, and later polls retry a failed removal. */
+ function removeRequestFile(file: string): void {
++	removeFileEventually(file);
 +}
 +
 +/** The name a receiver gives the file of a peer's message or note while it delivers it. */
@@ -1389,19 +1441,20 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +	// A file a runtime took before it died.
 +	if (path.basename(file).startsWith(TAKING_PREFIX)) return { file };
 +	const taking = path.join(path.dirname(file), `${TAKING_PREFIX}${path.basename(file)}`);
-+	try {
-+		fs.renameSync(file, taking);
+ 	try {
+-		fs.rmSync(file, { force: true });
+-	} catch {
+-		// Request cleanup is best-effort; reply files and timeout errors remain authoritative.
++		runFile("take the peer request", file, () => fs.renameSync(file, taking));
 +		return { file: taking };
 +	} catch (error) {
-+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { gone: true };
-+		console.error(`Failed to take the peer request file ${file}; the next poll tries again:`, error);
-+		return { retry: true };
-+	}
-+}
-+
- type SupervisorRequestLifecycle = "pending" | "resolved" | "expired" | "inactive" | "missing" | "wrong-session";
- type SupervisorRequestLifecycleObserver = (request: PendingSupervisorRequest, lifecycle: SupervisorRequestLifecycle) => void;
++		if (isMissingFile(error)) return { gone: true };
++		if (error instanceof FileFailure) return { retry: true };
++		throw error;
+ 	}
+ }
  
+@@ -458,6 +913,8 @@
  function requestExpiresAt(request: SupervisorRequest, now: number): number {
  	const expiresAt = (request as { expiresAt?: unknown }).expiresAt;
  	if (typeof expiresAt === "number" && Number.isFinite(expiresAt)) return expiresAt;
@@ -1410,15 +1463,16 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	return Number.isFinite(request.createdAt) ? request.createdAt + askTimeoutMs() : now;
  }
  
-@@ -475,9 +1018,13 @@
+@@ -475,9 +932,13 @@
  
  function requestLifecycle(request: PendingSupervisorRequest, state: SubagentState, now: number, runState: SubagentState): SupervisorRequestLifecycle {
  	if (!requestMatchesOwner(request, state)) return "wrong-session";
 -	if (!fs.existsSync(request.requestFile)) return "missing";
-+	// A stat failing otherwise than with ENOENT keeps the request: a shown question stays, a taken message is delivered.
-+	if (fileGone(request.requestFile)) return "missing";
- 	if (request.expectsReply && fs.existsSync(replyPath(request.channelDir, request.id))) return "resolved";
+-	if (request.expectsReply && fs.existsSync(replyPath(request.channelDir, request.id))) return "resolved";
 -	if (request.expectsReply && now > requestExpiresAt(request, now)) return "expired";
++	// A check failing otherwise than with ENOENT throws: the request stays as it is until a later poll can tell.
++	if (fileGone(request.requestFile)) return "missing";
++	if (request.expectsReply && !fileGone(replyPath(request.channelDir, request.id))) return "resolved";
 +	// A peer's message or note expires too; a child's progress update never does.
 +	// A message or note a receiver took before it died is delivered, however late.
 +	const taken = path.basename(request.requestFile).startsWith(TAKING_PREFIX);
@@ -1426,7 +1480,18 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	if (request.expectsReply && requestRunInactive(request, runState)) return "inactive";
  	return "pending";
  }
-@@ -499,10 +1046,33 @@
+@@ -489,8 +950,8 @@
+ function refreshPendingRequests(pending: Map<string, PendingSupervisorRequest>, state: SubagentState, onLifecycle: SupervisorRequestLifecycleObserver, runState: (request: SupervisorRequest) => SubagentState): void {
+ 	const now = Date.now();
+ 	for (const request of pending.values()) {
+-		const lifecycle = requestLifecycle(request, state, now, runState(request));
+-		if (lifecycle === "pending") continue;
++		const lifecycle = attemptFile(() => requestLifecycle(request, state, now, runState(request)));
++		if (lifecycle === undefined || lifecycle === "pending") continue;
+ 		pending.delete(request.id);
+ 		onLifecycle(request, lifecycle);
+ 		cleanupRequestLifecycle(request, lifecycle);
+@@ -499,10 +960,33 @@
  
  function formatPendingLine(request: PendingSupervisorRequest): string {
  	const replyHint = request.expectsReply ? ` Reply: ${supervisorReplyHint(request.id)}` : "";
@@ -1461,7 +1526,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	const lines = [
  		reasonHeading(request.reason),
  		`Run: ${request.runId}`,
-@@ -523,19 +1093,41 @@
+@@ -523,19 +1007,45 @@
  	return lines.join("\n").trimEnd();
  }
  
@@ -1482,30 +1547,34 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +		// A reply after the expiry loses to it even before the sender notices, which then gets the expiry.
 +		if (reply.createdAt > requestExpiresAt(request, reply.createdAt)) claimPeerReply(request.channelDir, request.id, "expired");
 +		// A peer's question takes only the first reply: a cancellation or expiry written first turns this one away.
-+		if (!createJsonExclusive(file, reply)) throw new Error(peerReplyRefusal(request.id, peerReplyEnd(readPeerReply(file, request.id))));
++		if (!createJsonDurably("write the peer reply", file, reply)) throw new Error(peerReplyRefusal(request.id, peerReplyEnd(readPeerReply(file, request.id))));
 +	}
  	removeRequestFile(request.requestFile);
  	return reply;
  }
  
-+/** A peer request whose sender is not verified reaches neither the model nor the code; a waiting sender gets the refusal. */
-+function refusePeerRequest(request: PendingSupervisorRequest, reason: string): void {
-+	if (!request.expectsReply) {
-+		removeRequestFile(request.requestFile);
-+		return;
++/**
++ * A peer request whose sender is not verified reaches neither the model nor the code; a waiting sender gets the refusal.
++ * False when the refusal could not be written: the request then stays for a later poll.
++ */
++function refusePeerRequest(request: PendingSupervisorRequest, reason: string): boolean {
++	if (request.expectsReply) {
++		try {
++			writeReply(request, `Request refused: the sender session could not be verified: ${reason}`, true);
++			return true;
++		} catch (error) {
++			if (error instanceof FileFailure) return false;
++			console.error(`Failed to refuse peer request ${request.id}:`, error);
++		}
 +	}
-+	try {
-+		writeReply(request, `Request refused: the sender session could not be verified: ${reason}`, true);
-+	} catch (error) {
-+		console.error(`Failed to refuse peer request ${request.id}:`, error);
-+		removeRequestFile(request.requestFile);
-+	}
++	removeRequestFile(request.requestFile);
++	return true;
 +}
 +
  function appendSupervisorReplyEntry(pi: ExtensionAPI, request: PendingSupervisorRequest, reply: SupervisorReply): void {
  	const appendEntry = (pi as unknown as {
  		appendEntry?: (customType: string, data?: SupervisorReplyEntryData) => void;
-@@ -549,6 +1141,7 @@
+@@ -549,6 +1059,7 @@
  			agent: request.agent,
  			childIndex: request.childIndex,
  			...(request.childTarget ? { childTarget: request.childTarget } : {}),
@@ -1513,7 +1582,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  			message: reply.message,
  			createdAt: reply.createdAt,
  		});
-@@ -558,9 +1151,11 @@
+@@ -558,9 +1069,11 @@
  	}
  }
  
@@ -1526,7 +1595,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  		if (!request) throw new Error(`No pending supervisor request found for replyTo '${params.replyTo}'.`);
  		return request;
  	}
-@@ -570,7 +1165,8 @@
+@@ -570,7 +1083,8 @@
  		const matches = requests.filter((request) =>
  			request.id.toLowerCase().startsWith(normalizedTo)
  			|| request.agent.toLowerCase() === normalizedTo
@@ -1536,7 +1605,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  		);
  		if (matches.length === 1) return matches[0]!;
  		if (matches.length > 1) throw new Error(`Multiple pending supervisor requests match '${params.to}'. Use replyTo.`);
-@@ -584,15 +1180,13 @@
+@@ -584,15 +1098,13 @@
  function publicPendingRequests(pending: Map<string, PendingSupervisorRequest>): Array<Record<string, unknown>> {
  	return [...pending.values()].map((request) => ({
  		id: request.id,
@@ -1554,7 +1623,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	return {
  		name: NATIVE_SUPERVISOR_TOOL_NAME,
  		label: "Subagent Supervisor",
-@@ -611,7 +1205,7 @@
+@@ -611,7 +1123,7 @@
  				return { content: [{ type: "text", text: lines.length ? lines.join("\n") : "No pending supervisor requests." }], details: { pending: publicPendingRequests(pending) } };
  			}
  			if (input.action === "reply") {
@@ -1563,7 +1632,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  				const reply = writeReply(request, input.message ?? "");
  				appendSupervisorReplyEntry(pi, request, reply);
  				onLifecycle(request, "resolved");
-@@ -624,6 +1218,63 @@
+@@ -624,6 +1136,63 @@
  	};
  }
  
@@ -1627,7 +1696,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentState, deps: NativeSupervisorChannelDeps = {}): {
  	registerTools: () => void;
  	start: () => void;
-@@ -633,6 +1284,21 @@
+@@ -633,6 +1202,24 @@
  	dispose: () => void;
  	pending: Map<string, PendingSupervisorRequest>;
  	getSupervisorRequestState: (event: ControlEvent) => SupervisorRequestState;
@@ -1638,8 +1707,11 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +	 * question, or its expiry, goes to this session's code once as `subagent:peer-reply`, after a reload too.
 +	 */
 +	askPeer: (input: PeerSendInput) => string;
-+	/** The pending requests of the session `senderId` to its peers (RPC `peerPending`), after settling the finished ones. */
-+	peerPending: (senderId: string) => PeerOutboxEntry[];
++	/**
++	 * The pending requests of the session `senderId` to its peers (RPC `peerPending`), after settling the finished ones;
++	 * entries that cannot be read go to `unreadable`.
++	 */
++	peerPending: (senderId: string, unreadable?: UnreadablePeerRequest[]) => PeerOutboxEntry[];
 +	/** Cancel a pending request of the session `senderId` (RPC `peerCancel`). */
 +	cancelPeer: (senderId: string, requestId: string) => PeerCancelResult;
 +	/** Pi put a message into the history (`message_end`): a peer's question card there is shown. */
@@ -1649,7 +1721,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  } {
  	const watch = deps.watch ?? fs.watch;
  	const timers = deps.timers ?? globalThis;
-@@ -642,7 +1308,166 @@
+@@ -642,7 +1229,173 @@
  		}
  		return state;
  	};
@@ -1696,8 +1768,6 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +		}
 +	};
 +	let outboxPoller: ReturnType<typeof setInterval> | undefined;
-+	/** Questions whose event this runtime emitted while their outbox file could not go yet: the event comes once. */
-+	const emittedPeerReplies = new Set<string>();
 +	/**
 +	 * How requests of this session's code that left its outbox ended, so that a late `peerCancel` gets `invalid_state`;
 +	 * kept while this runtime lives, a few dozen bytes each.
@@ -1709,8 +1779,6 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +		settledPeerRequests.set(requestId, end);
 +	};
 +	const emitPeerReply = (entry: PeerOutboxEntry, reply: SupervisorReply): void => {
-+		if (emittedPeerReplies.has(entry.requestId)) return;
-+		emittedPeerReplies.add(entry.requestId);
 +		const status = reply.expired ? "expired" : reply.refused ? "refused" : "replied";
 +		const structured = entry.reason === "interview_request" && status === "replied" ? parseStructuredReply(reply.message) : undefined;
 +		try {
@@ -1732,15 +1800,14 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +		const requestFile = requestPath(channelDir, entry.requestId);
 +		const outboxFile = outboxPath(senderId, entry.requestId);
 +		if (cancelledPeerRequests.has(entry.requestId)) {
-+			// Unlike `removeRequestFile`, a failure leaves the entry for the next round.
-+			fs.rmSync(outboxFile, { force: true });
++			removeRequestFile(outboxFile);
 +			cancelledPeerRequests.delete(entry.requestId);
 +			removeRequestFile(requestFile);
 +			return false;
 +		}
 +		if (entry.kind !== "ask") {
-+			// The receiver takes a message or note by renaming its file; an expired one goes unread. A stat failing
-+			// otherwise than with ENOENT leaves the request waiting.
++			// The receiver takes a message or note by renaming its file; an expired one goes unread. A check failing
++			// otherwise than with ENOENT throws and leaves the request waiting.
 +			const waits = !fileGone(requestFile);
 +			if (waits && now <= entry.expiresAt) return true;
 +			removeRequestFile(requestFile);
@@ -1749,7 +1816,20 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +			return false;
 +		}
 +		const replyFile = replyPath(channelDir, entry.requestId);
-+		let reply = readPeerReply(replyFile, entry.requestId);
++		let reply: SupervisorReply | undefined;
++		try {
++			reply = readPeerReply(replyFile, entry.requestId);
++		} catch (error) {
++			// Nothing can replace a damaged reply: the question waits for its expiry, whose event then names the file.
++			if (!isDamagedFile(error) || now <= entry.expiresAt) throw error;
++			reply = {
++				type: "subagent.supervisor.reply",
++				requestId: entry.requestId,
++				createdAt: now,
++				message: `The request expired; its reply file is damaged: ${replyFile}`,
++				expired: true,
++			};
++		}
 +		// A reply that came first wins over the expiry. A question whose request file is gone without a reply was never
 +		// written, as when the sender died while sending it: nobody would ever answer it, so it expires now.
 +		if (!reply && (now > entry.expiresAt || fileGone(requestFile))) {
@@ -1759,20 +1839,16 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +		// The event comes before the question leaves the outbox, so that a runtime dying in between loses nothing;
 +		// a cancellation cut short before its end gets no event, as `peerCancel` already answered.
 +		if (!reply.cancelled) emitPeerReply(entry, reply);
-+		// Unlike `removeRequestFile`, a failure leaves the question for the next round, without a second event.
-+		fs.rmSync(outboxFile, { force: true });
-+		emittedPeerReplies.delete(entry.requestId);
 +		if (!reply.cancelled) rememberSettled(entry.requestId, reply.expired ? "expired" : "answered");
++		// An entry that could not go is hidden from now on, so the event comes once.
 +		if (reply.cancelled || reply.expired) {
++			removeRequestFile(outboxFile);
 +			// The receiver removes the marker; the request goes in case the receiver never takes it.
 +			removeRequestFile(requestFile);
-+			return false;
-+		}
-+		// Only the asking session reads a peer's reply, so its file goes once the code has it.
-+		try {
-+			fs.rmSync(replyFile, { force: true });
-+		} catch (error) {
-+			console.error(`Failed to remove the peer reply file ${replyFile}:`, error);
++		} else {
++			// Only the asking session reads a peer's reply, so its file goes once the code has it, but not while the
++			// entry stays: a restarted process then repeats the event as it was.
++			removeFileEventually(outboxFile, replyFile);
 +		}
 +		return false;
 +	};
@@ -1782,16 +1858,19 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +		let waiting = 0;
 +		if (senderId) {
 +			const now = Date.now();
-+			for (const entry of listPeerOutbox(senderId)) {
++			// A failed read of the outbox keeps it followed for the next tick.
++			const entries = attemptFile(() => listPeerOutbox(senderId));
++			if (!entries) return;
++			for (const entry of entries) {
 +				try {
 +					if (settleOutboxEntry(senderId, entry, now)) waiting++;
 +				} catch (error) {
 +					waiting++;
-+					console.error(`Failed to follow the peer request ${entry.requestId}:`, error);
++					if (!(error instanceof FileFailure)) console.error(`Failed to follow the peer request ${entry.requestId}:`, error);
 +				}
 +			}
 +		}
-+		// A failed read of the outbox, or an entry that could not be read, keeps it followed for the next tick.
++		// An entry that could not be read keeps the outbox followed for the next tick.
 +		if (waiting === 0 && outboxPoller && (!senderId || peerOutboxEmpty(senderId))) {
 +			timers.clearInterval(outboxPoller);
 +			outboxPoller = undefined;
@@ -1810,13 +1889,13 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +	};
 +	const startOutboxPoller = (): void => {
 +		if (outboxPoller) return;
-+		outboxPoller = timers.setInterval(followOutbox, PEER_REPLY_POLL_MS);
++		outboxPoller = timers.setInterval(() => filePass(followOutbox), PEER_REPLY_POLL_MS);
 +		outboxPoller.unref?.();
 +	};
  	const requestCorrelations = new Map<string, SupervisorRequestCorrelation>();
  	const correlationKey = (request: { runId: string; agent: string; childIndex: number; toolCallId?: string }): string | undefined => {
  		if (!request.toolCallId) return undefined;
-@@ -672,6 +1497,12 @@
+@@ -672,6 +1425,12 @@
  	};
  	const observeRequestLifecycle: SupervisorRequestLifecycleObserver = (request, lifecycle) => {
  		if (lifecycle !== "wrong-session") rememberResolvedRequest(request);
@@ -1824,12 +1903,12 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +		// A peer's question gone by its sender's cancellation or by expiry turns a later reply away with the reason.
 +		if (lifecycle === "expired") rememberPeerEnd(request.id, "expired");
 +		if (lifecycle !== "missing" && lifecycle !== "resolved") return;
-+		const end = peerReplyEnd(readPeerReply(replyPath(request.channelDir, request.id), request.id));
++		const end = peerReplyEnd(attemptFile(() => readPeerReply(replyPath(request.channelDir, request.id), request.id)));
 +		if (end !== "answered") rememberPeerEnd(request.id, end);
  	};
  	const getSupervisorRequestState = (event: ControlEvent): SupervisorRequestState => {
  		if (event.currentTool === "intercom" || event.index === undefined) return "unknown";
-@@ -717,7 +1548,7 @@
+@@ -717,7 +1476,7 @@
  	};
  
  	const registerParentTools = (): void => {
@@ -1838,18 +1917,20 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  	};
  
  	const cleanupStaleChannelsIfDue = (): void => {
-@@ -730,18 +1561,61 @@
- 		} catch {
- 			// Supervisor delivery must not fail because best-effort temp cleanup failed.
- 		}
+@@ -725,24 +1484,64 @@
+ 		const nowMs = Date.now();
+ 		if (nowMs - lastStaleCleanupAt < STALE_EMPTY_CHANNEL_CLEANUP_INTERVAL_MS) return;
+ 		lastStaleCleanupAt = nowMs;
+-		try {
+-			cleanupStaleEmptySupervisorChannels(nowMs);
+-		} catch {
+-			// Supervisor delivery must not fail because best-effort temp cleanup failed.
++		// Supervisor delivery must not fail because temp cleanup failed: the next pass tries again.
++		attemptFile(() => cleanupStaleEmptySupervisorChannels(nowMs));
 +		// One pass per process: the runtimes of a daemon share the addresses.
 +		if (nowMs - lastPeerAddressCleanupAt < PEER_ADDRESS_CLEANUP_INTERVAL_MS) return;
 +		lastPeerAddressCleanupAt = nowMs;
-+		try {
-+			cleanupExpiredPeerAddresses(nowMs);
-+		} catch {
-+			// As above.
-+		}
++		attemptFile(() => cleanupExpiredPeerAddresses(nowMs));
 +	};
 +
 +	/** Markers of questions their senders cancelled or let expire in this session's channel: the question goes, a later reply is turned away. */
@@ -1857,11 +1938,11 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +		const ownerId = state.supervisorOwnerSessionId;
 +		if (!ownerId || deps.getChannelDirs) return;
 +		const channelDir = resolvePeerChannelDir(ownerId);
-+		for (const entry of readDirectoryEntries(path.join(channelDir, REPLIES_DIR)) ?? []) {
++		for (const entry of attemptFile(() => readDirectoryEntries(path.join(channelDir, REPLIES_DIR))) ?? []) {
 +			if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
 +			const file = path.join(channelDir, REPLIES_DIR, entry.name);
 +			const requestId = entry.name.slice(0, -".json".length);
-+			const marker = readPeerReply(file, requestId);
++			const marker = attemptFile(() => readPeerReply(file, requestId));
 +			if (!marker || (!marker.cancelled && !marker.expired)) continue;
 +			const request = pending.get(requestId);
 +			if (request) {
@@ -1870,12 +1951,13 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +			}
 +			rememberPeerEnd(requestId, peerReplyEnd(marker));
 +			// The marker stays while the request does, so that a runtime of this session to come still turns it away.
-+			if (removeFileReported(requestPath(channelDir, requestId))) removeRequestFile(file);
-+		}
++			removeFileEventually(requestPath(channelDir, requestId), file);
+ 		}
  	};
  
  	const poll = (): void => {
- 		cleanupStaleChannelsIfDue();
+-		cleanupStaleChannelsIfDue();
++		filePass(cleanupStaleChannelsIfDue);
  		// Only display notifications require a live UI context, not request registration.
  		refreshPendingRequests(pending, state, observeRequestLifecycle, runState);
 +		sweepPeerEndMarkers();
@@ -1884,13 +1966,18 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +		const taken: PendingSupervisorRequest[] = [];
  		for (const { channelDir, file } of listRequestFiles(channels?.dirs)) {
 -			if (seenFiles.has(file)) continue;
+-			const request = parseRequestFile(file, channelDir);
+-			if (!request || !requestMatchesOwner(request, state)) continue;
+-			const lifecycle = requestLifecycle(request, state, now, runState(request));
 +			if (seenFiles.has(file)) {
 +				// A delivered message or note whose file could not go yet: it would come again after a restart.
 +				if (path.basename(file).startsWith(TAKING_PREFIX)) removeRequestFile(file);
 +				continue;
 +			}
- 			const request = parseRequestFile(file, channelDir);
--			if (!request || !requestMatchesOwner(request, state)) continue;
++			// A leftover is done with: a runtime to come must not take it again.
++			if (isLeftoverFile(file)) continue;
++			// A request that cannot be read or is damaged stays where it is and does not hide the others.
++			const request = attemptFile(() => parseRequestFile(file, channelDir));
 +			// A question its sender ended stays out, also while its file could not go.
 +			if (request && requestMatchesOwner(request, state) && !endedPeerRequests.has(request.id)) taken.push(request);
 +		}
@@ -1899,10 +1986,12 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +		taken.sort((left, right) => sentAt(left) - sentAt(right));
 +		for (const request of taken) {
 +			const file = request.requestFile;
- 			const lifecycle = requestLifecycle(request, state, now, runState(request));
++			const lifecycle = attemptFile(() => requestLifecycle(request, state, now, runState(request)));
++			if (lifecycle === undefined) continue;
  			if (lifecycle !== "pending") {
  				seenFiles.add(file);
-@@ -750,20 +1624,51 @@
+ 				observeRequestLifecycle(request, lifecycle);
+@@ -750,20 +1549,51 @@
  				continue;
  			}
  			seenFiles.add(file);
@@ -1914,7 +2003,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +						seenFiles.delete(file);
 +						continue;
 +					}
-+					refusePeerRequest(request, verified.error);
++					if (!refusePeerRequest(request, verified.error)) seenFiles.delete(file);
 +					continue;
 +				}
 +				request.peer = verified.sender;
@@ -1957,7 +2046,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  					content: requestVisibleText(request),
  					display: true,
  					details: {
-@@ -771,19 +1676,35 @@
+@@ -771,19 +1601,35 @@
  						requestId: request.id,
  						reason: request.reason,
  						expectsReply: request.expectsReply,
@@ -1998,7 +2087,49 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  				requestId: request.id,
  				runId: request.runId,
  				agent: request.agent,
-@@ -854,6 +1775,69 @@
+@@ -793,11 +1639,15 @@
+ 		}
+ 		channels?.retire?.();
+ 	};
++	/** A poll no caller waits for: channels that cannot be read are logged, and the next poll tries again. */
++	const pollInBackground = (): void => {
++		attemptFile(() => filePass(poll));
++	};
+ 
+ 	const startPolling = (): void => {
+ 		if (poller) return;
+ 		poller = timers.setInterval(() => {
+-			poll();
++			pollInBackground();
+ 			if (!useNativeWatcher() && (platform === "darwin" || deps.getChannelDirs) && !hasTransportDemand()) {
+ 				if (poller) timers.clearInterval(poller);
+ 				poller = undefined;
+@@ -809,14 +1659,14 @@
+ 		if (safetyPoller) return;
+ 		safetyPoller = timers.setInterval(() => {
+ 			watchExistingRequestDirs();
+-			poll();
++			pollInBackground();
+ 		}, CHANNEL_SAFETY_POLL_MS);
+ 		safetyPoller.unref?.();
+ 	};
+ 	const watchRequestDir = (requestsDir: string): void => {
+ 		if (requestWatchers.has(requestsDir)) return;
+ 		try {
+-			const watcher = watch(requestsDir, () => poll());
++			const watcher = watch(requestsDir, () => pollInBackground());
+ 			watcher.on("error", () => {
+ 				try { watcher.close(); } catch {}
+ 				requestWatchers.delete(requestsDir);
+@@ -847,16 +1697,82 @@
+ 			deferredWatcherRefresh = undefined;
+ 			if (!started) return;
+ 			watchExistingRequestDirs();
+-			poll();
++			pollInBackground();
+ 		});
+ 		deferredWatcherRefresh.unref?.();
+ 	};
  
  	return {
  		registerTools: registerParentTools,
@@ -2007,11 +2138,14 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +			if (input.senderId) startOutboxPoller();
 +			return requestId;
 +		},
-+		peerPending: (senderId) => {
-+			if (senderId === state.supervisorOwnerSessionId) followOutbox();
-+			const entries = listPeerOutbox(senderId);
++		peerPending: (senderId, unreadable) => {
++			const own = senderId === state.supervisorOwnerSessionId;
++			if (own) followOutbox();
++			const list = () => listPeerOutbox(senderId, unreadable);
++			// The round above has read the outbox of this session: its failures get no second retries and line.
++			const entries = own ? filePass(list) : list();
 +			// Requests another runtime of this session queued are followed from now on, an entry not readable for now included.
-+			if (senderId === state.supervisorOwnerSessionId && !peerOutboxEmpty(senderId)) startOutboxPoller();
++			if (own && !filePass(() => peerOutboxEmpty(senderId))) startOutboxPoller();
 +			return entries;
 +		},
 +		// No settling first: a reply already there must make the cancellation fail, not vanish into the event.
@@ -2067,24 +2201,57 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
 +		},
  		activateTransport: () => {
  			if (!started) return;
- 			poll();
-@@ -886,6 +1870,9 @@
+-			poll();
++			pollInBackground();
+ 			if (!useNativeWatcher() && hasTransportDemand()) startPolling();
+ 		},
+ 		findPendingAsks: (target) => {
+@@ -870,22 +1786,26 @@
+ 			}
+ 			const now = Date.now();
+ 			return files.filter(file => file.endsWith(".json")).flatMap(file => {
+-				const request = parseRequestFile(path.join(channelDir, REQUESTS_DIR, file), channelDir);
++				const request = attemptFile(() => parseRequestFile(path.join(channelDir, REQUESTS_DIR, file), channelDir));
++				// A request whose files cannot be checked for now still waits.
+ 				return request?.expectsReply && request.runId === target.runId
+ 					&& request.agent === target.agent && request.childIndex === target.childIndex
+-					&& requestLifecycle(request, state, now, runState(request)) === "pending" ? [request.id] : [];
++					&& (attemptFile(() => requestLifecycle(request, state, now, runState(request))) ?? "pending") === "pending" ? [request.id] : [];
+ 			}).sort();
+ 		},
+ 		hasPendingRequests: () => {
+ 			if (!started) return false;
+-			poll();
++			pollInBackground();
+ 			return pending.size > 0;
+ 		},
+ 		start: () => {
+ 			if (started) return;
  			started = true;
  			registerParentTools();
- 			poll();
+-			poll();
++			pollInBackground();
 +			// Requests of this session's code that outlived its last runtime are followed again.
 +			const ownerId = state.supervisorOwnerSessionId;
-+			if (ownerId && !fileGone(peerOutboxDir(ownerId)) && !peerOutboxEmpty(ownerId)) startOutboxPoller();
++			if (ownerId && filePass(() => !attemptFile(() => fileGone(peerOutboxDir(ownerId))) && !peerOutboxEmpty(ownerId))) startOutboxPoller();
  			if (deps.getChannelDirs) return; // Child polling starts only after a descendant launch.
  			try {
  				fs.mkdirSync(SUPERVISOR_CHANNEL_ROOT, { recursive: true });
-@@ -924,6 +1911,12 @@
+@@ -896,7 +1816,7 @@
+ 				watchExistingRequestDirs();
+ 				rootWatcher = watch(SUPERVISOR_CHANNEL_ROOT, () => {
+ 					watchExistingRequestDirs();
+-					poll();
++					pollInBackground();
+ 					scheduleWatcherRefresh();
+ 				});
+ 				rootWatcher.on("error", startPolling);
+@@ -924,6 +1844,11 @@
  			safetyPoller = undefined;
  			if (deferredWatcherRefresh) timers.clearImmediate(deferredWatcherRefresh);
  			deferredWatcherRefresh = undefined;
 +			if (outboxPoller) timers.clearInterval(outboxPoller);
 +			outboxPoller = undefined;
-+			emittedPeerReplies.clear();
 +			settledPeerRequests.clear();
 +			endedPeerRequests.clear();
 +			peerCardsInQueue.clear();
@@ -2093,10 +2260,22 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  			seenFiles.clear();
 diff -ruN -x .git a/src/intercom/peer-sender.ts b/src/intercom/peer-sender.ts
 --- a/src/intercom/peer-sender.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/intercom/peer-sender.ts	2026-12-25 20:42:34.173238175 +0000
-@@ -0,0 +1,211 @@
++++ b/src/intercom/peer-sender.ts	2026-12-31 00:28:24.324275902 +0000
+@@ -0,0 +1,240 @@
 +import * as fs from "node:fs";
 +import * as path from "node:path";
++import {
++	attemptFile,
++	DamagedFile,
++	fileFailure,
++	FileFailure,
++	fileGone,
++	isDamagedFile,
++	isMissingFile,
++	removeFile,
++	reportDamagedFile,
++	runFile,
++} from "../shared/durable-files.ts";
 +
 +/** A session as its Pi session file header names it. */
 +export interface PeerSessionLink {
@@ -2122,6 +2301,7 @@ diff -ruN -x .git a/src/intercom/peer-sender.ts b/src/intercom/peer-sender.ts
 +
 +export const MAX_PEER_PARENT_LINKS = 32;
 +const MAX_HEADER_BYTES = 64 * 1024;
++const HEADER_READ = "read the session file header";
 +/** Keeps the model's text bounded however long the header fields are; Linux paths fit (PATH_MAX). */
 +const MAX_SENDER_FIELD_CHARS = 4096;
 +
@@ -2134,52 +2314,60 @@ diff -ruN -x .git a/src/intercom/peer-sender.ts b/src/intercom/peer-sender.ts
 +
 +type HeaderRead = { header: SessionHeader } | { error: "missing" | "unreadable"; detail: string; transient?: true };
 +
-+/** Codes of a failure that passes: a request whose sender cannot be read for now waits instead of being refused. */
-+const TRANSIENT_READ_CODES = new Set(["EIO", "EMFILE", "ENFILE", "EAGAIN", "EBUSY", "EINTR"]);
-+
-+function unreadable(detail: string, code: string): HeaderRead {
-+	return { error: "unreadable", detail, ...(TRANSIENT_READ_CODES.has(code) ? { transient: true as const } : {}) };
-+}
-+
-+function errorCode(error: unknown): string {
-+	return (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error));
-+}
-+
-+function readSessionHeader(file: string): HeaderRead {
-+	let fd: number;
++/**
++ * A failure to read, unlike a missing file or a wrong header, is `transient`: the request waits instead of being refused.
++ * A wrong header is logged as damage, except in a `partial` file, which Pi may not have written whole yet.
++ */
++function readSessionHeader(file: string, partial = false): HeaderRead {
++	const what = partial ? "check the session file header" : HEADER_READ;
 +	try {
-+		// Non-blocking, so a FIFO named like a session file cannot hang the poll.
-+		fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
++		return runFile(what, file, (): HeaderRead => {
++			const read = readHeaderOnce(file);
++			if (typeof read !== "string") {
++				reportDamagedFile(HEADER_READ, file, undefined);
++				return { header: read };
++			}
++			if (!partial) throw new DamagedFile(read);
++			return { error: "unreadable", detail: read };
++		});
 +	} catch (error) {
-+		const code = errorCode(error);
-+		if (code === "ENOENT" || code === "ENOTDIR") return { error: "missing", detail: "does not exist" };
-+		return unreadable(`cannot be opened (${code})`, code);
++		if (isMissingFile(error)) return { error: "missing", detail: "does not exist" };
++		if (!(error instanceof FileFailure)) throw error;
++		if (isDamagedFile(error)) return { error: "unreadable", detail: (error.cause as DamagedFile).message };
++		return { error: "unreadable", detail: `cannot be read (${error.code})`, transient: true };
 +	}
++}
++
++/** The header of `file`, or what is wrong with its content. */
++function readHeaderOnce(file: string): SessionHeader | string {
++	const noHeader = "does not start with a session header";
++	// Non-blocking, so a FIFO named like a session file cannot hang the poll.
++	const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
 +	try {
-+		if (!fs.fstatSync(fd).isFile()) return { error: "unreadable", detail: "is not a regular file" };
++		if (!fs.fstatSync(fd).isFile()) return "is not a regular file";
 +		const buffer = Buffer.alloc(MAX_HEADER_BYTES);
 +		const length = fs.readSync(fd, buffer, 0, MAX_HEADER_BYTES, 0);
 +		const text = buffer.subarray(0, length).toString("utf-8");
 +		const end = text.indexOf("\n");
-+		if (end < 0 && length === MAX_HEADER_BYTES) return { error: "unreadable", detail: "does not start with a session header" };
++		if (end < 0 && length === MAX_HEADER_BYTES) return noHeader;
 +		const parsed = JSON.parse((end < 0 ? text : text.slice(0, end)).replace(/\r$/, "")) as Record<string, unknown> | null;
 +		if (!parsed || typeof parsed !== "object" || parsed.type !== "session" || typeof parsed.id !== "string" || !parsed.id || typeof parsed.cwd !== "string") {
-+			return { error: "unreadable", detail: "does not start with a session header" };
++			return noHeader;
 +		}
 +		const parentSession = parsed.parentSession === undefined
 +			? undefined
 +			: typeof parsed.parentSession === "string" && parsed.parentSession ? parsed.parentSession : null;
-+		return { header: { id: parsed.id, cwd: parsed.cwd, ...(parentSession !== undefined ? { parentSession } : {}) } };
++		return { id: parsed.id, cwd: parsed.cwd, ...(parentSession !== undefined ? { parentSession } : {}) };
 +	} catch (error) {
-+		if (error instanceof SyntaxError) return { error: "unreadable", detail: "does not start with a session header" };
-+		return unreadable(`cannot be read (${errorCode(error)})`, errorCode(error));
++		if (error instanceof SyntaxError) return noHeader;
++		throw error;
 +	} finally {
 +		fs.closeSync(fd);
 +	}
 +}
 +
 +function startsWithHeader(sessionFile: string, sessionId: string): boolean {
-+	const read = readSessionHeader(sessionFile);
++	const read = readSessionHeader(sessionFile, true);
 +	return !("error" in read) && read.header.id === sessionId;
 +}
 +
@@ -2187,9 +2375,10 @@ diff -ruN -x .git a/src/intercom/peer-sender.ts b/src/intercom/peer-sender.ts
 +function leftByWriteOut(sessionFile: string, sessionId: string, existed: boolean): boolean {
 +	if (!existed) return true;
 +	try {
-+		if (fs.statSync(sessionFile).size === 0) return true;
-+	} catch {
-+		return false;
++		if (runFile("check the session file", sessionFile, () => fs.statSync(sessionFile).size) === 0) return true;
++	} catch (error) {
++		if (isMissingFile(error)) return false;
++		throw error;
 +	}
 +	return startsWithHeader(sessionFile, sessionId);
 +}
@@ -2201,17 +2390,24 @@ diff -ruN -x .git a/src/intercom/peer-sender.ts b/src/intercom/peer-sender.ts
 +export function ensureSessionFileWritten(sessionManager: object, sessionFile: string, sessionId: string): boolean {
 +	const manager = sessionManager as { _rewriteFile?: () => void; flushed?: boolean };
 +	if (manager.flushed !== true && typeof manager._rewriteFile === "function") {
-+		fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
-+		const existed = fs.existsSync(sessionFile);
++		const sessionDir = path.dirname(sessionFile);
++		runFile("create the session directory", sessionDir, () => fs.mkdirSync(sessionDir, { recursive: true }));
++		const what = "write out the session file";
 +		try {
-+			manager._rewriteFile();
++			runFile(what, sessionFile, () => {
++				const existed = !fileGone(sessionFile);
++				try {
++					manager._rewriteFile?.();
++				} catch (error) {
++					// The write error matters more than a failed cleanup, which is logged.
++					attemptFile(() => {
++						if (leftByWriteOut(sessionFile, sessionId, existed)) removeFile(sessionFile);
++					});
++					throw error;
++				}
++			});
 +		} catch (error) {
-+			try {
-+				if (leftByWriteOut(sessionFile, sessionId, existed)) fs.rmSync(sessionFile, { force: true });
-+			} catch {
-+				// The write error below matters more than the cleanup.
-+			}
-+			throw error;
++			throw fileFailure(what, sessionFile, error);
 +		}
 +		manager.flushed = true;
 +	}
@@ -2307,8 +2503,8 @@ diff -ruN -x .git a/src/intercom/peer-sender.ts b/src/intercom/peer-sender.ts
 +	return lines;
 +}
 diff -ruN -x .git a/src/intercom/supervisor-ui.ts b/src/intercom/supervisor-ui.ts
---- a/src/intercom/supervisor-ui.ts	2026-12-25 20:42:33.061211276 +0000
-+++ b/src/intercom/supervisor-ui.ts	2026-12-25 20:42:34.173238175 +0000
+--- a/src/intercom/supervisor-ui.ts	2026-12-30 17:10:41.430935810 +0000
++++ b/src/intercom/supervisor-ui.ts	2026-12-30 17:10:42.462961087 +0000
 @@ -1,9 +1,16 @@
  import type { EntryRenderOptions, MessageRenderOptions, Theme } from "@earendil-works/pi-coding-agent";
  import { truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
@@ -2488,8 +2684,8 @@ diff -ruN -x .git a/src/intercom/supervisor-ui.ts b/src/intercom/supervisor-ui.t
 +	return new SupervisorCardComponent("✉ Note from peer session", lines, theme, options.expanded);
  }
 diff -ruN -x .git a/src/policy/authority.ts b/src/policy/authority.ts
---- a/src/policy/authority.ts	2026-12-25 20:42:33.065211373 +0000
-+++ b/src/policy/authority.ts	2026-12-25 20:42:34.173238175 +0000
+--- a/src/policy/authority.ts	2026-12-30 17:10:41.430935810 +0000
++++ b/src/policy/authority.ts	2026-12-30 17:10:42.462961087 +0000
 @@ -7,6 +7,7 @@
  	"steerRun",
  	"inspectorOpen",
@@ -2507,8 +2703,8 @@ diff -ruN -x .git a/src/policy/authority.ts b/src/policy/authority.ts
  
  export function resolveAuthorityDecision(input: {
 diff -ruN -x .git a/src/runs/background/async-execution.ts b/src/runs/background/async-execution.ts
---- a/src/runs/background/async-execution.ts	2026-12-25 20:42:33.069211470 +0000
-+++ b/src/runs/background/async-execution.ts	2026-12-25 20:42:34.173238175 +0000
+--- a/src/runs/background/async-execution.ts	2026-12-30 17:10:41.434935908 +0000
++++ b/src/runs/background/async-execution.ts	2026-12-30 17:10:42.462961087 +0000
 @@ -324,6 +324,8 @@
  	workflowKey?: string;
  	lane?: WorkflowLaneMetadata;
@@ -2551,8 +2747,8 @@ diff -ruN -x .git a/src/runs/background/async-execution.ts b/src/runs/background
  			agent,
  			task: task?.trim() ? PROMPT_REDACTED : undefined,
 diff -ruN -x .git a/src/runs/background/async-job-tracker.ts b/src/runs/background/async-job-tracker.ts
---- a/src/runs/background/async-job-tracker.ts	2026-12-25 20:42:33.069211470 +0000
-+++ b/src/runs/background/async-job-tracker.ts	2026-12-25 20:42:34.173238175 +0000
+--- a/src/runs/background/async-job-tracker.ts	2026-12-30 17:10:41.434935908 +0000
++++ b/src/runs/background/async-job-tracker.ts	2026-12-30 17:10:42.466961184 +0000
 @@ -165,6 +165,7 @@
  			toolCallId: run.toolCallId,
  			status: run.state,
@@ -2602,8 +2798,8 @@ diff -ruN -x .git a/src/runs/background/async-job-tracker.ts b/src/runs/backgrou
  			description: info.goal ?? info.task,
  			agents,
 diff -ruN -x .git a/src/runs/background/async-resume.ts b/src/runs/background/async-resume.ts
---- a/src/runs/background/async-resume.ts	2026-12-25 20:42:33.069211470 +0000
-+++ b/src/runs/background/async-resume.ts	2026-12-25 20:42:34.173238175 +0000
+--- a/src/runs/background/async-resume.ts	2026-12-30 17:10:41.434935908 +0000
++++ b/src/runs/background/async-resume.ts	2026-12-30 17:10:42.466961184 +0000
 @@ -60,6 +60,8 @@
  	launchContractDigest?: string;
  	runner?: NonNullable<AsyncStatus["steps"]>[number]["runner"];
@@ -2671,8 +2867,8 @@ diff -ruN -x .git a/src/runs/background/async-resume.ts b/src/runs/background/as
  }
  
 diff -ruN -x .git a/src/runs/background/async-status.ts b/src/runs/background/async-status.ts
---- a/src/runs/background/async-status.ts	2026-12-25 20:42:33.069211470 +0000
-+++ b/src/runs/background/async-status.ts	2026-12-25 20:42:34.173238175 +0000
+--- a/src/runs/background/async-status.ts	2026-12-30 17:10:41.438936006 +0000
++++ b/src/runs/background/async-status.ts	2026-12-30 17:10:42.466961184 +0000
 @@ -96,6 +96,7 @@
  	asyncDir: string;
  	toolCallId?: string;
@@ -2690,8 +2886,8 @@ diff -ruN -x .git a/src/runs/background/async-status.ts b/src/runs/background/as
  		...(status.error ? { error: status.error } : {}),
  		activityState,
 diff -ruN -x .git a/src/runs/background/notify.ts b/src/runs/background/notify.ts
---- a/src/runs/background/notify.ts	2026-12-25 20:42:33.073211567 +0000
-+++ b/src/runs/background/notify.ts	2026-12-25 20:42:34.177238271 +0000
+--- a/src/runs/background/notify.ts	2026-12-30 17:10:41.442936104 +0000
++++ b/src/runs/background/notify.ts	2026-12-30 17:10:42.466961184 +0000
 @@ -129,6 +129,8 @@
  	parallelHandoff?: ParallelHandoffReference;
  	scheduleOrigin?: ScheduleOrigin;
@@ -2748,8 +2944,8 @@ diff -ruN -x .git a/src/runs/background/notify.ts b/src/runs/background/notify.t
  			emit([item]);
  			return completion;
 diff -ruN -x .git a/src/runs/background/result-watcher.ts b/src/runs/background/result-watcher.ts
---- a/src/runs/background/result-watcher.ts	2026-12-25 20:42:33.077211663 +0000
-+++ b/src/runs/background/result-watcher.ts	2026-12-25 20:42:34.177238271 +0000
+--- a/src/runs/background/result-watcher.ts	2026-12-30 17:10:41.442936104 +0000
++++ b/src/runs/background/result-watcher.ts	2026-12-30 17:10:42.470961282 +0000
 @@ -532,7 +532,9 @@
  
  			const intercomTarget = data.intercomTarget?.trim();
@@ -2780,9 +2976,17 @@ diff -ruN -x .git a/src/runs/background/result-watcher.ts b/src/runs/background/
  					...(nestedChildren?.length ? { nestedChildren } : {}),
  					...(Array.isArray(data.results) ? {
 diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-status.ts
---- a/src/runs/background/run-status.ts	2026-12-25 20:42:33.077211663 +0000
-+++ b/src/runs/background/run-status.ts	2026-12-25 20:42:34.177238271 +0000
-@@ -9,9 +9,11 @@
+--- a/src/runs/background/run-status.ts	2026-12-30 17:10:41.446936202 +0000
++++ b/src/runs/background/run-status.ts	2026-12-30 18:33:34.636280932 +0000
+@@ -2,6 +2,7 @@
+ import * as path from "node:path";
+ import type { AgentToolResult } from "@earendil-works/pi-agent-core";
+ import { safeTerminalText } from "../../shared/display-text.ts";
++import { existingRealPath } from "../../shared/durable-files.ts";
+ import { getArtifactPaths, getArtifactsDir } from "../../shared/artifacts.ts";
+ import { readFleetTranscript } from "../../tui/fleet-transcript.ts";
+ import { formatAsyncRunList, formatAsyncRunOutputPath, formatAsyncRunProgressLabel, formatWorkflowStageLine, listAsyncRuns } from "./async-status.ts";
+@@ -9,9 +10,11 @@
  import { formatNestedRunStatusLines } from "../shared/nested-render.ts";
  import { formatModelThinking } from "../../shared/formatters.ts";
  import { formatActivityLabel } from "../../shared/status-format.ts";
@@ -2794,7 +2998,7 @@ diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-
  import { resolveSubagentIntercomTarget } from "../../intercom/intercom-bridge.ts";
  import { normalizeExternalCliRunnerStatus } from "../shared/external-cli-contract.ts";
  import { resolveSubagentResultStatus } from "../../intercom/result-intercom.ts";
-@@ -40,8 +42,9 @@
+@@ -40,8 +43,9 @@
  	runId?: string;
  	dir?: string;
  	index?: number;
@@ -2805,7 +3009,7 @@ diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-
  }
  
  function formatProcessTerminal(value: AsyncStatus["processTerminal"] | undefined): string {
-@@ -350,13 +353,52 @@
+@@ -350,13 +354,52 @@
  	return lines.join("\n");
  }
  
@@ -2828,10 +3032,10 @@ diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-
 +		const resolved = path.resolve(sessionFile);
 +		const outside = (): AgentToolResult<Details> => fail(`Refusing to read a session file outside trusted roots: ${sessionFile}`);
 +		if (!roots.some((root) => within(path.resolve(root), resolved))) return outside();
-+		if (fs.existsSync(resolved)) {
-+			// A symlinked directory on the way must not lead the read out of the roots.
-+			const real = fs.realpathSync(resolved);
-+			const realRoots = roots.flatMap((root) => { try { return [fs.realpathSync(root)]; } catch { return []; } });
++		// A symlinked directory on the way must not lead the read out of the roots.
++		const real = existingRealPath(resolved);
++		if (real !== undefined) {
++			const realRoots = roots.map((root) => existingRealPath(root)).filter((root) => root !== undefined);
 +			if (!realRoots.some((root) => within(root, real))) return outside();
 +		}
 +		const running = status.state === "running" && step.status === "running";
@@ -2860,7 +3064,7 @@ diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-
  			isError: true,
  			details: { mode: "single", results: [] },
  		};
-@@ -371,6 +413,13 @@
+@@ -371,6 +414,13 @@
  				?? controls.sort((left, right) => right.updatedAt - left.updatedAt)[0];
  			if (foreground) return inspectSubagentStatus({ ...params, id: foreground.runId }, deps);
  		}
@@ -2874,7 +3078,7 @@ diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-
  		if (deps.nested) {
  			return {
  				content: [{ type: "text", text: "Child-safe subagent status requires an id when no foreground run is active." }],
-@@ -410,6 +459,13 @@
+@@ -410,6 +460,13 @@
  			location = resolveAsyncRunLocation(params, asyncDirRoot, resultsDir);
  		} else if (!params.dir && requestedId) {
  			const resolved = resolveSubagentRunId(requestedId, { asyncDirRoot, resultsDir, state: deps.state, nested: deps.nested });
@@ -2888,7 +3092,7 @@ diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-
  			if (resolved?.kind === "foreground") {
  				const control = deps.state?.foregroundControls.get(resolved.id);
  				if (control && deps.state && params.view === "transcript") {
-@@ -491,6 +547,7 @@
+@@ -491,6 +548,7 @@
  					details: { mode: "single", results: [], ...(diskStatus.workflowReceiptPath ? { workflowReceiptPath: diskStatus.workflowReceiptPath } : {}), ...((sidecar ?? overlay) ? { lifecycleStatus: { processTerminal: sidecar ?? overlay } } : {}) },
  				};
  			}
@@ -2896,7 +3100,7 @@ diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-
  			if (params.view === "transcript") {
  				if (currentSessionId && diskStatus.sessionId !== currentSessionId) {
  					return {
-@@ -518,6 +575,7 @@
+@@ -518,6 +576,7 @@
  					details: { mode: "single", results: [], ...(status.workflowReceiptPath ? { workflowReceiptPath: status.workflowReceiptPath } : {}), ...((sidecar ?? overlay) ? { lifecycleStatus: { processTerminal: sidecar ?? overlay } } : {}) },
  				};
  			}
@@ -2904,7 +3108,7 @@ diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-
  			if (params.view === "transcript") {
  				if (currentSessionId && status.sessionId !== currentSessionId) {
  					return {
-@@ -556,6 +614,7 @@
+@@ -556,6 +615,7 @@
  			const started = new Date(status.startedAt).toISOString();
  			const updated = status.lastUpdate ? new Date(status.lastUpdate).toISOString() : "n/a";
  			const statusActivityText = status.state === "running" ? formatActivityLabel(status.lastActivityAt, status.activityState) : undefined;
@@ -2912,7 +3116,7 @@ diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-
  			const steeringText = formatSteeringSummary(status);
  			const processTerminal = readProcessTerminal(asyncDir, { runId: status.runId, runnerProcessInstanceId: status.processTerminal?.runnerProcessInstanceId })
  				?? sanitizeProcessTerminal(status.processTerminal, { runId: status.runId, runnerProcessInstanceId: status.processTerminal?.runnerProcessInstanceId }, path.join(asyncDir, "status.json"));
-@@ -580,6 +639,7 @@
+@@ -580,6 +640,7 @@
  				status.capabilityAudit ? `Capability audit: ${status.capabilityAudit.removedTools.length} tools removed, ${status.capabilityAudit.removedExtensionCount} extension entries removed` : undefined,
  				status.error ? `Error: ${status.error}` : undefined,
  				statusActivityText ? `Activity: ${statusActivityText}` : undefined,
@@ -2920,7 +3124,7 @@ diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-
  				steeringText ? `Steering: ${steeringText}` : undefined,
  				`Mode: ${status.mode}`,
  				...(status.preflight ? [formatWorkflowPreflightPlanSummary(status.preflight)] : []),
-@@ -707,7 +767,7 @@
+@@ -707,7 +768,7 @@
  
  			const workflowChildren = parseWorkflowChildSummary(status.workflowChildren);
  			if (workflowChildren && workflowChildren.workflowRunId !== status.runId) throw new Error("workflowChildren.workflowRunId does not match async status runId.");
@@ -2929,7 +3133,7 @@ diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-
  		}
  	}
  
-@@ -722,6 +782,9 @@
+@@ -722,6 +783,9 @@
  		try {
  			const raw = fs.readFileSync(resultPath, "utf-8");
  			const data = JSON.parse(raw) as { id?: string; runId?: string; toolCallId?: string; agent?: string; success?: boolean; summary?: string; output?: string; exitCode?: number; state?: string; stopped?: boolean; timedOut?: boolean; turnBudgetExceeded?: boolean; processSignal?: string | null; sessionFile?: string; timeoutRecovery?: unknown; parallelHandoff?: { path?: string }; results?: Array<{ agent?: string; sessionName?: string; runId?: string; workflowKey?: string; output?: string; summary?: string; sessionFile?: string; state?: string; success?: boolean; exitCode?: number | null; stopped?: boolean; timedOut?: boolean; turnBudgetExceeded?: boolean; interrupted?: boolean; processSignal?: string | null; timeoutRecovery?: unknown }> };
@@ -2940,8 +3144,8 @@ diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-
  				try {
  					return { content: [{ type: "text", text: formatAsyncResultTranscript(data, resultPath, { index: params.index, lines: params.lines }) }], details: { mode: "single", results: [] } };
 diff -ruN -x .git a/src/runs/background/stale-run-reconciler.ts b/src/runs/background/stale-run-reconciler.ts
---- a/src/runs/background/stale-run-reconciler.ts	2026-12-25 20:42:33.081211760 +0000
-+++ b/src/runs/background/stale-run-reconciler.ts	2026-12-25 20:42:34.177238271 +0000
+--- a/src/runs/background/stale-run-reconciler.ts	2026-12-30 17:10:41.446936202 +0000
++++ b/src/runs/background/stale-run-reconciler.ts	2026-12-30 17:10:42.470961282 +0000
 @@ -20,6 +20,7 @@
  	pid?: number;
  	sessionId?: string;
@@ -2967,8 +3171,8 @@ diff -ruN -x .git a/src/runs/background/stale-run-reconciler.ts b/src/runs/backg
  			state: "failed",
  			summary: message,
 diff -ruN -x .git a/src/runs/background/subagent-runner.ts b/src/runs/background/subagent-runner.ts
---- a/src/runs/background/subagent-runner.ts	2026-12-25 20:42:34.057235370 +0000
-+++ b/src/runs/background/subagent-runner.ts	2026-12-25 20:42:34.181238368 +0000
+--- a/src/runs/background/subagent-runner.ts	2026-12-30 17:10:42.314957461 +0000
++++ b/src/runs/background/subagent-runner.ts	2026-12-30 17:10:42.474961380 +0000
 @@ -118,6 +118,7 @@
  } from "../shared/long-running-guard.ts";
  import { parseSessionTokens } from "../../shared/session-tokens.ts";
@@ -3139,8 +3343,8 @@ diff -ruN -x .git a/src/runs/background/subagent-runner.ts b/src/runs/background
  			intercomTarget: config.controlIntercomTarget,
  			shareUrl,
 diff -ruN -x .git a/src/runs/background/wait-subscriptions.ts b/src/runs/background/wait-subscriptions.ts
---- a/src/runs/background/wait-subscriptions.ts	2026-12-25 20:42:33.085211857 +0000
-+++ b/src/runs/background/wait-subscriptions.ts	2026-12-25 20:42:34.181238368 +0000
+--- a/src/runs/background/wait-subscriptions.ts	2026-12-30 17:10:41.454936398 +0000
++++ b/src/runs/background/wait-subscriptions.ts	2026-12-30 17:10:42.478961479 +0000
 @@ -58,6 +58,8 @@
  	now?: () => number;
  	pollIntervalMs?: number;
@@ -3202,9 +3406,17 @@ diff -ruN -x .git a/src/runs/background/wait-subscriptions.ts b/src/runs/backgro
  			fs.mkdirSync(subscriptionsDir, { recursive: true });
  			writeAtomicJson(subscriptionFile(subscriptionsDir, record.token), record);
 diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foreground/subagent-executor.ts
---- a/src/runs/foreground/subagent-executor.ts	2026-12-25 20:42:34.077235852 +0000
-+++ b/src/runs/foreground/subagent-executor.ts	2026-12-25 20:42:34.185238465 +0000
-@@ -67,7 +67,8 @@
+--- a/src/runs/foreground/subagent-executor.ts	2026-12-30 17:10:42.334957951 +0000
++++ b/src/runs/foreground/subagent-executor.ts	2026-12-30 18:33:34.640281029 +0000
+@@ -7,6 +7,7 @@
+ import { getArtifactsDir, getProjectArtifactPackagingWarning, getProjectSubagentsDir } from "../../shared/artifacts.ts";
+ import { writeAtomicJson } from "../../shared/atomic-json.ts";
+ import { createCapacityResilientJsonWriter } from "../../shared/capacity-resilient-json.ts";
++import { FileFailure, isMissingFile, runFileAsync } from "../../shared/durable-files.ts";
+ import { isStorageCapacityError } from "../../shared/file-system-retry.ts";
+ import { resolveEffectiveThinking, toModelInfo, type ModelInfo } from "../../shared/model-info.ts";
+ import {
+@@ -67,7 +68,8 @@
  import { retainLiveForegroundNestedRoute } from "../../integrations/pi-web-session-liveness.ts";
  import { hasWebChildCompanionForRun } from "../../web/registry.ts";
  import { readCallerOwnedRuns } from "../../web/caller-completions.ts";
@@ -3214,7 +3426,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  import { abortWebChildTurn, continueWebChild, resolveLedger, webChildResumeRefusal, webChildrenListText, webChildrenStatusLines, webChildStatus, webChildTurns } from "../../web/slash.ts";
  import { listWebChildLedgers, matchWebChildLedgers, readWebChildPolicy, registerWebChildFork, releaseWebChildFork, removeWebForkFiles, takeWebFork, type WebChildFork } from "../../web/policy.ts";
  import type { WebChildSessionFactory } from "../../web/child-session-factory.ts";
-@@ -80,6 +81,7 @@
+@@ -80,6 +82,7 @@
  import { finalizeSingleOutput, injectSingleOutputInstruction, normalizeSingleOutputOverride, outputPathMappingFromTask, resolveSingleOutputPath, validateFileOnlyOutputMode } from "../shared/single-output.ts";
  import { assertJsonSchemaObject, cleanupStructuredOutputRuntime, createStructuredOutputRuntime } from "../shared/structured-output.ts";
  import { compactForegroundDetails, getSingleResultOutput, readStatus, resolveChildCwd, sumResultsCost, sumResultsUsage, toAgentToolUsage } from "../../shared/utils.ts";
@@ -3222,7 +3434,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  import { createTaskMutationArbiter } from "../shared/llm-intent-arbiter.ts";
  import { discardPreservedWorktrees, formatParallelHandoffError, formatParallelHandoffReference, formatStoredParallelHandoffCleanup, parallelHandoffPath, readParallelHandoffManifest, recordParallelHandoffMerge, recordParallelHandoffSupersession, writeParallelHandoffGroup, writeWorktreeSetupHandoff } from "../shared/parallel-handoff.ts";
  import { summarizeContextModes, type ContextMode, type ContextSummary } from "../shared/context-mode.ts";
-@@ -216,7 +218,7 @@
+@@ -216,7 +219,7 @@
  } from "../../shared/types.ts";
  import { deriveChildSessionName } from "../../shared/child-session-name.ts";
  
@@ -3231,7 +3443,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  const DESTRUCTIVE_MANAGEMENT_ACTIONS = new Set(["delete", "eject", "disable", "reset", "mission.close", "worktree.discard", "refine.rollback", "inspector.close", "project.close", "stop", "interrupt", "schedule.delete"]);
  
  function resolveSteerDeliveryMode(mode: SubagentParamsLike["mode"]): SteerDeliveryMode | undefined {
-@@ -324,8 +326,9 @@
+@@ -324,8 +327,9 @@
  	supersession?: unknown;
  	index?: number;
  	childId?: string;
@@ -3242,7 +3454,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  	topic?: string;
  	chainName?: string;
  	config?: unknown;
-@@ -539,6 +542,8 @@
+@@ -539,6 +543,8 @@
  	capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
  	runFanoutBudget: RunFanoutBudgetDescriptor;
  	topLevelAsyncCapacityEligible: boolean;
@@ -3251,7 +3463,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  	/** PI WEB: the single child starts as a tracked session of the daemon and its tool call returns at once. */
  	webAsync?: boolean;
  	/** The signal of the parent's tool call; a `workflowScript` step has its own `signal` as well. */
-@@ -551,6 +556,76 @@
+@@ -551,6 +557,77 @@
  	return requestedCwd ? path.resolve(runtimeCwd, requestedCwd) : runtimeCwd;
  }
  
@@ -3298,12 +3510,13 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
 +}
 +
 +/** What is wrong with the `peer.open` arguments, checked before the authority policy too. */
-+function peerOpenInputRefusal(message: string | undefined, cwd: string): string | undefined {
++async function peerOpenInputRefusal(message: string | undefined, cwd: string): Promise<string | undefined> {
 +	if (typeof message !== "string" || !message.trim()) return "peer.open requires message, the first prompt of the new session.";
 +	try {
-+		if (fs.statSync(cwd).isDirectory()) return undefined;
-+	} catch {
-+		// A missing or unreadable cwd is refused like a file.
++		if (await runFileAsync("check the cwd", cwd, () => fs.statSync(cwd).isDirectory())) return undefined;
++	} catch (error) {
++		if (error instanceof FileFailure) return `peer.open cannot check cwd ${cwd} (${error.code})`;
++		if (!isMissingFile(error)) throw error;
 +	}
 +	return `peer.open cwd is not a directory: ${cwd}`;
 +}
@@ -3311,7 +3524,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
 +/** `peer.open`: an independent top-level PI WEB session in `cwd` with `message` as its first prompt. */
 +async function openPeerSession(ctx: ExtensionContext, message: string | undefined, cwd: string): Promise<AgentToolResult<Details>> {
 +	const failure = (text: string): AgentToolResult<Details> => ({ content: [{ type: "text", text }], isError: true, details: { mode: "management", results: [] } });
-+	const invalid = peerOpenInputRefusal(message, cwd);
++	const invalid = await peerOpenInputRefusal(message, cwd);
 +	if (invalid !== undefined || message === undefined) return failure(invalid ?? "peer.open requires message.");
 +	try {
 +		const opened = await openWebPeerSessionFor(ctx, cwd, message);
@@ -3328,7 +3541,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  function loadWorkflowScriptPath(params: SubagentParamsLike, runtimeCwd: string): { params?: SubagentParamsLike; error?: string } {
  	if (params.workflowScriptPath === undefined) return { params };
  	const scriptPath = path.resolve(resolveRequestedCwd(runtimeCwd, params.cwd), params.workflowScriptPath);
-@@ -1690,6 +1765,8 @@
+@@ -1690,6 +1767,8 @@
  	intercomBridge: IntercomBridgeState;
  	parentSessionFile: string | null;
  	absoluteDeadlineAt?: number;
@@ -3337,7 +3550,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  }): Promise<AgentToolResult<Details>> {
  	if (input.target.kind === "live" || input.target.state === "running" || input.target.state === "queued") {
  		return { content: [{ type: "text", text: `External-job run '${input.target.runId}' is still running. Wait for completion, then use subagent({ action: "resume", id: "${input.target.runId}", message: "..." }).` }], isError: true, details: { mode: "management", results: [] } };
-@@ -1783,6 +1860,7 @@
+@@ -1783,6 +1862,7 @@
  		capabilityCeiling: resolveCurrentSubagentCapabilityCeiling(currentSessionId),
  		runFanoutBudget: createRunFanoutBudget(runId, resolveMaxSubagentSpawnsPerRun(input.deps.config.maxSubagentSpawnsPerRun)),
  		activeAsyncCapacity,
@@ -3345,7 +3558,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		externalJobFollowUp: { sourceRunId: input.target.runId, sourceStepIndex: input.target.index, parentProviderJobId: externalJob.providerJobId, requestId, requestDigest },
  	}));
  	if (result.isError) {
-@@ -1899,6 +1977,8 @@
+@@ -1899,6 +1979,8 @@
  	parentModel?: ParentModel;
  	absoluteDeadlineAt?: number;
  	signal?: AbortSignal;
@@ -3354,7 +3567,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  }): Promise<AgentToolResult<Details>> {
  	const followUp = (input.params.message ?? input.params.task ?? "").trim();
  	const attachChain = (input.params.chain?.length ?? 0) > 0 ? input.params.chain as ChainStep[] : undefined;
-@@ -1937,6 +2017,12 @@
+@@ -1937,6 +2019,12 @@
  		return { content: [{ type: "text", text: message }], isError: true, details: { mode: "management", results: [] } };
  	}
  
@@ -3367,7 +3580,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  	if (target.kind === "live" && !attachChain) {
  		return {
  			content: [{
-@@ -2021,6 +2107,7 @@
+@@ -2021,6 +2109,7 @@
  			intercomBridge,
  			parentSessionFile,
  			absoluteDeadlineAt: input.absoluteDeadlineAt,
@@ -3375,7 +3588,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		});
  	}
  
-@@ -2225,6 +2312,7 @@
+@@ -2225,6 +2314,7 @@
  		sessionRoot: input.deps.getSubagentSessionRoot(parentSessionFile ?? revivalSessionFile),
  		...(recoveryDescriptor?.sessionDir ? { sessionDir: recoveryDescriptor.sessionDir } : {}),
  		sessionFile: revivalSessionFile,
@@ -3383,7 +3596,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		revivalLease: {
  			sessionFile: revivalSessionFile,
  			runId,
-@@ -3522,6 +3610,7 @@
+@@ -3522,6 +3612,7 @@
  			workflowKey: params.workflowKey,
  			lane: params.lane,
  			workflowAwaitAsync: params.workflowAwaitAsync,
@@ -3391,7 +3604,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		}));
  		return waitForWorkflowAsyncSingleResult(params, asyncResult, { runId: id, task: params.task ?? "", signal: data.signal, state: deps.state, kill: deps.kill });
  	}
-@@ -5153,6 +5242,8 @@
+@@ -5153,6 +5244,8 @@
  	const delegatedZeroToolBudgets = new WeakSet<object>();
  	const delegatedExecutions = new WeakSet<object>();
  	const publicExecutions = new WeakSet<object>();
@@ -3400,7 +3613,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  	const workflowResourcePermits = new WeakMap<object, WorkflowResourcePermit>();
  	const workflowPermitContexts = new WeakMap<object, { root: WorkflowChildPermit } | { child: WorkflowChildPermitContext }>();
  	const warnedArtifactPackageDirs = new Set<string>();
-@@ -5173,6 +5264,7 @@
+@@ -5173,6 +5266,7 @@
  		const allowZeroToolBudget = delegatedZeroToolBudgets.has(params);
  		const delegatedExecution = delegatedExecutions.has(params);
  		const publicExecution = publicExecutions.has(params);
@@ -3408,20 +3621,20 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		const workflowResourcePermit = workflowResourcePermits.get(params);
  		const workflowPermitContext = workflowPermitContexts.get(params);
  		const webResumeSessionFile = webResumeSessionFiles.get(params);
-@@ -6468,7 +6560,11 @@
+@@ -6468,7 +6562,11 @@
  					return { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true, details: { mode: "management", results: [] } };
  				}
  			}
 -			const policyAction = action === "stop" ? "stopRun" : action === "steer" ? "steerRun" : action === "schedule.create" ? "scheduleCreate" : action === "inspector.open" ? "inspectorOpen" : action === "project.open" ? "projectOpen" : undefined;
 +			if (action === "peer.open" && deps.allowMutatingManagementActions !== false) {
-+				const refusal = peerOpenRefusal(ctx) ?? peerOpenInputRefusal(paramsWithResolvedCwd.message, requestCwd);
++				const refusal = peerOpenRefusal(ctx) ?? await peerOpenInputRefusal(paramsWithResolvedCwd.message, requestCwd);
 +				if (refusal) return { content: [{ type: "text", text: refusal }], isError: true, details: { mode: "management", results: [] } };
 +			}
 +			const policyAction = action === "stop" ? "stopRun" : action === "steer" ? "steerRun" : action === "schedule.create" ? "scheduleCreate" : action === "inspector.open" ? "inspectorOpen" : action === "project.open" ? "projectOpen" : action === "peer.open" ? "peerOpen" : undefined;
  			if (policyAction) {
  				// Child-safe mode is a hard capability boundary; the policy is an operator
  				// preference. Refuse first, so the gate never prompts for an action that is
-@@ -6486,6 +6582,7 @@
+@@ -6486,6 +6584,7 @@
  					if (!confirmed) return { content: [{ type: "text", text: `Action '${action}' canceled; authority was not granted.` }], details: { mode: "management", results: [] } };
  				}
  			}
@@ -3429,7 +3642,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  			if ((HERDR_PROJECT_PANE_ACTIONS as readonly string[]).includes(action)) {
  				if (deps.allowMutatingManagementActions === false && MUTATING_MANAGEMENT_ACTIONS.has(action)) {
  					return { content: [{ type: "text", text: `Action '${action}' is not available from child-safe subagent fanout mode.` }], isError: true, details: { mode: "management", results: [] } };
-@@ -6724,7 +6821,7 @@
+@@ -6724,7 +6823,7 @@
  						return withBudget({ content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true, details: { mode: "management", results: [] } });
  					}
  				}
@@ -3438,7 +3651,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  					return withBudget(inspectSubagentStatus(paramsWithResolvedCwd, omitUndefinedProperties({ state: deps.state, nested: nestedScope, sessionRoots, abandonedSlotReleaseAfterMs: resolveAbandonedSlotReleaseAfterMs(deps.config.capacity?.abandonedSlotReleaseAfterMs) })));
  				}
  				const inPiWebParent = webForegroundByDefault(ctx);
-@@ -6792,7 +6889,7 @@
+@@ -6792,7 +6891,7 @@
  					if (workflowPermitContext) workflowPermitContexts.set(next, workflowPermitContext);
  					return execute(_id, next, signal, onUpdate, ctx, preserveActiveSession, parentModelOverride);
  				}
@@ -3447,7 +3660,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  			}
  			if (action === "steer") {
  				if (paramsWithResolvedCwd.mode !== undefined && resolveSteerDeliveryMode(paramsWithResolvedCwd.mode) === undefined) {
-@@ -7632,6 +7729,7 @@
+@@ -7632,6 +7731,7 @@
  			effectiveAsync: effectiveAsync && !webAsync,
  			...(webAsync ? { webAsync } : {}),
  			parentSignal: workflowParentSignal ?? signal,
@@ -3455,7 +3668,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  			asyncRunId,
  			controlConfig,
  			...(delegatedExecution ? { suppressUnchangedDelegationUpdates: true } : {}),
-@@ -7876,6 +7974,7 @@
+@@ -7876,6 +7976,7 @@
  	): Promise<AgentToolResult<Details>> => {
  		const normalizedAction = typeof params.action === "string" ? params.action.trim() : params.action;
  		let requestParams = normalizedAction ? { ...params, action: normalizedAction } : params;
@@ -3463,7 +3676,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		if (normalizedAction) return execute(id, requestParams, signal, onUpdate, ctx).then(withAggregatedToolUsage);
  		// Same PI WEB default as in execute, decided before the foreground guard.
  		if (isWebForegroundWorkflowCall(requestParams) && webForegroundByDefault(ctx)) requestParams = { ...requestParams, async: false };
-@@ -7899,6 +7998,8 @@
+@@ -7899,6 +8000,8 @@
  		onUpdate: ((r: AgentToolResult<Details>) => void) | undefined,
  		ctx: ExtensionContext,
  	): Promise<AgentToolResult<Details>> => {
@@ -3472,7 +3685,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		const normalized = normalizePublicSubagentExecution(params);
  		if (!normalized.ok) {
  			return Promise.resolve({ content: [{ type: "text", text: normalized.error }], isError: true, details: { mode: normalized.mode, results: [] } });
-@@ -7920,6 +8021,7 @@
+@@ -7920,6 +8023,7 @@
  			return Promise.resolve({ content: [{ type: "text", text: loaded.error }], isError: true, details: { mode: publicParams.action ? "management" : "workflow", results: [] } });
  		}
  		publicExecutions.add(loaded.params!);
@@ -3482,7 +3695,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  
 diff -ruN -x .git a/src/runs/shared/run-activity.ts b/src/runs/shared/run-activity.ts
 --- a/src/runs/shared/run-activity.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/runs/shared/run-activity.ts	2026-12-25 20:42:34.185238465 +0000
++++ b/src/runs/shared/run-activity.ts	2026-12-30 17:10:42.486961674 +0000
 @@ -0,0 +1,152 @@
 +import { safeTerminalText } from "../../shared/display-text.ts";
 +import type { AsyncStatus, TokenUsage } from "../../shared/types.ts";
@@ -3638,14 +3851,15 @@ diff -ruN -x .git a/src/runs/shared/run-activity.ts b/src/runs/shared/run-activi
 +}
 diff -ruN -x .git a/src/runs/shared/session-turns.ts b/src/runs/shared/session-turns.ts
 --- a/src/runs/shared/session-turns.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/runs/shared/session-turns.ts	2026-12-25 20:42:34.185238465 +0000
-@@ -0,0 +1,428 @@
++++ b/src/runs/shared/session-turns.ts	2026-12-30 18:33:34.640281029 +0000
+@@ -0,0 +1,444 @@
 +/**
 + * The last turns of a child from its Pi session file: one parser for the terminal and
 + * PI WEB. A turn is one assistant message with its tool calls.
 + */
 +import * as fs from "node:fs";
 +import { safeTerminalText } from "../../shared/display-text.ts";
++import { isMissingFile, reportDamagedFile, runFile } from "../../shared/durable-files.ts";
 +import { WEB_CHILD_POLICY_TYPE } from "../../web/policy.ts";
 +import {
 +  TRUNCATED_MARK,
@@ -3701,6 +3915,8 @@ diff -ruN -x .git a/src/runs/shared/session-turns.ts b/src/runs/shared/session-t
 +export interface SessionTurns {
 +  total: number;
 +  items: SessionTurn[];
++  /** Lines of the session file that are not JSON, a last line still being written aside. */
++  damaged?: { file: string; lines: number };
 +}
 +
 +export interface SessionTurnsOptions {
@@ -3810,30 +4026,35 @@ diff -ruN -x .git a/src/runs/shared/session-turns.ts b/src/runs/shared/session-t
 +function readActiveBranch(sessionFile: string): {
 +  header?: SessionEntry;
 +  branch: SessionEntry[];
++  damagedLines: number;
 +} {
++  const what = "read the session file";
 +  let raw: string;
 +  try {
-+    if (!fs.lstatSync(sessionFile).isFile())
++    if (!runFile(what, sessionFile, () => fs.lstatSync(sessionFile).isFile()))
 +      throw new Error(
 +        `Refusing to read a session file that is not a regular file: ${sessionFile}`,
 +      );
-+    raw = fs.readFileSync(sessionFile, "utf8");
++    raw = runFile(what, sessionFile, () => fs.readFileSync(sessionFile, "utf8"));
 +  } catch (error) {
 +    // Pi writes the file with the first answer of the model: a child that has not
 +    // answered has no turns.
-+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { branch: [] };
++    if (isMissingFile(error)) return { branch: [], damagedLines: 0 };
 +    throw error;
 +  }
 +  let header: SessionEntry | undefined;
 +  let leaf: SessionEntry | undefined;
 +  const byId = new Map<string, SessionEntry>();
-+  for (const line of raw.split("\n")) {
++  const lines = raw.split("\n");
++  let damagedLines = 0;
++  for (const [index, line] of lines.entries()) {
 +    if (!line.trim()) continue;
 +    let entry: SessionEntry;
 +    try {
 +      entry = JSON.parse(line) as SessionEntry;
 +    } catch {
 +      // The last line may be half written while the child works.
++      if (index < lines.length - 1) damagedLines += 1;
 +      continue;
 +    }
 +    if (!entry || typeof entry !== "object") continue;
@@ -3845,6 +4066,8 @@ diff -ruN -x .git a/src/runs/shared/session-turns.ts b/src/runs/shared/session-t
 +    byId.set(entry.id, entry);
 +    leaf = entry;
 +  }
++  const damage = damagedLines > 0 ? `${damagedLines} lines are not JSON` : undefined;
++  reportDamagedFile("read every line of the session file", sessionFile, damage);
 +  const branch: SessionEntry[] = [];
 +  const seen = new Set<string>();
 +  for (
@@ -3855,7 +4078,7 @@ diff -ruN -x .git a/src/runs/shared/session-turns.ts b/src/runs/shared/session-t
 +    seen.add(entry.id);
 +    branch.push(entry);
 +  }
-+  return { ...(header ? { header } : {}), branch: branch.reverse() };
++  return { ...(header ? { header } : {}), branch: branch.reverse(), damagedLines };
 +}
 +
 +function withinBatch(previous: number | undefined, next: number | undefined): boolean {
@@ -3940,7 +4163,7 @@ diff -ruN -x .git a/src/runs/shared/session-turns.ts b/src/runs/shared/session-t
 +  options: SessionTurnsOptions = {},
 +): SessionTurns {
 +  const limit = sessionTurnsLimit(options.limit);
-+  const { header, branch } = readActiveBranch(sessionFile);
++  const { header, branch, damagedLines } = readActiveBranch(sessionFile);
 +  const headerTime = header ? entryTime(header) : undefined;
 +  const records: TurnRecord[] = [];
 +  const callOwner = new Map<string, TurnRecord>();
@@ -4033,6 +4256,7 @@ diff -ruN -x .git a/src/runs/shared/session-turns.ts b/src/runs/shared/session-t
 +  return {
 +    total: records.length,
 +    items: records.slice(-limit).map((record) => record.turn),
++    ...(damagedLines > 0 ? { damaged: { file: sessionFile, lines: damagedLines } } : {}),
 +  };
 +}
 +
@@ -4041,8 +4265,13 @@ diff -ruN -x .git a/src/runs/shared/session-turns.ts b/src/runs/shared/session-t
 + * text is escaped for a terminal.
 + */
 +export function formatSessionTurns(turns: SessionTurns): string {
-+  if (turns.total === 0) return "Turns: none yet.";
-+  const lines = [`Turns: last ${turns.items.length} of ${turns.total}`];
++  const lines = [
++    turns.total === 0
++      ? "Turns: none yet."
++      : `Turns: last ${turns.items.length} of ${turns.total}`,
++  ];
++  if (turns.damaged)
++    lines.push(`${turns.damaged.lines} damaged lines in ${turns.damaged.file}`);
 +  for (const turn of turns.items) {
 +    lines.push(
 +      `Turn ${turn.number}${turn.runId ? ` (run ${turn.runId})` : ""}: ${turn.startedAt ?? "unknown"} – ${turn.endedAt ?? "not ended"}, stop ${turn.stopReason ?? "unknown"}, ${formatRunActivityTokens(turn.tokens)}`,
@@ -4070,7 +4299,7 @@ diff -ruN -x .git a/src/runs/shared/session-turns.ts b/src/runs/shared/session-t
 +}
 diff -ruN -x .git a/src/shared/caller-owned.ts b/src/shared/caller-owned.ts
 --- a/src/shared/caller-owned.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/shared/caller-owned.ts	2026-12-25 20:42:34.185238465 +0000
++++ b/src/shared/caller-owned.ts	2026-12-30 17:10:42.486961674 +0000
 @@ -0,0 +1,25 @@
 +/**
 + * Runs whose completion the calling code takes (RPC `callerOwned`): their outcome,
@@ -4097,9 +4326,367 @@ diff -ruN -x .git a/src/shared/caller-owned.ts b/src/shared/caller-owned.ts
 +export function callerOwnedResumeRefusal(runId: string): string {
 +	return `run ${runId} is owned by the calling code; resume it with callerOwned: true`;
 +}
+diff -ruN -x .git a/src/shared/durable-files.ts b/src/shared/durable-files.ts
+--- a/src/shared/durable-files.ts	1970-01-01 00:00:00.000000000 +0000
++++ b/src/shared/durable-files.ts	2026-12-31 00:28:24.296275244 +0000
+@@ -0,0 +1,354 @@
++/**
++ * Operations on state files that processes share, for local file systems of Linux and macOS. Only ENOENT means that a
++ * file is missing; any other failure is retried briefly, logged with its path and code, and thrown.
++ */
++import { randomUUID } from "node:crypto";
++import * as fs from "node:fs";
++import * as path from "node:path";
++import { waitForFileSystemRetry } from "./file-system-retry.ts";
++
++const RETRYABLE_CODES = new Set(["EACCES", "EBUSY", "EPERM", "EIO", "EAGAIN"]);
++/** 85 ms in all: a synchronous wait stops every session of a PI WEB daemon. */
++const RETRY_DELAYS_MS: readonly number[] = [10, 25, 50];
++/** Cleanup may remove an empty directory between its creation and the write into it; a recreated one is fresh. */
++const WRITE_ATTEMPTS = 10;
++const NO_HARD_LINK_CODES = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EISDIR"]);
++const DAMAGED = "damaged";
++
++/** A failed file operation that is logged already; `code` is the system code or `damaged`. */
++export class FileFailure extends Error {
++	readonly code: string;
++
++	constructor(message: string, code: string, cause: unknown) {
++		super(message, { cause });
++		this.name = "FileFailure";
++		this.code = code;
++	}
++}
++
++/** Thrown by an operation of `runFile` that finds the content of its file wrong. */
++export class DamagedFile extends Error {
++	readonly code = DAMAGED;
++}
++
++class NoHardLinks extends Error {
++	readonly code: string;
++
++	constructor(code: string, cause: unknown) {
++		super("hard links are not supported", { cause });
++		this.code = code;
++	}
++}
++
++const LEFTOVER_RETRY_MS = 5_000;
++const MEMORY_KEY = "pi-subagents.durable-files.v1";
++
++interface FileMemory {
++	passes: number;
++	/** The code each operation on a file failed with last, until it succeeds or the file is gone. */
++	failing: Map<string, string>;
++	/** The operations that found their file damaged, until they find it whole or gone. */
++	damaged: Set<string>;
++	/** Files nobody needs whose removal failed, each with the files to remove once it is gone. */
++	leftovers: Map<string, Set<string>>;
++	leftoverTimer?: ReturnType<typeof setInterval>;
++}
++
++/** One per process: Pi evaluates the extension again on `/reload` and for another cwd. */
++function memory(): FileMemory {
++	const slot = globalThis as Record<PropertyKey, unknown>;
++	const key = Symbol.for(MEMORY_KEY);
++	slot[key] ??= { passes: 0, failing: new Map(), damaged: new Set(), leftovers: new Map() } satisfies FileMemory;
++	return slot[key] as FileMemory;
++}
++
++function failureKey(what: string, file: string): string {
++	return `${what}\0${file}`;
++}
++
++function forgetFailure(key: string): void {
++	memory().failing.delete(key);
++	memory().damaged.delete(key);
++}
++
++function errorCode(error: unknown): string {
++	return (error as NodeJS.ErrnoException | undefined)?.code ?? (error instanceof Error ? error.message : String(error));
++}
++
++export function isMissingFile(error: unknown): boolean {
++	return errorCode(error) === "ENOENT";
++}
++
++export function isDamagedFile(error: unknown): boolean {
++	return error instanceof FileFailure && error.code === DAMAGED;
++}
++
++/**
++ * Run one timed pass. The next pass is the retry of a failure this one meets again: such an operation is tried once,
++ * without a wait or another log line, until it succeeds or fails with another code.
++ */
++export function filePass<T>(run: () => T): T {
++	const state = memory();
++	state.passes++;
++	try {
++		return run();
++	} finally {
++		state.passes--;
++	}
++}
++
++/** Log a failure to `what` with `file` and return it as an error to throw. */
++export function fileFailure(what: string, file: string, error: unknown): FileFailure {
++	if (error instanceof FileFailure) return error;
++	const code = errorCode(error);
++	const where = error instanceof NoHardLinks ? `hard links are not supported by the file system of ${file}` : file;
++	const message = `Could not ${what}: ${where} (${error instanceof DamagedFile ? `${code}: ${error.message}` : code})`;
++	const key = failureKey(what, file);
++	const { passes, failing, damaged } = memory();
++	if (error instanceof DamagedFile) {
++		// A damaged file stays so: one line says it all, outside a pass too.
++		if (!damaged.has(key)) console.error(`[pi-subagents] ${message}`);
++		damaged.add(key);
++		failing.delete(key);
++	} else {
++		if (passes === 0 || failing.get(key) !== code) console.error(`[pi-subagents] ${message}`);
++		failing.set(key, code);
++	}
++	return new FileFailure(message, code, error);
++}
++
++/** Log once that `file` is damaged where its reader goes on without the damaged part; no `detail` when it is whole. */
++export function reportDamagedFile(what: string, file: string, detail: string | undefined): void {
++	if (detail === undefined) forgetFailure(failureKey(what, file));
++	else fileFailure(what, file, new DamagedFile(detail));
++}
++
++/** The wait before the next attempt; throws when there is none, ENOENT as it came. */
++function nextDelay(what: string, file: string, error: unknown, delayMs: number | undefined): number {
++	if (error instanceof FileFailure) throw error;
++	if (isMissingFile(error)) {
++		forgetFailure(failureKey(what, file));
++		throw error;
++	}
++	if (delayMs === undefined || !RETRYABLE_CODES.has(errorCode(error))) throw fileFailure(what, file, error);
++	return delayMs;
++}
++
++/** Run `operation` on `file` with retries; ENOENT comes to the caller as it is, any other failure as `FileFailure`. */
++export function runFile<T>(what: string, file: string, operation: () => T): T {
++	const key = failureKey(what, file);
++	const known = memory().passes > 0 ? memory().failing.get(key) : undefined;
++	for (let attempt = 0; ; attempt++) {
++		try {
++			const result = operation();
++			forgetFailure(key);
++			return result;
++		} catch (error) {
++			waitForFileSystemRetry(nextDelay(what, file, error, errorCode(error) === known ? undefined : RETRY_DELAYS_MS[attempt]));
++		}
++	}
++}
++
++/** `runFile` for asynchronous callers: the waits do not block the process. */
++export async function runFileAsync<T>(what: string, file: string, operation: () => T): Promise<T> {
++	for (let attempt = 0; ; attempt++) {
++		try {
++			const result = operation();
++			forgetFailure(failureKey(what, file));
++			return result;
++		} catch (error) {
++			const delayMs = nextDelay(what, file, error, RETRY_DELAYS_MS[attempt]);
++			await new Promise((resolve) => setTimeout(resolve, delayMs));
++		}
++	}
++}
++
++/** Run a step whose failure must not stop the rest; undefined when a file operation failed, which is logged already. */
++export function attemptFile<T>(run: () => T): T | undefined {
++	try {
++		return run();
++	} catch (error) {
++		if (error instanceof FileFailure) return undefined;
++		throw error;
++	}
++}
++
++function unlessMissing<T>(run: () => T): T | undefined {
++	try {
++		return run();
++	} catch (error) {
++		if (!(error instanceof FileFailure) && isMissingFile(error)) return undefined;
++		throw error;
++	}
++}
++
++export function fileMtimeMs(file: string): number | undefined {
++	return unlessMissing(() => runFile("check the file", file, () => fs.statSync(file).mtimeMs));
++}
++
++export function fileGone(file: string): boolean {
++	return fileMtimeMs(file) === undefined;
++}
++
++/** The path of `file` without symbolic links, undefined when it is missing. */
++export function existingRealPath(file: string): string | undefined {
++	return unlessMissing(() => runFile("resolve the path", file, () => fs.realpathSync(file)));
++}
++
++/** Remove `file` if it is there. */
++export function removeFile(file: string): true {
++	runFile("remove the file", file, () => fs.rmSync(file, { force: true }));
++	return true;
++}
++
++/**
++ * Remove `file`, which nobody needs any more, and then `next`, which must stay while `file` does. A failed removal is
++ * tried again on a timer of its own.
++ */
++export function removeFileEventually(file: string, ...next: string[]): void {
++	const state = memory();
++	const after = new Set([...(state.leftovers.get(file) ?? []), ...next]);
++	if (attemptFile(() => removeFile(file))) {
++		state.leftovers.delete(file);
++		for (const following of after) removeFileEventually(following);
++		return;
++	}
++	state.leftovers.set(file, after);
++	if (state.leftoverTimer) return;
++	state.leftoverTimer = setInterval(removeLeftoverFiles, LEFTOVER_RETRY_MS);
++	state.leftoverTimer.unref();
++}
++
++export function removeLeftoverFiles(): void {
++	const state = memory();
++	filePass(() => {
++		for (const file of [...state.leftovers.keys()]) removeFileEventually(file);
++	});
++	if (state.leftovers.size > 0) return;
++	clearInterval(state.leftoverTimer);
++	state.leftoverTimer = undefined;
++}
++
++export function isLeftoverFile(file: string): boolean {
++	return memory().leftovers.has(file);
++}
++
++/** The JSON object in `file` as `accept` takes it, undefined when the file is missing; one it turns down is damaged. */
++export function readJsonFile<T>(what: string, file: string, accept: (value: Record<string, unknown>) => T | undefined): T | undefined {
++	return unlessMissing(() => runFile(what, file, () => {
++		const text = fs.readFileSync(file, "utf-8");
++		let value: unknown;
++		try {
++			value = JSON.parse(text);
++		} catch {
++			throw new DamagedFile("not JSON");
++		}
++		const accepted = value && typeof value === "object" ? accept(value as Record<string, unknown>) : undefined;
++		if (accepted === undefined) throw new DamagedFile("unexpected content");
++		return accepted;
++	}));
++}
++
++function writable(dir: string): boolean {
++	try {
++		fs.accessSync(dir, fs.constants.W_OK);
++		return true;
++	} catch (error) {
++		if (["EACCES", "EPERM", "EROFS"].includes(errorCode(error))) return false;
++		throw error;
++	}
++}
++
++function syncDirectory(dir: string): void {
++	let fd: number;
++	try {
++		fd = fs.openSync(dir, "r");
++	} catch (error) {
++		// This process has added nothing to a directory it can neither read nor write.
++		if (["EACCES", "EPERM"].includes(errorCode(error)) && !writable(dir)) return;
++		throw error;
++	}
++	try {
++		fs.fsyncSync(fd);
++	} finally {
++		fs.closeSync(fd);
++	}
++}
++
++/** Flush every directory above `file`; one that fails is logged and does not stop the others. */
++function syncDirectoriesAbove(file: string): void {
++	let dir = path.dirname(path.resolve(file));
++	for (;;) {
++		const current = dir;
++		attemptFile(() => unlessMissing(() => runFile("flush the directory", current, () => syncDirectory(current))));
++		dir = path.dirname(current);
++		if (dir === current) return;
++	}
++}
++
++/** Write `value` into the open file `fd`, flush and close it. */
++function writeFlushed(fd: number, value: object): void {
++	try {
++		fs.writeFileSync(fd, JSON.stringify(value, null, 2), "utf-8");
++		fs.fsyncSync(fd);
++	} finally {
++		fs.closeSync(fd);
++	}
++}
++
++/** Run `write` again while cleanup removes the directory it has just created. */
++export function withDirectory<T>(write: () => T): T {
++	for (let attempt = 1; ; attempt++) {
++		try {
++			return write();
++		} catch (error) {
++			if (!isMissingFile(error) || attempt >= WRITE_ATTEMPTS) throw error;
++		}
++	}
++}
++
++function publish(what: string, file: string, value: object, place: (temp: string) => boolean): boolean {
++	const dir = path.dirname(file);
++	const temp = path.join(dir, `.${path.basename(file)}.${process.pid}.${randomUUID()}.tmp`);
++	let created = false;
++	try {
++		const placed = withDirectory(() => runFile(what, file, () => {
++			fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
++			const fd = fs.openSync(temp, "w", 0o600);
++			created = true;
++			writeFlushed(fd, value);
++			return place(temp);
++		}));
++		// Other processes see the file by now, so a directory that could not be flushed undoes nothing.
++		if (placed) syncDirectoriesAbove(file);
++		return placed;
++	} catch (error) {
++		// A directory that keeps vanishing fails the write too.
++		throw fileFailure(what, file, error);
++	} finally {
++		if (created) removeFileEventually(temp);
++	}
++}
++
++/** Write `file` whole and flushed, replacing an earlier one: for files with one writer. */
++export function writeJsonDurably(what: string, file: string, value: object): void {
++	publish(what, file, value, (temp) => {
++		fs.renameSync(temp, file);
++		return true;
++	});
++}
++
++/** Create `file` whole and flushed unless it exists; false when another writer came first. */
++export function createJsonDurably(what: string, file: string, value: object): boolean {
++	return publish(what, file, value, (temp) => {
++		try {
++			// A hard link never replaces an existing file, unlike a rename.
++			fs.linkSync(temp, file);
++			return true;
++		} catch (error) {
++			const code = errorCode(error);
++			if (code === "EEXIST") return false;
++			throw NO_HARD_LINK_CODES.has(code) ? new NoHardLinks(code, error) : error;
++		}
++	});
++}
 diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
---- a/src/shared/types.ts	2026-12-25 20:42:34.081235949 +0000
-+++ b/src/shared/types.ts	2026-12-25 20:42:34.185238465 +0000
+--- a/src/shared/types.ts	2026-12-30 17:10:42.338958050 +0000
++++ b/src/shared/types.ts	2026-12-30 17:10:42.486961674 +0000
 @@ -12,6 +12,8 @@
  import type { ResolvedSubagentCapabilityCeiling, SubagentCapabilityAudit } from "../runs/shared/capability-ceiling.ts";
  import type { AuthorityPolicyConfig } from "../policy/authority.ts";
@@ -4209,9 +4796,17 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
  export const DEFAULT_FORK_PREAMBLE =
  	"You are a delegated subagent running from a fork of the parent session. " +
 diff -ruN -x .git a/src/web/peer-open.ts b/src/web/peer-open.ts
---- a/src/web/peer-open.ts	2026-12-25 20:42:34.085236046 +0000
-+++ b/src/web/peer-open.ts	2026-12-25 20:42:34.185238465 +0000
-@@ -26,7 +26,7 @@
+--- a/src/web/peer-open.ts	2026-12-30 17:10:42.346958245 +0000
++++ b/src/web/peer-open.ts	2026-12-30 18:33:34.644281125 +0000
+@@ -5,6 +5,7 @@
+ import { randomUUID } from "node:crypto";
+ import * as fs from "node:fs";
+ import * as path from "node:path";
++import { DamagedFile, isDamagedFile, isMissingFile, runFileAsync } from "../shared/durable-files.ts";
+ import { piWebErrorText, type PiWebDaemon, type PiWebResponse } from "./daemon.ts";
+ import { allocateWebChildSessionFile, SESSION_VERSION } from "./policy.ts";
+ 
+@@ -26,7 +27,7 @@
  export interface PeerOpener {
    sessionId: string;
    sessionFile: string;
@@ -4220,26 +4815,41 @@ diff -ruN -x .git a/src/web/peer-open.ts b/src/web/peer-open.ts
    persist(): void;
  }
  
-@@ -95,6 +95,26 @@
+@@ -95,6 +96,41 @@
  }
  
  /**
 + * Whether the opener's file starts with its own header. A write that failed half way, as on
-+ * ENOSPC, leaves an empty or cut file that Pi never writes again.
++ * ENOSPC, leaves an empty or cut file that Pi never writes again. Throws when the file
++ * cannot be read, so that a whole file is never written over.
 + */
-+function startsWithOwnHeader(opener: PeerOpener): boolean {
-+  let fd: number | undefined;
++async function startsWithOwnHeader(opener: PeerOpener): Promise<boolean> {
++  const file = opener.sessionFile;
 +  try {
-+    fd = fs.openSync(opener.sessionFile, "r");
-+    const head = Buffer.alloc(65536);
-+    const size = fs.readSync(fd, head, 0, head.length, 0);
-+    const line = head.subarray(0, size).toString("utf8").split("\n", 1)[0] ?? "";
++    return await runFileAsync("read the session file header", file, () => {
++      const fd = fs.openSync(file, "r");
++      try {
++        const head = Buffer.alloc(65536);
++        const size = fs.readSync(fd, head, 0, head.length, 0);
++        const line = head.subarray(0, size).toString("utf8").split("\n", 1)[0] ?? "";
++        if (!isHeaderOf(line, opener.sessionId)) throw new DamagedFile("no header of its session");
++        return true;
++      } finally {
++        fs.closeSync(fd);
++      }
++    });
++  } catch (error) {
++    if (isMissingFile(error) || isDamagedFile(error)) return false;
++    throw error;
++  }
++}
++
++function isHeaderOf(line: string, sessionId: string): boolean {
++  try {
 +    const header = JSON.parse(line) as { type?: unknown; id?: unknown } | null;
-+    return header?.type === "session" && header.id === opener.sessionId;
++    return header?.type === "session" && header.id === sessionId;
 +  } catch {
 +    return false;
-+  } finally {
-+    if (fd !== undefined) fs.closeSync(fd);
 +  }
 +}
 +
@@ -4247,20 +4857,20 @@ diff -ruN -x .git a/src/web/peer-open.ts b/src/web/peer-open.ts
   * Opens a top-level session of the daemon in `cwd` with `message` as its first prompt,
   * without a wrapper. A `/` prompt goes to the command route, which refuses an unknown
   * command.
-@@ -114,8 +134,8 @@
+@@ -114,8 +150,8 @@
          + "lists sessions of such workspaces only; no peer session was opened.",
      );
    }
 -  if (!fs.existsSync(opener.sessionFile)) opener.persist();
 -  if (!fs.existsSync(opener.sessionFile)) {
-+  if (!startsWithOwnHeader(opener)) opener.persist();
-+  if (!startsWithOwnHeader(opener)) {
++  if (!(await startsWithOwnHeader(opener))) opener.persist();
++  if (!(await startsWithOwnHeader(opener))) {
      throw new Error(
        `The session file of this session could not be written out (${opener.sessionFile});`
          + " no peer session was opened.",
 diff -ruN -x .git a/test/integration/async-execution.part-4.test.ts b/test/integration/async-execution.part-4.test.ts
---- a/test/integration/async-execution.part-4.test.ts	2026-12-25 20:42:33.205214760 +0000
-+++ b/test/integration/async-execution.part-4.test.ts	2026-12-25 20:42:34.189238562 +0000
+--- a/test/integration/async-execution.part-4.test.ts	2026-12-30 17:10:41.562939043 +0000
++++ b/test/integration/async-execution.part-4.test.ts	2026-12-30 17:10:42.490961772 +0000
 @@ -153,6 +153,9 @@
  		]);
  		assert.equal(report.samples[2].status.steps[1].turnCount, 1);
@@ -4282,8 +4892,8 @@ diff -ruN -x .git a/test/integration/async-execution.part-4.test.ts b/test/integ
  		assert.doesNotMatch(eventText, /"type":"needs_attention"/);
  		await waitForAsyncResultFile(id);
 diff -ruN -x .git a/test/integration/async-job-tracker.test.ts b/test/integration/async-job-tracker.test.ts
---- a/test/integration/async-job-tracker.test.ts	2026-12-25 20:42:33.205214760 +0000
-+++ b/test/integration/async-job-tracker.test.ts	2026-12-25 20:42:34.189238562 +0000
+--- a/test/integration/async-job-tracker.test.ts	2026-12-30 17:10:41.562939043 +0000
++++ b/test/integration/async-job-tracker.test.ts	2026-12-30 17:10:42.490961772 +0000
 @@ -4,7 +4,7 @@
  import { afterEach, describe, it } from "node:test";
  import { registerExternalJobProvider } from "../../src/api/external-job-provider.ts";
@@ -4345,8 +4955,8 @@ diff -ruN -x .git a/test/integration/async-job-tracker.test.ts b/test/integratio
  	it("coalesces close per-job status refreshes into one widget replacement", async () => {
  		const asyncRoot = createTempDir("pi-async-job-tracker-coalesce-");
 diff -ruN -x .git a/test/integration/intercom-result-delivery.test.ts b/test/integration/intercom-result-delivery.test.ts
---- a/test/integration/intercom-result-delivery.test.ts	2026-12-25 20:42:33.209214857 +0000
-+++ b/test/integration/intercom-result-delivery.test.ts	2026-12-25 20:42:34.189238562 +0000
+--- a/test/integration/intercom-result-delivery.test.ts	2026-12-30 17:10:41.566939141 +0000
++++ b/test/integration/intercom-result-delivery.test.ts	2026-12-30 17:10:42.490961772 +0000
 @@ -12,6 +12,7 @@
  import { waitForSubagents } from "../../src/runs/background/subagent-wait.ts";
  import { createRunFanoutBudget } from "../../src/runs/shared/run-fanout-budget.ts";
@@ -4424,7 +5034,7 @@ diff -ruN -x .git a/test/integration/intercom-result-delivery.test.ts b/test/int
  		const sourceAsyncDir = path.join(ASYNC_DIR, sourceRunId);
 diff -ruN -x .git a/test/unit/caller-owned-runs.test.ts b/test/unit/caller-owned-runs.test.ts
 --- a/test/unit/caller-owned-runs.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/caller-owned-runs.test.ts	2026-12-25 20:42:34.189238562 +0000
++++ b/test/unit/caller-owned-runs.test.ts	2026-12-30 17:10:42.494961870 +0000
 @@ -0,0 +1,444 @@
 +import assert from "node:assert/strict";
 +import { execFileSync } from "node:child_process";
@@ -4871,8 +5481,8 @@ diff -ruN -x .git a/test/unit/caller-owned-runs.test.ts b/test/unit/caller-owned
 +	});
 +});
 diff -ruN -x .git a/test/unit/inspector-authority-policy.test.ts b/test/unit/inspector-authority-policy.test.ts
---- a/test/unit/inspector-authority-policy.test.ts	2026-12-25 20:42:33.273216405 +0000
-+++ b/test/unit/inspector-authority-policy.test.ts	2026-12-25 20:42:34.189238562 +0000
+--- a/test/unit/inspector-authority-policy.test.ts	2026-12-30 17:10:41.618940415 +0000
++++ b/test/unit/inspector-authority-policy.test.ts	2026-12-30 17:10:42.494961870 +0000
 @@ -1,9 +1,12 @@
  import assert from "node:assert/strict";
 +import * as fs from "node:fs";
@@ -4997,8 +5607,8 @@ diff -ruN -x .git a/test/unit/inspector-authority-policy.test.ts b/test/unit/ins
  });
 diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.test.ts
 --- a/test/unit/peer-requests.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/peer-requests.test.ts	2026-12-25 20:42:34.193238659 +0000
-@@ -0,0 +1,1468 @@
++++ b/test/unit/peer-requests.test.ts	2026-12-31 03:05:42.905863485 +0000
+@@ -0,0 +1,1813 @@
 +import assert from "node:assert/strict";
 +import * as fs from "node:fs";
 +import * as os from "node:os";
@@ -5009,6 +5619,7 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +import { createNativeSupervisorChannel, ensureSupervisorChannelDir, resolvePeerChannelDir, sendPeerRequest } from "../../src/intercom/native-supervisor-channel.ts";
 +import { ensureSessionFileWritten, MAX_PEER_PARENT_LINKS, peerSenderLines, verifyPeerSender, type PeerSender } from "../../src/intercom/peer-sender.ts";
 +import { PEER_NOTE_ENTRY_TYPE, PEER_REQUEST_MESSAGE_TYPE, SUPERVISOR_REPLY_ENTRY_TYPE } from "../../src/intercom/supervisor-ui.ts";
++import { removeFileEventually, removeLeftoverFiles, reportDamagedFile } from "../../src/shared/durable-files.ts";
 +import { SUBAGENT_PEER_MESSAGE_EVENT, SUBAGENT_PEER_REPLY_EVENT, SUBAGENT_PEER_REQUEST_EVENT, type SubagentState } from "../../src/shared/types.ts";
 +
 +const cleanup: string[] = [];
@@ -5116,13 +5727,24 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +	const timers = {
 +		setInterval: (callback: () => void) => {
 +			ticks.push(callback);
-+			return { unref: () => {} };
++			return { callback, unref: () => {} };
 +		},
-+		clearInterval: () => {},
++		clearInterval: (handle?: { callback: () => void }) => {
++			const index = handle ? ticks.indexOf(handle.callback) : -1;
++			if (index >= 0) ticks.splice(index, 1);
++		},
 +		setImmediate,
 +		clearImmediate,
 +	};
-+	return { ticks, timers: timers as never, tick: () => { for (const callback of ticks) callback(); } };
++	return { ticks, timers: timers as never, tick: () => { for (const callback of [...ticks]) callback(); } };
++}
++
++/** As in a process that has just started: the memory of the file operations is gone, its timer with it. */
++function forgetFileMemory(): void {
++	const slot = globalThis as unknown as Record<symbol, { leftoverTimer?: ReturnType<typeof setInterval> } | undefined>;
++	const key = Symbol.for("pi-subagents.durable-files.v1");
++	clearInterval(slot[key]?.leftoverTimer);
++	delete slot[key];
 +}
 +
 +function writePeerRequest(input: { to: string; channelOf?: string; sender?: unknown; reason?: "need_decision" | "interview_request" | "progress_update"; extra?: Record<string, unknown> }): { id: string; requestFile: string; replyFile: string } {
@@ -5680,7 +6302,7 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +		events.filter((event) => event.channel === SUBAGENT_PEER_REPLY_EVENT);
 +	const replyTool = (tools: Tool[]) => tools.find((tool) => tool.name === "subagent_supervisor")!;
 +	/** Make `fs[name]` throw `code` for the paths `fails` picks, in every module, until the returned restore runs. */
-+	const failFs = (name: "rmSync" | "linkSync" | "readFileSync" | "openSync", code: string, fails: (file: string) => boolean) => {
++	const failFs = (name: "rmSync" | "linkSync" | "mkdirSync" | "readFileSync" | "openSync" | "readdirSync", code: string, fails: (file: string) => boolean) => {
 +		const object = (fs as unknown as { default: Record<string, (...args: unknown[]) => unknown> }).default;
 +		const original = object[name];
 +		object[name] = (...args: unknown[]) => {
@@ -6183,7 +6805,10 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +
 +			const secondId = ask("Two");
 +			const showSecond = hide(secondId);
-+			assert.deepEqual(asker.channel.peerPending(sessionId), []);
++			const unreadable: Array<{ file: string; error: string }> = [];
++			assert.deepEqual(asker.channel.peerPending(sessionId, unreadable), []);
++			const hidden = path.join(outboxDir, `${secondId}.json`);
++			assert.deepEqual(unreadable, [{ file: hidden, error: `Could not read the pending peer request: ${hidden} (damaged: not JSON)` }]);
 +			showSecond();
 +			await answer(secondId, "B");
 +			clock.tick();
@@ -6254,6 +6879,7 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +			assert.equal(fs.existsSync(path.join(resolvePeerChannelDir(target.sessionId), "replies", `${requestId}.json`)), false, "the receiver removed the marker");
 +			clock.tick();
 +			assert.equal(peerReplies(asker.events).length, 0, "a cancelled question has no event");
++			removeLeftoverFiles();
 +			assert.equal(fs.existsSync(entryFile), false);
 +			assert.deepEqual(asker.channel.peerPending(asker.sessionId), []);
 +		} finally {
@@ -6263,7 +6889,7 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +		}
 +	});
 +
-+	it("ends questions by rename where hard links fail with EISDIR, as on Windows without NTFS", async () => {
++	it("fails to end a question where the file system has no hard links, naming the path, and keeps it pending", async () => {
 +		const dir = tempDir();
 +		const sender = writeSession(dir);
 +		const clock = manualTimers();
@@ -6276,6 +6902,14 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +			const answeredId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "One", ask: { reason: "need_decision" } });
 +			const cancelledId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Two", ask: { reason: "need_decision" } });
 +			target.channel.start();
++			const unsupported = /hard links are not supported by the file system of .*replies.* \(EISDIR\)/;
++			await assert.rejects(replyTool(target.tools).execute("call", { action: "reply", replyTo: answeredId, message: "Done" }), unsupported);
++			assert.throws(() => asker.channel.cancelPeer(asker.sessionId, cancelledId), unsupported);
++			clock.tick();
++			assert.deepEqual(peerReplies(asker.events), []);
++			assert.deepEqual(asker.channel.peerPending(asker.sessionId).map((entry) => entry.requestId), [answeredId, cancelledId]);
++			assert.deepEqual(fs.readdirSync(path.join(channelDir, "replies")), [], "no temporary file stays");
++			restore();
 +			await replyTool(target.tools).execute("call", { action: "reply", replyTo: answeredId, message: "Done" });
 +			assert.equal(asker.channel.cancelPeer(asker.sessionId, cancelledId), "cancelled");
 +			clock.tick();
@@ -6377,7 +7011,7 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +		const entryFile = path.join(resolvePeerChannelDir(asker.sessionId), "outbox", `${requestId}.json`);
 +		let restore = failFs("readFileSync", "EIO", (file) => file === entryFile);
 +		try {
-+			assert.throws(() => asker.channel.cancelPeer(asker.sessionId, requestId), /Failed to read the pending peer request/);
++			assert.throws(() => asker.channel.cancelPeer(asker.sessionId, requestId), (error: Error) => error.message === `Could not read the pending peer request: ${entryFile} (EIO)`);
 +			restore();
 +			restore = () => {};
 +			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "cancelled", "the request was still there to cancel");
@@ -6385,6 +7019,114 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +			restore();
 +			asker.channel.dispose();
 +			target.channel.dispose();
++		}
++	});
++
++	it("keeps a question with a damaged reply until its expiry, whose event names the file", (t) => {
++		const errors = t.mock.method(console, "error", () => {});
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const clock = manualTimers();
++		const asker = receiver({ timers: clock.timers });
++		const to = `session-${randomUUID()}`;
++		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(to));
++		const requestId = asker.channel.askPeer({ to, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
++		const replyFile = path.join(resolvePeerChannelDir(to), "replies", `${requestId}.json`);
++		const entryFile = path.join(resolvePeerChannelDir(asker.sessionId), "outbox", `${requestId}.json`);
++		fs.writeFileSync(replyFile, "{");
++		try {
++			clock.tick();
++			clock.tick();
++			assert.deepEqual(peerReplies(asker.events), []);
++			const damaged = `[pi-subagents] Could not read the peer reply: ${replyFile} (damaged: not JSON)`;
++			assert.deepEqual(errors.mock.calls.map((call) => call.arguments[0]), [damaged], "the rounds log it once");
++			const restore = failFs("readFileSync", "EIO", (file) => file === replyFile);
++			try {
++				clock.tick();
++			} finally {
++				restore();
++			}
++			clock.tick();
++			assert.deepEqual(errors.mock.calls.map((call) => call.arguments[0]), [damaged, `[pi-subagents] Could not read the peer reply: ${replyFile} (EIO)`], "a failure between does not log the damage again");
++			assert.deepEqual(asker.channel.peerPending(asker.sessionId).map((entry) => entry.requestId), [requestId]);
++			assert.throws(() => asker.channel.cancelPeer(asker.sessionId, requestId), /\(damaged: not JSON\)/);
++			const entry = JSON.parse(fs.readFileSync(entryFile, "utf-8")) as Record<string, unknown>;
++			fs.writeFileSync(entryFile, JSON.stringify({ ...entry, expiresAt: Date.now() - 1 }));
++			clock.tick();
++			const [event] = peerReplies(asker.events);
++			assert.deepEqual([event?.data.requestId, event?.data.status, event?.data.message], [requestId, "expired", `The request expired; its reply file is damaged: ${replyFile}`]);
++			assert.deepEqual([fs.existsSync(entryFile), fs.existsSync(replyFile)], [false, true], "only the damaged file stays");
++		} finally {
++			asker.channel.dispose();
++		}
++	});
++
++	it("does not repeat at start the retries and the line of an outbox that keeps failing to be read", async (t) => {
++		const errors = t.mock.method(console, "error", () => {});
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const sessionId = `session-${randomUUID()}`;
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(sessionId), resolvePeerChannelDir(target.sessionId));
++		const outboxDir = path.join(resolvePeerChannelDir(sessionId), "outbox");
++		const asker = receiver({ sessionId, timers: manualTimers().timers });
++		const clock = manualTimers();
++		const reloaded = receiver({ sessionId, timers: clock.timers });
++		let restore = () => {};
++		try {
++			const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: sessionId, message: "Decide", ask: { reason: "need_decision" } });
++			let attempts = 0;
++			restore = failFs("readdirSync", "EIO", (file) => file === outboxDir && ++attempts > 0);
++			asker.channel.dispose();
++			reloaded.channel.start();
++			clock.tick();
++			clock.tick();
++			assert.equal(attempts, 7, "the cleanup of the first pass retries, then the start and each tick try once");
++			assert.deepEqual(errors.mock.calls.map((call) => call.arguments[0]), [`[pi-subagents] Could not read the directory: ${outboxDir} (EIO)`]);
++			restore();
++			restore = () => {};
++			target.channel.start();
++			await replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message: "Done" });
++			clock.tick();
++			assert.deepEqual(peerReplies(reloaded.events).map((event) => [event.data.requestId, event.data.status]), [[requestId, "replied"]]);
++		} finally {
++			restore();
++			asker.channel.dispose();
++			reloaded.channel.dispose();
++			target.channel.dispose();
++		}
++	});
++
++	it("tries a removal that keeps failing once a round and logs it once, then removes the file", (t) => {
++		const errors = t.mock.method(console, "error", () => {});
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const asker = receiver({ timers: manualTimers().timers });
++		const to = `session-${randomUUID()}`;
++		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(to));
++		const requestId = asker.channel.askPeer({ to, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
++		const requestFile = path.join(resolvePeerChannelDir(to), "requests", `${requestId}.json`);
++		let attempts = 0;
++		const fails = (file: string) => file === requestFile && ++attempts > 0;
++		let restore = failFs("rmSync", "EBUSY", fails);
++		try {
++			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "cancelled", "the cancellation stands");
++			assert.equal(attempts, 4, "the cancellation itself retries");
++			removeLeftoverFiles();
++			removeLeftoverFiles();
++			assert.equal(attempts, 6, "a later round tries once");
++			restore();
++			restore = failFs("rmSync", "EACCES", fails);
++			removeLeftoverFiles();
++			assert.equal(attempts, 10, "another code is a new failure with its own retries");
++			assert.deepEqual(errors.mock.calls.map((call) => call.arguments[0]), ["EBUSY", "EACCES"].map((code) => `[pi-subagents] Could not remove the file: ${requestFile} (${code})`));
++			restore();
++			restore = () => {};
++			removeLeftoverFiles();
++			assert.equal(fs.existsSync(requestFile), false);
++		} finally {
++			restore();
++			asker.channel.dispose();
 +		}
 +	});
 +
@@ -6466,11 +7208,224 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +			}
 +		});
 +	}
++
++	it("shares failures, damage, leftovers and their timer with a second copy of the module", async (t) => {
++		forgetFileMemory();
++		const specifier = new URL("../../src/shared/durable-files.ts?copy", import.meta.url).href;
++		const copy = await import(specifier) as typeof import("../../src/shared/durable-files.ts");
++		const errors = t.mock.method(console, "error", () => {});
++		const intervals = t.mock.method(globalThis, "setInterval");
++		const dir = tempDir();
++		const [left, other, broken] = ["left.json", "other.json", "broken.json"].map((name) => path.join(dir, name)) as [string, string, string];
++		fs.writeFileSync(left, "{}");
++		fs.writeFileSync(other, "{}");
++		let restore = failFs("rmSync", "EBUSY", (file) => file === left || file === other);
++		try {
++			removeFileEventually(left);
++			reportDamagedFile("read the file", broken, "not JSON");
++			assert.equal(copy.isLeftoverFile(left), true);
++			copy.removeLeftoverFiles();
++			copy.reportDamagedFile("read the file", broken, "not JSON");
++			copy.removeFileEventually(other);
++			assert.equal(intervals.mock.callCount(), 1, "one timer for the process");
++			assert.deepEqual(errors.mock.calls.map((call) => call.arguments[0]), [
++				`[pi-subagents] Could not remove the file: ${left} (EBUSY)`,
++				`[pi-subagents] Could not read the file: ${broken} (damaged: not JSON)`,
++				`[pi-subagents] Could not remove the file: ${other} (EBUSY)`,
++			]);
++			restore();
++			restore = () => {};
++			copy.removeLeftoverFiles();
++			assert.deepEqual(fs.readdirSync(dir), []);
++		} finally {
++			restore();
++		}
++	});
++
++	it("does not take again an answered question or a delivered message whose file cannot go", async () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const clock = manualTimers();
++		const asker = receiver({ timers: clock.timers });
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
++		const requestsDir = path.join(resolvePeerChannelDir(target.sessionId), "requests");
++		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
++		sendPeerRequest({ to: target.sessionId, senderFile: sender.file, message: "once", delivery: { kind: "message" } });
++		const restore = failFs("rmSync", "EBUSY", (file) => file.startsWith(`${requestsDir}${path.sep}`));
++		let next: ReturnType<typeof receiver> | undefined;
++		try {
++			target.channel.start();
++			await replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message: "Done" });
++			clock.tick();
++			assert.equal(peerReplies(asker.events).length, 1, "the sender took the reply and removed its file");
++			target.channel.dispose();
++			next = receiver({ sessionId: target.sessionId });
++			next.channel.start();
++			assert.deepEqual([next.sent.length, next.events.length, next.channel.pending.size], [0, 0, 0]);
++		} finally {
++			restore();
++			removeLeftoverFiles();
++			asker.channel.dispose();
++			(next ?? target).channel.dispose();
++		}
++	});
++
++	it("keeps the reply while the outbox entry stays, so a restarted process repeats the same event", async () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const clock = manualTimers();
++		const asker = receiver({ timers: clock.timers });
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
++		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
++		const entryFile = path.join(resolvePeerChannelDir(asker.sessionId), "outbox", `${requestId}.json`);
++		const replyFile = path.join(resolvePeerChannelDir(target.sessionId), "replies", `${requestId}.json`);
++		const restore = failFs("rmSync", "EBUSY", (file) => file === entryFile);
++		const again = manualTimers();
++		let restarted: ReturnType<typeof receiver> | undefined;
++		try {
++			target.channel.start();
++			await replyTool(target.tools).execute("call", { action: "reply", replyTo: requestId, message: "Done" });
++			clock.tick();
++			assert.equal(fs.existsSync(replyFile), true, "the reply stays while the entry does");
++			asker.channel.dispose();
++			forgetFileMemory();
++			restore();
++			restarted = receiver({ sessionId: asker.sessionId, timers: again.timers });
++			restarted.channel.start();
++			again.tick();
++			const outcome = (events: typeof asker.events) => peerReplies(events).map((event) => [event.data.status, event.data.message]);
++			assert.deepEqual(outcome(restarted.events), outcome(asker.events));
++			assert.deepEqual(outcome(restarted.events), [["replied", "Done"]]);
++			assert.deepEqual([fs.existsSync(entryFile), fs.existsSync(replyFile)], [false, false]);
++		} finally {
++			restore();
++			target.channel.dispose();
++			(restarted ?? asker).channel.dispose();
++		}
++	});
++
++	it("removes a request under a marker and then the marker without polls", () => {
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const asker = receiver({ timers: manualTimers().timers });
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(target.sessionId));
++		const channelDir = resolvePeerChannelDir(target.sessionId);
++		const requestId = asker.channel.askPeer({ to: target.sessionId, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
++		const requestFile = path.join(channelDir, "requests", `${requestId}.json`);
++		const markerFile = path.join(channelDir, "replies", `${requestId}.json`);
++		let restore = failFs("rmSync", "EACCES", (file) => file === requestFile);
++		try {
++			assert.equal(asker.channel.cancelPeer(asker.sessionId, requestId), "cancelled");
++			// The receiver is another process.
++			forgetFileMemory();
++			target.channel.start();
++			target.channel.dispose();
++			removeLeftoverFiles();
++			assert.deepEqual([fs.existsSync(requestFile), fs.existsSync(markerFile)], [true, true]);
++			restore();
++			restore = () => {};
++			removeLeftoverFiles();
++			assert.deepEqual([fs.existsSync(requestFile), fs.existsSync(markerFile)], [false, false]);
++		} finally {
++			restore();
++			asker.channel.dispose();
++			target.channel.dispose();
++		}
++	});
++
++	it("creates the channel of a peer again when cleanup removes it meanwhile", (t) => {
++		const errors = t.mock.method(console, "error", () => {});
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const to = `session-${randomUUID()}`;
++		const channelDir = resolvePeerChannelDir(to);
++		cleanup.push(channelDir);
++		let failed = false;
++		const restore = failFs("mkdirSync", "ENOENT", (file) => file === path.join(channelDir, "replies") && !failed && (failed = true));
++		try {
++			const requestId = sendPeerRequest({ to, senderFile: sender.file, message: "Hello", delivery: { kind: "message" } });
++			assert.equal(failed, true);
++			assert.deepEqual(fs.readdirSync(path.join(channelDir, "requests")), [`${requestId}.json`]);
++			assert.equal(fs.existsSync(path.join(channelDir, "replies")), true);
++			assert.equal(errors.mock.callCount(), 0);
++		} finally {
++			restore();
++		}
++	});
++
++	it("retries and logs once in one peerPending an outbox or an entry that cannot be read", (t) => {
++		const errors = t.mock.method(console, "error", () => {});
++		const dir = tempDir();
++		const sender = writeSession(dir);
++		const asker = receiver({ timers: manualTimers().timers });
++		const to = `session-${randomUUID()}`;
++		cleanup.push(resolvePeerChannelDir(asker.sessionId), resolvePeerChannelDir(to));
++		const requestId = asker.channel.askPeer({ to, senderFile: sender.file, senderId: asker.sessionId, message: "Decide", ask: { reason: "need_decision" } });
++		const outboxDir = path.join(resolvePeerChannelDir(asker.sessionId), "outbox");
++		const entryFile = path.join(outboxDir, `${requestId}.json`);
++		const lines = () => errors.mock.calls.map((call) => call.arguments[0]);
++		let attempts = 0;
++		let restore = failFs("readdirSync", "EIO", (file) => file === outboxDir && ++attempts > 0);
++		try {
++			assert.throws(() => asker.channel.peerPending(asker.sessionId), /Could not read the directory/);
++			assert.equal(attempts, 5, "one round of retries, then one attempt");
++			assert.deepEqual(lines(), [`[pi-subagents] Could not read the directory: ${outboxDir} (EIO)`]);
++			restore();
++			errors.mock.resetCalls();
++			attempts = 0;
++			restore = failFs("readFileSync", "EIO", (file) => file === entryFile && ++attempts > 0);
++			const unreadable: Array<{ file: string; error: string }> = [];
++			assert.deepEqual(asker.channel.peerPending(asker.sessionId, unreadable), []);
++			assert.deepEqual(unreadable.map((item) => item.file), [entryFile]);
++			assert.equal(attempts, 5);
++			assert.deepEqual(lines(), [`[pi-subagents] Could not read the pending peer request: ${entryFile} (EIO)`]);
++		} finally {
++			restore();
++			asker.channel.dispose();
++		}
++	});
++
++	it("names once the file of a sender with a wrong header, whose messages it drops", (t) => {
++		const errors = t.mock.method(console, "error", () => {});
++		const dir = tempDir();
++		const sender = writeSession(dir, { header: "not json" });
++		const target = receiver();
++		cleanup.push(resolvePeerChannelDir(target.sessionId));
++		const send = () => sendPeerRequest({ to: target.sessionId, senderFile: sender.file, message: "Hello", delivery: { kind: "message" } });
++		try {
++			send();
++			target.channel.start();
++			send();
++			target.channel.hasPendingRequests();
++			assert.equal(target.events.length, 0);
++			assert.deepEqual(fs.readdirSync(path.join(resolvePeerChannelDir(target.sessionId), "requests")), []);
++			const lines = () => errors.mock.calls.map((call) => call.arguments[0]);
++			const line = `[pi-subagents] Could not read the session file header: ${sender.file} (damaged: does not start with a session header)`;
++			assert.deepEqual(lines(), [line]);
++			const broken = fs.readFileSync(sender.file);
++			fs.copyFileSync(writeSession(dir).file, sender.file);
++			send();
++			target.channel.hasPendingRequests();
++			assert.equal(target.events.length, 1);
++			assert.deepEqual(lines(), [line]);
++			fs.writeFileSync(sender.file, broken);
++			send();
++			target.channel.hasPendingRequests();
++			assert.equal(target.events.length, 1);
++			assert.deepEqual(fs.readdirSync(path.join(resolvePeerChannelDir(target.sessionId), "requests")), []);
++			assert.deepEqual(lines(), [line, line]);
++		} finally {
++			target.channel.dispose();
++		}
++	});
 +});
 diff -ruN -x .git a/test/unit/peer-session-address.test.ts b/test/unit/peer-session-address.test.ts
 --- a/test/unit/peer-session-address.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/peer-session-address.test.ts	2026-12-25 23:49:12.915862930 +0000
-@@ -0,0 +1,240 @@
++++ b/test/unit/peer-session-address.test.ts	2026-12-30 18:33:34.644281125 +0000
+@@ -0,0 +1,241 @@
 +import assert from "node:assert/strict";
 +import { spawnSync } from "node:child_process";
 +import { randomUUID } from "node:crypto";
@@ -6562,7 +7517,7 @@ diff -ruN -x .git a/test/unit/peer-session-address.test.ts b/test/unit/peer-sess
 +		assert.equal(readPeerSessionAddress(sessionId), undefined, "an address naming another session is not used");
 +	});
 +
-+	it("logs an address it cannot read and has no address then, but not one that is not JSON", () => {
++	it("logs an address it cannot read or that is damaged and has no address then", () => {
 +		const sessionId = `session-${randomUUID()}`;
 +		const dir = addressDirOf(sessionId);
 +		writePeerSessionAddress(address(sessionId));
@@ -6576,8 +7531,8 @@ diff -ruN -x .git a/test/unit/peer-session-address.test.ts b/test/unit/peer-sess
 +			try {
 +				assert.equal(readPeerSessionAddress(sessionId), undefined, method);
 +				assert.equal(logged.mock.callCount(), 1, `a failing ${method} is logged`);
-+				assert.match(String(logged.mock.calls[0]!.arguments[0]), new RegExp(`address of session ${sessionId}`));
-+				assert.match(String(logged.mock.calls[0]!.arguments[1]), /EIO/);
++				const line = String(logged.mock.calls[0]!.arguments[0]);
++				assert.ok(line.startsWith("[pi-subagents] Could not ") && line.includes(dir) && line.endsWith("(EIO)"), line);
 +			} finally {
 +				logged.mock.restore();
 +				restore();
@@ -6587,8 +7542,9 @@ diff -ruN -x .git a/test/unit/peer-session-address.test.ts b/test/unit/peer-sess
 +		fs.writeFileSync(path.join(dir, addressFiles(dir)[0]!), "{");
 +		const logged = mock.method(console, "error", () => {});
 +		try {
-+			assert.equal(readPeerSessionAddress(sessionId), undefined, "an address that is not JSON is no address");
-+			assert.equal(logged.mock.callCount(), 0, "an address that is not JSON is not a failure");
++			assert.equal(readPeerSessionAddress(sessionId), undefined, "a damaged address is not used");
++			assert.equal(logged.mock.callCount(), 1, "a damaged address is logged");
++			assert.match(String(logged.mock.calls[0]!.arguments[0]), /address-\d+-\d+\.json \(damaged: not JSON\)$/);
 +		} finally {
 +			logged.mock.restore();
 +		}
@@ -6712,8 +7668,8 @@ diff -ruN -x .git a/test/unit/peer-session-address.test.ts b/test/unit/peer-sess
 +	});
 +});
 diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
---- a/test/unit/rpc.test.ts	2026-12-25 20:42:33.289216792 +0000
-+++ b/test/unit/rpc.test.ts	2026-12-25 20:42:34.193238659 +0000
+--- a/test/unit/rpc.test.ts	2026-12-30 17:10:41.634940807 +0000
++++ b/test/unit/rpc.test.ts	2026-12-30 17:10:42.498961968 +0000
 @@ -5,6 +5,7 @@
  import { describe, it } from "node:test";
  import type { AgentToolResult } from "@earendil-works/pi-agent-core";
@@ -6959,7 +7915,7 @@ diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
  
 diff -ruN -x .git a/test/unit/run-activity.test.ts b/test/unit/run-activity.test.ts
 --- a/test/unit/run-activity.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/run-activity.test.ts	2026-12-25 20:42:34.193238659 +0000
++++ b/test/unit/run-activity.test.ts	2026-12-30 17:10:42.498961968 +0000
 @@ -0,0 +1,114 @@
 +import assert from "node:assert/strict";
 +import { describe, it } from "node:test";
@@ -7076,8 +8032,8 @@ diff -ruN -x .git a/test/unit/run-activity.test.ts b/test/unit/run-activity.test
 +  });
 +});
 diff -ruN -x .git a/test/unit/run-status.test.ts b/test/unit/run-status.test.ts
---- a/test/unit/run-status.test.ts	2026-12-25 20:42:33.289216792 +0000
-+++ b/test/unit/run-status.test.ts	2026-12-25 20:42:34.193238659 +0000
+--- a/test/unit/run-status.test.ts	2026-12-30 17:10:41.634940807 +0000
++++ b/test/unit/run-status.test.ts	2026-12-30 17:10:42.502962066 +0000
 @@ -1739,3 +1739,132 @@
  		}
  	});
@@ -7213,7 +8169,7 @@ diff -ruN -x .git a/test/unit/run-status.test.ts b/test/unit/run-status.test.ts
 +});
 diff -ruN -x .git a/test/unit/runner-cache-tokens.test.ts b/test/unit/runner-cache-tokens.test.ts
 --- a/test/unit/runner-cache-tokens.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/runner-cache-tokens.test.ts	2026-12-25 20:42:34.197238755 +0000
++++ b/test/unit/runner-cache-tokens.test.ts	2026-12-30 17:10:42.502962066 +0000
 @@ -0,0 +1,166 @@
 +import assert from "node:assert/strict";
 +import * as fs from "node:fs";
@@ -7382,8 +8338,8 @@ diff -ruN -x .git a/test/unit/runner-cache-tokens.test.ts b/test/unit/runner-cac
 +  });
 +});
 diff -ruN -x .git a/test/unit/schemas.test.ts b/test/unit/schemas.test.ts
---- a/test/unit/schemas.test.ts	2026-12-25 20:42:33.293216889 +0000
-+++ b/test/unit/schemas.test.ts	2026-12-25 20:42:34.197238755 +0000
+--- a/test/unit/schemas.test.ts	2026-12-30 17:10:41.638940905 +0000
++++ b/test/unit/schemas.test.ts	2026-12-30 17:10:42.502962066 +0000
 @@ -379,7 +379,7 @@
  		const viewSchema = SubagentParams?.properties?.view;
  		assert.ok(viewSchema, "view schema should exist");
@@ -7418,7 +8374,7 @@ diff -ruN -x .git a/test/unit/schemas.test.ts b/test/unit/schemas.test.ts
  		assert.equal(serialized.split("Evidence policy;").length - 1, 1);
 diff -ruN -x .git a/test/unit/session-turns.test.ts b/test/unit/session-turns.test.ts
 --- a/test/unit/session-turns.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/session-turns.test.ts	2026-12-25 20:42:34.197238755 +0000
++++ b/test/unit/session-turns.test.ts	2026-12-30 17:10:42.502962066 +0000
 @@ -0,0 +1,424 @@
 +import assert from "node:assert/strict";
 +import * as fs from "node:fs";
@@ -7845,8 +8801,8 @@ diff -ruN -x .git a/test/unit/session-turns.test.ts b/test/unit/session-turns.te
 +  });
 +});
 diff -ruN -x .git a/test/unit/supervisor-ui.test.ts b/test/unit/supervisor-ui.test.ts
---- a/test/unit/supervisor-ui.test.ts	2026-12-25 20:42:33.301217082 +0000
-+++ b/test/unit/supervisor-ui.test.ts	2026-12-25 20:42:34.197238755 +0000
+--- a/test/unit/supervisor-ui.test.ts	2026-12-30 17:10:41.646941100 +0000
++++ b/test/unit/supervisor-ui.test.ts	2026-12-30 17:10:42.502962066 +0000
 @@ -134,4 +134,44 @@
  		assert.match(text, /END_INTERVIEW/);
  		assert.doesNotMatch(text, /\[truncated\]/);
@@ -7893,8 +8849,8 @@ diff -ruN -x .git a/test/unit/supervisor-ui.test.ts b/test/unit/supervisor-ui.te
 +	});
  });
 diff -ruN -x .git a/test/unit/web-peer-open.test.ts b/test/unit/web-peer-open.test.ts
---- a/test/unit/web-peer-open.test.ts	2026-12-25 20:42:34.105236530 +0000
-+++ b/test/unit/web-peer-open.test.ts	2026-12-25 20:42:34.197238755 +0000
+--- a/test/unit/web-peer-open.test.ts	2026-12-30 17:10:42.370958833 +0000
++++ b/test/unit/web-peer-open.test.ts	2026-12-30 17:10:42.502962066 +0000
 @@ -112,7 +112,7 @@
      let persisted = 0;
      const persist = () => {
