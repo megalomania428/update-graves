@@ -1,7 +1,7 @@
 diff -ruN -x .git a/duplicacy/duplicacy_rclone.go b/duplicacy/duplicacy_rclone.go
 --- a/duplicacy/duplicacy_rclone.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/duplicacy/duplicacy_rclone.go	2026-12-29 17:21:41.238255492 +0000
-@@ -0,0 +1,64 @@
++++ b/duplicacy/duplicacy_rclone.go	2026-12-30 17:45:37.554638038 +0000
+@@ -0,0 +1,66 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
 +// Commercial use requires per-user licenses available from https://duplicacy.com
@@ -19,11 +19,13 @@ diff -ruN -x .git a/duplicacy/duplicacy_rclone.go b/duplicacy/duplicacy_rclone.g
 +	"github.com/gilbertchen/duplicacy/src"
 +)
 +
-+// init sends the records of rclone to the log of Duplicacy and turns off the signal handler of rclone,
-+// which would exit the process before the handler of main() saves the incomplete snapshot.
++// init sends the records of rclone to the log, makes the library save the renewed tokens and turns off the
++// signal handler of rclone, which would exit the process before the handler of main() saves the incomplete
++// snapshot.
 +func init() {
 +	fs.SetLogger(rcloneLogHandler{})
 +	atexit.IgnoreSignals()
++	duplicacy.RcloneOptionFunction = duplicacy.SaveRcloneToken
 +	// With these flags some backends, like chunker, skip a write and report success
 +	config := fs.GetConfig(context.Background())
 +	config.DryRun, config.Interactive = false, false
@@ -68,8 +70,8 @@ diff -ruN -x .git a/duplicacy/duplicacy_rclone.go b/duplicacy/duplicacy_rclone.g
 +func (handler rcloneLogHandler) WithGroup(name string) slog.Handler { return handler }
 diff -ruN -x .git a/duplicacy/duplicacy_rclone_test.go b/duplicacy/duplicacy_rclone_test.go
 --- a/duplicacy/duplicacy_rclone_test.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/duplicacy/duplicacy_rclone_test.go	2026-12-29 17:21:41.238255492 +0000
-@@ -0,0 +1,71 @@
++++ b/duplicacy/duplicacy_rclone_test.go	2026-12-30 17:45:37.618639620 +0000
+@@ -0,0 +1,76 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
 +// Commercial use requires per-user licenses available from https://duplicacy.com
@@ -131,7 +133,7 @@ diff -ruN -x .git a/duplicacy/duplicacy_rclone_test.go b/duplicacy/duplicacy_rcl
 +	}
 +}
 +
-+// TestRcloneInit_Rclone checks that the CLI imports the backends of rclone.
++// TestRcloneInit_Rclone checks that the CLI imports the backends of rclone and saves the renewed tokens.
 +func TestRcloneInit_Rclone(t *testing.T) {
 +	t.Run("backends", func(t *testing.T) {
 +		for _, name := range []string{"local", "s3", "sftp", "drive", "onedrive"} {
@@ -140,10 +142,15 @@ diff -ruN -x .git a/duplicacy/duplicacy_rclone_test.go b/duplicacy/duplicacy_rcl
 +			}
 +		}
 +	})
++	t.Run("renewed tokens", func(t *testing.T) {
++		if duplicacy.RcloneOptionFunction == nil {
++			t.Errorf("RcloneOptionFunction is nil after the init() of the CLI")
++		}
++	})
 +}
 diff -ruN -x .git a/duplicacy/duplicacy_rclone_unix_test.go b/duplicacy/duplicacy_rclone_unix_test.go
 --- a/duplicacy/duplicacy_rclone_unix_test.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/duplicacy/duplicacy_rclone_unix_test.go	2026-12-29 17:21:41.238255492 +0000
++++ b/duplicacy/duplicacy_rclone_unix_test.go	2026-12-30 15:10:42.155249083 +0000
 @@ -0,0 +1,117 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
@@ -262,9 +269,21 @@ diff -ruN -x .git a/duplicacy/duplicacy_rclone_unix_test.go b/duplicacy/duplicac
 +		})
 +	}
 +}
+diff -ruN -x .git a/src/duplicacy_backupmanager.go b/src/duplicacy_backupmanager.go
+--- a/src/duplicacy_backupmanager.go	2026-12-30 15:10:42.063246885 +0000
++++ b/src/duplicacy_backupmanager.go	2026-12-31 05:10:47.133706259 +0000
+@@ -820,7 +820,7 @@
+ 	LOG_DEBUG("RESTORE_PARAMETERS", "top: %s, revision: %d, in-place: %t, quick: %t, delete: %t",
+ 		top, revision, inPlace, quickMode, deleteMode)
+ 
+-	if !strings.HasPrefix(GetDuplicacyPreferencePath(), top) {
++	if !strings.HasPrefix(GetDuplicacyPreferencePath(), absolutePath(top)) {
+ 		LOG_INFO("RESTORE_INPLACE", "Forcing in-place mode with a non-default preference path")
+ 		inPlace = true
+ 	}
 diff -ruN -x .git a/src/duplicacy_chunkoperator.go b/src/duplicacy_chunkoperator.go
---- a/src/duplicacy_chunkoperator.go	2026-12-29 17:21:41.146253182 +0000
-+++ b/src/duplicacy_chunkoperator.go	2026-12-29 17:21:41.238255492 +0000
+--- a/src/duplicacy_chunkoperator.go	2026-12-30 15:10:42.051246599 +0000
++++ b/src/duplicacy_chunkoperator.go	2026-12-30 15:10:42.155249083 +0000
 @@ -5,6 +5,7 @@
  package duplicacy
  
@@ -283,9 +302,9 @@ diff -ruN -x .git a/src/duplicacy_chunkoperator.go b/src/duplicacy_chunkoperator
  				chunk.Reset(false)
  				chunk.isMetadata = task.isMetadata
 diff -ruN -x .git a/src/duplicacy_embedding_test.go b/src/duplicacy_embedding_test.go
---- a/src/duplicacy_embedding_test.go	2026-12-29 17:21:41.166253684 +0000
-+++ b/src/duplicacy_embedding_test.go	2026-12-29 20:17:57.666150970 +0000
-@@ -326,12 +326,58 @@
+--- a/src/duplicacy_embedding_test.go	2026-12-30 15:10:42.075247172 +0000
++++ b/src/duplicacy_embedding_test.go	2026-12-30 17:45:37.262630823 +0000
+@@ -326,12 +326,65 @@
  // that an entry without an error leaves the error of the Exception nil.  It also checks
  // that with RunInBackground an SFTP storage logs in with the password of the preference.
  func TestCreateStorage(t *testing.T) {
@@ -329,6 +348,13 @@ diff -ruN -x .git a/src/duplicacy_embedding_test.go b/src/duplicacy_embedding_te
 +			t.Errorf("ReadDir() of the parent = %v, %v, want only %s", entries, err, localDir)
 +		}
 +	}
++	checkFossilDirectory := func(want bool) func(t *testing.T, storage Storage) {
++		return func(t *testing.T, storage Storage) {
++			if got := storage.(*RcloneStorage).FossilDirectory; got != want {
++				t.Errorf("FossilDirectory = %t, want %t", got, want)
++			}
++		}
++	}
 +	// checkText returns a check that the error has the text want but not the text hidden, unless empty
 +	checkText := func(want string, hidden string) func(url string, err error) string {
 +		return func(url string, err error) string {
@@ -344,7 +370,7 @@ diff -ruN -x .git a/src/duplicacy_embedding_test.go b/src/duplicacy_embedding_te
  	type args struct {
  		preference    Preference
  		resetPassword bool
-@@ -439,6 +485,53 @@
+@@ -439,6 +492,84 @@
  			},
  		},
  		{
@@ -387,6 +413,37 @@ diff -ruN -x .git a/src/duplicacy_embedding_test.go b/src/duplicacy_embedding_te
 +			check:       checkText("control character", ""),
 +		},
 +		{
++			name:         "rclone without fossil_dir",
++			args:         args{preference: Preference{Name: "default"}, threads: 1},
++			url:          func(t *testing.T) string { return "rclone://memory/" },
++			checkStorage: checkFossilDirectory(false),
++		},
++		{
++			name: "rclone with fossil_dir",
++			args: args{preference: Preference{Name: "offsite", Keys: map[string]string{"fossil_dir": "true"}},
++				threads: 1},
++			url:          func(t *testing.T) string { return "rclone://memory/" },
++			checkStorage: checkFossilDirectory(true),
++		},
++		{
++			name: "rclone with false in the environment over fossil_dir",
++			args: args{preference: Preference{Name: "offsite", Keys: map[string]string{"fossil_dir": "true"}},
++				threads: 1},
++			url: func(t *testing.T) string {
++				t.Setenv("DUPLICACY_OFFSITE_FOSSIL_DIR", "false")
++				return "rclone://memory/"
++			},
++			checkStorage: checkFossilDirectory(false),
++		},
++		{
++			name: "rclone with a wrong fossil_dir",
++			args: args{preference: Preference{Name: "default", Keys: map[string]string{"fossil_dir": "fossils"}},
++				threads: 1},
++			url:         func(t *testing.T) string { return "rclone://memory/" },
++			wantMessage: "Failed to load the rclone storage at %s: ",
++			check:       checkText("fossil_dir", ""),
++		},
++		{
 +			name: "rclone with a wrong value of an option",
 +			args: args{preference: Preference{Name: "default",
 +				Keys: map[string]string{"rclone_copy_links": "SECRETVALUE"}}, threads: 1},
@@ -398,7 +455,7 @@ diff -ruN -x .git a/src/duplicacy_embedding_test.go b/src/duplicacy_embedding_te
  			name: "unrecognizable URL",
  			args: args{preference: Preference{Name: "default"}, threads: 1},
  			url: func(t *testing.T) string {
-@@ -456,6 +549,7 @@
+@@ -456,6 +587,7 @@
  	for _, tt := range tests {
  		t.Run(tt.name, func(t *testing.T) {
  			saveWorkerErrorsGlobals(t)
@@ -406,16 +463,17 @@ diff -ruN -x .git a/src/duplicacy_embedding_test.go b/src/duplicacy_embedding_te
  			savedRunInBackground := RunInBackground
  			t.Cleanup(func() {
  				RunInBackground = savedRunInBackground
-@@ -498,6 +592,19 @@
+@@ -498,6 +630,20 @@
  	}
  }
  
-+// unsetRcloneTestOptions unsets for a test the variables of the rclone options that the
-+// environment of the developer has.
++// unsetRcloneTestOptions unsets for a test the variables of the rclone options and of
++// fossil_dir that the environment of the developer has.
 +func unsetRcloneTestOptions(t *testing.T) {
 +	for _, variable := range os.Environ() {
 +		name, _, _ := strings.Cut(variable, "=")
-+		if strings.HasPrefix(name, "DUPLICACY_") && strings.Contains(name, "RCLONE_") {
++		if strings.HasPrefix(name, "DUPLICACY_") && (strings.Contains(name, "RCLONE_") ||
++			strings.HasSuffix(name, "FOSSIL_DIR")) {
 +			// t.Setenv restores the variable after the test; the variable must be absent
 +			t.Setenv(name, "")
 +			os.Unsetenv(name)
@@ -426,10 +484,245 @@ diff -ruN -x .git a/src/duplicacy_embedding_test.go b/src/duplicacy_embedding_te
  // TestDownloadConfig checks that DownloadConfig returns an error of the storage itself, so
  // that errors.Is finds it, and that the errors of a wrong password, a corrupt config and an
  // invalid RSA public key wrap the errors that they are made of, with the text as before.
+diff -ruN -x .git a/src/duplicacy_keyring.go b/src/duplicacy_keyring.go
+--- a/src/duplicacy_keyring.go	2026-12-30 15:10:42.075247172 +0000
++++ b/src/duplicacy_keyring.go	2026-12-31 06:39:06.743296320 +0000
+@@ -47,12 +47,27 @@
+ 	return value
+ }
+ 
+-func keyringSet(key string, value string) {
++// Only Windows has a keyring file, so the functions that take one ignore it here.
++func currentKeyringFile() string {
++	return ""
++}
++
++func keyringGetFrom(_ string, key string) string {
++	return keyringGet(key)
++}
++
++func keyringSetIn(_ string, key string, value string) bool {
++	return keyringSet(key, value)
++}
++
++// keyringSet tells whether the value has been stored.
++func keyringSet(key string, value string) bool {
+ 	if KeyringSet == nil {
+-		return
++		return false
+ 	}
+ 	err := KeyringSet(key, value)
+ 	if err != nil {
+ 		LOG_DEBUG("KEYRING_GET", "Failed to store the value to the keyring: %v", err)
+ 	}
++	return err == nil
+ }
+diff -ruN -x .git a/src/duplicacy_keyring_windows.go b/src/duplicacy_keyring_windows.go
+--- a/src/duplicacy_keyring_windows.go	2026-12-30 15:10:41.827241248 +0000
++++ b/src/duplicacy_keyring_windows.go	2026-12-31 06:39:06.739296224 +0000
+@@ -7,6 +7,7 @@
+ import (
+ 	"encoding/json"
+ 	"io/ioutil"
++	"os"
+ 	"syscall"
+ 	"unsafe"
+ )
+@@ -28,7 +29,12 @@
+ }
+ 
+ func SetKeyringFile(path string) {
+-	keyringFile = path
++	// A token source keeps the file, also when the working directory changes
++	keyringFile = absolutePath(path)
++}
++
++func currentKeyringFile() string {
++	return keyringFile
+ }
+ 
+ func keyringEncrypt(value []byte) ([]byte, error) {
+@@ -81,6 +87,10 @@
+ }
+ 
+ func keyringGet(key string) (value string) {
++	return keyringGetFrom(keyringFile, key)
++}
++
++func keyringGetFrom(keyringFile string, key string) (value string) {
+ 	if keyringFile == "" {
+ 		LOG_DEBUG("KEYRING_NOT_INITIALIZED", "Keyring file not set")
+ 		return ""
+@@ -115,6 +125,10 @@
+ }
+ 
+ func keyringSet(key string, value string) bool {
++	return keyringSetIn(keyringFile, key, value)
++}
++
++func keyringSetIn(keyringFile string, key string, value string) bool {
+ 	if value == "" {
+ 		return false
+ 	}
+@@ -125,12 +139,33 @@
+ 
+ 	keyring := make(map[string][]byte)
+ 
+-	description, err := ioutil.ReadFile(keyringFile)
+-	if err == nil {
++	// A symbolic link stays: the target of an existing file is replaced
++	file := keyringFile
++	var description []byte
++	fileInfo, err := os.Stat(keyringFile)
++	exists := err == nil
++	if exists {
++		if file, err = resolveLinks(keyringFile); err != nil {
++			LOG_DEBUG("KEYRING_READ", "Keyring file not resolved: %v", err)
++			return false
++		}
++		description, err = ioutil.ReadFile(file)
++	}
++	// An empty file has no values to lose
++	if err == nil && len(description) > 0 {
+ 		err = json.Unmarshal(description, &keyring)
+ 		if err != nil {
+ 			LOG_DEBUG("KEYRING_PARSE", "Failed to parse the keyring storage file %s: %v", keyringFile, err)
++			return false
+ 		}
++	} else if err != nil && !os.IsNotExist(err) {
++		// Replacing the file would drop the other values
++		LOG_DEBUG("KEYRING_READ", "Keyring file not read: %v", err)
++		return false
++	}
++	// The content null makes the map nil
++	if keyring == nil {
++		keyring = make(map[string][]byte)
+ 	}
+ 
+ 	if value == "" {
+@@ -160,7 +195,12 @@
+ 		return false
+ 	}
+ 
+-	err = ioutil.WriteFile(keyringFile, description, 0600)
++	if exists {
++		err = replaceFile(file, fileInfo, description)
++	} else {
++		// Nothing to lose, and a link without a target stays
++		err = ioutil.WriteFile(keyringFile, description, 0600)
++	}
+ 	if err != nil {
+ 		LOG_DEBUG("KEYRING_WRITE", "Failed to save the keyring storage to file %s: %v", keyringFile, err)
+ 		return false
+diff -ruN -x .git a/src/duplicacy_preference.go b/src/duplicacy_preference.go
+--- a/src/duplicacy_preference.go	2026-12-30 15:10:41.831241344 +0000
++++ b/src/duplicacy_preference.go	2026-12-31 06:39:06.727295934 +0000
+@@ -9,6 +9,7 @@
+ 	"io/ioutil"
+ 	"os"
+ 	"path"
++	"path/filepath"
+ 	"reflect"
+ 	"strings"
+ )
+@@ -27,14 +28,31 @@
+ 	Keys              map[string]string `json:"keys"`
+ 	FiltersFile       string            `json:"filters"`
+ 	ExcludeByAttribute bool             `json:"exclude_by_attribute"`
++	// preferencePath is the directory that the preference has been loaded from, so that a
++	// renewed token goes back there; empty for one that the program has built.
++	preferencePath string
+ }
+ 
+ var preferencePath string
+ var Preferences []Preference
+ 
++// absolutePath keeps a relative preference path in its repository when the working directory
++// changes, so that a later write can't reach another one.
++func absolutePath(preferencePath string) string {
++	// Abs would give the working directory for an empty path
++	if preferencePath == "" || filepath.IsAbs(preferencePath) {
++		return preferencePath
++	}
++	absolute, err := filepath.Abs(preferencePath)
++	if err != nil {
++		return preferencePath
++	}
++	return absolute
++}
++
+ func LoadPreferences(repository string) bool {
+ 
+-	preferencePath = path.Join(repository, DUPLICACY_DIRECTORY)
++	preferencePath = absolutePath(path.Join(repository, DUPLICACY_DIRECTORY))
+ 
+ 	stat, err := os.Stat(preferencePath)
+ 	if err != nil {
+@@ -58,20 +76,30 @@
+ 			LOG_ERROR("PREFERENCE_PATH", "The preference path %s is not a directory", realPreferencePath)
+ 		}
+ 
+-		preferencePath = realPreferencePath
++		preferencePath = absolutePath(realPreferencePath)
+ 	}
+ 
++	// The lock keeps a token renewal from slipping in between the read and the assignment
++	rcloneTokens.Lock()
++	defer rcloneTokens.Unlock()
++
+ 	description, err := ioutil.ReadFile(path.Join(preferencePath, "preferences"))
+ 	if err != nil {
+ 		LOG_ERROR("PREFERENCE_OPEN", "Failed to read the preference file from repository %s: %v", repository, err)
+ 		return false
+ 	}
+ 
+-	err = json.Unmarshal(description, &Preferences)
++	// Unmarshal would merge the keys and other fields into those of the previous Preferences
++	var preferences []Preference
++	err = json.Unmarshal(description, &preferences)
+ 	if err != nil {
+ 		LOG_ERROR("PREFERENCE_PARSE", "Failed to parse the preference file for repository %s: %v", repository, err)
+ 		return false
+ 	}
++	for i := range preferences {
++		preferences[i].preferencePath = preferencePath
++	}
++	Preferences = preferences
+ 
+ 	if len(Preferences) == 0 {
+ 		LOG_ERROR("PREFERENCE_NONE", "No preference found in the preference file")
+@@ -99,10 +127,13 @@
+ // Normally 'preferencePath' is set in LoadPreferences; however, if LoadPreferences is not called, this function
+ // provide another change to set 'preferencePath'
+ func SetDuplicacyPreferencePath(p string) {
+-	preferencePath = p
++	preferencePath = absolutePath(p)
+ }
+ 
+ func SavePreferences() bool {
++	rcloneTokens.Lock()
++	defer rcloneTokens.Unlock()
++	keepSavedRcloneTokens()
+ 	description, err := json.MarshalIndent(Preferences, "", "    ")
+ 	if err != nil {
+ 		LOG_ERROR("PREFERENCE_MARSHAL", "Failed to marshal the repository preferences: %v", err)
+@@ -130,5 +161,11 @@
+ }
+ 
+ func (preference *Preference) Equal(other *Preference) bool {
+-	return reflect.DeepEqual(preference, other)
++	if preference == nil || other == nil {
++		return preference == other
++	}
++	// The directory tells where a preference has been read, not what it sets
++	first, second := *preference, *other
++	first.preferencePath, second.preferencePath = "", ""
++	return reflect.DeepEqual(first, second)
+ }
 diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 --- a/src/duplicacy_rclone_test.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_rclone_test.go	2026-12-29 20:17:57.686151455 +0000
-@@ -0,0 +1,1936 @@
++++ b/src/duplicacy_rclone_test.go	2026-12-30 17:45:37.346632899 +0000
+@@ -0,0 +1,2112 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
 +// Commercial use requires per-user licenses available from https://duplicacy.com
@@ -444,6 +737,7 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +	"io"
 +	"os"
 +	"os/exec"
++	"path"
 +	"path/filepath"
 +	"reflect"
 +	"regexp"
@@ -1805,17 +2099,17 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +	return repository.manager.Backup(repository.dir, false, 2, "test", false, false, 0, false, 65536, 1024)
 +}
 +
-+func (repository *rcloneTestRepository) prune(revisions []int) bool {
-+	return repository.manager.SnapshotManager.PruneSnapshots("host1", "host1", revisions, nil, nil, false, false,
-+		nil, false, false, false, 2)
++func (repository *rcloneTestRepository) prune(revisions []int, exhaustive bool, exclusive bool) bool {
++	return repository.manager.SnapshotManager.PruneSnapshots("host1", "host1", revisions, nil, nil, exhaustive,
++		exclusive, nil, false, false, false, 2)
 +}
 +
-+// countFiles returns the number of the files of the storage with the extension.
-+func (repository *rcloneTestRepository) countFiles(extension string) int {
++// countFiles returns the number of the files of the storage that match the expression.
++func (repository *rcloneTestRepository) countFiles(expression string) int {
 +	repository.t.Helper()
 +	count := 0
 +	for name := range rcloneTestContents(repository.t, repository.storage) {
-+		if strings.HasSuffix(name, extension) {
++		if regexp.MustCompile(expression).MatchString(name) {
 +			count++
 +		}
 +	}
@@ -1824,7 +2118,22 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +
 +// TestBackupCycle_Rclone backs up, prunes with fossils, checks and restores through the library on local.
 +func TestBackupCycle_Rclone(t *testing.T) {
++	for _, fossilDirectory := range []bool{false, true} {
++		for _, exhaustive := range []bool{false, true} {
++			t.Run(fmt.Sprintf("fossil directory %t, exhaustive %t", fossilDirectory, exhaustive), func(t *testing.T) {
++				runRcloneTestCycle(t, fossilDirectory, exhaustive)
++			})
++		}
++	}
++}
++
++func runRcloneTestCycle(t *testing.T, fossilDirectory bool, exhaustive bool) {
 +	repository := newRcloneTestRepository(t, "local")
++	repository.storage.FossilDirectory = fossilDirectory
++	fossils, others := `^(chunks|metadata)/.*\.fsl$`, `^(metadata-)?fossils/`
++	if fossilDirectory {
++		fossils, others = others, fossils
++	}
 +	file1 := filepath.Join(repository.dir, "file1")
 +	original, err := os.ReadFile(file1)
 +	if err != nil {
@@ -1834,9 +2143,10 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +	createRandomFile(file1, 1000000)
 +	repository.expect("backup 2", repository.backup)
 +
-+	repository.expect("prune of the revision 1", func() bool { return repository.prune([]int{1}) })
-+	if repository.countFiles(".fsl") == 0 {
-+		t.Fatalf("the prune has left no fossil")
++	repository.expect("prune of the revision 1", func() bool { return repository.prune([]int{1}, exhaustive, false) })
++	if repository.countFiles(fossils) == 0 || repository.countFiles(others) != 0 {
++		t.Fatalf("the prune has left %d fossils that match %s and %d that match %s, want only the first ones",
++			repository.countFiles(fossils), fossils, repository.countFiles(others), others)
 +	}
 +
 +	// The backup 3 must end in a later second than the fossil collection. It uses the chunks of the
@@ -1846,14 +2156,14 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +		t.Fatal(err)
 +	}
 +	repository.expect("backup 3", repository.backup)
-+	outcome := runWorkerErrorsOperation(t, func() bool { return repository.prune(nil) })
++	outcome := runWorkerErrorsOperation(t, func() bool { return repository.prune(nil, exhaustive, false) })
 +	if outcome.recovered != nil {
 +		t.Fatalf("the prune of the fossils failed: %#v", outcome.recovered)
 +	}
-+	if count := repository.countFiles(".fsl"); count != 0 {
++	if count := repository.countFiles(fossils); count != 0 {
 +		t.Errorf("%d fossils are left, want none", count)
 +	}
-+	if count := repository.countFiles(".tmp"); count != 0 {
++	if count := repository.countFiles(`\.tmp$`); count != 0 {
 +		t.Errorf("%d temporary files are left, want none", count)
 +	}
 +
@@ -1888,9 +2198,9 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +		{name: "upload of a chunk", fault: "Put", logID: "UPLOAD_CHUNK",
 +			run: func(repository *rcloneTestRepository) bool { return repository.backup() }},
 +		{name: "fossilizing", fault: "Move", logID: "CHUNK_DELETE",
-+			run: func(repository *rcloneTestRepository) bool { return repository.prune([]int{1}) }},
++			run: func(repository *rcloneTestRepository) bool { return repository.prune([]int{1}, false, false) }},
 +		{name: "deletion of a revision", fault: "Remove", logID: "SNAPSHOT_DELETE",
-+			run: func(repository *rcloneTestRepository) bool { return repository.prune([]int{1}) }},
++			run: func(repository *rcloneTestRepository) bool { return repository.prune([]int{1}, false, false) }},
 +	}
 +	for _, tt := range tests {
 +		t.Run(tt.name, func(t *testing.T) {
@@ -1972,6 +2282,165 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +			if cause := outcome.recovered.(Exception).Unwrap(); !tt.check(cause) {
 +				t.Errorf("Exception.Err = %v, want the error of rclone in it", cause)
 +			}
++		})
++	}
++}
++
++func TestRcloneStorage_FossilDirectory(t *testing.T) {
++	tests := []struct {
++		name    string
++		backend string
++		chunk   string
++		fossil  string // The physical path
++		// moveErr is the error of the first Move
++		moveErr error
++	}{
++		{name: "chunk", backend: "memory", chunk: "chunks/ab/cdef", fossil: "fossils/ab/cdef"},
++		{name: "chunk", backend: "local", chunk: "chunks/ab/cdef", fossil: "fossils/ab/cdef"},
++		{name: "chunk without subdirectories", backend: "local", chunk: "chunks/abcdef", fossil: "fossils/abcdef"},
++		{name: "chunk in two subdirectories", backend: "local", chunk: "chunks/01/23/45", fossil: "fossils/01/23/45"},
++		{name: "metadata", backend: "memory", chunk: "metadata/01/23", fossil: "metadata-fossils/01/23"},
++		{name: "metadata", backend: "local", chunk: "metadata/01/23", fossil: "metadata-fossils/01/23"},
++		{name: "chunk by download and upload", backend: "duplicacytestlocal", chunk: "chunks/ab/cdef",
++			fossil: "fossils/ab/cdef", moveErr: fs.ErrorCantMove},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name+" on "+tt.backend, func(t *testing.T) {
++			storage := newRcloneTestStorage(t, tt.backend)
++			storage.FossilDirectory = true
++			content := []byte("the chunk")
++			sibling := path.Join(path.Dir(tt.chunk), "ffff")
++			for _, file := range []string{tt.chunk, sibling} {
++				if err := storage.UploadFile(0, file, content); err != nil {
++					t.Fatal(err)
++				}
++			}
++			// list walks the directories as ListAllFiles does and fails on an entry listed twice
++			list := func() map[string]int64 {
++				files := map[string]int64{}
++				directories := []string{strings.SplitAfter(tt.chunk, "/")[0]}
++				for len(directories) > 0 {
++					dir := directories[0]
++					directories = directories[1:]
++					names, sizes, err := storage.ListFiles(0, dir)
++					if err != nil {
++						t.Fatal(err)
++					}
++					for i, name := range names {
++						if _, found := files[dir+name]; found {
++							t.Errorf("ListFiles(%s) gives %s twice", dir, name)
++						}
++						files[dir+name] = sizes[i]
++						if strings.HasSuffix(name, "/") {
++							directories = append(directories, dir+name)
++						}
++					}
++				}
++				return files
++			}
++			expect := func(state string, physical string, logical string, missing string) {
++				t.Helper()
++				if _, found := rcloneTestContents(t, storage)[physical]; !found {
++					t.Errorf("%s: no file %s in the file system", state, physical)
++				}
++				files := list()
++				if size, found := files[logical]; !found || size != int64(len(content)) {
++					t.Errorf("%s: ListFiles() gives %s = %v, %d, want the size %d", state, logical, found, size,
++						len(content))
++				}
++				if _, found := files[missing]; found {
++					t.Errorf("%s: ListFiles() gives %s", state, missing)
++				}
++				if exist, isDir, size, err := storage.GetFileInfo(0, logical); err != nil || !exist || isDir ||
++					size != int64(len(content)) {
++					t.Errorf("%s: GetFileInfo(%s) = %v, %v, %d, %v", state, logical, exist, isDir, size, err)
++				}
++				if exist, _, _, err := storage.GetFileInfo(0, missing); err != nil || exist {
++					t.Errorf("%s: GetFileInfo(%s) = %v, %v, want no file", state, missing, exist, err)
++				}
++				chunk := CreateChunk(CreateConfig(), true)
++				chunk.Reset(false)
++				if err := storage.DownloadFile(0, logical, chunk); err != nil || !bytes.Equal(chunk.GetBytes(), content) {
++					t.Errorf("%s: DownloadFile(%s) = %v, read %q", state, logical, err, chunk.GetBytes())
++				}
++			}
++			fossil := tt.chunk + ".fsl"
++			resetRcloneTestRecord()
++			if tt.moveErr != nil {
++				setRcloneTestFaults(t, map[string]error{"MoveOnce": tt.moveErr}, false)
++			}
++			if err := storage.MoveFile(0, tt.chunk, fossil); err != nil {
++				t.Fatal(err)
++			}
++			if tt.moveErr != nil {
++				// Prune must see the file that an interrupted upload leaves as a temporary one
++				puts := rcloneTestRecord.puts
++				if len(puts) != 1 || !regexp.MustCompile("^"+fossil+`\.[a-z]{8}\.tmp$`).MatchString(puts[0]) {
++					t.Errorf("the backend got the files %v, want one temporary next to the chunk", puts)
++				}
++			}
++			expect("fossil", tt.fossil, fossil, tt.chunk)
++			// The subdirectory exists only among the fossils now
++			if err := storage.DeleteFile(0, sibling); err != nil {
++				t.Fatal(err)
++			}
++			expect("fossil alone", tt.fossil, fossil, tt.chunk)
++			if err := storage.MoveFile(0, fossil, tt.chunk); err != nil {
++				t.Fatal(err)
++			}
++			expect("chunk again", tt.chunk, tt.chunk, fossil)
++			if err := storage.MoveFile(0, tt.chunk, fossil); err != nil {
++				t.Fatal(err)
++			}
++			if err := storage.DeleteFile(0, fossil); err != nil {
++				t.Fatal(err)
++			}
++			if _, found := rcloneTestContents(t, storage)[tt.fossil]; found {
++				t.Errorf("DeleteFile(%s) has left the file", fossil)
++			}
++		})
++	}
++}
++
++// TestFossilDirectoryChange_Rclone checks the way to change fossil_dir of a storage that has fossils: an
++// exclusive and exhaustive prune with the old value leaves none, so nothing is lost with the new one.
++func TestFossilDirectoryChange_Rclone(t *testing.T) {
++	for _, fossilDirectory := range []bool{false, true} {
++		t.Run(fmt.Sprintf("from %t to %t", fossilDirectory, !fossilDirectory), func(t *testing.T) {
++			repository := newRcloneTestRepository(t, "local")
++			repository.storage.FossilDirectory = fossilDirectory
++			repository.expect("backup 1", repository.backup)
++			createRandomFile(filepath.Join(repository.dir, "file1"), 1000000)
++			repository.expect("backup 2", repository.backup)
++			repository.expect("prune of the revision 1", func() bool {
++				return repository.prune([]int{1}, false, false)
++			})
++			// A chunk of the revision 2 that is only a fossil, as after a backup during a prune
++			chunk := ""
++			for name := range rcloneTestContents(t, repository.storage) {
++				if strings.HasPrefix(name, "chunks/") && !strings.HasSuffix(name, ".fsl") {
++					chunk = name
++				}
++			}
++			if err := repository.storage.MoveFile(0, chunk, chunk+".fsl"); err != nil {
++				t.Fatal(err)
++			}
++			fossils := `^(chunks|metadata)/.*\.fsl$|^(metadata-)?fossils/`
++			if count := repository.countFiles(fossils); count < 2 {
++				t.Fatalf("%d fossils before the change, want at least 2", count)
++			}
++			outcome := runWorkerErrorsOperation(t, func() bool { return repository.prune(nil, true, true) })
++			if outcome.recovered != nil {
++				t.Fatalf("the exclusive prune failed: %#v", outcome.recovered)
++			}
++			if count := repository.countFiles(fossils); count != 0 {
++				t.Errorf("%d fossils are left, want none", count)
++			}
++			repository.storage.FossilDirectory = !fossilDirectory
++			repository.expect("check", func() bool {
++				return repository.manager.SnapshotManager.CheckSnapshots("host1", []int{2}, "", false, false, false,
++					true, false, false, false, 2, false)
++			})
 +		})
 +	}
 +}
@@ -2368,8 +2837,8 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +}
 diff -ruN -x .git a/src/duplicacy_rclone_unix_test.go b/src/duplicacy_rclone_unix_test.go
 --- a/src/duplicacy_rclone_unix_test.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_rclone_unix_test.go	2026-12-29 20:17:57.670151068 +0000
-@@ -0,0 +1,341 @@
++++ b/src/duplicacy_rclone_unix_test.go	2026-12-31 07:30:17.445597853 +0000
+@@ -0,0 +1,1453 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
 +// Commercial use requires per-user licenses available from https://duplicacy.com
@@ -2380,22 +2849,29 @@ diff -ruN -x .git a/src/duplicacy_rclone_unix_test.go b/src/duplicacy_rclone_uni
 +
 +import (
 +	"bytes"
++	"encoding/binary"
++	"encoding/json"
 +	"errors"
 +	"fmt"
 +	"log"
 +	"log/slog"
++	"maps"
++	"math"
 +	"net"
 +	"os"
 +	"os/exec"
 +	"os/signal"
 +	"path/filepath"
 +	"reflect"
++	"runtime"
 +	"strconv"
 +	"strings"
++	"sync"
 +	"syscall"
 +	"testing"
 +	"time"
 +
++	"github.com/pkg/xattr"
 +	_ "github.com/rclone/rclone/backend/sftp"
 +	"github.com/rclone/rclone/fs"
 +	"github.com/rclone/rclone/fs/config/configmap"
@@ -2569,7 +3045,7 @@ diff -ruN -x .git a/src/duplicacy_rclone_unix_test.go b/src/duplicacy_rclone_uni
 +	for _, tt := range tests {
 +		t.Run(tt.name, func(t *testing.T) {
 +			setRcloneTestOptions(t, tt.environment, tt.keyring)
-+			options, err := readRcloneOptions(Preference{Name: "default", Keys: tt.keys}, tt.info)
++			options, _, err := readRcloneOptions(Preference{Name: "default", Keys: tt.keys}, tt.info)
 +			if err != nil || !reflect.DeepEqual(options, tt.want) {
 +				t.Fatalf("readRcloneOptions() = %v, %v, want %v", options, err, tt.want)
 +			}
@@ -2596,7 +3072,7 @@ diff -ruN -x .git a/src/duplicacy_rclone_unix_test.go b/src/duplicacy_rclone_uni
 +		t.Fatal(err)
 +	}
 +	preference := Preference{Name: "default", StorageURL: "rclone://sftp/" + t.TempDir(), Keys: keys}
-+	options, err := readRcloneOptions(preference, info)
++	options, _, err := readRcloneOptions(preference, info)
 +	if err != nil {
 +		t.Fatal(err)
 +	}
@@ -2613,6 +3089,1111 @@ diff -ruN -x .git a/src/duplicacy_rclone_unix_test.go b/src/duplicacy_rclone_uni
 +	})
 +	if outcome.recovered != nil || !outcome.result {
 +		t.Errorf("the storage failed: %#v (result %t), log:\n%s", outcome.recovered, outcome.result, logs)
++	}
++}
++
++// TestSaveRcloneToken checks that a token that the backend renews is saved where it was read and that a
++// failure gives one warning without the token.
++func TestSaveRcloneToken(t *testing.T) {
++	registerRcloneTestBackend()
++	savedFunction := RcloneOptionFunction
++	t.Cleanup(func() { RcloneOptionFunction = savedFunction })
++	tests := []struct {
++		name        string
++		storageName string
++		keys        map[string]string
++		environment map[string]string
++		keyring     map[string]string
++		// noKeyringSet leaves KeyringSet nil, as in a build without a keyring
++		noKeyringSet bool
++		// noPreferencePath creates the storage before any preference path is set
++		noPreferencePath bool
++		// prepare changes the preference file after the storage has been created
++		prepare     func(t *testing.T, file string)
++		wantKeys    map[string]string
++		wantKeyring map[string]string
++		wantWarning string
++	}{
++		{name: "key", storageName: "default", keys: map[string]string{"rclone_token": "old1", "password": "word"},
++			wantKeys: map[string]string{"rclone_token": "new2", "password": "word"}},
++		{name: "key without the storage name", storageName: "offsite", keys: map[string]string{"rclone_token": "old1"},
++			wantKeys: map[string]string{"rclone_token": "new2"}},
++		{name: "key with the storage name", storageName: "offsite",
++			keys:     map[string]string{"rclone_token": "other", "offsite_rclone_token": "old1"},
++			wantKeys: map[string]string{"rclone_token": "other", "offsite_rclone_token": "new2"}},
++		{name: "keyring", storageName: "offsite", keyring: map[string]string{"offsite_rclone_token": "old1"},
++			wantKeyring: map[string]string{"offsite_rclone_token": "new2"}},
++		{name: "keyring that fails", storageName: "ring", keyring: map[string]string{"ring_rclone_token": "old1"},
++			wantWarning: "keyring"},
++		{name: "keyring without KeyringSet", storageName: "ring2",
++			keyring: map[string]string{"ring2_rclone_token": "old1"}, noKeyringSet: true, wantWarning: "keyring"},
++		{name: "no token", storageName: "none"},
++		{name: "environment", storageName: "env1", environment: map[string]string{"DUPLICACY_ENV1_RCLONE_TOKEN": "old1"},
++			wantWarning: "environment variable"},
++		{name: "environment over a key", storageName: "env2", keys: map[string]string{"rclone_token": "old0"},
++			environment: map[string]string{"DUPLICACY_ENV2_RCLONE_TOKEN": "old1"},
++			wantKeys:    map[string]string{"rclone_token": "old0"}, wantWarning: "environment variable"},
++		{name: "key that another process has removed", storageName: "removed",
++			keys: map[string]string{"rclone_token": "old1"},
++			prepare: func(t *testing.T, file string) {
++				if err := os.WriteFile(file, []byte(`[{"name":"removed"}]`), 0600); err != nil {
++					t.Fatal(err)
++				}
++			},
++			wantWarning: "rclone_token"},
++		{name: "file that another process is writing", storageName: "broken",
++			keys: map[string]string{"rclone_token": "old1"},
++			prepare: func(t *testing.T, file string) {
++				if err := os.WriteFile(file, []byte(`[{"name":"broken","keys":{"rclone_token":old1`), 0600); err != nil {
++					t.Fatal(err)
++				}
++			},
++			wantWarning: "can't be parsed"},
++		{name: "missing file", storageName: "missing", keys: map[string]string{"rclone_token": "old1"},
++			prepare: func(t *testing.T, file string) {
++				if err := os.Remove(file); err != nil {
++					t.Fatal(err)
++				}
++			},
++			wantWarning: "no such file"},
++		{name: "file that can't be read", storageName: "unreadable", keys: map[string]string{"rclone_token": "old1"},
++			prepare: func(t *testing.T, file string) {
++				if os.Geteuid() == 0 {
++					t.Skip("root reads any file")
++				}
++				if err := os.Chmod(file, 0); err != nil {
++					t.Fatal(err)
++				}
++			},
++			wantWarning: "permission denied"},
++		{name: "directory that can't be written", storageName: "readonly",
++			keys: map[string]string{"rclone_token": "old1"},
++			prepare: func(t *testing.T, file string) {
++				if os.Geteuid() == 0 {
++					t.Skip("root writes to any directory")
++				}
++				if err := os.Chmod(filepath.Dir(file), 0500); err != nil {
++					t.Fatal(err)
++				}
++				t.Cleanup(func() { os.Chmod(filepath.Dir(file), 0700) })
++			},
++			wantWarning: "permission denied"},
++		{name: "no preference path", storageName: "nopath", keys: map[string]string{"rclone_token": "old1"},
++			noPreferencePath: true, wantWarning: "has not been set"},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			logs := setRcloneTestOptions(t, tt.environment, tt.keyring)
++			if tt.wantKeyring != nil {
++				KeyringSet = func(key string, value string) error {
++					tt.keyring[key] = value
++					return nil
++				}
++			}
++			if tt.noKeyringSet {
++				KeyringSet = nil
++			}
++			forget := func() {
++				rcloneTokens.Lock()
++				defer rcloneTokens.Unlock()
++				maps.DeleteFunc(rcloneTokens.saved, func(id rcloneStorageID, _ rcloneSavedToken) bool {
++					return id.storageName == tt.storageName
++				})
++				maps.DeleteFunc(rcloneTokens.warned, func(id rcloneStorageID, _ bool) bool {
++					return id.storageName == tt.storageName
++				})
++				maps.DeleteFunc(rcloneTokens.noted, func(id rcloneStorageID, _ bool) bool {
++					return id.storageName == tt.storageName
++				})
++			}
++			forget()
++			t.Cleanup(forget)
++			// A scheduled backup runs with -background and must save the token too
++			RunInBackground = true
++			RcloneOptionFunction = SaveRcloneToken
++			savedPreferences := Preferences
++			t.Cleanup(func() { Preferences = savedPreferences })
++			dir := t.TempDir()
++			SetDuplicacyPreferencePath(dir)
++			file := filepath.Join(dir, "preferences")
++			Preferences = []Preference{
++				{Name: "first", StorageURL: "/first", Keys: map[string]string{"rclone_token": "old1"}},
++				{Name: tt.storageName, StorageURL: "rclone://duplicacytest/" + rcloneTestBucket(), Keys: tt.keys},
++			}
++			if !SavePreferences() {
++				t.Fatal("SavePreferences() failed")
++			}
++			if err := os.Chmod(file, 0640); err != nil {
++				t.Fatal(err)
++			}
++			resetRcloneTestRecord()
++			if tt.noPreferencePath {
++				SetDuplicacyPreferencePath("")
++			}
++			if outcome := runWorkerErrorsOperation(t, func() bool {
++				return CreateStorage(Preferences[1], false, 1) != nil
++			}); outcome.recovered != nil {
++				t.Fatalf("CreateStorage() panicked with %#v", outcome.recovered)
++			}
++			if tt.prepare != nil {
++				tt.prepare(t, file)
++			} else {
++				// Another process changes the first storage
++				content, err := os.ReadFile(file)
++				if err != nil {
++					t.Fatal(err)
++				}
++				content = bytes.Replace(content, []byte(`"/first"`), []byte(`"/changed"`), 1)
++				if err := os.WriteFile(file, content, 0640); err != nil {
++					t.Fatal(err)
++				}
++			}
++			config := rcloneTestRecord.config
++			config.Set("greeting", "changed")
++			config.Set("token", "new1")
++			config.Set("token", "new2")
++			log := logs.String()
++			var warnings []string
++			for _, line := range strings.Split(log, "\n") {
++				if strings.Contains(line, "WARN RCLONE_TOKEN ") {
++					warnings = append(warnings, line)
++				}
++			}
++			if tt.wantWarning == "" && len(warnings) != 0 {
++				t.Errorf("log has a warning:\n%s", log)
++			}
++			if tt.wantWarning != "" {
++				if len(warnings) != 1 || !strings.Contains(warnings[0], tt.wantWarning) {
++					t.Errorf("log has not one warning with %q:\n%s", tt.wantWarning, log)
++				}
++			}
++			if strings.Contains(log, "new1") || strings.Contains(log, "new2") || strings.Contains(log, "old1") {
++				t.Errorf("log shows the token:\n%s", log)
++			}
++			if tt.wantKeyring != nil && !reflect.DeepEqual(tt.keyring, tt.wantKeyring) {
++				t.Errorf("the keyring has %v, want %v", tt.keyring, tt.wantKeyring)
++			}
++			if tt.prepare != nil || tt.noPreferencePath {
++				return
++			}
++			check := func(step string, wantFirst string) {
++				t.Helper()
++				info, err := os.Stat(file)
++				if err != nil {
++					t.Fatal(err)
++				}
++				if info.Mode().Perm() != 0640 {
++					t.Errorf("%s: the mode of the preference file is %v, want 0640", step, info.Mode().Perm())
++				}
++				content, err := os.ReadFile(file)
++				if err != nil {
++					t.Fatal(err)
++				}
++				var preferences []Preference
++				if err := json.Unmarshal(content, &preferences); err != nil || len(preferences) != 2 {
++					t.Fatalf("%s: the preference file has %d storages, %v", step, len(preferences), err)
++				}
++				if preferences[0].StorageURL != wantFirst || preferences[0].Keys["rclone_token"] != "old1" {
++					t.Errorf("%s: the first storage is %+v, want the URL %s and the old token", step, preferences[0],
++						wantFirst)
++				}
++				if !reflect.DeepEqual(preferences[1].Keys, tt.wantKeys) {
++					t.Errorf("%s: the keys are %v, want %v", step, preferences[1].Keys, tt.wantKeys)
++				}
++			}
++			check("after the renewal", "/changed")
++			entries, err := os.ReadDir(dir)
++			if err != nil || len(entries) != 1 {
++				t.Errorf("the preference directory has %v, %v, want only the file", entries, err)
++			}
++			// A command like add -copy writes all the preferences that it read before the renewal
++			if !SavePreferences() {
++				t.Fatal("SavePreferences() failed")
++			}
++			check("after SavePreferences", "/first")
++		})
++	}
++}
++
++// TestSaveRcloneToken_Repositories checks that a token stays in the preference file that it was read from
++// when the process loads another repository with a storage of the same name, and that nothing of one
++// repository gets into the Preferences of another.
++func TestSaveRcloneToken_Repositories(t *testing.T) {
++	registerRcloneTestBackend()
++	logs := setRcloneTestOptions(t, nil, nil)
++	savedFunction, savedPreferences, savedPreferencePath := RcloneOptionFunction, Preferences, preferencePath
++	forget := func() {
++		rcloneTokens.Lock()
++		defer rcloneTokens.Unlock()
++		clear(rcloneTokens.saved)
++		clear(rcloneTokens.warned)
++		clear(rcloneTokens.noted)
++	}
++	forget()
++	t.Cleanup(func() {
++		RcloneOptionFunction, Preferences, preferencePath = savedFunction, savedPreferences, savedPreferencePath
++		forget()
++	})
++	RcloneOptionFunction = SaveRcloneToken
++	newRepository := func(t *testing.T, token string) (repository string, file string) {
++		t.Helper()
++		repository = t.TempDir()
++		if err := os.Mkdir(filepath.Join(repository, DUPLICACY_DIRECTORY), 0700); err != nil {
++			t.Fatal(err)
++		}
++		file = filepath.Join(repository, DUPLICACY_DIRECTORY, "preferences")
++		content := fmt.Sprintf(`[{"name":"default","storage":"rclone://duplicacytest/%s","keys":{"rclone_token":%q}}]`,
++			rcloneTestBucket(), token)
++		if err := os.WriteFile(file, []byte(content), 0600); err != nil {
++			t.Fatal(err)
++		}
++		return repository, file
++	}
++	create := func(t *testing.T, preference Preference) configmap.Mapper {
++		t.Helper()
++		resetRcloneTestRecord()
++		if outcome := runWorkerErrorsOperation(t, func() bool {
++			return CreateStorage(preference, false, 1) != nil
++		}); outcome.recovered != nil {
++			t.Fatalf("CreateStorage() panicked with %#v", outcome.recovered)
++		}
++		return rcloneTestRecord.config
++	}
++	load := func(t *testing.T, repository string) Preference {
++		t.Helper()
++		if !LoadPreferences(repository) {
++			t.Fatal("LoadPreferences() failed")
++		}
++		return Preferences[0]
++	}
++	open := func(t *testing.T, repository string) configmap.Mapper {
++		t.Helper()
++		return create(t, load(t, repository))
++	}
++	checkToken := func(t *testing.T, step string, file string, want string) {
++		t.Helper()
++		content, err := os.ReadFile(file)
++		if err != nil {
++			t.Fatal(err)
++		}
++		var preferences []Preference
++		if err := json.Unmarshal(content, &preferences); err != nil || len(preferences) != 1 ||
++			preferences[0].Keys["rclone_token"] != want {
++			t.Errorf("%s: the preference file has %s, %v, want the token %s", step, content, err, want)
++		}
++	}
++	firstRepository, firstFile := newRepository(t, "first0")
++	secondRepository, secondFile := newRepository(t, "second0")
++	first := open(t, firstRepository)
++	first.Set("token", "first1")
++	checkToken(t, "after the renewal of the first", firstFile, "first1")
++	if !LoadPreferences(secondRepository) || !SavePreferences() {
++		t.Fatal("the second repository can't be loaded and saved")
++	}
++	checkToken(t, "after SavePreferences of the second", secondFile, "second0")
++	saved, err := os.ReadFile(secondFile)
++	if err != nil {
++		t.Fatal(err)
++	}
++	first.Set("token", "first2")
++	checkToken(t, "after a later renewal of the first", firstFile, "first2")
++	if content, err := os.ReadFile(secondFile); err != nil || !bytes.Equal(content, saved) {
++		t.Errorf("the second file has %s, %v, want %s", content, err, saved)
++	}
++	// A storage of one repository that has warned must not silence that of another one
++	if err := os.Remove(firstFile); err != nil {
++		t.Fatal(err)
++	}
++	first.Set("token", "first3")
++	second := open(t, secondRepository)
++	if err := os.Remove(secondFile); err != nil {
++		t.Fatal(err)
++	}
++	second.Set("token", "second1")
++	second.Set("token", "second2")
++	if warnings := strings.Count(logs.String(), "WARN RCLONE_TOKEN "); warnings != 2 {
++		t.Errorf("log has %d warnings, want one for each repository:\n%s", warnings, logs.String())
++	}
++
++	// The CLI loads "." and so gets the same relative preference path in every repository
++	t.Run("relative preference path", func(t *testing.T) {
++		forget()
++		firstRepository, firstFile := newRepository(t, "first0")
++		secondRepository, secondFile := newRepository(t, "second0")
++		t.Chdir(firstRepository)
++		first := open(t, ".")
++		first.Set("token", "first1")
++		checkToken(t, "after the renewal of the first", firstFile, "first1")
++		if !SavePreferences() {
++			t.Fatal("SavePreferences() failed")
++		}
++		checkToken(t, "after SavePreferences of the first", firstFile, "first1")
++		t.Chdir(secondRepository)
++		if !LoadPreferences(".") || !SavePreferences() {
++			t.Fatal("the second repository can't be loaded and saved")
++		}
++		checkToken(t, "after SavePreferences of the second", secondFile, "second0")
++		first.Set("token", "first2")
++		checkToken(t, "after a later renewal of the first", firstFile, "first2")
++		checkToken(t, "after a later renewal of the first", secondFile, "second0")
++		if !SavePreferences() {
++			t.Fatal("SavePreferences() failed")
++		}
++		checkToken(t, "after a later SavePreferences of the second", secondFile, "second0")
++	})
++
++	t.Run("token restored by another command", func(t *testing.T) {
++		forget()
++		repository, file := newRepository(t, "first0")
++		open(t, repository).Set("token", "first1")
++		checkToken(t, "after the renewal", file, "first1")
++		// Another command writes back the token that the file had before the renewal
++		content := fmt.Sprintf(`[{"name":"default","storage":"rclone://duplicacytest/%s",`+
++			`"keys":{"rclone_token":"first0"}}]`, rcloneTestBucket())
++		if err := os.WriteFile(file, []byte(content), 0600); err != nil {
++			t.Fatal(err)
++		}
++		if !LoadPreferences(repository) || !SavePreferences() {
++			t.Fatal("the preferences can't be loaded and saved")
++		}
++		checkToken(t, "after SavePreferences", file, "first1")
++	})
++
++	for _, tt := range []struct {
++		name string
++		keys string
++	}{
++		{name: "empty keys of the next repository", keys: `,"keys":{}`},
++		{name: "no keys in the next repository"},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			forget()
++			firstRepository, firstFile := newRepository(t, "first0")
++			content := fmt.Sprintf(`[{"name":"default","storage":"rclone://duplicacytest/%s","id":"first",`+
++				`"filters":"first","no_save_password":true,"keys":{"rclone_token":"first0","password":"first"}}]`,
++				rcloneTestBucket())
++			if err := os.WriteFile(firstFile, []byte(content), 0600); err != nil {
++				t.Fatal(err)
++			}
++			secondRepository, secondFile := newRepository(t, "second0")
++			content = fmt.Sprintf(`[{"name":"default","storage":"rclone://duplicacytest/%s"%s}]`,
++				rcloneTestBucket(), tt.keys)
++			if err := os.WriteFile(secondFile, []byte(content), 0600); err != nil {
++				t.Fatal(err)
++			}
++			var want, got []Preference
++			if err := json.Unmarshal([]byte(content), &want); err != nil {
++				t.Fatal(err)
++			}
++			open(t, firstRepository).Set("token", "first1")
++			if !SavePreferences() || !LoadPreferences(secondRepository) || !SavePreferences() {
++				t.Fatal("the preferences can't be saved and loaded")
++			}
++			saved, err := os.ReadFile(secondFile)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if err := json.Unmarshal(saved, &got); err != nil || !reflect.DeepEqual(got, want) {
++				t.Errorf("the second file has %s, %v, want only %s", saved, err, content)
++			}
++		})
++	}
++
++	// Another command may renew the token between two loads of a repository
++	t.Run("token changed before the next load", func(t *testing.T) {
++		forget()
++		repository, file := newRepository(t, "first0")
++		open(t, repository).Set("token", "first1")
++		checkToken(t, "after the renewal", file, "first1")
++		content, err := os.ReadFile(file)
++		if err != nil {
++			t.Fatal(err)
++		}
++		content = bytes.Replace(content, []byte(`"first1"`), []byte(`"other"`), 1)
++		if err := os.WriteFile(file, content, 0600); err != nil {
++			t.Fatal(err)
++		}
++		if !LoadPreferences(repository) || !SavePreferences() {
++			t.Fatal("the repository can't be loaded and saved")
++		}
++		checkToken(t, "after SavePreferences", file, "other")
++	})
++
++	// The token of one repository must not reach the file of another whatever happens between the
++	// loading, the creation of the storage and the renewal
++	for _, tt := range []struct {
++		name string
++		// enter gets the preference of the repository that the working directory is in
++		enter func(t *testing.T, repository string) Preference
++	}{
++		{name: "working directory changed before CreateStorage",
++			enter: func(t *testing.T, repository string) Preference { return load(t, ".") }},
++		{name: "relative path of SetDuplicacyPreferencePath",
++			enter: func(t *testing.T, repository string) Preference {
++				preference := load(t, repository)
++				SetDuplicacyPreferencePath(DUPLICACY_DIRECTORY)
++				return preference
++			}},
++		{name: "relative path in the .duplicacy file",
++			enter: func(t *testing.T, repository string) Preference {
++				if err := os.Rename(DUPLICACY_DIRECTORY, "real"); err != nil {
++					t.Fatal(err)
++				}
++				if err := os.WriteFile(DUPLICACY_DIRECTORY, []byte("real"), 0600); err != nil {
++					t.Fatal(err)
++				}
++				return load(t, repository)
++			}},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			forget()
++			firstRepository, firstFile := newRepository(t, "first0")
++			secondRepository, secondFile := newRepository(t, "second0")
++			t.Chdir(firstRepository)
++			preference := tt.enter(t, firstRepository)
++			if _, err := os.Stat("real"); err == nil {
++				firstFile = filepath.Join(firstRepository, "real", "preferences")
++			}
++			t.Chdir(secondRepository)
++			create(t, preference).Set("token", "first1")
++			checkToken(t, "after the renewal", firstFile, "first1")
++			checkToken(t, "after the renewal", secondFile, "second0")
++		})
++	}
++
++	t.Run("SavePreferences after the working directory has changed", func(t *testing.T) {
++		forget()
++		firstRepository, firstFile := newRepository(t, "first0")
++		secondRepository, secondFile := newRepository(t, "second0")
++		t.Chdir(firstRepository)
++		load(t, ".")
++		t.Chdir(secondRepository)
++		Preferences[0].Keys["rclone_token"] = "set0"
++		if !SavePreferences() {
++			t.Fatal("SavePreferences() failed")
++		}
++		checkToken(t, "after SavePreferences", firstFile, "set0")
++		checkToken(t, "after SavePreferences", secondFile, "second0")
++	})
++
++	// SavePreferences writes the preferences of the first repository to the other path as they are
++	for _, tt := range []struct {
++		name  string
++		token string // The token of the other repository
++	}{
++		{name: "SavePreferences to another repository", token: "second0"},
++		{name: "SavePreferences to a copy of the repository", token: "first0"},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			forget()
++			firstRepository, firstFile := newRepository(t, "first0")
++			secondRepository, secondFile := newRepository(t, tt.token)
++			storage := open(t, firstRepository)
++			SetDuplicacyPreferencePath(filepath.Join(secondRepository, DUPLICACY_DIRECTORY))
++			storage.Set("token", "first1")
++			if !SavePreferences() {
++				t.Fatal("SavePreferences() failed")
++			}
++			checkToken(t, "after SavePreferences to the other path", secondFile, "first1")
++			checkToken(t, "after SavePreferences to the other path", firstFile, "first1")
++		})
++	}
++
++	t.Run("SavePreferences through a link to the repository", func(t *testing.T) {
++		forget()
++		firstRepository, firstFile := newRepository(t, "first0")
++		link := filepath.Join(t.TempDir(), DUPLICACY_DIRECTORY)
++		if err := os.Symlink(filepath.Join(firstRepository, DUPLICACY_DIRECTORY), link); err != nil {
++			t.Fatal(err)
++		}
++		storage := open(t, firstRepository)
++		SetDuplicacyPreferencePath(link)
++		storage.Set("token", "first1")
++		if !SavePreferences() {
++			t.Fatal("SavePreferences() failed")
++		}
++		checkToken(t, "after SavePreferences through the link", firstFile, "first1")
++	})
++
++	for _, tt := range []struct {
++		name string
++		// secondToken is empty for a second repository without a token
++		secondToken string
++	}{
++		{name: "open storages of two repositories", secondToken: "second"},
++		{name: "open storages of two repositories, one without a token"},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			forget()
++			firstRepository, firstFile := newRepository(t, "first0")
++			secondRepository, secondFile := newRepository(t, "second0")
++			if tt.secondToken == "" {
++				content := fmt.Sprintf(`[{"name":"default","storage":"rclone://duplicacytest/%s","keys":{}}]`,
++					rcloneTestBucket())
++				if err := os.WriteFile(secondFile, []byte(content), 0600); err != nil {
++					t.Fatal(err)
++				}
++			}
++			without, err := os.ReadFile(secondFile)
++			if err != nil {
++				t.Fatal(err)
++			}
++			first := open(t, firstRepository)
++			second := open(t, secondRepository)
++			for _, number := range []string{"1", "2"} {
++				first.Set("token", "first"+number)
++				checkToken(t, "after renewal "+number+" of the first", firstFile, "first"+number)
++				second.Set("token", "second"+number)
++				checkToken(t, "after renewal "+number+" of the second", firstFile, "first"+number)
++				if tt.secondToken != "" {
++					checkToken(t, "after renewal "+number+" of the second", secondFile, tt.secondToken+number)
++				} else if content, err := os.ReadFile(secondFile); err != nil || !bytes.Equal(content, without) {
++					t.Errorf("the second file has %s, %v, want %s", content, err, without)
++				}
++			}
++		})
++	}
++
++	// A Preference keeps its repository when another one becomes the current one, also if the
++	// second repository is a copy with the same token
++	loadRepository := func(t *testing.T, repository string) { load(t, repository) }
++	setPath := func(t *testing.T, repository string) {
++		SetDuplicacyPreferencePath(filepath.Join(repository, DUPLICACY_DIRECTORY))
++	}
++	for _, tt := range []struct {
++		name   string
++		token  string // The token of the second repository
++		change func(t *testing.T, repository string)
++	}{
++		{name: "preference of another repository", token: "second0", change: loadRepository},
++		{name: "preference of a copied repository", token: "first0", change: loadRepository},
++		{name: "preference after SetDuplicacyPreferencePath", token: "second0", change: setPath},
++		{name: "preference of a copy after SetDuplicacyPreferencePath", token: "first0",
++			change: setPath},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			logs := setRcloneTestOptions(t, nil, nil)
++			forget()
++			firstRepository, firstFile := newRepository(t, "first0")
++			secondRepository, secondFile := newRepository(t, tt.token)
++			preference := load(t, firstRepository)
++			tt.change(t, secondRepository)
++			saved, err := os.ReadFile(secondFile)
++			if err != nil {
++				t.Fatal(err)
++			}
++			create(t, preference).Set("token", "first1")
++			checkToken(t, "after the renewal", firstFile, "first1")
++			if content, err := os.ReadFile(secondFile); err != nil || !bytes.Equal(content, saved) {
++				t.Errorf("the second file has %s, %v, want %s", content, err, saved)
++			}
++			if log := logs.String(); strings.Contains(log, "INFO RCLONE_TOKEN ") ||
++				strings.Contains(log, "WARN RCLONE_TOKEN ") {
++				t.Errorf("log has a record of the token:\n%s", log)
++			}
++			open(t, secondRepository).Set("token", "second1")
++			checkToken(t, "after the renewal of the second", secondFile, "second1")
++			checkToken(t, "after the renewal of the second", firstFile, "first1")
++		})
++	}
++
++	t.Run("preference that the program has built", func(t *testing.T) {
++		forget()
++		firstRepository, firstFile := newRepository(t, "first0")
++		secondRepository, secondFile := newRepository(t, "second0")
++		load(t, firstRepository)
++		setPath(t, secondRepository)
++		storage := create(t, Preference{Name: "default",
++			StorageURL: "rclone://duplicacytest/" + rcloneTestBucket(),
++			Keys:       map[string]string{"rclone_token": "second0"}})
++		// The path of the time of CreateStorage counts
++		setPath(t, firstRepository)
++		storage.Set("token", "second1")
++		checkToken(t, "after the renewal", secondFile, "second1")
++		checkToken(t, "after the renewal", firstFile, "first0")
++	})
++
++	t.Run("directory of a loaded preference", func(t *testing.T) {
++		repository, file := newRepository(t, "first0")
++		content, err := os.ReadFile(file)
++		if err != nil {
++			t.Fatal(err)
++		}
++		var built []Preference
++		if err := json.Unmarshal(content, &built); err != nil {
++			t.Fatal(err)
++		}
++		loaded := load(t, repository)
++		if !loaded.Equal(&built[0]) || !built[0].Equal(&loaded) {
++			t.Errorf("Equal() = false for %#v and %#v", loaded, built[0])
++		}
++		changed := built[0]
++		changed.SnapshotID = "other"
++		if loaded.Equal(&changed) {
++			t.Errorf("Equal() = true for another snapshot ID")
++		}
++		if !SavePreferences() {
++			t.Fatal("SavePreferences() failed")
++		}
++		want, err := json.MarshalIndent(built, "", "    ")
++		if err != nil {
++			t.Fatal(err)
++		}
++		if saved, err := os.ReadFile(file); err != nil || !bytes.Equal(saved, want) {
++			t.Errorf("the file has %s, %v, want %s", saved, err, want)
++		}
++	})
++
++	// A parallel command or set may have written its token
++	t.Run("token that the storage has not had", func(t *testing.T) {
++		logs := setRcloneTestOptions(t, nil, nil)
++		forget()
++		repository, file := newRepository(t, "first0")
++		storage := open(t, repository)
++		storage.Set("token", "first1")
++		content, err := os.ReadFile(file)
++		if err != nil {
++			t.Fatal(err)
++		}
++		content = bytes.Replace(content, []byte(`"first1"`), []byte(`"foreign"`), 1)
++		if err := os.WriteFile(file, content, 0600); err != nil {
++			t.Fatal(err)
++		}
++		storage.Set("token", "first2")
++		storage.Set("token", "first3")
++		checkToken(t, "after the renewals", file, "foreign")
++		Preferences[0].Keys["rclone_token"] = "set0"
++		if !SavePreferences() {
++			t.Fatal("SavePreferences() failed")
++		}
++		checkToken(t, "after SavePreferences", file, "set0")
++		log := logs.String()
++		if strings.Count(log, "INFO RCLONE_TOKEN ") != 1 || strings.Contains(log, "WARN RCLONE_TOKEN ") {
++			t.Errorf("log has not only one INFO record:\n%s", log)
++		}
++		if strings.Contains(log, "foreign") || strings.Contains(log, "first2") {
++			t.Errorf("log shows a token:\n%s", log)
++		}
++	})
++
++	t.Run("renewal after a failed one", func(t *testing.T) {
++		if os.Geteuid() == 0 {
++			t.Skip("root writes to any directory")
++		}
++		forget()
++		repository, file := newRepository(t, "first0")
++		storage := open(t, repository)
++		directory := filepath.Dir(file)
++		if err := os.Chmod(directory, 0500); err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { os.Chmod(directory, 0700) })
++		storage.Set("token", "first1")
++		checkToken(t, "after the failed renewal", file, "first0")
++		if err := os.Chmod(directory, 0700); err != nil {
++			t.Fatal(err)
++		}
++		storage.Set("token", "first2")
++		checkToken(t, "after the next renewal", file, "first2")
++		// The unsaved token is one of the storage too, so a later renewal replaces it
++		storage.Set("token", "first3")
++		content, err := os.ReadFile(file)
++		if err != nil {
++			t.Fatal(err)
++		}
++		content = bytes.Replace(content, []byte(`"first3"`), []byte(`"first1"`), 1)
++		if err := os.WriteFile(file, content, 0600); err != nil {
++			t.Fatal(err)
++		}
++		storage.Set("token", "first4")
++		checkToken(t, "after a renewal over the unsaved token", file, "first4")
++	})
++
++	t.Run("token in the keyring that the storage has not had", func(t *testing.T) {
++		keyring := map[string]string{"rclone_token": "first0"}
++		logs := setRcloneTestOptions(t, nil, keyring)
++		KeyringSet = func(key string, value string) error {
++			keyring[key] = value
++			return nil
++		}
++		forget()
++		repository, file := newRepository(t, "")
++		content := fmt.Sprintf(`[{"name":"default","storage":"rclone://duplicacytest/%s"}]`,
++			rcloneTestBucket())
++		if err := os.WriteFile(file, []byte(content), 0600); err != nil {
++			t.Fatal(err)
++		}
++		storage := open(t, repository)
++		storage.Set("token", "first1")
++		if keyring["rclone_token"] != "first1" {
++			t.Errorf("the keyring has %v, want first1", keyring)
++		}
++		keyring["rclone_token"] = "foreign"
++		storage.Set("token", "first2")
++		storage.Set("token", "first3")
++		if keyring["rclone_token"] != "foreign" {
++			t.Errorf("the keyring has %v, want foreign", keyring)
++		}
++		if log := logs.String(); strings.Count(log, "INFO RCLONE_TOKEN ") != 1 ||
++			strings.Contains(log, "WARN RCLONE_TOKEN ") || strings.Contains(log, "foreign") {
++			t.Errorf("log has not only one INFO record without the token:\n%s", log)
++		}
++		delete(keyring, "rclone_token")
++		storage.Set("token", "first4")
++		if len(keyring) != 0 {
++			t.Errorf("the keyring has %v, want nothing", keyring)
++		}
++		if log := logs.String(); strings.Count(log, "WARN RCLONE_TOKEN ") != 1 {
++			t.Errorf("log has not one warning:\n%s", log)
++		}
++		if saved, err := os.ReadFile(file); err != nil || string(saved) != content {
++			t.Errorf("the file has %s, %v, want %s", saved, err, content)
++		}
++	})
++
++	t.Run("concurrent renewals of two repositories", func(t *testing.T) {
++		forget()
++		firstRepository, firstFile := newRepository(t, "first0")
++		secondRepository, secondFile := newRepository(t, "second0")
++		first := open(t, firstRepository)
++		second := open(t, secondRepository)
++		// The first call doesn't save until the second renewal has had its chance to overtake it
++		entered := make(chan struct{})
++		released := make(chan struct{})
++		release := sync.OnceFunc(func() { close(released) })
++		var workers sync.WaitGroup
++		defer workers.Wait()
++		defer release()
++		RcloneOptionFunction = func(storageName string, option string, value string) {
++			if value == "first1" {
++				close(entered)
++				<-released
++			}
++			SaveRcloneToken(storageName, option, value)
++		}
++		defer func() { RcloneOptionFunction = SaveRcloneToken }()
++		renew := func(storage configmap.Mapper, value string) <-chan struct{} {
++			done := make(chan struct{})
++			workers.Add(1)
++			go func() {
++				defer workers.Done()
++				defer close(done)
++				storage.Set("token", value)
++			}()
++			return done
++		}
++		firstDone := renew(first, "first1")
++		select {
++		case <-entered:
++		case <-time.After(10 * time.Second):
++			t.Fatal("RcloneOptionFunction hasn't got first1")
++		}
++		secondDone := renew(second, "second1")
++		// A renewal that didn't wait for the first call would end at once
++		select {
++		case <-secondDone:
++		case <-time.After(time.Second):
++		}
++		release()
++		<-firstDone
++		<-secondDone
++		checkToken(t, "after the first renewal", firstFile, "first1")
++		checkToken(t, "after the second renewal", secondFile, "second1")
++
++		for prefix, storage := range map[string]configmap.Mapper{"first": first, "second": second} {
++			workers.Add(1)
++			go func() {
++				defer workers.Done()
++				for i := 2; i <= 20; i++ {
++					storage.Set("token", fmt.Sprintf("%s%d", prefix, i))
++				}
++			}()
++		}
++		workers.Wait()
++		checkToken(t, "after concurrent renewals", firstFile, "first20")
++		checkToken(t, "after concurrent renewals", secondFile, "second20")
++	})
++}
++
++func Test_saveRcloneTokenToPreferences(t *testing.T) {
++	tests := []struct {
++		name    string
++		content string
++		want    string // The content after the renewal, empty for an error
++		wantErr string
++	}{
++		{name: "unknown fields, order, indents and numbers",
++			content: "[ {\"new\":[1,{\"keys\":{\"rclone_token\":\"a\"}}], \"name\":\"first\",\"keys\":{\"rclone_token\":\"old\"}},\r\n" +
++				"\t{\"keys\" : { \"z\":\"<&>\", \"rclone_token\" : \"old\" ,\"a\":\"b\"},\"size\":12345678901234567890123, \"name\":\"storage\"} ]\n",
++			want: "[ {\"new\":[1,{\"keys\":{\"rclone_token\":\"a\"}}], \"name\":\"first\",\"keys\":{\"rclone_token\":\"old\"}},\r\n" +
++				"\t{\"keys\" : { \"z\":\"<&>\", \"rclone_token\" : \"{\\\"a\\\":1}\" ,\"a\":\"b\"},\"size\":12345678901234567890123, \"name\":\"storage\"} ]\n"},
++		{name: "repeated key",
++			content: `[{"name":"storage","keys":{"rclone_token":"older","rclone_token":"old"}}]`,
++			want:    `[{"name":"storage","keys":{"rclone_token":"older","rclone_token":"{\"a\":1}"}}]`},
++		{name: "fields in another case",
++			content: `[{"NAME":"storage","Keys":{"RCLONE_TOKEN":"other","rclone_token":"old"}}]`,
++			want:    `[{"NAME":"storage","Keys":{"RCLONE_TOKEN":"other","rclone_token":"{\"a\":1}"}}]`},
++		{name: "key only in the first of two objects",
++			content: `[{"name":"storage","keys":{"rclone_token":"old"},"keys":{"a":"b"}}]`, wantErr: "no key rclone_token"},
++		{name: "null", content: `[{"name":"storage","keys":null}]`, wantErr: "no key rclone_token"},
++		{name: "another storage", content: `[{"name":"first","keys":{"rclone_token":"old"}}]`,
++			wantErr: "no key rclone_token"},
++		{name: "cut file", content: `[{"name":"storage","keys":{"rclone_token":"old"`, wantErr: "can't be parsed"},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			saveWorkerErrorsGlobals(t)
++			dir := t.TempDir()
++			link := filepath.Join(t.TempDir(), "link")
++			if err := os.Symlink(dir, link); err != nil {
++				t.Fatal(err)
++			}
++			// The file is a link too, as in a directory of dotfiles
++			target := filepath.Join(dir, "target")
++			if err := os.WriteFile(target, []byte(tt.content), 0600); err != nil {
++				t.Fatal(err)
++			}
++			if err := os.Symlink("target", filepath.Join(dir, "preferences")); err != nil {
++				t.Fatal(err)
++			}
++			// Another group than that of a new file, if the user has one
++			group := os.Getgid()
++			groups, err := os.Getgroups()
++			if err != nil {
++				t.Fatal(err)
++			}
++			for _, other := range groups {
++				if other != group && os.Chown(target, -1, other) == nil {
++					group = other
++					break
++				}
++			}
++			if err := os.Chmod(target, 0640); err != nil {
++				t.Fatal(err)
++			}
++			tokenSource := &rcloneTokenSource{preferencePath: link, preferenceKey: "rclone_token",
++				values: []string{"old"}}
++			rcloneTokens.Lock()
++			err = saveRcloneTokenToPreferences(tokenSource, "storage", `{"a":1}`)
++			delete(rcloneTokens.saved, rcloneStorageID{link, "storage"})
++			rcloneTokens.Unlock()
++			want := tt.want
++			if tt.wantErr != "" {
++				want = tt.content
++				if err == nil || !strings.Contains(err.Error(), tt.wantErr) || strings.Contains(err.Error(), "old") {
++					t.Errorf("error = %v, want one with %q and without the token", err, tt.wantErr)
++				}
++			} else if err != nil {
++				t.Errorf("error = %v", err)
++			}
++			if content, err := os.ReadFile(target); err != nil || string(content) != want {
++				t.Errorf("the file has %q, %v, want %q", content, err, want)
++			}
++			info, err := os.Stat(target)
++			if err != nil {
++				t.Fatal(err)
++			}
++			owner := &Entry{}
++			GetOwner(owner, &info)
++			if info.Mode().Perm() != 0640 || owner.GID != group {
++				t.Errorf("the file has the mode %v and the group %d, want 0640 and %d", info.Mode().Perm(), owner.GID, group)
++			}
++			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 2 || entries[0].Type() != os.ModeSymlink {
++				t.Errorf("the directory has %v, %v, want the link and its target", entries, err)
++			}
++		})
++	}
++}
++
++// Test_replaceFile checks that a failure keeps the file and leaves no temporary one.
++func Test_replaceFile(t *testing.T) {
++	tests := []struct {
++		name string
++		// file makes the path to replace in the directory
++		file func(t *testing.T, dir string) string
++		// owner is the path with the owner to keep, the directory by default
++		owner string
++		// limited lets a file have only 3 bytes, so that the write stops halfway as on a full disk
++		limited bool
++	}{
++		{name: "missing directory", file: func(t *testing.T, dir string) string {
++			return filepath.Join(dir, "missing", "file")
++		}},
++		{name: "target that can't be replaced", file: func(t *testing.T, dir string) string {
++			if err := os.MkdirAll(filepath.Join(dir, "file", "nested"), 0700); err != nil {
++				t.Fatal(err)
++			}
++			return filepath.Join(dir, "file")
++		}},
++		{name: "write that stops halfway", limited: true, file: func(t *testing.T, dir string) string {
++			file := filepath.Join(dir, "file")
++			if err := os.WriteFile(file, []byte("old"), 0600); err != nil {
++				t.Fatal(err)
++			}
++			return file
++		}},
++		{name: "owner that can't be set", owner: "/", file: func(t *testing.T, dir string) string {
++			if os.Geteuid() == 0 {
++				t.Skip("root sets any owner")
++			}
++			file := filepath.Join(dir, "file")
++			if err := os.WriteFile(file, []byte("old"), 0600); err != nil {
++				t.Fatal(err)
++			}
++			return file
++		}},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			dir := t.TempDir()
++			file := tt.file(t, dir)
++			before, err := os.ReadDir(dir)
++			if err != nil {
++				t.Fatal(err)
++			}
++			owner := dir
++			if tt.owner != "" {
++				owner = tt.owner
++			}
++			info, err := os.Stat(owner)
++			if err != nil {
++				t.Fatal(err)
++			}
++			var limit syscall.Rlimit
++			if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
++				t.Fatal(err)
++			}
++			if tt.limited {
++				lowered := limit
++				lowered.Cur = 3
++				if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &lowered); err != nil {
++					t.Fatal(err)
++				}
++			}
++			replaceErr := replaceFile(file, info, []byte("content"))
++			if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
++				t.Fatal(err)
++			}
++			if replaceErr == nil {
++				t.Errorf("replaceFile() gives no error")
++			}
++			if after, err := os.ReadDir(dir); err != nil || len(after) != len(before) {
++				t.Errorf("the directory has %v, %v, want %v", after, err, before)
++			}
++			if tt.owner == "" && !tt.limited {
++				return
++			}
++			if content, err := os.ReadFile(file); err != nil || string(content) != "old" {
++				t.Errorf("the file has %q, %v, want the old content", content, err)
++			}
++		})
++	}
++}
++
++// newTestAccessList returns the bytes of the attribute of a POSIX ACL with a named user who may
++// read, while the owning group may not.
++func newTestAccessList() []byte {
++	list := binary.LittleEndian.AppendUint32(nil, 2) // the version
++	noID := uint32(math.MaxUint32)
++	for _, entry := range []struct {
++		tag, permissions uint16
++		id               uint32
++	}{
++		{0x01, 6, noID},                    // the owner
++		{0x02, 4, uint32(os.Getuid()) + 1}, // a named user
++		{0x04, 0, noID},                    // the owning group
++		{0x10, 4, noID},                    // the mask
++		{0x20, 0, noID},                    // the others
++	} {
++		list = binary.LittleEndian.AppendUint16(list, entry.tag)
++		list = binary.LittleEndian.AppendUint16(list, entry.permissions)
++		list = binary.LittleEndian.AppendUint32(list, entry.id)
++	}
++	return list
++}
++
++// Test_replaceFile_AccessList checks that the new file has the POSIX ACL of the old one.
++func Test_replaceFile_AccessList(t *testing.T) {
++	if runtime.GOOS != "linux" {
++		t.Skip("only Linux keeps the ACL")
++	}
++	setAccessList := func(t *testing.T, path string, attribute string) {
++		err := xattr.Set(path, attribute, newTestAccessList())
++		var attributeErr *xattr.Error
++		if errors.As(err, &attributeErr) && attributeErr.Err == syscall.ENOTSUP {
++			t.Skipf("the file system has no ACL: %v", err)
++		}
++		if err != nil {
++			t.Fatal(err)
++		}
++	}
++	tests := []struct {
++		name string
++		// attribute gets the ACL: of the file or, as the default one, of its directory
++		attribute string
++	}{
++		{name: "file with a list", attribute: "system.posix_acl_access"},
++		{name: "directory with a default list", attribute: "system.posix_acl_default"},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			dir := t.TempDir()
++			file := filepath.Join(dir, "file")
++			if err := os.WriteFile(file, []byte("old"), 0600); err != nil {
++				t.Fatal(err)
++			}
++			if tt.attribute == "system.posix_acl_access" {
++				setAccessList(t, file, tt.attribute)
++			} else {
++				setAccessList(t, dir, tt.attribute)
++			}
++			// No list gives nil
++			want, _ := xattr.Get(file, "system.posix_acl_access")
++			info, err := os.Stat(file)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if err := replaceFile(file, info, []byte("new")); err != nil {
++				t.Fatal(err)
++			}
++			got, err := xattr.Get(file, "system.posix_acl_access")
++			var attributeErr *xattr.Error
++			if err != nil && !(errors.As(err, &attributeErr) && attributeErr.Err == xattr.ENOATTR) {
++				t.Fatal(err)
++			}
++			if !bytes.Equal(got, want) {
++				t.Errorf("the file has the ACL %x, want %x", got, want)
++			}
++			if after, err := os.Stat(file); err != nil || after.Mode() != info.Mode() {
++				t.Errorf("the file is %v, %v, want the mode %v", after, err, info.Mode())
++			}
++		})
++	}
++	failures := []struct {
++		name string
++		// list gives the source an ACL
++		list   bool
++		source string
++		target string
++	}{
++		{name: "list that can't be written", list: true, source: "file", target: "missing"},
++		{name: "list that can't be read", source: "missing", target: "file"},
++		{name: "list that can't be removed", source: "file", target: "missing"},
++	}
++	for _, tt := range failures {
++		t.Run(tt.name, func(t *testing.T) {
++			dir := t.TempDir()
++			file := filepath.Join(dir, "file")
++			if err := os.WriteFile(file, []byte("old"), 0600); err != nil {
++				t.Fatal(err)
++			}
++			if tt.list {
++				setAccessList(t, file, "system.posix_acl_access")
++			}
++			if err := copyAccessList(filepath.Join(dir, tt.source), filepath.Join(dir, tt.target)); err == nil {
++				t.Errorf("copyAccessList() gives no error")
++			}
++		})
 +	}
 +}
 +
@@ -2713,8 +4294,8 @@ diff -ruN -x .git a/src/duplicacy_rclone_unix_test.go b/src/duplicacy_rclone_uni
 +}
 diff -ruN -x .git a/src/duplicacy_rcloneoptions.go b/src/duplicacy_rcloneoptions.go
 --- a/src/duplicacy_rcloneoptions.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_rcloneoptions.go	2026-12-29 20:17:57.662150873 +0000
-@@ -0,0 +1,298 @@
++++ b/src/duplicacy_rcloneoptions.go	2026-12-31 04:30:45.087340484 +0000
+@@ -0,0 +1,325 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
 +// Commercial use requires per-user licenses available from https://duplicacy.com
@@ -2740,14 +4321,16 @@ diff -ruN -x .git a/src/duplicacy_rcloneoptions.go b/src/duplicacy_rcloneoptions
 +)
 +
 +const (
-+	rcloneScheme      = "rclone://"
-+	rcloneKeyPrefix   = "rclone_"
-+	rcloneTokenOption = "token"
++	rcloneScheme       = "rclone://"
++	rcloneKeyPrefix    = "rclone_"
++	rcloneTokenOption  = "token"
++	fossilDirectoryKey = "fossil_dir"
 +)
 +
 +// RcloneOptionFunction, set before a storage is created, gets every option that rclone
-+// changes, such as a renewed token, obscured if a password. The calls for a storage come
-+// in order from any goroutine and must not use it.
++// changes, such as a renewed token, obscured if a password. The calls for the storages of
++// one name come one at a time, in the order of the changes of each, from any goroutine, and
++// must not use such a storage.
 +var RcloneOptionFunction func(storageName string, option string, value string)
 +
 +// rcloneObscuredOptions lists the options that rclone v1.76.0 reveals without marking
@@ -2807,7 +4390,9 @@ diff -ruN -x .git a/src/duplicacy_rcloneoptions.go b/src/duplicacy_rcloneoptions
 +	storageName string
 +	info        *fs.RegInfo
 +
-+	setLock sync.Mutex // Keeps the calls of RcloneOptionFunction in the order of the changes
++	// Keeps the calls of RcloneOptionFunction in the order of the changes
++	hook        *rcloneHook
++	tokenSource *rcloneTokenSource // Of the token that CreateStorage has read, if any
 +
 +	lock   sync.Mutex // Guards the maps
 +	values map[string]string
@@ -2819,6 +4404,7 @@ diff -ruN -x .git a/src/duplicacy_rcloneoptions.go b/src/duplicacy_rcloneoptions
 +	options := &rcloneOptions{
 +		storageName: storageName,
 +		info:        info,
++		hook:        rcloneHookOf(storageName),
 +		values:      map[string]string{},
 +		hidden:      map[string]bool{},
 +	}
@@ -2841,14 +4427,16 @@ diff -ruN -x .git a/src/duplicacy_rcloneoptions.go b/src/duplicacy_rcloneoptions
 +// token that the storage was created with, which a service with single-use tokens
 +// rejects.
 +func (options *rcloneOptions) Set(name string, value string) {
-+	options.setLock.Lock()
-+	defer options.setLock.Unlock()
++	options.hook.Lock()
++	defer options.hook.Unlock()
 +	options.lock.Lock()
 +	old, found := options.values[name]
 +	options.values[name] = value
 +	options.hide(name, value)
 +	options.lock.Unlock()
 +	if RcloneOptionFunction != nil && (!found || old != value) {
++		options.hook.begin(options.tokenSource, name, value)
++		defer options.hook.end()
 +		RcloneOptionFunction(options.storageName, name, value)
 +	}
 +}
@@ -2972,18 +4560,33 @@ diff -ruN -x .git a/src/duplicacy_rcloneoptions.go b/src/duplicacy_rcloneoptions
 +		return nil, fmt.Errorf("Failed to find the rclone backend %s: %w", backend, err)
 +	}
 +
-+	options, err := readRcloneOptions(preference, info)
++	fossilDirectory := false
++	switch value := GetPasswordFromPreference(preference, fossilDirectoryKey); value {
++	case "", "false":
++	case "true":
++		fossilDirectory = true
++	default:
++		return nil, fmt.Errorf("%s is %q, neither true nor false", fossilDirectoryKey, value)
++	}
++
++	options, tokenSource, err := readRcloneOptions(preference, info)
 +	if err != nil {
 +		return nil, err
 +	}
-+	return CreateRcloneStorage(preference.Name, backend, root, options, threads)
++	storage, err = createRcloneStorage(preference.Name, backend, root, options, threads,
++		tokenSource)
++	if err != nil {
++		return nil, err
++	}
++	storage.FossilDirectory = fossilDirectory
++	return storage, nil
 +}
 +
 +// readRcloneOptions returns the options that are set for the storage, as the backend
 +// expects them. It never asks for a missing one, since rclone checks the required ones
-+// itself, and never lets a backend ask.
++// itself, and never lets a backend ask. tokenSource is nil without a token.
 +func readRcloneOptions(preference Preference, info *fs.RegInfo) (options configmap.Simple,
-+	err error) {
++	tokenSource *rcloneTokenSource, err error) {
 +	options = configmap.Simple{}
 +	all := rcloneOptionsOf(info)
 +	for i := range all {
@@ -2994,7 +4597,8 @@ diff -ruN -x .git a/src/duplicacy_rcloneoptions.go b/src/duplicacy_rcloneoptions
 +		}
 +		key := rcloneKeyPrefix + option.Name
 +		value := GetPasswordFromPreference(preference, key)
-+		if value == "" {
++		isFromKeyring := value == ""
++		if isFromKeyring {
 +			if preference.Name != "default" {
 +				key = preference.Name + "_" + key
 +			}
@@ -3003,20 +4607,24 @@ diff -ruN -x .git a/src/duplicacy_rcloneoptions.go b/src/duplicacy_rcloneoptions
 +		if value == "" {
 +			continue
 +		}
++		if option.Name == rcloneTokenOption {
++			tokenSource = newRcloneTokenSource(preference, key, isFromKeyring, value)
++		}
 +		if isRcloneOptionObscured(info.Name, option) {
 +			if value, err = obscure.Obscure(value); err != nil {
-+				return nil, fmt.Errorf("Failed to obscure the rclone option %s: %w", option.Name, err)
++				return nil, nil, fmt.Errorf("Failed to obscure the rclone option %s: %w", option.Name,
++					err)
 +			}
 +		}
 +		options[option.Name] = value
 +	}
 +
-+	return options, nil
++	return options, tokenSource, nil
 +}
 diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage.go
 --- a/src/duplicacy_rclonestorage.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_rclonestorage.go	2026-12-29 18:50:18.893243123 +0000
-@@ -0,0 +1,356 @@
++++ b/src/duplicacy_rclonestorage.go	2026-12-31 04:30:45.087340484 +0000
+@@ -0,0 +1,428 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
 +// Commercial use requires per-user licenses available from https://duplicacy.com
@@ -3056,6 +4664,11 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +	CacheNeeded      bool
 +	StrongConsistent bool
 +
++	// FossilDirectory keeps the fossil of 'chunks/<id>' in 'fossils/<id>' and that of 'metadata/<id>' in
++	// 'metadata-fossils/<id>', as the native Google Drive and OneDrive storages do, and not next to the
++	// chunk. The callers see 'chunks/<id>.fsl' in either case. Set it before the storage is used.
++	FossilDirectory bool
++
 +	fs              fs.Fs
 +	options         *rcloneOptions
 +	ctx             context.Context
@@ -3084,6 +4697,13 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +// storage. A root that is an existing file is an error.
 +func CreateRcloneStorage(storageName string, backend string, root string, options configmap.Simple,
 +	threads int) (storage *RcloneStorage, err error) {
++	return createRcloneStorage(storageName, backend, root, options, threads, nil)
++}
++
++// createRcloneStorage is CreateRcloneStorage for a token that SaveRcloneToken can save.
++func createRcloneStorage(storageName string, backend string, root string,
++	options configmap.Simple, threads int,
++	tokenSource *rcloneTokenSource) (storage *RcloneStorage, err error) {
 +	var ctx context.Context
 +	fsName := ""
 +	if RcloneContextFunction != nil {
@@ -3117,6 +4737,8 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +
 +	config := configmap.New()
 +	values := newRcloneOptions(storageName, info, options)
++	// A backend may renew the token while the storage is being opened
++	values.tokenSource = tokenSource
 +	config.AddGetter(values, configmap.PriorityNormal)
 +	config.AddSetter(values)
 +	config.AddGetter(rcloneDefaults(info.Options), configmap.PriorityDefault)
@@ -3145,12 +4767,68 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +	return storage, nil
 +}
 +
++// convertFilePath converts the path of a fossil to that in the directory of the fossils, if there is one.
++func (storage *RcloneStorage) convertFilePath(filePath string) string {
++	chunkPath, isFossil := strings.CutSuffix(filePath, ".fsl")
++	if !storage.FossilDirectory || !isFossil {
++		return filePath
++	}
++	if id, found := strings.CutPrefix(chunkPath, chunkDir); found {
++		return fossilDirName + "/" + id
++	}
++	if id, found := strings.CutPrefix(chunkPath, metadataDir); found {
++		return metadataFossilDirName + "/" + id
++	}
++	return filePath
++}
++
 +// ListFiles return the list of files and subdirectories under 'dir', one level deep. Subdirectories
 +// end with '/' and have the size 0, 'snapshots' gives only subdirectories and 'snapshots/<id>' only
 +// files. A missing directory has no entries.
 +func (storage *RcloneStorage) ListFiles(threadIndex int, dir string) (files []string, sizes []int64, err error) {
 +	defer func() { err = storage.options.mask(err) }()
 +	dir = strings.TrimSuffix(dir, "/")
++	files, sizes, err = storage.list(dir)
++	if err != nil || !storage.FossilDirectory {
++		return files, sizes, err
++	}
++
++	fossilDir := ""
++	switch top, _, _ := strings.Cut(dir, "/"); top {
++	case chunkDirName:
++		fossilDir = fossilDirName + strings.TrimPrefix(dir, chunkDirName)
++	case metadataDirName:
++		fossilDir = metadataFossilDirName + strings.TrimPrefix(dir, metadataDirName)
++	default:
++		return files, sizes, nil
++	}
++	fossils, fossilSizes, err := storage.list(fossilDir)
++	if err != nil {
++		return nil, nil, err
++	}
++	// The caller walks every subdirectory that it gets, so one in both trees must be there once
++	subdirectories := map[string]bool{}
++	for _, file := range files {
++		if strings.HasSuffix(file, "/") {
++			subdirectories[file] = true
++		}
++	}
++	for i, file := range fossils {
++		if strings.HasSuffix(file, "/") {
++			if subdirectories[file] {
++				continue
++			}
++		} else {
++			file += ".fsl"
++		}
++		files = append(files, file)
++		sizes = append(sizes, fossilSizes[i])
++	}
++	return files, sizes, nil
++}
++
++// list returns the entries of the directory of the file system as ListFiles does.
++func (storage *RcloneStorage) list(dir string) (files []string, sizes []int64, err error) {
 +	entries, err := storage.fs.List(storage.ctx, dir)
 +	if errors.Is(err, fs.ErrorDirNotFound) {
 +		return nil, nil, nil
@@ -3192,7 +4870,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +// DeleteFile deletes the file or the empty directory at 'filePath'. A missing one is not an error.
 +func (storage *RcloneStorage) DeleteFile(threadIndex int, filePath string) (err error) {
 +	defer func() { err = storage.options.mask(err) }()
-+	file, err := storage.fs.NewObject(storage.ctx, filePath)
++	file, err := storage.fs.NewObject(storage.ctx, storage.convertFilePath(filePath))
 +	if err == nil {
 +		err = file.Remove(storage.ctx)
 +	} else if errors.Is(err, fs.ErrorIsDir) {
@@ -3209,7 +4887,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +func (storage *RcloneStorage) MoveFile(threadIndex int, from string, to string) (err error) {
 +	defer func() { err = storage.options.mask(err) }()
 +	// Copying a file over itself and removing the source would destroy it
-+	if path.Clean(from) == path.Clean(to) {
++	if path.Clean(storage.convertFilePath(from)) == path.Clean(storage.convertFilePath(to)) {
 +		return nil
 +	}
 +	if err = storage.transfer(threadIndex, from, to); err != nil {
@@ -3221,19 +4899,19 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +// transfer moves the file on the server, or copies it on the server and removes the source, or, if the
 +// backend can do neither, downloads it, uploads it to 'to' and removes the source.
 +func (storage *RcloneStorage) transfer(threadIndex int, from string, to string) (err error) {
-+	source, err := storage.fs.NewObject(storage.ctx, from)
++	source, err := storage.fs.NewObject(storage.ctx, storage.convertFilePath(from))
 +	if err != nil {
 +		return err
 +	}
 +	features := storage.fs.Features()
 +	if features.Move != nil {
-+		if _, err = features.Move(storage.ctx, source, to); !errors.Is(err, fs.ErrorCantMove) {
++		if _, err = features.Move(storage.ctx, source, storage.convertFilePath(to)); !errors.Is(err, fs.ErrorCantMove) {
 +			return err
 +		}
 +	}
 +	err = fs.ErrorCantCopy
 +	if features.Copy != nil {
-+		_, err = features.Copy(storage.ctx, source, to)
++		_, err = features.Copy(storage.ctx, source, storage.convertFilePath(to))
 +	}
 +	if errors.Is(err, fs.ErrorCantCopy) {
 +		var content bytes.Buffer
@@ -3270,7 +4948,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +// directory.
 +func (storage *RcloneStorage) GetFileInfo(threadIndex int, filePath string) (exist bool, isDir bool, size int64, err error) {
 +	defer func() { err = storage.options.mask(err) }()
-+	file, err := storage.fs.NewObject(storage.ctx, filePath)
++	file, err := storage.fs.NewObject(storage.ctx, storage.convertFilePath(filePath))
 +	switch {
 +	case err == nil:
 +		return true, false, file.Size(), nil
@@ -3285,7 +4963,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +// DownloadFile reads the file at 'filePath' into the chunk.
 +func (storage *RcloneStorage) DownloadFile(threadIndex int, filePath string, chunk *Chunk) (err error) {
 +	defer func() { err = storage.options.mask(err) }()
-+	file, err := storage.fs.NewObject(storage.ctx, filePath)
++	file, err := storage.fs.NewObject(storage.ctx, storage.convertFilePath(filePath))
 +	if err != nil {
 +		return fmt.Errorf("Failed to find the file %s: %w", filePath, err)
 +	}
@@ -3316,21 +4994,23 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +func (storage *RcloneStorage) UploadFile(threadIndex int, filePath string, content []byte) (err error) {
 +	defer func() { err = storage.options.mask(err) }()
 +	features := storage.fs.Features()
++	target := storage.convertFilePath(filePath)
 +	if features.PartialUploads && features.Move != nil {
 +		letters := "abcdefghijklmnopqrstuvwxyz"
 +		suffix := make([]byte, 8)
 +		for i := range suffix {
 +			suffix[i] = letters[rand.Intn(len(letters))]
 +		}
-+		// Prune removes the files with this extension that an interrupted upload has left
++		// Prune removes the files with this extension that an interrupted upload has left. That of a fossil
++		// is next to the chunk, since every file in the directory of the fossils is listed as a fossil
 +		temporaryPath := filePath + "." + string(suffix) + ".tmp"
 +		var temporaryFile fs.Object
 +		if temporaryFile, err = storage.put(temporaryPath, content); err != nil {
 +			storage.DeleteFile(threadIndex, temporaryPath)
-+		} else if _, err = features.Move(storage.ctx, temporaryFile, filePath); err != nil {
++		} else if _, err = features.Move(storage.ctx, temporaryFile, target); err != nil {
 +			// A failed Move may have removed the file at 'filePath', like that of sftp on a server without
 +			// posix-rename, and then the temporary file is the only copy
-+			if _, findErr := storage.fs.NewObject(storage.ctx, filePath); findErr == nil {
++			if _, findErr := storage.fs.NewObject(storage.ctx, target); findErr == nil {
 +				storage.DeleteFile(threadIndex, temporaryPath)
 +			} else {
 +				err = fmt.Errorf("%w; the temporary file %s may be left, since the check of the file gave: %v",
@@ -3338,7 +5018,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +			}
 +		}
 +	} else {
-+		_, err = storage.put(filePath, content)
++		_, err = storage.put(target, content)
 +	}
 +	if err != nil {
 +		return fmt.Errorf("Failed to upload the file %s: %w", filePath, err)
@@ -3373,9 +5053,903 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +
 +// EnableTestMode does nothing: the storage has no retries or client of its own to test.
 +func (storage *RcloneStorage) EnableTestMode() {}
+diff -ruN -x .git a/src/duplicacy_rclonetoken.go b/src/duplicacy_rclonetoken.go
+--- a/src/duplicacy_rclonetoken.go	1970-01-01 00:00:00.000000000 +0000
++++ b/src/duplicacy_rclonetoken.go	2026-12-31 07:30:17.445597853 +0000
+@@ -0,0 +1,358 @@
++// Copyright (c) Acrosync LLC. All rights reserved.
++// Free for personal use and commercial trial
++// Commercial use requires per-user licenses available from https://duplicacy.com
++
++package duplicacy
++
++import (
++	"bytes"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"maps"
++	"os"
++	"path"
++	"path/filepath"
++	"slices"
++	"strings"
++	"sync"
++)
++
++// rcloneTokenSource tells where the token of a storage was read: a key of the preference
++// or of the keyring or, with both empty, the environment. It keeps the preference
++// directory and, on Windows, the keyring file.
++type rcloneTokenSource struct {
++	preferencePath string
++	preferenceKey  string
++	keyringKey     string
++	keyringFile    string
++	// values are the tokens that the storage has had, also the unsaved ones. Only these may
++	// be replaced, since neither the path nor the name tells whose token is there. The lock
++	// of rcloneTokens guards them.
++	values []string
++}
++
++// rcloneHook serializes the calls of RcloneOptionFunction for the storages of one name and
++// names the source of the running call, since the function gets only the name.
++type rcloneHook struct {
++	sync.Mutex
++	source *rcloneTokenSource // Guarded by the lock of rcloneTokens
++}
++
++// rcloneStorageID names a storage of one repository by the absolute path of its preference
++// directory, since a process may load several.
++type rcloneStorageID struct {
++	preferencePath string
++	storageName    string
++}
++
++// rcloneSavedToken is a token that has been written to the preference file.
++type rcloneSavedToken struct {
++	source *rcloneTokenSource
++	value  string
++}
++
++// rcloneTokens holds the state of the tokens. Its lock also guards the preference files.
++var rcloneTokens = struct {
++	sync.Mutex
++	hooks  map[string]*rcloneHook
++	saved  map[rcloneStorageID]rcloneSavedToken
++	warned map[rcloneStorageID]bool
++	noted  map[rcloneStorageID]bool // The storages whose other token has been logged
++}{
++	hooks:  map[string]*rcloneHook{},
++	saved:  map[rcloneStorageID]rcloneSavedToken{},
++	warned: map[rcloneStorageID]bool{},
++	noted:  map[rcloneStorageID]bool{},
++}
++
++// preferenceDirectory returns the directory of the preference file that holds the token of the
++// preference: the one it was loaded from, or the current one for a preference the program built.
++func preferenceDirectory(preference Preference) string {
++	if preference.preferencePath != "" {
++		return preference.preferencePath
++	}
++	return preferencePath
++}
++
++// newRcloneTokenSource returns the source of the token that has been found under the key:
++// of the keyring, or as GetPasswordFromPreference finds it.
++func newRcloneTokenSource(preference Preference, key string, isFromKeyring bool,
++	token string) *rcloneTokenSource {
++	directory := preferenceDirectory(preference)
++	source := &rcloneTokenSource{preferencePath: directory, values: []string{token}}
++	if isFromKeyring {
++		source.keyringKey = key
++		source.keyringFile = currentKeyringFile()
++		return source
++	}
++	environment := preference
++	environment.Keys = nil
++	if GetPasswordFromPreference(environment, key) != "" {
++		return source
++	}
++	storageKey := preference.Name + "_" + key
++	if preference.Name != "default" && preference.Keys[storageKey] != "" {
++		key = storageKey
++	}
++	source.preferenceKey = key
++	return source
++}
++
++// rcloneHookOf returns the hook that the storages of the name share.
++func rcloneHookOf(storageName string) *rcloneHook {
++	rcloneTokens.Lock()
++	defer rcloneTokens.Unlock()
++	hook := rcloneTokens.hooks[storageName]
++	if hook == nil {
++		hook = &rcloneHook{}
++		rcloneTokens.hooks[storageName] = hook
++	}
++	return hook
++}
++
++// begin names the source of the call, nil for no token, and keeps a renewed token among the
++// values of the storage, whether it gets saved or not. The caller holds the hook.
++func (hook *rcloneHook) begin(source *rcloneTokenSource, option string, value string) {
++	rcloneTokens.Lock()
++	defer rcloneTokens.Unlock()
++	hook.source = source
++	if source != nil && option == rcloneTokenOption {
++		source.values = append(source.values, value)
++	}
++}
++
++// end forgets the source of the call. The caller holds the hook.
++func (hook *rcloneHook) end() {
++	rcloneTokens.Lock()
++	defer rcloneTokens.Unlock()
++	hook.source = nil
++}
++
++// noteOtherRcloneToken logs once for a storage that a token which it has not had stays. The
++// caller holds the lock of rcloneTokens.
++func noteOtherRcloneToken(id rcloneStorageID) {
++	if !rcloneTokens.noted[id] {
++		rcloneTokens.noted[id] = true
++		LOG_INFO("RCLONE_TOKEN", "The storage %s has another token by now, which stays",
++			id.storageName)
++	}
++}
++
++// SaveRcloneToken is an RcloneOptionFunction that saves a renewed token where CreateStorage
++// read it, if the token there is one that the storage has had; a failure gives one warning.
++// It saves only during a call of RcloneOptionFunction for the storage.
++func SaveRcloneToken(storageName string, option string, value string) {
++	if option != rcloneTokenOption {
++		return
++	}
++	if err := saveRcloneToken(storageName, value); err != nil {
++		LOG_WARN("RCLONE_TOKEN", "The renewed token of the storage %s can't be saved: %v; "+
++			"the service may reject the old one in a later run", storageName, err)
++	}
++}
++
++// saveRcloneToken returns only the first error of each storage of a repository.
++func saveRcloneToken(storageName string, value string) (err error) {
++	rcloneTokens.Lock()
++	defer rcloneTokens.Unlock()
++	hook := rcloneTokens.hooks[storageName]
++	if hook == nil || hook.source == nil {
++		return nil
++	}
++	source := hook.source
++	id := rcloneStorageID{source.preferencePath, storageName}
++	switch {
++	case source.preferenceKey != "":
++		err = saveRcloneTokenToPreferences(source, storageName, value)
++	case source.keyringKey == "":
++		err = errors.New("the old one is in an environment variable")
++	default:
++		switch current := keyringGetFrom(source.keyringFile, source.keyringKey); {
++		case current == "":
++			err = errors.New("the keyring doesn't give the old one")
++		case !slices.Contains(source.values, current):
++			noteOtherRcloneToken(id)
++		case !keyringSetIn(source.keyringFile, source.keyringKey, value):
++			err = errors.New("the keyring has not stored it")
++		}
++	}
++	if err == nil || rcloneTokens.warned[id] {
++		return nil
++	}
++	rcloneTokens.warned[id] = true
++	return err
++}
++
++// saveRcloneTokenToPreferences replaces one value in the preference file of the source,
++// unless the storage has not had it. It reads the file again, since another process may have
++// changed it. The caller holds the lock of rcloneTokens.
++func saveRcloneTokenToPreferences(source *rcloneTokenSource, storageName string,
++	value string) error {
++	directory, key := source.preferencePath, source.preferenceKey
++	if directory == "" {
++		return errors.New("the preference path has not been set")
++	}
++	file, err := resolveLinks(path.Join(directory, "preferences"))
++	if err != nil {
++		return err
++	}
++	fileInfo, err := os.Stat(file)
++	if err != nil {
++		return err
++	}
++	content, err := os.ReadFile(file)
++	if err != nil {
++		return err
++	}
++	var preferences []Preference
++	if json.Unmarshal(content, &preferences) != nil {
++		// The error may quote the file, which has the token
++		return errors.New("the preference file can't be parsed")
++	}
++	index := slices.IndexFunc(preferences, func(preference Preference) bool {
++		return preference.Name == storageName && preference.Keys[key] != ""
++	})
++	start, end, found := 0, 0, false
++	if index >= 0 {
++		start, end, found = findPreferenceKey(content, index, key)
++	}
++	if !found {
++		return fmt.Errorf("the preference file has no key %s of the storage", key)
++	}
++	id := rcloneStorageID{directory, storageName}
++	if !slices.Contains(source.values, preferences[index].Keys[key]) {
++		noteOtherRcloneToken(id)
++		return nil
++	}
++	token, _ := json.Marshal(value) // A string gives no error
++	content = slices.Concat(content[:start], token, content[end:])
++	if err = replaceFile(file, fileInfo, content); err != nil {
++		return err
++	}
++	rcloneTokens.saved[id] = rcloneSavedToken{source: source, value: value}
++	return nil
++}
++
++// findPreferenceKey returns the byte range of the value of the storage's key, by storage
++// index. "keys" matches in any case, and of equal names the last one counts, so a key that
++// only an earlier "keys" has isn't found.
++func findPreferenceKey(content []byte, index int, key string) (start int, end int,
++	found bool) {
++	start, end = 0, len(content)
++	matches := []func(position int, name string) bool{
++		func(position int, name string) bool { return position == index },
++		func(position int, name string) bool { return strings.EqualFold(name, "keys") },
++		func(position int, name string) bool { return name == key },
++	}
++	for _, match := range matches {
++		base := start
++		decoder := json.NewDecoder(bytes.NewReader(content[start:end]))
++		opening, err := decoder.Token()
++		if err != nil {
++			return 0, 0, false
++		}
++		found = false
++		for position := 0; decoder.More(); position++ {
++			name := ""
++			if opening == json.Delim('{') {
++				token, err := decoder.Token()
++				if err != nil {
++					return 0, 0, false
++				}
++				name, _ = token.(string)
++			}
++			var value json.RawMessage
++			if err = decoder.Decode(&value); err != nil {
++				return 0, 0, false
++			}
++			if match(position, name) {
++				end = base + int(decoder.InputOffset())
++				start = end - len(value)
++				found = true
++			}
++		}
++		if !found {
++			return 0, 0, false
++		}
++	}
++	return start, end, true
++}
++
++// resolveLinks returns the file that a renaming can replace without replacing a symbolic
++// link. Windows can't resolve a path if a parent directory can't be listed, so a file that
++// is not a link itself stays as it is.
++func resolveLinks(file string) (string, error) {
++	resolved, err := filepath.EvalSymlinks(file)
++	if err == nil {
++		return resolved, nil
++	}
++	if info, linkErr := os.Lstat(file); linkErr == nil && info.Mode()&os.ModeSymlink == 0 {
++		return file, nil
++	}
++	return "", err
++}
++
++// replaceFile writes the content to a temporary file and renames it to the file, so an
++// interrupted write leaves the old content. The new file has the file's mode and owner and,
++// on Linux and Windows, its access list.
++func replaceFile(file string, fileInfo os.FileInfo, content []byte) (err error) {
++	// The content must never be readable by more users than the file, also before renaming
++	temporaryFile, err := createTemporaryFile(file)
++	if err != nil {
++		return err
++	}
++	defer func() {
++		if err != nil {
++			os.Remove(temporaryFile.Name())
++		}
++	}()
++	_, err = temporaryFile.Write(content)
++	if err == nil {
++		err = temporaryFile.Sync()
++	}
++	temporaryInfo, statErr := temporaryFile.Stat()
++	if err = errors.Join(err, statErr, temporaryFile.Close()); err != nil {
++		return err
++	}
++	owner, temporaryOwner := &Entry{}, &Entry{}
++	GetOwner(owner, &fileInfo)
++	GetOwner(temporaryOwner, &temporaryInfo)
++	// The system may forbid even to set the same owner, and Windows has none
++	if owner.UID != temporaryOwner.UID || owner.GID != temporaryOwner.GID {
++		if err = os.Chown(temporaryFile.Name(), owner.UID, owner.GID); err != nil {
++			return err
++		}
++	}
++	// Not before the owner is set: the entry of the owning group would admit another group
++	if err = copyAccessList(file, temporaryFile.Name()); err != nil {
++		return err
++	}
++	if err = os.Chmod(temporaryFile.Name(), fileInfo.Mode().Perm()); err != nil {
++		return err
++	}
++	return os.Rename(temporaryFile.Name(), file)
++}
++
++// keepSavedRcloneTokens puts the saved tokens into Preferences, which were read before the
++// tokens were renewed, but keeps a token that the storage has not had. The caller holds the
++// lock of rcloneTokens.
++func keepSavedRcloneTokens() {
++	for i := range Preferences {
++		id := rcloneStorageID{preferenceDirectory(Preferences[i]), Preferences[i].Name}
++		token, found := rcloneTokens.saved[id]
++		if !found {
++			continue
++		}
++		key := token.source.preferenceKey
++		switch current := Preferences[i].Keys[key]; {
++		case current == "":
++		case !slices.Contains(token.source.values, current):
++			noteOtherRcloneToken(id)
++		default:
++			// A storage may share the map
++			Preferences[i].Keys = maps.Clone(Preferences[i].Keys)
++			Preferences[i].Keys[key] = token.value
++		}
++	}
++}
+diff -ruN -x .git a/src/duplicacy_rclonetoken_others.go b/src/duplicacy_rclonetoken_others.go
+--- a/src/duplicacy_rclonetoken_others.go	1970-01-01 00:00:00.000000000 +0000
++++ b/src/duplicacy_rclonetoken_others.go	2026-12-31 03:05:30.017551321 +0000
+@@ -0,0 +1,53 @@
++// Copyright (c) Acrosync LLC. All rights reserved.
++// Free for personal use and commercial trial
++// Commercial use requires per-user licenses available from https://duplicacy.com
++
++//go:build !windows
++
++package duplicacy
++
++import (
++	"errors"
++	"os"
++	"path/filepath"
++	"runtime"
++	"syscall"
++
++	"github.com/pkg/xattr"
++)
++
++// accessListAttribute holds the POSIX ACL of a file on Linux.
++const accessListAttribute = "system.posix_acl_access"
++
++// createTemporaryFile creates a file next to the file that only its owner can access. The
++// mode and the owner of the file, which give the access here, are set after the writing.
++func createTemporaryFile(file string) (*os.File, error) {
++	return os.CreateTemp(filepath.Dir(file), filepath.Base(file)+".*.tmp")
++}
++
++// copyAccessList gives the target the source's POSIX ACL or removes it: the group bits of a
++// mode are an ACL's mask, and a directory's default ACL adds entries to a new file. macOS
++// and FreeBSD give ACLs only to cgo.
++func copyAccessList(source string, target string) error {
++	if runtime.GOOS != "linux" {
++		return nil
++	}
++	list, err := xattr.Get(source, accessListAttribute)
++	if err == nil {
++		return xattr.Set(target, accessListAttribute, list)
++	}
++	if hasNoAccessList(err) {
++		err = xattr.Remove(target, accessListAttribute)
++		if hasNoAccessList(err) {
++			return nil
++		}
++	}
++	return err
++}
++
++// hasNoAccessList tells that the file has no ACL or its file system supports none.
++func hasNoAccessList(err error) bool {
++	var attributeErr *xattr.Error
++	return errors.As(err, &attributeErr) &&
++		(attributeErr.Err == xattr.ENOATTR || attributeErr.Err == syscall.ENOTSUP)
++}
+diff -ruN -x .git a/src/duplicacy_rclonetoken_windows.go b/src/duplicacy_rclonetoken_windows.go
+--- a/src/duplicacy_rclonetoken_windows.go	1970-01-01 00:00:00.000000000 +0000
++++ b/src/duplicacy_rclonetoken_windows.go	2026-12-31 03:05:37.725738014 +0000
+@@ -0,0 +1,80 @@
++// Copyright (c) Acrosync LLC. All rights reserved.
++// Free for personal use and commercial trial
++// Commercial use requires per-user licenses available from https://duplicacy.com
++
++package duplicacy
++
++import (
++	"errors"
++	"math/rand/v2"
++	"os"
++	"runtime"
++	"strconv"
++	"unsafe"
++
++	"golang.org/x/sys/windows"
++)
++
++// temporaryFileAttempts limits the search for a name that no file has.
++const temporaryFileAttempts = 100
++
++// createTemporaryFile creates a sibling of the file with its access list from the start: a
++// handle opened earlier keeps its access. The list is protected, as inherited entries could
++// widen it. os.Chmod can't set lists.
++func createTemporaryFile(file string) (*os.File, error) {
++	var attributes *windows.SecurityAttributes
++	source, err := windows.GetNamedSecurityInfo(file, windows.SE_FILE_OBJECT,
++		windows.DACL_SECURITY_INFORMATION)
++	switch {
++	case errors.Is(err, windows.ERROR_NOT_SUPPORTED),
++		errors.Is(err, windows.ERROR_INVALID_FUNCTION):
++		// The volume has no access lists
++	case err != nil:
++		return nil, err
++	default:
++		dacl, _, err := source.DACL()
++		if errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) {
++			// Everyone can access a file without a list, so no new list is wider
++			break
++		} else if err != nil {
++			return nil, err
++		}
++		descriptor, err := windows.NewSecurityDescriptor()
++		if err == nil {
++			err = descriptor.SetDACL(dacl, true, false)
++		}
++		if err == nil {
++			err = descriptor.SetControl(windows.SE_DACL_PROTECTED, windows.SE_DACL_PROTECTED)
++		}
++		if err != nil {
++			return nil, err
++		}
++		attributes = &windows.SecurityAttributes{
++			Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
++			SecurityDescriptor: descriptor,
++		}
++	}
++	// The system puts the pointer to the list of source into the descriptor unseen by Go
++	defer runtime.KeepAlive(source)
++	for attempt := 1; ; attempt++ {
++		name := file + "." + strconv.FormatUint(uint64(rand.Uint32()), 10) + ".tmp"
++		pointer, err := windows.UTF16PtrFromString(name)
++		if err != nil {
++			return nil, err
++		}
++		// No sharing: nobody else can open the file until it is closed
++		handle, err := windows.CreateFile(pointer, windows.GENERIC_READ|windows.GENERIC_WRITE,
++			0, attributes, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
++		if err == nil {
++			return os.NewFile(uintptr(handle), name), nil
++		}
++		if attempt == temporaryFileAttempts || !errors.Is(err, os.ErrExist) {
++			return nil, &os.PathError{Op: "open", Path: name, Err: err}
++		}
++	}
++}
++
++// copyAccessList does nothing: createTemporaryFile has set the list.
++func copyAccessList(source string, target string) error {
++	return nil
++}
+diff -ruN -x .git a/src/duplicacy_rclonetoken_windows_test.go b/src/duplicacy_rclonetoken_windows_test.go
+--- a/src/duplicacy_rclonetoken_windows_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/src/duplicacy_rclonetoken_windows_test.go	2026-12-31 07:30:17.465598337 +0000
+@@ -0,0 +1,387 @@
++// Copyright (c) Acrosync LLC. All rights reserved.
++// Free for personal use and commercial trial
++// Commercial use requires per-user licenses available from https://duplicacy.com
++
++package duplicacy
++
++import (
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"golang.org/x/sys/windows"
++)
++
++// currentUserSID returns the SID of the user of the test.
++func currentUserSID(t *testing.T) string {
++	user, err := windows.GetCurrentProcessToken().GetTokenUser()
++	if err != nil {
++		t.Fatal(err)
++	}
++	return user.User.Sid.String()
++}
++
++// setProtectedDACL gives the path the access list of the SDDL, protected from inheritance.
++func setProtectedDACL(t *testing.T, path string, sddl string) {
++	descriptor, err := windows.SecurityDescriptorFromString(sddl)
++	if err != nil {
++		t.Fatal(err)
++	}
++	dacl, _, err := descriptor.DACL()
++	if err != nil {
++		t.Fatal(err)
++	}
++	err = windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
++		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
++		nil, nil, dacl, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++}
++
++// getDACL returns the entries of the access list of the path without the flag of an
++// inherited one, and whether the list is protected from inheritance.
++func getDACL(t *testing.T, path string) (string, bool) {
++	descriptor, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
++		windows.DACL_SECURITY_INFORMATION)
++	if err != nil {
++		t.Fatal(err)
++	}
++	control, _, err := descriptor.Control()
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, list, _ := strings.Cut(descriptor.String(), "(")
++	entries := strings.Split(list, "(")
++	for i, entry := range entries {
++		fields := strings.Split(entry, ";")
++		if len(fields) > 1 {
++			fields[1] = strings.ReplaceAll(fields[1], "ID", "")
++		}
++		entries[i] = strings.Join(fields, ";")
++	}
++	return "(" + strings.Join(entries, "("), control&windows.SE_DACL_PROTECTED != 0
++}
++
++// newWideDirectory returns a temporary directory whose files everyone can access.
++func newWideDirectory(t *testing.T) string {
++	dir := t.TempDir()
++	setProtectedDACL(t, dir, "D:P(A;OICI;FA;;;"+currentUserSID(t)+")(A;OICI;FA;;;WD)")
++	return dir
++}
++
++// setTestKeyringFile makes the path the keyring file until the end of the test.
++func setTestKeyringFile(t *testing.T, path string) {
++	previous := keyringFile
++	t.Cleanup(func() { SetKeyringFile(previous) })
++	SetKeyringFile(path)
++}
++
++// Test_saveRcloneToken_KeyringFile_Windows checks that a renewed token goes to the keyring
++// file that the storage has read it from, whether the other file has the same token or not.
++func Test_saveRcloneToken_KeyringFile_Windows(t *testing.T) {
++	registerRcloneTestBackend()
++	saveWorkerErrorsGlobals(t)
++	unsetRcloneTestOptions(t)
++	savedFunction := RcloneOptionFunction
++	t.Cleanup(func() { RcloneOptionFunction = savedFunction })
++	RcloneOptionFunction = SaveRcloneToken
++	for _, tt := range []struct {
++		name   string
++		second string // The token of the second keyring file
++	}{
++		{name: "same token", second: "token0"},
++		{name: "other token", second: "other"},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			first := filepath.Join(t.TempDir(), "keyring")
++			second := filepath.Join(t.TempDir(), "keyring")
++			setTestKeyringFile(t, second)
++			if !keyringSet("rclone_token", tt.second) {
++				t.Fatal("keyringSet() = false")
++			}
++			setTestKeyringFile(t, first)
++			if !keyringSet("rclone_token", "token0") {
++				t.Fatal("keyringSet() = false")
++			}
++			resetRcloneTestRecord()
++			preference := Preference{Name: "default",
++				StorageURL: "rclone://duplicacytest/" + rcloneTestBucket()}
++			if outcome := runWorkerErrorsOperation(t, func() bool {
++				return CreateStorage(preference, false, 1) != nil
++			}); outcome.recovered != nil || !outcome.result {
++				t.Fatalf("CreateStorage() panicked with %#v", outcome.recovered)
++			}
++			SetKeyringFile(second)
++			saved, err := os.ReadFile(second)
++			if err != nil {
++				t.Fatal(err)
++			}
++			rcloneTestRecord.config.Set("token", "token1")
++			if value := keyringGetFrom(first, "rclone_token"); value != "token1" {
++				t.Errorf("the first keyring has %q, want token1", value)
++			}
++			if content, err := os.ReadFile(second); err != nil || string(content) != string(saved) {
++				t.Errorf("the second keyring has %q, %v, want %q", content, err, saved)
++			}
++		})
++	}
++}
++
++// Test_replaceFile_Windows checks that the file keeps its access list.
++func Test_replaceFile_Windows(t *testing.T) {
++	replace := func(t *testing.T, file string) {
++		info, err := os.Stat(file)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err := replaceFile(file, info, []byte("new")); err != nil {
++			t.Fatal(err)
++		}
++		if content, err := os.ReadFile(file); err != nil || string(content) != "new" {
++			t.Errorf("the file has %q, %v, want the new content", content, err)
++		}
++	}
++	setKey := func(t *testing.T, file string) {
++		setTestKeyringFile(t, file)
++		if !keyringSet("key", "value") {
++			t.Fatal("keyringSet() = false")
++		}
++		if value := keyringGet("key"); value != "value" {
++			t.Errorf("keyringGet() = %q, want %q", value, "value")
++		}
++	}
++	tests := []struct {
++		name      string
++		content   string
++		protected bool
++		moved     bool
++		write     func(t *testing.T, file string)
++	}{
++		{name: "protected list", content: "old", protected: true, write: replace},
++		{name: "protected list of the keyring", content: "{}", protected: true, write: setKey},
++		{name: "inherited list", content: "old", write: replace},
++		{name: "list of a closed directory", content: "old", moved: true, write: replace},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			dir := newWideDirectory(t)
++			file := filepath.Join(dir, "file")
++			created := file
++			if tt.moved {
++				closed := t.TempDir()
++				setProtectedDACL(t, closed, "D:P(A;OICI;FA;;;"+currentUserSID(t)+")")
++				created = filepath.Join(closed, "file")
++			}
++			if err := os.WriteFile(created, []byte(tt.content), 0600); err != nil {
++				t.Fatal(err)
++			}
++			if tt.protected {
++				setProtectedDACL(t, file, "D:P(A;;FA;;;"+currentUserSID(t)+")")
++			}
++			if tt.moved {
++				if err := os.Rename(created, file); err != nil {
++					t.Fatal(err)
++				}
++			}
++			want, protected := getDACL(t, file)
++			if protected != tt.protected {
++				t.Fatalf("the file has the list %s before the replacement", want)
++			}
++			tt.write(t, file)
++			// The new list is protected, so that the inheritance can't widen it
++			if got, protected := getDACL(t, file); got != want || !protected {
++				t.Errorf("the file has the list %s, protected %t, want %s", got, protected, want)
++			}
++		})
++	}
++	t.Run("null list", func(t *testing.T) {
++		file := filepath.Join(newWideDirectory(t), "file")
++		if err := os.WriteFile(file, []byte("old"), 0600); err != nil {
++			t.Fatal(err)
++		}
++		err := windows.SetNamedSecurityInfo(file, windows.SE_FILE_OBJECT,
++			windows.DACL_SECURITY_INFORMATION, nil, nil, nil, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		replace(t, file)
++	})
++	t.Run("temporary file", func(t *testing.T) {
++		file := filepath.Join(newWideDirectory(t), "file")
++		if err := os.WriteFile(file, []byte("old"), 0600); err != nil {
++			t.Fatal(err)
++		}
++		setProtectedDACL(t, file, "D:P(A;;FA;;;"+currentUserSID(t)+")")
++		want, _ := getDACL(t, file)
++		temporaryFile, err := createTemporaryFile(file)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer temporaryFile.Close()
++		second, err := os.Open(temporaryFile.Name())
++		if err == nil {
++			second.Close()
++		}
++		if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
++			t.Errorf("the second opening gives %v, want a sharing violation", err)
++		}
++		if got, protected := getDACL(t, temporaryFile.Name()); got != want || !protected {
++			t.Errorf("the file has the list %s, protected %t, want %s", got, protected, want)
++		}
++	})
++}
++
++// Test_keyringSet_Windows checks the links, the content of the file and an unreadable file.
++func Test_keyringSet_Windows(t *testing.T) {
++	links := []struct {
++		name   string
++		exists bool
++	}{
++		{name: "link to a file", exists: true},
++		{name: "link without a target"},
++	}
++	for _, tt := range links {
++		t.Run(tt.name, func(t *testing.T) {
++			dir := t.TempDir()
++			target := filepath.Join(dir, "target")
++			if tt.exists {
++				if err := os.WriteFile(target, []byte("{}"), 0600); err != nil {
++					t.Fatal(err)
++				}
++			}
++			link := filepath.Join(dir, "keyring")
++			if err := os.Symlink(target, link); err != nil {
++				t.Skipf("no right to create a symbolic link or no support: %v", err)
++			}
++			setTestKeyringFile(t, link)
++			if !keyringSet("key", "value") {
++				t.Fatal("keyringSet() = false")
++			}
++			if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
++				t.Errorf("the keyring file is %v, %v, want the link", info, err)
++			}
++			if value := keyringGet("key"); value != "value" {
++				t.Errorf("keyringGet() = %q, want %q", value, "value")
++			}
++		})
++	}
++	t.Run("content null", func(t *testing.T) {
++		file := filepath.Join(t.TempDir(), "keyring")
++		if err := os.WriteFile(file, []byte("null"), 0600); err != nil {
++			t.Fatal(err)
++		}
++		setTestKeyringFile(t, file)
++		if !keyringSet("key", "value") {
++			t.Fatal("keyringSet() = false")
++		}
++		if value := keyringGet("key"); value != "value" {
++			t.Errorf("keyringGet() = %q, want %q", value, "value")
++		}
++	})
++	damaged := []struct {
++		name    string
++		content string
++	}{
++		{name: "truncated content", content: `{"other":"dmFs`},
++		{name: "content with a byte order mark", content: "\ufeff{}"},
++	}
++	for _, tt := range damaged {
++		t.Run(tt.name, func(t *testing.T) {
++			file := filepath.Join(t.TempDir(), "keyring")
++			if err := os.WriteFile(file, []byte(tt.content), 0600); err != nil {
++				t.Fatal(err)
++			}
++			setTestKeyringFile(t, file)
++			if keyringSet("key", "value") {
++				t.Errorf("keyringSet() = true")
++			}
++			if content, err := os.ReadFile(file); err != nil || string(content) != tt.content {
++				t.Errorf("the file has %q, %v, want the old content", content, err)
++			}
++		})
++	}
++	t.Run("empty file", func(t *testing.T) {
++		file := filepath.Join(t.TempDir(), "keyring")
++		if err := os.WriteFile(file, nil, 0600); err != nil {
++			t.Fatal(err)
++		}
++		setTestKeyringFile(t, file)
++		if !keyringSet("key", "value") {
++			t.Fatal("keyringSet() = false")
++		}
++		if value := keyringGet("key"); value != "value" {
++			t.Errorf("keyringGet() = %q, want %q", value, "value")
++		}
++	})
++	t.Run("file that can't be read", func(t *testing.T) {
++		file := filepath.Join(t.TempDir(), "keyring")
++		if err := os.WriteFile(file, []byte("{}"), 0600); err != nil {
++			t.Fatal(err)
++		}
++		setTestKeyringFile(t, file)
++		name, err := windows.UTF16PtrFromString(file)
++		if err != nil {
++			t.Fatal(err)
++		}
++		// No sharing: every other opening of the file fails until the handle is closed
++		handle, err := windows.CreateFile(name, windows.GENERIC_READ, 0, nil,
++			windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
++		if err != nil {
++			t.Fatal(err)
++		}
++		stored := keyringSet("key", "value")
++		if err := windows.CloseHandle(handle); err != nil {
++			t.Fatal(err)
++		}
++		if stored {
++			t.Errorf("keyringSet() = true")
++		}
++		if content, err := os.ReadFile(file); err != nil || string(content) != "{}" {
++			t.Errorf("the file has %q, %v, want the old content", content, err)
++		}
++	})
++	t.Run("file that can't be replaced", func(t *testing.T) {
++		dir := t.TempDir()
++		file := filepath.Join(dir, "keyring")
++		if err := os.WriteFile(file, []byte("{}"), 0600); err != nil {
++			t.Fatal(err)
++		}
++		setTestKeyringFile(t, file)
++		name, err := windows.UTF16PtrFromString(file)
++		if err != nil {
++			t.Fatal(err)
++		}
++		// Without FILE_SHARE_DELETE the file can be read and written, but not replaced
++		handle, err := windows.CreateFile(name, windows.GENERIC_READ,
++			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING,
++			windows.FILE_ATTRIBUTE_NORMAL, 0)
++		if err != nil {
++			t.Fatal(err)
++		}
++		stored := keyringSet("key", "value")
++		if err := windows.CloseHandle(handle); err != nil {
++			t.Fatal(err)
++		}
++		if stored {
++			t.Errorf("keyringSet() = true")
++		}
++		if content, err := os.ReadFile(file); err != nil || string(content) != "{}" {
++			t.Errorf("the file has %q, %v, want the old content", content, err)
++		}
++		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
++			t.Errorf("the directory has %v, %v, want only the file", entries, err)
++		}
++	})
++	t.Run("second value", func(t *testing.T) {
++		setTestKeyringFile(t, filepath.Join(t.TempDir(), "keyring"))
++		if !keyringSet("first", "1") || !keyringSet("second", "2") {
++			t.Fatal("keyringSet() = false")
++		}
++		if first, second := keyringGet("first"), keyringGet("second"); first != "1" || second != "2" {
++			t.Errorf("keyringGet() = %q and %q, want 1 and 2", first, second)
++		}
++	})
++}
 diff -ruN -x .git a/src/duplicacy_storage.go b/src/duplicacy_storage.go
---- a/src/duplicacy_storage.go	2026-12-29 17:21:41.170253785 +0000
-+++ b/src/duplicacy_storage.go	2026-12-29 18:50:18.893243123 +0000
+--- a/src/duplicacy_storage.go	2026-12-30 15:10:42.079247267 +0000
++++ b/src/duplicacy_storage.go	2026-12-30 15:10:42.163249273 +0000
 @@ -402,6 +402,16 @@
  		return fileStorage
  	}
@@ -3394,8 +5968,8 @@ diff -ruN -x .git a/src/duplicacy_storage.go b/src/duplicacy_storage.go
  	urlRegex := regexp.MustCompile(`^([\w-]+)://([\w\-@\.\!]+@)?([^/]+)(/(.+))?`)
  
 diff -ruN -x .git a/src/duplicacy_storage_test.go b/src/duplicacy_storage_test.go
---- a/src/duplicacy_storage_test.go	2026-12-29 17:21:40.954248362 +0000
-+++ b/src/duplicacy_storage_test.go	2026-12-29 18:50:18.901243315 +0000
+--- a/src/duplicacy_storage_test.go	2026-12-30 15:10:41.839241536 +0000
++++ b/src/duplicacy_storage_test.go	2026-12-30 15:10:42.163249273 +0000
 @@ -15,6 +15,7 @@
  	"path"
  	"runtime/debug"
@@ -3417,3 +5991,82 @@ diff -ruN -x .git a/src/duplicacy_storage_test.go b/src/duplicacy_storage_test.g
  	description, err := ioutil.ReadFile("test_storage.conf")
  	if err != nil {
  		return nil, err
+diff -ruN -x .git a/src/duplicacy_workererrors_log_test.go b/src/duplicacy_workererrors_log_test.go
+--- a/src/duplicacy_workererrors_log_test.go	2026-12-30 15:10:42.079247267 +0000
++++ b/src/duplicacy_workererrors_log_test.go	2026-12-31 05:48:39.129297432 +0000
+@@ -641,6 +641,75 @@
+ 	}
+ }
+ 
++// TestBackupManager_Restore_PreferencePath checks that Restore restores through a temporary file
++// when the preference path is inside top, whether they are relative or absolute, and that it
++// forces the in-place mode when the preference path is outside top.
++func TestBackupManager_Restore_PreferencePath(t *testing.T) {
++	savedPreferences := Preferences
++	t.Cleanup(func() { Preferences = savedPreferences })
++	preferences := []byte(`[{"name":"default","storage":"file:///unused"}]`)
++	writePreferences := func(t *testing.T, directory string) {
++		t.Helper()
++		if err := os.MkdirAll(filepath.Join(directory, ".duplicacy"), 0700); err != nil {
++			t.Fatal(err)
++		}
++		file := filepath.Join(directory, ".duplicacy", "preferences")
++		if err := os.WriteFile(file, preferences, 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	// restoreDamaged loads the preferences from loadFrom, removes a file of the repository and
++	// restores the revision 1 to top, and returns the log entries of the restore
++	restoreDamaged := func(t *testing.T, fixture *workerErrorsFixture, loadFrom string,
++		top string) string {
++		t.Helper()
++		if !LoadPreferences(loadFrom) {
++			t.Fatal("LoadPreferences() failed")
++		}
++		before := workerErrorsRepositoryFiles(t, fixture.repository)
++		if err := os.Remove(filepath.Join(fixture.repository, "file1")); err != nil {
++			t.Fatal(err)
++		}
++		logs := collectWorkerErrorsLogs()
++		failed := 0
++		outcome := runWorkerErrorsOperation(t, func() bool {
++			// Quick mode skips untouched files, which RestoreFile would split from the previous tail.
++			failed = fixture.manager.Restore(top, 1, false, true, 2, true, false, false, false,
++				nil, false)
++			return failed == 0
++		})
++		if outcome.recovered != nil || !outcome.result {
++			t.Fatalf("Restore() panicked with %#v or failed %d files", outcome.recovered, failed)
++		}
++		if after := workerErrorsRepositoryFiles(t, fixture.repository); !reflect.DeepEqual(after, before) {
++			t.Errorf("Restore() has not restored the files of the revision 1")
++		}
++		return logs.String()
++	}
++	t.Run("relative top and preference path", func(t *testing.T) {
++		fixture := newWorkerErrorsFixture(t, false)
++		defer fixture.stopSnapshotOperator()
++		fixture.expectSuccess(fixture.backup(fixture.repository, false), 1)
++		writePreferences(t, fixture.repository)
++		t.Chdir(filepath.Dir(fixture.repository))
++		name := filepath.Base(fixture.repository)
++		if logs := restoreDamaged(t, fixture, name, name); strings.Contains(logs, "RESTORE_INPLACE") {
++			t.Errorf("Restore() forced the in-place mode:\n%s", logs)
++		}
++	})
++	t.Run("preference path outside top", func(t *testing.T) {
++		fixture := newWorkerErrorsFixture(t, false)
++		defer fixture.stopSnapshotOperator()
++		fixture.expectSuccess(fixture.backup(fixture.repository, false), 1)
++		settings := filepath.Join(filepath.Dir(fixture.repository), "settings")
++		writePreferences(t, settings)
++		logs := restoreDamaged(t, fixture, settings, fixture.repository)
++		if !strings.Contains(logs, "RESTORE_INPLACE") {
++			t.Errorf("Restore() has not forced the in-place mode:\n%s", logs)
++		}
++	})
++}
++
+ // TestSnapshotManager_CheckSnapshots_LogErrors checks the revision 1 without its revision
+ // file, which would leave the check with no snapshot to dereference, its files with a
+ // remote listing that fails, which would leave the check with a truncated listing to

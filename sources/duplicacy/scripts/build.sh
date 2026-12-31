@@ -36,7 +36,8 @@ declare -A SRC_PACKS=(
   [p2]='
     TestBackupManager TestBackupManager_Backup_LogErrors
     TestBackupManager_CopySnapshots_Cancel TestBackupManager_CopySnapshots_LogErrors
-    TestBackupManager_Restore_LogErrors TestCatchLogException
+    TestBackupManager_Restore_LogErrors TestBackupManager_Restore_PreferencePath
+    TestCatchLogException
     TestCatchLogException_Embedding TestChunkBasic TestChunkChecksum TestChunkMaker
     TestChunkOperator TestChunkOperator_DownloadChunk TestChunk_Decrypt TestCleanStorage
     TestCreateRcloneStorage TestCreateStorage TestDependencies_Rclone
@@ -52,7 +53,10 @@ declare -A SRC_PACKS=(
     TestBackupCycle_Rclone TestBackupFaults_Rclone TestRcloneRateLimits_Rclone
     TestCreateStorage_RcloneOptions TestCreateStorage_RcloneSFTP TestRcloneErrors_Rclone
     Test_isRcloneOptionObscured Test_rcloneOptions_Set Test_rcloneOptions_mask
-    Test_readRcloneOptions
+    Test_readRcloneOptions TestRcloneStorage_FossilDirectory TestSaveRcloneToken
+    TestFossilDirectoryChange_Rclone Test_saveRcloneTokenToPreferences
+    TestSaveRcloneToken_Repositories
+    Test_replaceFile Test_replaceFile_AccessList
     TestRcloneStorage_CreateDirectory TestRcloneStorage_DeleteFile
     TestRcloneStorage_ListFiles TestRcloneStorage_MoveFile
     TestRcloneStorage_UploadFile TestRcloneStorage_UploadFile_LeftTemporary

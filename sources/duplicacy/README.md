@@ -1,7 +1,7 @@
 # Duplicacy with patches
 
 <!-- markdownlint-disable MD013 -->
-<!-- cspell:ignore duplicacy gilbertchen goproxy GONOSUMDB GOPRIVATE GONOPROXY dpx Keychain xattr setfattr Setxattr pipefail GOARM riscv ppc goroutines errorf keyring HMACSHA Hubic gomod highwayhash qemu aarch multiarch GOARCH rclone configmap atexit CONTIMEOUT BWLIMIT TPSLIMIT MODTIME GZIP ALIVES chunker gphotos fichier internxt jottacloud yandex onedrive pikpak -->
+<!-- cspell:ignore duplicacy gilbertchen goproxy GONOSUMDB GOPRIVATE GONOPROXY dpx Keychain xattr setfattr Setxattr pipefail GOARM riscv ppc goroutines errorf keyring HMACSHA Hubic gomod highwayhash qemu aarch multiarch GOARCH rclone configmap atexit CONTIMEOUT BWLIMIT TPSLIMIT MODTIME GZIP ALIVES chunker gphotos fichier internxt jottacloud yandex onedrive pikpak protondrive iclouddrive filefabric NFSv -->
 
 Patched build of the [Duplicacy](https://github.com/gilbertchen/duplicacy) CLI, distributed in [GitHub Releases](https://github.com/megalomania428/update-graves/releases) as binaries and as a file-based GOPROXY with the Go module `duplicacy.invalid/v3`.
 
@@ -78,7 +78,7 @@ Some backends read options that rclone doesn't describe, and they are read the s
 
 `jottacloud` needs `token` and `configVersion`: `1` for the current authentication, `0` for the legacy one. With `0`, leave `client_id` and `client_secret` unset: only the credentials built into rclone work.
 
-`init` and `add` take the options from the environment or the keyring, since the storage has no keys yet. Duplicacy writes no option to the keyring: an entry that you add there needs the service `duplicacy`, and on Windows use the environment. Later the options can be kept in the preferences:
+`init` and `add` take the options from the environment or the keyring, since the storage has no keys yet. Duplicacy adds no option to the keyring: an entry that you add there needs the service `duplicacy`, and on Windows use the environment. Later the options can be kept in the preferences:
 
 ```bash
 export DUPLICACY_RCLONE_PROVIDER=Minio DUPLICACY_RCLONE_ENDPOINT=http://127.0.0.1:9000
@@ -87,7 +87,7 @@ duplicacy init my-repository rclone://s3/bucket/path
 duplicacy set -key rclone_provider -value Minio
 ```
 
-Duplicacy never asks for an option and doesn't save the given ones. An empty value counts as unset. rclone reports a missing option when it opens the storage or at a later request. `ask_password` has no effect: give the password of `ftp` or `sftp` as `pass`. A command that an option names, such as `ssh` of `sftp`, may still ask: give `ssh` `-o BatchMode=yes`.
+Duplicacy never asks for an option and saves none of the given ones, except a [renewed `token`](#renewed-oauth-tokens). An empty value counts as unset. rclone reports a missing option when it opens the storage or at a later request. `ask_password` has no effect: give the password of `ftp` or `sftp` as `pass`. A command that an option names, such as `ssh` of `sftp`, may still ask: give `ssh` `-o BatchMode=yes`.
 
 The rclone config file and the variables `RCLONE_<BACKEND>_*` and `RCLONE_CONFIG_*` don't change the options of the storage itself.
 
@@ -99,10 +99,49 @@ The errors of the storage show `***` instead of the values of its own options. T
 
 ### Renewed OAuth tokens
 
-A backend with OAuth, such as `onedrive`, renews its `token` while it works. The running command uses the new one, but the CLI doesn't save it, and the next command starts with the one that you have given:
+A backend with OAuth, such as `onedrive`, renews its `token` while it works. The CLI saves the new token where it has read the old one: under the same key of the preferences or of the keyring, also with `-background` and `no_save_password`. Nothing else in the preferences file changes.
 
-- A token of `onedrive` works for at most 90 days after it was issued, also with daily backups.
-- One of `box` or `jottacloud` works for one renewal, so a later command can fail to open the storage.
+Only a token that the storage has had is replaced. Another one, such as one that a parallel command or `set` has written, stays, with one `INFO` record `RCLONE_TOKEN`.
+
+A token that can't be saved gives one warning `RCLONE_TOKEN` for the storage, and the command goes on. A service with one-time tokens, such as `box` or `jottacloud`, may then reject the old token in a later command. This happens:
+
+- with a token from an environment variable: keep it in the preferences or in the keyring instead;
+- if the preferences file can't be replaced, for example when its directory is read-only or the user may not keep its owner and group.
+
+`init` and `add` may renew a one-time token that the environment gives them. Then put a newly issued one into the preferences:
+
+```bash
+duplicacy set -storage my-storage -key rclone_token -value '{"access_token":"…"}'
+```
+
+The builds for macOS and FreeBSD have no keyring, so there the preferences are the only place where a token is saved.
+
+Limitations:
+
+- Every storage needs its own token, issued separately, even for the same account. `copy` between two storages with the same one-time token breaks its renewal.
+- Two commands that use one one-time token at the same time can break the renewal for each other.
+- Two commands that change the preferences file or the keyring file at the same time can lose each other's change. For example, `set` of another key during a backup can write the old token back.
+- Only `token` is saved. `mega`, `protondrive`, `pikpak` and `iclouddrive` also change other options, which are lost, so they may sign in again in every command. So is the expiry time of the token of `filefabric` and `shade`.
+- `sftp` with `rclone_pin_host_key` doesn't save `host_keys` and accepts the server key anew in every command.
+  - Put the key into `rclone_host_keys` yourself as `<algorithm> <base64 key>`, the second and third fields of a `known_hosts` line. Separate several keys with commas.
+  - Then remove `rclone_pin_host_key`: with it a key of another algorithm is accepted unchecked.
+- With NFSv4 lists on Linux or ACLs on macOS and FreeBSD, a renewed token leaves `preferences` only its mode and the entries inherited from the directory. So restrict access on the directory, not on the file.
+- On Windows a damaged keyring file isn't overwritten: delete it and enter the passwords again.
+- A killed command may leave `preferences.<number>.tmp` with the token next to the preferences file, or on Windows `keyring.<number>.tmp` next to the keyring file. Delete it.
+
+### Fossils in separate directories
+
+A fossil is kept next to its chunk as `<chunk>.fsl`. With the key `fossil_dir` set to `true` it goes to `fossils/`, and that of a metadata chunk to `metadata-fossils/`, as in the native Google Drive and OneDrive storages. Set it to open a storage that they have written:
+
+```bash
+duplicacy set -storage my-storage -key fossil_dir -value true
+```
+
+The environment variable is `DUPLICACY_FOSSIL_DIR`, or `DUPLICACY_<STORAGE>_FOSSIL_DIR` for a storage other than `default`. `false` is the same as no key, and any other value is an error. Every client of the storage needs the same value.
+
+Set the key before the first `prune`. To change it later, run `duplicacy prune -storage my-storage -exclusive -exhaustive` with the old value while nothing else uses the storage: it deletes the unused fossils and turns the needed ones back into chunks.
+
+After a change without such a prune the old fossils stay in the storage, although `prune` may report them as removed, and `check`, `restore` and `copy` don't find a chunk that is only an old fossil. The old value of the key makes them available again.
 
 ### Wrapping backends
 
@@ -152,9 +191,21 @@ The values of the inner options aren't hidden in errors, and `ask_password` of a
 - `005-library-embedding` – importing the package no longer connects to D-Bus, starts a process or changes the output of the standard `log`. The `init()` of the library still reads the environment variables `DUPLICACY_SKIP_FILE_HASH` and `DUPLICACY_DECRYPT_WITH_HMACSHA256` and sets `SkipFileHash` and `DecryptWithHMACSHA256`, as before. On every platform but Windows the library no longer imports `github.com/gilbertchen/keyring`, whose `init()` on Linux connects to the D-Bus session bus, may start a D-Bus daemon and, with a session bus but no Secret Service, makes `go test -race` of a package that imports the library report a data race. The library reads and stores the passwords of the keyring only through the package variables `KeyringGet func(key string) (string, error)` and `KeyringSet func(key string, value string) error`, which the CLI sets in its `init()` to `keyring.Get` and `keyring.Set` with the service `duplicacy`, so the CLI keeps its passwords in the keyring as before. A nil `KeyringGet` means that no value is stored, a nil `KeyringSet` stores nothing, and a nil `KeyringGet` or an error of either is logged at the `DEBUG` level like a failure of the keyring before; the value that `KeyringGet` returns with an error is used as is. Windows builds keep the keyring file of `SetKeyringFile` and have no such variables. The library no longer redirects the standard `log` in its `init()`: `RedirectStandardLog()` clears the flags of the standard `log` and sends its lines to the Duplicacy log, a line `[ID] text` as an `INFO` entry with the ID `ID` and any other line as an `INFO` entry `LOG_DEFAULT`; the CLI calls it in its `init()`, so its output is unchanged. An `Exception` also keeps the error that its entry has been logged with: its field `Err` holds the last argument of the entry that implements `error`, or nil if no argument does, and its method `Unwrap()` returns it, so that a program that recovers the `Exception` can tell the cause by its type with `errors.As` and `errors.Is`, such as a `*net.OpError` of a refused SFTP connection or a `*os.PathError` of a file storage. The message, the log ID and the level are unchanged, and `Exception` doesn't implement `error`, so a panic with it is printed as before. `DownloadConfig` and the code that `CreateStorage` runs to create a storage wrap the errors that they formatted with `%v` with `%w` instead, with the same text, so that `errors.As` and `errors.Is` find these errors too: the errors of decrypting and parsing the config and of its RSA public key, and those of the SAMBA, SFTP, Dropbox, Storj, Google Drive, Hubic and OneDrive backends; a branch of a shared function that only other operations run keeps `%v`. With `RunInBackground` an SFTP storage takes the SSH password and the private key file from the environment variables `DUPLICACY_*` and the `Keys` of the preference as well as from the keyring, as without `RunInBackground`: it tries the password and keyboard-interactive logins if `ssh_password` is set in any of them and the public key login if `ssh_key_file` is set in any of them or `SSH_AUTH_SOCK` is, in the order that it uses without `RunInBackground`, which puts the public key login first only if `ssh_key_file` is set in the environment or the `Keys`. The names are those that `GetPassword` reads: the environment variables `DUPLICACY_SSH_PASSWORD` and `DUPLICACY_SSH_KEY_FILE`, or `DUPLICACY_<STORAGE>_SSH_PASSWORD` and `DUPLICACY_<STORAGE>_SSH_KEY_FILE` for a storage other than `default`, and the keys `ssh_password` and `ssh_key_file` of the keyring, with the prefix `<storage>_` for a storage other than `default`, and of the `Keys`, with or without this prefix. Before, with `RunInBackground` only the keyring and `SSH_AUTH_SOCK` decided which logins were tried: the password logins only if the keyring had `ssh_password` and the public key login only if the keyring had `ssh_key_file` or `SSH_AUTH_SOCK` was set, so that a password set only in the environment or the `Keys` wasn't tried without a password in the keyring, and a key file set only there wasn't tried without a key file in the keyring or `SSH_AUTH_SOCK`. This also changes the CLI: with `-background` it now logs in to an SFTP storage with a password or a key file from these environment variables or from the keys of the preferences in these cases too.
 - `006-rclone-storage` – the exported `CreateRcloneStorage(storageName, backend, root, options, threads)` opens `root` on a file system of the rclone backend `backend`, which must be registered in the process, through `RegInfo.NewFs` with the `options` over the defaults of the backend, which neither the rclone config file nor the `RCLONE_*` environment variables change; [a wrapping backend](#wrapping-backends) reads them for the storage inside it. The global configuration of rclone that `fs.GetConfig` returns for the context still applies, such as `--links` or `--no-check-certificate`: rclone fills it from the `RCLONE_*` variables of its global flags, and a program may replace it with `fs.AddConfig` in the context that `RcloneContextFunction` returns. A root that is an existing file is an error wrapping `fs.ErrorIsFile`. The package variable `RcloneContextFunction`, unless nil, gives the base context and the name of the file system for the storage name; the backend gets the context without its cancellation, and by default `context.Background()` and the storage name. The storage reads: `ListFiles` lists one level, subdirectories end with `/` and have the size 0, `snapshots/` gives only subdirectories, `snapshots/<id>/` only files, and a missing directory has no entries; `GetFileInfo` reports a missing object as not existing without an error and a directory only on backends that keep directories, such as `local`, or report its marker as `fs.ErrorNotAFile`; `DownloadFile` reads an object into the chunk. Errors of rclone are wrapped with `%w`, so `Exception.Err` keeps them, and a chunk download is retried on `io.ErrUnexpectedEOF` also when a storage wraps it. The storage has the defaults of `rclone://`: nesting levels `[0], 0`, and the exported fields `CacheNeeded` (false on the local disk) and `StrongConsistent` (true on the local disk) give `IsCacheNeeded` and `IsStrongConsistent`; `IsFastListing` reports whether the backend has `ListR`. The library imports only `fs`, `fs/config/configmap`, `fs/config/obscure` and `fs/object` of rclone and never calls `fs.SetLogger`, `atexit` or `accounting`: the program configures rclone.
 
-  `CreateStorage` opens `rclone://<backend>/<path>` with this storage and reads the options as described in [rclone storages](#rclone-storages). It works with any backend that the program has registered, and another one is a `STORAGE_CREATE` error with its name.
+  `CreateStorage` opens `rclone://<backend>/<path>` with this storage and reads the options and `fossil_dir` as described in [rclone storages](#rclone-storages). It works with any backend that the program has registered, and another one is a `STORAGE_CREATE` error with its name.
 
-  The options that the backend of the storage changes, such as a renewed OAuth token, take effect in the running storage at once. The package variable `RcloneOptionFunction`, unless nil, gets each change with the name of the storage, in the order of the changes and from any goroutine, so that a program can save it. The CLI leaves it nil.
+  The options that the backend of the storage changes, such as a renewed OAuth token, take effect in the running storage at once. The package variable `RcloneOptionFunction`, unless nil, gets each change with the name of the storage, in the order of the changes and from any goroutine, so that a program can save it. The calls for storages of one name come one at a time.
+
+  The CLI sets it to the exported `SaveRcloneToken`, which saves the option `token` where `CreateStorage` has read it, only during such a call and only over a token that the storage has had. In the preference file it replaces only the bytes of this value, and `SavePreferences` keeps a token saved this way.
+
+  A loaded `Preference` remembers its directory and gets the token there, while one that the program has built belongs to the current preference path. On Windows the storage also remembers the keyring file that it has read the token from.
+
+  `LoadPreferences` replaces `Preferences` with the file that it reads instead of merging the file into the previous ones, so no `keys` or other fields of one repository get into another. It and `SetDuplicacyPreferencePath` make a relative preference path absolute, so a later change of the working directory doesn't move the writes, and `Restore` makes a relative `top` absolute the same way before comparing it with the path.
+
+  The preference file and the keyring file of Windows are replaced through a temporary file and a renaming. The mode and the owner stay, and on Linux also the POSIX ACL. NFSv4 lists on Linux and ACLs on macOS and FreeBSD are lost, and the new file gets the inheritable entries of its directory.
+
+  On Windows the access list entries stay but are no longer inherited from the directory, and the user of the command becomes the owner.
+
+  The exported field `FossilDirectory` of the storage, false by default, keeps the fossils in `fossils/` and `metadata-fossils/`. The callers of the storage see `<chunk>.fsl` in either case. A temporary file of a fossil is written next to the chunk, where `prune` finds it.
 
   The text of an error of the storage has `***` instead of the values of its options, their obscured forms and the fields of a token, except values of up to three characters of the options that aren't secret. `Unwrap` returns the error of rclone with the original text.
 
