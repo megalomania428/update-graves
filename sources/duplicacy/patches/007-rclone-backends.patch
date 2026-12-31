@@ -1,0 +1,2715 @@
+diff -ruN -x .git a/ACKNOWLEDGEMENTS.md b/ACKNOWLEDGEMENTS.md
+--- a/ACKNOWLEDGEMENTS.md	2026-12-31 08:34:34.709417877 +0000
++++ b/ACKNOWLEDGEMENTS.md	2026-12-31 10:54:20.883957555 +0000
+@@ -7,8 +7,6 @@
+ |https://github.com/bkaradzic/go-lz4        |  BSD-2-Clause |
+ |https://github.com/Azure/azure-sdk-for-go  |  Apache-2.0 |
+ |https://github.com/tj/go-dropbox           |  MIT |
+-|https://github.com/aws/aws-sdk-go          |  Apache-2.0 |
+-|https://github.com/goamz/goamz             |  LGPL with static link exception |
+ |https://github.com/howeyc/gopass           |  ISC |
+ |https://github.com/tmc/keyring             |  ISC |
+ |https://github.com/pcwizz/xattr            |  BSD-2-Clause |
+diff -ruN -x .git a/duplicacy/duplicacy_rclone_unix_test.go b/duplicacy/duplicacy_rclone_unix_test.go
+--- a/duplicacy/duplicacy_rclone_unix_test.go	2026-12-31 08:34:35.069426495 +0000
++++ b/duplicacy/duplicacy_rclone_unix_test.go	2026-12-31 15:05:06.690766062 +0000
+@@ -9,8 +9,22 @@
+ import (
+ 	"bytes"
+ 	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	crypto_rand "crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/pem"
+ 	"errors"
+ 	"fmt"
++	"io"
++	"math/big"
++	"math/rand"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"net/http/httputil"
+ 	"os"
+ 	"os/exec"
+ 	"os/signal"
+@@ -27,11 +41,17 @@
+ // rcloneChildMode selects the check of runRcloneChild in the child process.
+ const rcloneChildMode = "DUPLICACY_RCLONE_CHILD"
+ 
++// rcloneChildArguments has the arguments of the CLI for the mode command, one a line.
++const rcloneChildArguments = "DUPLICACY_RCLONE_CHILD_ARGUMENTS"
++
+ // runRcloneChild runs after the init() of the CLI. With a signal the child registers a function in atexit
+ // of rclone, as an upload in parts does, and must be killed by the signal; with the handler of rclone it
+ // would exit with a code instead.
+ func runRcloneChild(mode string) {
+ 	switch mode {
++	case "command":
++		os.Args = append([]string{"duplicacy"}, strings.Split(os.Getenv(rcloneChildArguments), "\n")...)
++		main()
+ 	case "SIGINT", "SIGTERM":
+ 		number := syscall.SIGINT
+ 		if mode == "SIGTERM" {
+@@ -53,6 +73,273 @@
+ 	os.Exit(0)
+ }
+ 
++// compatibilityAccessKey and compatibilitySecretKey are the keys of the S3 servers of the test.
++const (
++	compatibilityAccessKey = "duplicacytest"
++	compatibilitySecretKey = "duplicacytestsecret"
++)
++
++// compatibilityServer is an S3 server on the loopback interface. The commands reach it as s3.test and
++// <bucket>.s3.test through proxy or at secure.
++type compatibilityServer struct {
++	proxy       string // The URL of the proxy
++	secure      string // The address of the TLS server
++	certificate string // The file with the certificate of the TLS server
++}
++
++// startCompatibilityServer runs the command with the address and the data directory as its last arguments,
++// waits until the path health answers and starts the proxy and the TLS server in front of it.
++func startCompatibilityServer(t *testing.T, health string, variables []string, command ...string) *compatibilityServer {
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	address := listener.Addr().String()
++	listener.Close()
++	process := exec.Command(command[0], append(command[1:], "--address", address, t.TempDir())...)
++	process.Env = append(os.Environ(), variables...)
++	var output bytes.Buffer
++	process.Stdout, process.Stderr = &output, &output
++	if err := process.Start(); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() {
++		process.Process.Kill()
++		process.Wait()
++		if t.Failed() {
++			t.Logf("the output of %s:\n%s", command[0], output.String())
++		}
++	})
++	// Another process may take the port and never answer
++	client := &http.Client{Timeout: 5 * time.Second}
++	for deadline := time.Now().Add(time.Minute); ; time.Sleep(100 * time.Millisecond) {
++		response, err := client.Get("http://" + address + health)
++		if err == nil {
++			response.Body.Close()
++			if response.StatusCode == http.StatusOK {
++				break
++			}
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("%s isn't ready in a minute: %v", command[0], err)
++		}
++	}
++
++	// The signature of a request covers its host, so the server must get the original one
++	forward := &httputil.ReverseProxy{
++		Rewrite: func(request *httputil.ProxyRequest) {
++			request.Out.URL.Scheme, request.Out.URL.Host = "http", address
++			request.Out.Host = request.In.Host
++		},
++		Transport: &http.Transport{DisableCompression: true},
++	}
++	key, err := ecdsa.GenerateKey(elliptic.P256(), crypto_rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	template := &x509.Certificate{
++		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "s3.test"},
++		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
++		DNSNames: []string{"s3.test", "*.s3.test"}, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
++		IsCA: true, BasicConstraintsValid: true,
++		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
++		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
++	}
++	der, err := x509.CreateCertificate(crypto_rand.Reader, template, template, &key.PublicKey, key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	certificate := filepath.Join(t.TempDir(), "certificate.pem")
++	encoded := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
++	if err := os.WriteFile(certificate, encoded, 0600); err != nil {
++		t.Fatal(err)
++	}
++	secure := httptest.NewUnstartedServer(forward)
++	secure.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
++	secure.StartTLS()
++	t.Cleanup(secure.Close)
++	secureAddress := secure.Listener.Addr().String()
++
++	proxy := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
++		if request.Method != http.MethodConnect {
++			forward.ServeHTTP(writer, request)
++			return
++		}
++		target, err := net.Dial("tcp", secureAddress)
++		if err != nil {
++			http.Error(writer, err.Error(), http.StatusBadGateway)
++			return
++		}
++		client, _, err := writer.(http.Hijacker).Hijack()
++		if err != nil {
++			target.Close()
++			return
++		}
++		fmt.Fprint(client, "HTTP/1.1 200 OK\r\n\r\n")
++		go func() {
++			io.Copy(target, client)
++			target.Close()
++		}()
++		io.Copy(client, target)
++		client.Close()
++	}))
++	t.Cleanup(proxy.Close)
++	return &compatibilityServer{proxy: proxy.URL, secure: secureAddress, certificate: certificate}
++}
++
++// createBucket creates the bucket, which the storages don't do.
++func (server *compatibilityServer) createBucket(t *testing.T, bucket string) {
++	ctx, config := fs.AddConfig(context.Background())
++	config.HTTPProxy = server.proxy
++	f, err := fs.NewFs(ctx, fmt.Sprintf(`:s3,provider=Other,region=us-east-1,endpoint="http://s3.test",`+
++		`access_key_id=%s,secret_access_key=%s:%s`, compatibilityAccessKey, compatibilitySecretKey, bucket))
++	if err == nil {
++		err = f.Mkdir(ctx, "")
++	}
++	if err != nil {
++		t.Fatalf("the bucket %s: %v", bucket, err)
++	}
++}
++
++// TestUpstreamCompatibility_Rclone checks that the CLI and the official one of 3.3.1 read, restore and prune
++// the storages of each other under the same URLs. It needs the programs that these variables name:
++//   - DUPLICACY_TEST_UPSTREAM, the official CLI;
++//   - DUPLICACY_TEST_RUSTFS, the server rustfs, for every scheme but s3c;
++//   - DUPLICACY_TEST_MINIO, the server minio, for s3c, whose signature rustfs doesn't accept.
++func TestUpstreamCompatibility_Rclone(t *testing.T) {
++	upstream := os.Getenv("DUPLICACY_TEST_UPSTREAM")
++	rustfs, minio := os.Getenv("DUPLICACY_TEST_RUSTFS"), os.Getenv("DUPLICACY_TEST_MINIO")
++	if upstream == "" || rustfs == "" && minio == "" {
++		t.Skip("DUPLICACY_TEST_UPSTREAM and DUPLICACY_TEST_RUSTFS or DUPLICACY_TEST_MINIO aren't set")
++	}
++	var rustfsServer, minioServer *compatibilityServer
++	if rustfs != "" {
++		rustfsServer = startCompatibilityServer(t, "/health/ready", []string{"RUSTFS_ACCESS_KEY=" + compatibilityAccessKey,
++			"RUSTFS_SECRET_KEY=" + compatibilitySecretKey, "RUSTFS_CONSOLE_ENABLE=false", "RUSTFS_SERVER_DOMAINS=s3.test"},
++			rustfs, "server")
++	}
++	if minio != "" {
++		minioServer = startCompatibilityServer(t, "/minio/health/ready", []string{"MINIO_ROOT_USER=" + compatibilityAccessKey,
++			"MINIO_ROOT_PASSWORD=" + compatibilitySecretKey, "MINIO_BROWSER=off"}, minio, "server")
++	}
++	tests := []struct {
++		scheme string
++		server *compatibilityServer
++		// withPrune is false for wasabi, since the servers have no request MOVE
++		withPrune bool
++	}{
++		{scheme: "minio", server: rustfsServer, withPrune: true},
++		{scheme: "minios", server: rustfsServer, withPrune: true},
++		{scheme: "s3", server: rustfsServer, withPrune: true},
++		{scheme: "wasabi", server: rustfsServer},
++		{scheme: "s3c", server: minioServer, withPrune: true},
++	}
++	for _, tt := range tests {
++		for _, creator := range []string{"upstream", "rclone"} {
++			t.Run(tt.scheme+" created by "+creator, func(t *testing.T) {
++				if tt.server == nil {
++					t.Skip("the variable of the server isn't set")
++				}
++				runCompatibilityTest(t, tt.server, upstream, tt.scheme, creator == "upstream", tt.withPrune)
++			})
++		}
++	}
++}
++
++func runCompatibilityTest(t *testing.T, server *compatibilityServer, upstream string, scheme string,
++	isUpstreamCreator bool, withPrune bool) {
++	bucket := fmt.Sprintf("%s-%t", scheme, isUpstreamCreator)
++	server.createBucket(t, bucket)
++	host := "s3.test"
++	if scheme == "s3c" {
++		// The upstream sends the requests of s3c past a proxy
++		host = server.secure
++	}
++	storageURL := fmt.Sprintf("%s://us-east-1@%s/%s/some/dir", scheme, host, bucket)
++
++	work := t.TempDir()
++	// run runs a command of one of the two CLI in the repository
++	run := func(isUpstream bool, repository string, arguments ...string) {
++		t.Helper()
++		command := exec.Command(upstream, arguments...)
++		if !isUpstream {
++			command = exec.Command(os.Args[0], "-test.run=^TestRcloneProcess_Rclone$")
++		}
++		for _, variable := range os.Environ() {
++			name, _, _ := strings.Cut(variable, "=")
++			if !strings.HasPrefix(name, "RCLONE_") && !strings.HasPrefix(name, "DUPLICACY_") &&
++				!strings.HasSuffix(strings.ToUpper(name), "_PROXY") {
++				command.Env = append(command.Env, variable)
++			}
++		}
++		command.Env = append(command.Env, "HOME="+work, "DUPLICACY_PASSWORD=storage password",
++			"DUPLICACY_S3_ID="+compatibilityAccessKey, "DUPLICACY_S3_SECRET="+compatibilitySecretKey,
++			"DUPLICACY_WASABI_KEY="+compatibilityAccessKey, "DUPLICACY_WASABI_SECRET="+compatibilitySecretKey,
++			"HTTP_PROXY="+server.proxy, "HTTPS_PROXY="+server.proxy, "SSL_CERT_FILE="+server.certificate,
++			"DBUS_SESSION_BUS_ADDRESS=unix:path="+filepath.Join(work, "no-bus"))
++		if !isUpstream {
++			command.Env = append(command.Env, rcloneChildMode+"=command",
++				rcloneChildArguments+"="+strings.Join(arguments, "\n"))
++		}
++		command.Dir = filepath.Join(work, repository)
++		if output, err := command.CombinedOutput(); err != nil {
++			t.Fatalf("%v of the upstream %t in %s: %v\n%s", arguments, isUpstream, repository, err, output)
++		}
++	}
++	write := func(repository string, name string, seed int64) {
++		t.Helper()
++		content := make([]byte, 300000)
++		rand.New(rand.NewSource(seed)).Read(content)
++		if err := os.WriteFile(filepath.Join(work, repository, name), content, 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	// expect checks that the files are those of write with the seeds
++	expect := func(repository string, seeds map[string]int64) {
++		t.Helper()
++		for name, seed := range seeds {
++			want := make([]byte, 300000)
++			rand.New(rand.NewSource(seed)).Read(want)
++			got, err := os.ReadFile(filepath.Join(work, repository, name))
++			if err != nil || !bytes.Equal(got, want) {
++				t.Errorf("%s in %s: error %v, or the content differs", name, repository, err)
++			}
++		}
++	}
++	for _, repository := range []string{"creator", "reader"} {
++		if err := os.Mkdir(filepath.Join(work, repository), 0700); err != nil {
++			t.Fatal(err)
++		}
++	}
++
++	write("creator", "file1", 1)
++	write("creator", "file2", 2)
++	run(isUpstreamCreator, "creator", "init", "-encrypt", "-chunk-size", "64K", "repository", storageURL)
++	run(isUpstreamCreator, "creator", "backup")
++	write("creator", "file1", 3)
++	run(isUpstreamCreator, "creator", "backup", "-hash")
++
++	run(!isUpstreamCreator, "reader", "init", "-encrypt", "repository", storageURL)
++	run(!isUpstreamCreator, "reader", "restore", "-r", "1")
++	expect("reader", map[string]int64{"file1": 1, "file2": 2})
++	run(!isUpstreamCreator, "reader", "check", "-chunks")
++
++	if withPrune {
++		// The first prune makes fossils, and the other CLI finds and deletes them
++		run(!isUpstreamCreator, "reader", "prune", "-r", "1")
++		run(isUpstreamCreator, "creator", "check", "-fossils")
++		run(isUpstreamCreator, "creator", "prune", "-exclusive", "-exhaustive")
++		run(!isUpstreamCreator, "reader", "check")
++	}
++
++	write("reader", "file2", 4)
++	run(!isUpstreamCreator, "reader", "backup", "-hash")
++	// Without -hash a file with the same size and second of the modification counts as the same
++	run(isUpstreamCreator, "creator", "restore", "-r", "3", "-overwrite", "-hash")
++	expect("creator", map[string]int64{"file1": 1, "file2": 4})
++	run(isUpstreamCreator, "creator", "check", "-chunks")
++}
++
+ // TestRcloneProcess_Rclone checks in a child process that rclone doesn't handle the signals of the CLI and
+ // that the RCLONE_* variables of the global flags of rclone apply to it, except those that skip writes.
+ func TestRcloneProcess_Rclone(t *testing.T) {
+diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
+--- a/src/duplicacy_rclone_test.go	2026-12-31 08:34:35.073426590 +0000
++++ b/src/duplicacy_rclone_test.go	2026-12-31 17:13:53.893814705 +0000
+@@ -7,9 +7,19 @@
+ import (
+ 	"bytes"
+ 	"context"
++	"crypto/hmac"
++	"crypto/md5"
++	"crypto/sha1"
++	"encoding/base64"
++	"encoding/xml"
+ 	"errors"
+ 	"fmt"
+ 	"io"
++	"maps"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
+ 	"os"
+ 	"os/exec"
+ 	"path"
+@@ -17,6 +27,7 @@
+ 	"reflect"
+ 	"regexp"
+ 	"runtime"
++	"slices"
+ 	"strings"
+ 	"sync"
+ 	"sync/atomic"
+@@ -29,6 +40,8 @@
+ 	"github.com/rclone/rclone/fs"
+ 	"github.com/rclone/rclone/fs/config/configmap"
+ 	"github.com/rclone/rclone/fs/config/obscure"
++	"github.com/rclone/rclone/fs/fserrors"
++	"github.com/rclone/rclone/fs/hash"
+ 	"github.com/rclone/rclone/fs/object"
+ )
+ 
+@@ -63,6 +76,7 @@
+ 	contexts     []context.Context
+ 	puts         []string
+ 	mkdirs       []string
++	hashes       int
+ }
+ 
+ func resetRcloneTestRecord() {
+@@ -76,6 +90,7 @@
+ 	rcloneTestRecord.contexts = nil
+ 	rcloneTestRecord.puts = nil
+ 	rcloneTestRecord.mkdirs = nil
++	rcloneTestRecord.hashes = 0
+ }
+ 
+ func recordRcloneTestContext(ctx context.Context) {
+@@ -108,7 +123,7 @@
+ 
+ // rcloneTestFaults are the errors of the writing calls of the test backends: Put, Remove, Move, Copy,
+ // Mkdir and Rmdir. A Put that fails on a backend with PartialUploads leaves half of the content, as a
+-// killed process does. MoveOnce is the error of the first Move only, MoveTarget is that of a Move that has
++// killed process does. PutOnce and MoveOnce are the errors of the first call only, MoveTarget is that of a Move that has
+ // removed the target before, and MoveDone is that of a Move that has moved the file. Size, whatever its
+ // error, makes the size of the objects unknown.
+ var rcloneTestFaults map[string]error
+@@ -181,6 +196,13 @@
+ 	fs.Fs
+ }
+ 
++func (f *rcloneTestFs) Hashes() hash.Set {
++	rcloneTestRecord.Lock()
++	rcloneTestRecord.hashes++
++	rcloneTestRecord.Unlock()
++	return f.Fs.Hashes()
++}
++
+ func (f *rcloneTestFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+ 	recordRcloneTestContext(ctx)
+ 	if dir == "fail" {
+@@ -209,7 +231,12 @@
+ 	rcloneTestRecord.Lock()
+ 	rcloneTestRecord.puts = append(rcloneTestRecord.puts, src.Remote())
+ 	rcloneTestRecord.Unlock()
+-	if err := rcloneTestFaults["Put"]; err != nil {
++	err := rcloneTestFaults["Put"]
++	if once := rcloneTestFaults["PutOnce"]; once != nil {
++		delete(rcloneTestFaults, "PutOnce")
++		err = once
++	}
++	if err != nil {
+ 		if f.Fs.Features().PartialUploads {
+ 			half := src.Size() / 2
+ 			info := object.NewStaticObjectInfo(src.Remote(), src.ModTime(ctx), half, true, nil, nil)
+@@ -952,6 +979,13 @@
+ 					t.Errorf("the backend got the files %v, want one like %s", puts, tt.wantPut)
+ 				}
+ 			}
++			// A backend with partial uploads may run commands on the server to know its hashes
++			if strings.HasPrefix(tt.backend, "duplicacytest") {
++				got, want := rcloneTestRecord.hashes > 0, tt.backend == "duplicacytest"
++				if got != want {
++					t.Errorf("the hashes of the backend asked = %t, want %t", got, want)
++				}
++			}
+ 			changes := map[string]*string{}
+ 			if tt.wantIs == nil {
+ 				changes[tt.filePath] = rcloneTestContent(tt.content)
+@@ -961,6 +995,77 @@
+ 	}
+ }
+ 
++// TestRcloneStorage_UploadFile_Retry checks that a temporary failure of an upload is retried with a new
++// temporary file, and a failure of the move, another failure or one after a cancellation isn't.
++func TestRcloneStorage_UploadFile_Retry(t *testing.T) {
++	temporary := fserrors.RetryErrorf("test failure of the server")
++	tests := []struct {
++		name     string
++		backend  string
++		faults   map[string]error
++		canceled bool
++		wantPuts int
++		wantErr  bool
++	}{
++		{name: "retry error once", backend: "duplicacytest", faults: map[string]error{"PutOnce": temporary}, wantPuts: 2},
++		{name: "retry error once", backend: "duplicacytestlocal", faults: map[string]error{"PutOnce": temporary}, wantPuts: 2},
++		{name: "broken connection once", backend: "duplicacytest",
++			faults: map[string]error{"PutOnce": io.ErrUnexpectedEOF}, wantPuts: 2},
++		{name: "retry error always", backend: "duplicacytest", faults: map[string]error{"Put": temporary},
++			wantPuts: 4, wantErr: true},
++		{name: "retry error always", backend: "duplicacytestlocal", faults: map[string]error{"Put": temporary},
++			wantPuts: 4, wantErr: true},
++		{name: "other error", backend: "duplicacytest", faults: map[string]error{"PutOnce": errRcloneTestWrite},
++			wantPuts: 1, wantErr: true},
++		{name: "canceled context", backend: "duplicacytest",
++			faults: map[string]error{"PutOnce": fserrors.RetryError(context.Canceled)}, wantPuts: 1, wantErr: true},
++		{name: "canceled operation", backend: "duplicacytest", faults: map[string]error{"PutOnce": temporary},
++			canceled: true, wantPuts: 1, wantErr: true},
++		{name: "failed move", backend: "duplicacytestlocal", faults: map[string]error{"MoveOnce": temporary},
++			wantPuts: 1, wantErr: true},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name+" on "+tt.backend, func(t *testing.T) {
++			saveWorkerErrorsGlobals(t)
++			logs := collectWorkerErrorsLogs()
++			setUploadRetryDelay(t)
++			storage := newRcloneTestStorage(t, tt.backend)
++			setRcloneTestFaults(t, tt.faults, false)
++			if tt.canceled {
++				RequestCancel()
++				t.Cleanup(ResetCancel)
++			}
++			err := storage.UploadFile(0, "config", []byte("changed"))
++			if (err != nil) != tt.wantErr {
++				t.Fatalf("UploadFile() error = %v, wantErr %v", err, tt.wantErr)
++			}
++			puts := slices.Clone(rcloneTestRecord.puts)
++			if len(puts) != tt.wantPuts {
++				t.Errorf("the backend got the files %v, want %d", puts, tt.wantPuts)
++			}
++			if got := strings.Count(logs.String(), "WARN UPLOAD_RETRY "); got != tt.wantPuts-1 {
++				t.Errorf("%d records UPLOAD_RETRY, want %d:\n%s", got, tt.wantPuts-1, logs)
++			}
++			slices.Sort(puts)
++			if tt.backend == "duplicacytestlocal" && len(slices.Compact(puts)) != tt.wantPuts {
++				t.Errorf("the backend got a temporary name twice: %v", puts)
++			}
++			changes := map[string]*string{}
++			if !tt.wantErr {
++				changes["config"] = rcloneTestContent("changed")
++			}
++			expectRcloneTestContents(t, storage, changes)
++		})
++	}
++}
++
++// setUploadRetryDelay makes the retries of the uploads of a test fast.
++func setUploadRetryDelay(t *testing.T) {
++	saved := uploadRetryDelay
++	uploadRetryDelay = time.Millisecond
++	t.Cleanup(func() { uploadRetryDelay = saved })
++}
++
+ // TestRcloneStorage_UploadFile_LeftTemporary checks that the only copy of the content survives a failed
+ // Move and that the error doesn't claim where it is: the target is missing after it or can't be checked.
+ func TestRcloneStorage_UploadFile_LeftTemporary(t *testing.T) {
+@@ -1970,8 +2075,8 @@
+ 	}
+ }
+ 
+-// TestDependencies_Rclone checks that the library imports no rclone backend and not fs/log, whose
+-// init sets the logger of rclone, on every system of the binaries of the recipe.
++// TestDependencies_Rclone checks that the library imports only the rclone backends of its own schemes and
++// not fs/log, whose init sets the logger of rclone, on every system of the binaries of the recipe.
+ func TestDependencies_Rclone(t *testing.T) {
+ 	// go list -deps sees only the files of its GOOS
+ 	packages := map[string]bool{}
+@@ -1993,6 +2098,7 @@
+ 	}{
+ 		{name: "rclone fs", pkg: "github.com/rclone/rclone/fs", want: true},
+ 		{name: "configmap", pkg: "github.com/rclone/rclone/fs/config/configmap", want: true},
++		{name: "lib/encoder", pkg: "github.com/rclone/rclone/lib/encoder", want: true},
+ 		{name: "fs/log", pkg: "github.com/rclone/rclone/fs/log", want: false},
+ 	}
+ 	for _, tt := range tests {
+@@ -2003,16 +2109,843 @@
+ 		})
+ 	}
+ 	t.Run("backends", func(t *testing.T) {
++		// fs reads the descriptions of the backends from backend/overview, which registers none, and s3
++		// imports crypt through fs/operations
++		want := []string{"crypt", "crypt/pkcs7", "overview", "s3"}
++		var got []string
+ 		for name := range packages {
+-			// fs reads the descriptions of the backends from backend/overview, which registers none
+-			if strings.HasPrefix(name, "github.com/rclone/rclone/backend/") &&
+-				name != "github.com/rclone/rclone/backend/overview" {
+-				t.Errorf("%s in the dependencies, want no backend of rclone", name)
++			if backend, found := strings.CutPrefix(name, "github.com/rclone/rclone/backend/"); found {
++				got = append(got, backend)
+ 			}
+ 		}
++		slices.Sort(got)
++		if !slices.Equal(got, want) {
++			t.Errorf("the backends of rclone in the dependencies = %v, want %v", got, want)
++		}
+ 	})
+ }
+ 
++// rcloneS3TestServer is an S3 server on the loopback interface for the endpoint s3.test, which doesn't
++// exist: the storages reach it through a proxy. It records the requests as '<method> <URL>', without the
++// query and a slash at the end.
++type rcloneS3TestServer struct {
++	sync.Mutex
++	requests []string
++	headers  []http.Header
++	counts   map[string]int
++	files    map[string]string // By '<bucket>/<key>'
++
++	// answer, unless nil, returns the status of an error for the request number count of the method, from
++	// 1 on, or 0 for the usual answer.
++	answer func(method string, count int) int
++	// errorCode, unless empty, is the code of S3 in the body of the errors of answer
++	errorCode string
++	// region, unless empty, is that of the bucket on AWS: the other regions answer 301 after a delay,
++	// which keeps concurrent requests in flight until all of them have been sent.
++	region string
++}
++
++// take returns the requests since the last call and the headers of the first of them.
++func (server *rcloneS3TestServer) take() (requests []string, header http.Header) {
++	server.Lock()
++	defer server.Unlock()
++	requests = server.requests
++	if len(server.headers) > 0 {
++		header = server.headers[0]
++	}
++	server.requests, server.headers, server.counts = nil, nil, map[string]int{}
++	return requests, header
++}
++
++// newRcloneS3TestServer starts the server and makes the storages of the test use its proxy.
++func newRcloneS3TestServer(t *testing.T) *rcloneS3TestServer {
++	server := &rcloneS3TestServer{counts: map[string]int{}, files: map[string]string{}}
++	secure := httptest.NewTLSServer(server.handler("https"))
++	t.Cleanup(secure.Close)
++	plain := server.handler("http")
++	proxy := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
++		if request.Method != http.MethodConnect {
++			plain(writer, request)
++			return
++		}
++		target, err := net.Dial("tcp", secure.Listener.Addr().String())
++		if err != nil {
++			http.Error(writer, err.Error(), http.StatusBadGateway)
++			return
++		}
++		client, _, err := writer.(http.Hijacker).Hijack()
++		if err != nil {
++			target.Close()
++			return
++		}
++		fmt.Fprint(client, "HTTP/1.1 200 OK\r\n\r\n")
++		go func() {
++			io.Copy(target, client)
++			target.Close()
++		}()
++		io.Copy(client, target)
++		client.Close()
++	}))
++	t.Cleanup(proxy.Close)
++
++	saved := RcloneContextFunction
++	t.Cleanup(func() { RcloneContextFunction = saved })
++	RcloneContextFunction = func(storageName string) (context.Context, string) {
++		ctx, config := fs.AddConfig(context.Background())
++		config.HTTPProxy = proxy.URL
++		config.InsecureSkipVerify = true
++		return ctx, ""
++	}
++	return server
++}
++
++func (server *rcloneS3TestServer) handler(scheme string) http.HandlerFunc {
++	return func(writer http.ResponseWriter, request *http.Request) {
++		body, _ := io.ReadAll(request.Body)
++		redirect := server.region != "" && !strings.Contains(request.Host, "."+server.region+".")
++		if redirect {
++			time.Sleep(100 * time.Millisecond)
++		}
++		server.Lock()
++		defer server.Unlock()
++		location := url.URL{Scheme: scheme, Host: request.Host, Path: request.URL.Path}
++		server.requests = append(server.requests, request.Method+" "+strings.TrimSuffix(location.String(), "/"))
++		server.headers = append(server.headers, request.Header.Clone())
++		server.counts[request.Method]++
++		if server.answer != nil {
++			if status := server.answer(request.Method, server.counts[request.Method]); status != 0 {
++				if status >= 300 && status < 400 {
++					writer.Header().Set("Location", request.URL.Path)
++				}
++				writer.WriteHeader(status)
++				if server.errorCode != "" {
++					fmt.Fprintf(writer, "<Error><Code>%s</Code><Message>test</Message></Error>", server.errorCode)
++				}
++				return
++			}
++		}
++
++		if redirect {
++			writer.Header().Set("x-amz-bucket-region", server.region)
++			writer.WriteHeader(http.StatusMovedPermanently)
++			if request.Method != http.MethodHead {
++				fmt.Fprint(writer, "<Error><Code>PermanentRedirect</Code><Message>test</Message></Error>")
++			}
++			return
++		}
++
++		name := strings.TrimPrefix(request.URL.Path, "/")
++		host := ".s3.test"
++		if server.region != "" {
++			host = ".s3." + server.region + ".amazonaws.com"
++		}
++		if bucket, found := strings.CutSuffix(request.Host, host); found {
++			name = bucket + "/" + name
++		}
++		bucket, key, _ := strings.Cut(name, "/")
++		content, exists := server.files[name]
++		switch {
++		case request.Method == http.MethodGet && key == "":
++			server.list(writer, bucket, request.URL.Query())
++		case request.Method == http.MethodPut && request.Header.Get("X-Amz-Copy-Source") == "":
++			sum := md5.Sum(body)
++			if request.Header.Get("Content-Md5") != base64.StdEncoding.EncodeToString(sum[:]) {
++				writer.WriteHeader(http.StatusBadRequest)
++				return
++			}
++			server.files[name] = string(body)
++			writer.Header().Set("ETag", fmt.Sprintf(`"%x"`, sum))
++		case request.Method == http.MethodPut:
++			escaped, _ := url.PathUnescape(request.Header.Get("X-Amz-Copy-Source"))
++			source := strings.TrimPrefix(escaped, "/")
++			server.files[name] = server.files[source]
++			fmt.Fprint(writer, `<CopyObjectResult><LastModified>2026-01-02T03:04:05Z</LastModified>`+
++				`<ETag>"0"</ETag></CopyObjectResult>`)
++		case request.Method == http.MethodDelete:
++			delete(server.files, name)
++			writer.WriteHeader(http.StatusNoContent)
++		case !exists:
++			writer.WriteHeader(http.StatusNotFound)
++		case request.Method == "MOVE":
++			server.files[bucket+"/"+request.Header.Get("Destination")] = content
++			delete(server.files, name)
++		default:
++			writer.Header().Set("Content-Length", fmt.Sprint(len(content)))
++			writer.Header().Set("Last-Modified", "Fri, 02 Jan 2026 03:04:05 GMT")
++			writer.Header().Set("ETag", `"0"`)
++			if request.Method == http.MethodGet {
++				io.WriteString(writer, content)
++			}
++		}
++	}
++}
++
++// list answers a listing of the bucket with the delimiter '/'.
++func (server *rcloneS3TestServer) list(writer http.ResponseWriter, bucket string, query url.Values) {
++	type file struct {
++		Key          string
++		Size         int
++		LastModified string
++		ETag         string
++	}
++	type directory struct{ Prefix string }
++	result := struct {
++		XMLName        xml.Name `xml:"ListBucketResult"`
++		Name           string
++		IsTruncated    bool
++		Contents       []file
++		CommonPrefixes []directory
++	}{Name: bucket}
++	prefix := query.Get("prefix")
++	for _, name := range slices.Sorted(maps.Keys(server.files)) {
++		rest, found := strings.CutPrefix(name, bucket+"/"+prefix)
++		if !found {
++			continue
++		}
++		if top, _, nested := strings.Cut(rest, "/"); nested {
++			entry := directory{Prefix: prefix + top + "/"}
++			if !slices.Contains(result.CommonPrefixes, entry) {
++				result.CommonPrefixes = append(result.CommonPrefixes, entry)
++			}
++			continue
++		}
++		result.Contents = append(result.Contents, file{Key: prefix + rest, Size: len(server.files[name]),
++			LastModified: "2026-01-02T03:04:05.000Z", ETag: `"0"`})
++	}
++	xml.NewEncoder(writer).Encode(result)
++}
++
++// rcloneS3TestKeys returns the keys of the storages of the tests. The pairs of the schemes differ, so
++// that no scheme passes with the keys of another one.
++func rcloneS3TestKeys() map[string]string {
++	return map[string]string{"s3_id": "s3id", "s3_secret": "s3password",
++		"wasabi_key": "wasabiid", "wasabi_secret": "wasabipassword",
++		"rclone_provider": "Other", "rclone_endpoint": "http://s3.test", "rclone_access_key_id": "id",
++		"rclone_secret_access_key": "password", "rclone_no_check_bucket": "true"}
++}
++
++// createRcloneS3TestStorage calls CreateStorage in the background mode and without the variables of the
++// keys that the environment of the developer has. keys has the default ones if it is nil.
++func createRcloneS3TestStorage(t *testing.T, storageURL string, keys map[string]string) (Storage, workerErrorsOutcome) {
++	t.Helper()
++	saveWorkerErrorsGlobals(t)
++	collectWorkerErrorsLogs()
++	unsetRcloneTestOptions(t)
++	for _, name := range []string{"S3_ID", "S3_SECRET", "WASABI_KEY", "WASABI_SECRET"} {
++		// t.Setenv restores the variable after the test; the variable must be absent
++		t.Setenv("DUPLICACY_"+name, "")
++		os.Unsetenv("DUPLICACY_" + name)
++	}
++	savedRunInBackground := RunInBackground
++	t.Cleanup(func() { RunInBackground = savedRunInBackground })
++	RunInBackground = true
++	SetDuplicacyPreferencePath(t.TempDir())
++	if keys == nil {
++		keys = rcloneS3TestKeys()
++	}
++	var storage Storage
++	outcome := runWorkerErrorsOperation(t, func() bool {
++		storage = CreateStorage(Preference{Name: "default", StorageURL: storageURL, Keys: keys}, false, 1)
++		return true
++	})
++	return storage, outcome
++}
++
++// TestCreateStorage_RcloneS3 checks the root and all the options that the schemes of S3 give to rclone.
++// Nothing is sent: a request would fail, since the hosts don't exist and there is no proxy.
++func TestCreateStorage_RcloneS3(t *testing.T) {
++	const s3cDirectoryError = "of the URL has a '.' or '..' part or more than one slash at the end"
++	virtualHost := configmap.Simple{"force_path_style": "false"}
++	pathStyle := configmap.Simple{"force_path_style": "true"}
++	with := func(options configmap.Simple, more ...string) configmap.Simple {
++		options = maps.Clone(options)
++		for i := 0; i < len(more); i += 2 {
++			options[more[i]] = more[i+1]
++		}
++		return options
++	}
++	tests := []struct {
++		name string
++		url  string
++		keys map[string]string
++		// want has the options over those that every scheme gives
++		want           configmap.Simple
++		wantRoot       string
++		wantConsistent bool
++		// wantError is a part of the message of the Exception, which the case expects unless it is empty
++		wantError string
++	}{
++		{name: "s3 on AWS with a region", url: "s3://eu-west-1@amazon.com/bucket/dir",
++			want: with(virtualHost, "region", "eu-west-1"), wantRoot: "bucket/dir"},
++		{name: "s3 on AWS without a region", url: "s3://Amazon/bucket", want: virtualHost, wantRoot: "bucket"},
++		{name: "s3 with a port", url: "s3://us-east-1@s3.test:8443/bucket/dir/sub/",
++			want:     with(virtualHost, "region", "us-east-1", "endpoint", "https://s3.test:8443"),
++			wantRoot: "bucket/dir/sub"},
++		{name: "s3 on a host like a protocol", url: "s3://httpd.test/bucket/",
++			want: with(virtualHost, "endpoint", "https://httpd.test"), wantRoot: "bucket"},
++		{name: "s3 with a directory to clean", url: "s3://s3.test/bucket//a/./b/../c//d/",
++			want: with(virtualHost, "endpoint", "https://s3.test"), wantRoot: "bucket/a/c/d"},
++		{name: "s3 with other characters", url: "s3://s3.test/bucket/a b%20я?#",
++			want: with(virtualHost, "endpoint", "https://s3.test"), wantRoot: "bucket/a b%20я?#"},
++		{name: "minio", url: "minio://us-east-1@127.0.0.1:9000/bucket/dir",
++			want:     with(pathStyle, "region", "us-east-1", "endpoint", "http://127.0.0.1:9000"),
++			wantRoot: "bucket/dir"},
++		{name: "minio without a region", url: "minio://s3.test/bucket",
++			want: with(pathStyle, "endpoint", "http://s3.test"), wantRoot: "bucket"},
++		{name: "minios", url: "minios://us-east-1@s3.test:9000/bucket/dir",
++			want:     with(pathStyle, "region", "us-east-1", "endpoint", "https://s3.test:9000"),
++			wantRoot: "bucket/dir"},
++		{name: "minios without a region", url: "minios://s3.test/bucket",
++			want: with(pathStyle, "endpoint", "https://s3.test"), wantRoot: "bucket"},
++		{name: "s3c", url: "s3c://region@s3.test:7480/bucket/dir",
++			want:     with(pathStyle, "region", "region", "endpoint", "https://s3.test:7480", "v2_auth", "true"),
++			wantRoot: "bucket/dir"},
++		{name: "s3c on AWS", url: "s3c://amazon.com/bucket/", want: with(pathStyle, "v2_auth", "true"),
++			wantRoot: "bucket"},
++		{name: "s3c with an empty part at the start", url: "s3c://s3.test/bucket//a",
++			want: with(pathStyle, "endpoint", "https://s3.test", "v2_auth", "true"), wantRoot: "bucket//a"},
++		{name: "s3c with an empty part in the middle", url: "s3c://s3.test/bucket/a//b",
++			want: with(pathStyle, "endpoint", "https://s3.test", "v2_auth", "true"), wantRoot: "bucket/a//b"},
++		{name: "s3c with an empty part and a slash at the end", url: "s3c://s3.test/bucket/a//b/",
++			want: with(pathStyle, "endpoint", "https://s3.test", "v2_auth", "true"), wantRoot: "bucket/a//b"},
++		{name: "wasabi", url: "wasabi://us-east-1@s3.wasabisys.com/bucket/dir",
++			want:     with(virtualHost, "region", "us-east-1", "endpoint", "https://s3.wasabisys.com"),
++			wantRoot: "bucket/dir", wantConsistent: true},
++		{name: "wasabi without a region", url: "wasabi://s3.wasabisys.com/bucket",
++			want: with(virtualHost, "endpoint", "https://s3.wasabisys.com"), wantRoot: "bucket",
++			wantConsistent: true},
++		{name: "wasabi with a port", url: "wasabi://us-east-1@s3.wasabisys.com:8443/bucket/dir",
++			want:     with(virtualHost, "region", "us-east-1", "endpoint", "https://s3.wasabisys.com:8443"),
++			wantRoot: "bucket/dir", wantConsistent: true},
++		{name: "no bucket", url: "minio://s3.test", wantError: "Failed to load the S3 storage at minio://s3.test: "},
++		{name: "empty bucket", url: "wasabi://s3.test//dir", wantError: "Failed to load the Wasabi storage at "},
++		{name: "s3c with a directory to clean", url: "s3c://s3.test/bucket/a/../b/",
++			wantError: "Failed to load the S3C storage at "},
++		{name: "s3c with a slash only", url: "s3c://s3.test/bucket//",
++			wantError: s3cDirectoryError},
++		{name: "s3c with two slashes only", url: "s3c://s3.test/bucket///",
++			wantError: s3cDirectoryError},
++		{name: "s3c with two slashes at the end", url: "s3c://s3.test/bucket/a//",
++			wantError: s3cDirectoryError},
++		{name: "s3c with a dot part", url: "s3c://s3.test/bucket/a/./b",
++			wantError: s3cDirectoryError},
++		{name: "s3c with two dots", url: "s3c://s3.test/bucket/a/../b",
++			wantError: s3cDirectoryError},
++		{name: "s3c with a dot only", url: "s3c://s3.test/bucket/.",
++			wantError: s3cDirectoryError},
++		{name: "no secret key", url: "s3://s3.test/bucket", keys: map[string]string{"s3_id": "id"},
++			wantError: "the access key or the secret key is empty"},
++		{name: "no access key", url: "wasabi://s3.test/bucket", keys: map[string]string{"wasabi_secret": "password"},
++			wantError: "the access key or the secret key is empty"},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			created, outcome := createRcloneS3TestStorage(t, tt.url, tt.keys)
++			if tt.wantError != "" {
++				expectWorkerErrorsException(t, outcome, "STORAGE_CREATE")
++				if message := outcome.recovered.(Exception).Message; !strings.Contains(message, tt.wantError) {
++					t.Errorf("the message is %q, want %q in it", message, tt.wantError)
++				}
++				return
++			}
++			if outcome.recovered != nil {
++				t.Fatalf("CreateStorage() panicked with %#v", outcome.recovered)
++			}
++			storage := created.(*RcloneStorage)
++			keys := rcloneS3TestKeys()
++			id, secret := keys["s3_id"], keys["s3_secret"]
++			if strings.HasPrefix(tt.url, "wasabi:") {
++				id, secret = keys["wasabi_key"], keys["wasabi_secret"]
++			}
++			want := configmap.Simple{"provider": "Other", "access_key_id": id, "secret_access_key": secret,
++				"acl": "private", "no_check_bucket": "true", "no_head": "true",
++				"use_accept_encoding_gzip": "false", "sign_accept_encoding": "false", "use_x_id": "false",
++				"encoding": "Raw"}
++			maps.Copy(want, tt.want)
++			if got := configmap.Simple(storage.options.values); !reflect.DeepEqual(got, want) {
++				t.Errorf("the options are %v, want %v", got, want)
++			}
++			if got := storage.fs.Root(); got != tt.wantRoot {
++				t.Errorf("the root is %q, want %q", got, tt.wantRoot)
++			}
++			if storage.StrongConsistent != tt.wantConsistent || !storage.CacheNeeded || storage.FossilDirectory {
++				t.Errorf("consistent %t, cache %t, fossil directory %t, want %t, true, false",
++					storage.StrongConsistent, storage.CacheNeeded, storage.FossilDirectory, tt.wantConsistent)
++			}
++			if !reflect.DeepEqual(storage.readLevels, []int{0}) || storage.writeLevel != 0 {
++				t.Errorf("the nesting levels are %v, %d, want [0], 0", storage.readLevels, storage.writeLevel)
++			}
++		})
++	}
++}
++
++// TestRcloneS3Requests_Rclone checks every request of the operations of the schemes of S3: none creates the
++// bucket or a directory, a download is one GET, and wasabi renames with MOVE.
++func TestRcloneS3Requests_Rclone(t *testing.T) {
++	// Characters that rclone reads as its own notation of other characters
++	const special = "␁␡␀␟/‛␁/‛a‛/．/．．/a／b"
++	tests := []struct {
++		url string
++		// base is the URL of the bucket in the requests
++		base string
++		// authorization starts the header of the signature
++		authorization string
++		// directory is the prefix of the keys without the slash at the end
++		directory string
++	}{
++		{url: "s3://us-east-1@s3.test/bucket/dir", base: "https://bucket.s3.test", authorization: "AWS4-HMAC-SHA256 Credential=s3id/",
++			directory: "dir"},
++		{url: "minio://us-east-1@s3.test/bucket/dir", base: "http://s3.test/bucket", authorization: "AWS4-HMAC-SHA256 Credential=s3id/",
++			directory: "dir"},
++		{url: "minios://us-east-1@s3.test/bucket/dir", base: "https://s3.test/bucket", authorization: "AWS4-HMAC-SHA256 Credential=s3id/",
++			directory: "dir"},
++		{url: "s3c://us-east-1@s3.test/bucket/dir", base: "https://s3.test/bucket", authorization: "AWS s3id:",
++			directory: "dir"},
++		{url: "s3c://us-east-1@s3.test/bucket//a//b", base: "https://s3.test/bucket", authorization: "AWS s3id:",
++			directory: "/a//b"},
++		{url: "wasabi://us-east-1@s3.test/bucket/dir", base: "https://bucket.s3.test", authorization: "AWS4-HMAC-SHA256 Credential=wasabiid/",
++			directory: "dir"},
++		{url: "s3://us-east-1@s3.test/bucket/" + special, base: "https://bucket.s3.test",
++			authorization: "AWS4-HMAC-SHA256 Credential=s3id/", directory: special},
++		{url: "s3c://us-east-1@s3.test/bucket/" + special, base: "https://s3.test/bucket",
++			authorization: "AWS s3id:", directory: special},
++		{url: "wasabi://us-east-1@s3.test/bucket/" + special, base: "https://bucket.s3.test",
++			authorization: "AWS4-HMAC-SHA256 Credential=wasabiid/", directory: special},
++	}
++	for _, tt := range tests {
++		t.Run(tt.url, func(t *testing.T) {
++			server := newRcloneS3TestServer(t)
++			storage, outcome := createRcloneS3TestStorage(t, tt.url, nil)
++			if outcome.recovered != nil {
++				t.Fatalf("CreateStorage() panicked with %#v", outcome.recovered)
++			}
++			// The server records the URLs with the escaped paths
++			escape := func(name string) string { return (&url.URL{Path: name}).EscapedPath() }
++			file := tt.base + escape("/"+tt.directory+"/chunks/ab")
++			fossil, key := file+".fsl", "bucket/"+tt.directory+"/chunks/ab.fsl"
++			// expect checks the requests of the last operation and returns the headers of the first one
++			expect := func(operation string, err error, want ...string) http.Header {
++				t.Helper()
++				requests, header := server.take()
++				if err != nil || !slices.Equal(requests, want) {
++					t.Fatalf("%s: error %v, requests %q, want %q", operation, err, requests, want)
++				}
++				return header
++			}
++			expect("CreateStorage", nil)
++			expect("CreateDirectory", storage.CreateDirectory(0, "chunks"))
++
++			header := expect("UploadFile", storage.UploadFile(0, "chunks/ab", []byte("content")), "PUT "+file)
++			authorization := header.Get("Authorization")
++			if !strings.HasPrefix(authorization, tt.authorization) || strings.Contains(authorization, "accept-encoding") {
++				t.Errorf("Authorization = %q, want %q first and no accept-encoding", authorization, tt.authorization)
++			}
++			if got := header.Get("X-Amz-Acl"); got != "private" {
++				t.Errorf("X-Amz-Acl = %q, want private", got)
++			}
++
++			exist, _, size, err := storage.GetFileInfo(0, "chunks/ab")
++			expect("GetFileInfo", err, "HEAD "+file)
++			if !exist || size != 7 {
++				t.Errorf("GetFileInfo() = %t, size %d, want true, 7", exist, size)
++			}
++			exist, _, _, err = storage.GetFileInfo(0, "chunks/ab.fsl")
++			expect("GetFileInfo of a missing file", err, "HEAD "+fossil)
++			if exist {
++				t.Error("GetFileInfo() has found a missing file")
++			}
++
++			chunk := CreateChunk(CreateConfig(), true)
++			expect("DownloadFile", storage.DownloadFile(0, "chunks/ab", chunk), "GET "+file)
++			if got := string(chunk.GetBytes()); got != "content" {
++				t.Errorf("DownloadFile() read %q, want content", got)
++			}
++			err = storage.DownloadFile(0, "chunks/ab.fsl", chunk)
++			if !errors.Is(err, fs.ErrorObjectNotFound) {
++				t.Errorf("DownloadFile() of a missing file = %v, want %v", err, fs.ErrorObjectNotFound)
++			}
++			expect("DownloadFile of a missing file", nil, "GET "+fossil)
++
++			files, sizes, err := storage.ListFiles(0, "chunks/")
++			expect("ListFiles", err, "GET "+tt.base)
++			if !reflect.DeepEqual(files, []string{"ab"}) || !reflect.DeepEqual(sizes, []int64{7}) {
++				t.Errorf("ListFiles() = %v, %v, want ab, 7", files, sizes)
++			}
++
++			err = storage.MoveFile(0, "chunks/ab", "chunks/ab.fsl")
++			if strings.HasPrefix(tt.url, "wasabi:") {
++				source := "/bucket/" + tt.directory + "/chunks/ab"
++				header = expect("MoveFile", err, "MOVE https://s3.test"+escape(source))
++				signer := hmac.New(sha1.New, []byte("wasabipassword"))
++				io.WriteString(signer, "MOVE\n\n\n"+header.Get("Date")+"\n"+source)
++				want := "AWS wasabiid:" + base64.StdEncoding.EncodeToString(signer.Sum(nil))
++				if header.Get("Authorization") != want || header.Get("Overwrite") != "true" ||
++					header.Get("Destination") != tt.directory+"/chunks/ab.fsl" {
++					t.Errorf("the headers of MOVE are %v, want Authorization %q", header, want)
++				}
++			} else {
++				expect("MoveFile", err, "HEAD "+file, "PUT "+fossil, "HEAD "+fossil, "DELETE "+file)
++			}
++			if want := map[string]string{key: "content"}; !maps.Equal(server.files, want) {
++				t.Errorf("the server has the files %v, want %v", server.files, want)
++			}
++
++			expect("DeleteFile", storage.DeleteFile(0, "chunks/ab.fsl"), "DELETE "+fossil)
++			if len(server.files) != 0 {
++				t.Errorf("the server has the files %v, want none", server.files)
++			}
++		})
++	}
++}
++
++// TestRcloneS3Faults_Rclone checks how many requests the storages send when the server fails, and what the
++// status 403 of a missing file and 404 of a listing mean.
++func TestRcloneS3Faults_Rclone(t *testing.T) {
++	first := func(number int, status int) func(count int) int {
++		return func(count int) int {
++			if count <= number {
++				return status
++			}
++			return 0
++		}
++	}
++	upload := func(storage Storage) error { return storage.UploadFile(0, "chunks/ab", []byte("content")) }
++	remove := func(storage Storage) error { return storage.DeleteFile(0, "chunks/ab") }
++	find := func(storage Storage) error {
++		exist, _, _, err := storage.GetFileInfo(0, "chunks/ab")
++		if exist {
++			return errors.New("a missing file has been found")
++		}
++		return err
++	}
++	configExists := func(storage Storage) error {
++		exist, _, size, err := storage.GetFileInfo(0, "config")
++		if err == nil && (!exist || size != 3) {
++			return fmt.Errorf("GetFileInfo() = %t, size %d, want true, 3", exist, size)
++		}
++		return err
++	}
++	configMissing := func(storage Storage) error {
++		exist, _, _, err := storage.GetFileInfo(0, "config")
++		if exist {
++			return errors.New("a missing config has been found")
++		}
++		return err
++	}
++	configFailure := func(storage Storage) error {
++		_, _, _, err := storage.GetFileInfo(0, "config")
++		return err
++	}
++	move := func(storage Storage) error { return storage.MoveFile(0, "chunks/ab", "chunks/ab.fsl") }
++	list := func(storage Storage) error {
++		files, _, err := storage.ListFiles(0, "snapshots/")
++		if err == nil && len(files) != 0 {
++			return fmt.Errorf("ListFiles() = %q, want none", files)
++		}
++		return err
++	}
++	presigned := rcloneS3TestKeys()
++	presigned["rclone_use_presigned_request"] = "true"
++	tests := []struct {
++		name         string
++		url          string
++		method       string
++		status       func(count int) int
++		run          func(storage Storage) error
++		wantRequests int
++		wantErr      bool
++		// code is the code of S3 in the body of the error
++		code string
++		keys map[string]string
++		// file is the name of an object '<bucket>/<key>' with the content "old" on the server
++		file string
++		// gone means that the server must have no files after run
++		gone bool
++		// get, unless nil, answers GET as status does method, and wantGets counts these requests
++		get      func(count int) int
++		wantGets int
++	}{
++		{name: "upload with 503 once", url: "minio://s3.test/bucket", method: "PUT", status: first(1, 503), run: upload,
++			wantRequests: 2},
++		{name: "upload with 500 three times", url: "s3://s3.test/bucket", method: "PUT", status: first(3, 500), run: upload,
++			wantRequests: 4},
++		{name: "upload with 503 always", url: "minio://s3.test/bucket", method: "PUT", status: first(100, 503), run: upload,
++			wantRequests: 4, wantErr: true},
++		{name: "upload with 403", url: "minio://s3.test/bucket", method: "PUT", status: first(1, 403), run: upload,
++			wantRequests: 1, wantErr: true},
++		{name: "upload of rclone with 503 once", url: "rclone://s3/bucket/", method: "PUT", status: first(1, 503),
++			run: upload, wantRequests: 2},
++		{name: "upload with XAmzContentSHA256Mismatch once", url: "s3://s3.test/bucket", method: "PUT",
++			status: first(1, 400), code: "XAmzContentSHA256Mismatch", run: upload, wantRequests: 2},
++		{name: "upload with XAmzContentSHA256Mismatch always", url: "s3://s3.test/bucket", method: "PUT",
++			status: first(100, 400), code: "XAmzContentSHA256Mismatch", run: upload, wantRequests: 4,
++			wantErr: true},
++		{name: "upload with another code of 400", url: "s3://s3.test/bucket", method: "PUT",
++			status: first(1, 400), code: "InvalidArgument", run: upload, wantRequests: 1, wantErr: true},
++		{name: "s3 with 403", url: "s3://s3.test/bucket", method: "HEAD", status: first(1, 403), run: find, wantRequests: 1},
++		{name: "s3c with 403", url: "s3c://s3.test/bucket", method: "HEAD", status: first(1, 403), run: find, wantRequests: 1},
++		{name: "minio with 403", url: "minio://s3.test/bucket", method: "HEAD", status: first(1, 403), run: find,
++			wantRequests: 1},
++		{name: "minios with 403", url: "minios://s3.test/bucket", method: "HEAD", status: first(1, 403), run: find,
++			wantRequests: 1},
++		{name: "wasabi with 403", url: "wasabi://s3.test/bucket", method: "HEAD", status: first(1, 403), run: find,
++			wantRequests: 1},
++		{name: "rclone with 403", url: "rclone://s3/bucket/", method: "HEAD", status: first(1, 403), run: find,
++			wantRequests: 1, wantErr: true},
++		{name: "delete of a missing file", url: "s3://s3.test/bucket", method: "DELETE", status: first(0, 0),
++			run: remove, wantRequests: 1},
++		{name: "rclone with 404 to the listing", url: "rclone://s3/bucket/", method: "GET", status: first(1, 404),
++			run: list, wantRequests: 1},
++		{name: "delete of rclone with 403 to HEAD", url: "rclone://s3/bucket/", method: "HEAD", status: first(1, 403),
++			run: remove, wantRequests: 1, wantErr: true},
++		{name: "delete with 403 to DELETE", url: "s3://s3.test/bucket", method: "DELETE", status: first(1, 403),
++			run: func(storage Storage) error {
++				if err := upload(storage); err != nil {
++					return nil
++				}
++				return remove(storage)
++			},
++			wantRequests: 1, wantErr: true},
++		{name: "failed MOVE", url: "wasabi://s3.test/bucket", method: "MOVE", status: first(1, 404),
++			run: move, wantRequests: 1, wantErr: true},
++		{name: "MOVE redirected with 302", url: "wasabi://s3.test/bucket", method: "MOVE", status: first(1, 302),
++			run: move, file: "bucket/chunks/ab", wantRequests: 1, wantErr: true},
++		{name: "MOVE redirected with 307", url: "wasabi://s3.test/bucket", method: "MOVE", status: first(1, 307),
++			run: move, file: "bucket/chunks/ab", wantRequests: 2},
++		{name: "MOVE redirected with 308", url: "wasabi://s3.test/bucket", method: "MOVE", status: first(1, 308),
++			run: move, file: "bucket/chunks/ab", wantRequests: 2},
++		{name: "presigned upload of rclone with XAmzContentSHA256Mismatch once", url: "rclone://s3/bucket/",
++			method: "PUT", status: first(1, 400), code: "XAmzContentSHA256Mismatch", keys: presigned, run: upload,
++			wantRequests: 2},
++		{name: "config with 405 to HEAD and 404 to GET", url: "s3://s3.test/bucket", method: "HEAD",
++			status: first(1, 405), get: first(1, 404), run: configMissing, wantRequests: 1, wantGets: 2},
++		{name: "config with 405 to HEAD and 403 to GET", url: "s3://s3.test/bucket", method: "HEAD",
++			status: first(1, 405), get: first(1, 403), file: "bucket/config", run: configFailure, wantRequests: 1,
++			wantErr: true, wantGets: 1},
++		{name: "config with 405 to HEAD and GET", url: "s3://s3.test/bucket", method: "HEAD",
++			status: first(1, 405), get: first(1, 405), file: "bucket/config", run: configFailure, wantRequests: 1,
++			wantErr: true, wantGets: 2},
++		{name: "config with 404 to HEAD and GET and 403 to the listing", url: "s3://s3.test/bucket",
++			method: "HEAD", status: first(1, 404), run: configFailure, wantRequests: 1, wantErr: true,
++			get: func(count int) int { return []int{404, 403}[min(count, 2)-1] }, wantGets: 2},
++		{name: "config with 404 to HEAD and GET", url: "s3://s3.test/bucket", method: "HEAD",
++			status: first(1, 404), get: first(1, 404), run: configMissing, wantRequests: 1, wantGets: 2},
++		{name: "config with 403 to HEAD", url: "s3://s3.test/bucket", method: "HEAD", status: first(1, 403),
++			file: "bucket/config", run: configMissing, wantRequests: 1},
++		{name: "config of rclone with 405 to HEAD", url: "rclone://s3/bucket/", method: "HEAD",
++			status: first(1, 405), file: "bucket/config", run: configMissing, wantRequests: 1},
++	}
++	for _, scheme := range []string{"s3", "s3c", "minio", "minios", "wasabi"} {
++		row := tests[0]
++		row.name, row.url = scheme+" config with 405 to HEAD", scheme+"://s3.test/bucket"
++		row.method, row.status, row.run = "HEAD", first(1, 405), configExists
++		row.file, row.wantRequests, row.wantGets = "bucket/config", 1, 1
++		tests = append(tests, row)
++		// The first GET is that of the config, the second one is the listing
++		row.name = scheme + " config with 405 to HEAD and GET and 404 to the listing"
++		row.get = func(count int) int { return []int{405, 404}[min(count, 2)-1] }
++		row.run, row.wantErr, row.wantGets = configFailure, true, 2
++		tests = append(tests, row)
++
++		row = tests[0]
++		row.name, row.url = scheme+" with 404 to the listing", scheme+"://s3.test/bucket"
++		row.method, row.status, row.run = "GET", first(1, 404), list
++		row.wantRequests, row.wantErr = 1, true
++		tests = append(tests, row)
++		// The object is there, but the server answers no HEAD about it
++		for _, status := range []int{403, 405} {
++			row = tests[0]
++			row.name = fmt.Sprintf("%s delete with %d to HEAD", scheme, status)
++			row.url = scheme + "://s3.test/bucket"
++			row.method, row.status, row.run = "HEAD", first(100, status), remove
++			row.file, row.gone, row.wantRequests = "bucket/chunks/ab", true, 0
++			tests = append(tests, row)
++		}
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			server := newRcloneS3TestServer(t)
++			setUploadRetryDelay(t)
++			storage, outcome := createRcloneS3TestStorage(t, tt.url, tt.keys)
++			if outcome.recovered != nil {
++				t.Fatalf("CreateStorage() panicked with %#v", outcome.recovered)
++			}
++			server.take()
++			if tt.file != "" {
++				server.files[tt.file] = "old"
++			}
++			server.errorCode = tt.code
++			server.answer = func(method string, count int) int {
++				if method == http.MethodGet && tt.get != nil {
++					return tt.get(count)
++				}
++				if method != tt.method {
++					return 0
++				}
++				return tt.status(count)
++			}
++			if err := tt.run(storage); (err != nil) != tt.wantErr {
++				t.Errorf("error = %v, wantErr %v", err, tt.wantErr)
++			}
++			requests, _ := server.take()
++			got, gets := 0, 0
++			for _, request := range requests {
++				if strings.HasPrefix(request, tt.method+" ") {
++					got++
++				}
++				if strings.HasPrefix(request, http.MethodGet+" ") {
++					gets++
++				}
++			}
++			if got != tt.wantRequests {
++				t.Errorf("the server got %q, want %d requests %s", requests, tt.wantRequests, tt.method)
++			}
++			if tt.method == http.MethodHead && gets != tt.wantGets {
++				t.Errorf("the server got %q, want %d requests GET", requests, tt.wantGets)
++			}
++			if tt.gone && len(server.files) != 0 {
++				t.Errorf("the server has the files %v, want none", server.files)
++			}
++		})
++	}
++}
++
++// TestConfigStorage_RcloneS3 checks that init doesn't replace the config on a server without HEAD,
++// also if the server then answers 405 to GET and 404 to the listing.
++func TestConfigStorage_RcloneS3(t *testing.T) {
++	for _, scheme := range []string{"s3", "s3c", "minio", "minios", "wasabi"} {
++		for _, noListing := range []bool{false, true} {
++			name := scheme
++			if noListing {
++				name += " with 404 to the listing"
++			}
++			t.Run(name, func(t *testing.T) {
++				server := newRcloneS3TestServer(t)
++				storage, outcome := createRcloneS3TestStorage(t, scheme+"://s3.test/bucket", nil)
++				if outcome.recovered != nil {
++					t.Fatalf("CreateStorage() panicked with %#v", outcome.recovered)
++				}
++				server.files["bucket/config"] = "old"
++				server.answer = func(method string, count int) int {
++					switch {
++					case method == http.MethodHead:
++						return http.StatusMethodNotAllowed
++					case method == http.MethodGet && noListing:
++						// The first GET is that of the config, the second one is the listing
++						return []int{405, 404}[min(count, 2)-1]
++					}
++					return 0
++				}
++				server.take()
++				outcome = runWorkerErrorsOperation(t, func() bool {
++					return ConfigStorage(storage, 1, 100, 4096, 16384, 1024, "", nil, false, "", 0, 0)
++				})
++				requests, _ := server.take()
++				if slices.ContainsFunc(requests, func(request string) bool { return strings.HasPrefix(request, "PUT ") }) {
++					t.Errorf("the server got %q, want no PUT", requests)
++				}
++				if want := map[string]string{"bucket/config": "old"}; !maps.Equal(server.files, want) {
++					t.Errorf("the server has the files %v, want %v", server.files, want)
++				}
++				if noListing {
++					expectWorkerErrorsException(t, outcome, "CONFIG_INIT")
++				} else if outcome.recovered != nil || outcome.result {
++					t.Errorf("ConfigStorage() = %t, panic %#v, want false", outcome.result, outcome.recovered)
++				}
++			})
++		}
++	}
++}
++
++// TestPruneSnapshots_RcloneS3 checks that prune changes nothing if the listing of the snapshots
++// answers 404: without the revisions every chunk would look unreferenced.
++func TestPruneSnapshots_RcloneS3(t *testing.T) {
++	server := newRcloneS3TestServer(t)
++	storage, outcome := createRcloneS3TestStorage(t, "s3://s3.test/bucket", nil)
++	if outcome.recovered != nil {
++		t.Fatalf("CreateStorage() panicked with %#v", outcome.recovered)
++	}
++	chunk := "bucket/chunks/" + strings.Repeat("ab", 32)
++	server.files[chunk] = "content"
++	// The first GET is the listing of 'snapshots/'
++	server.answer = func(method string, count int) int {
++		if method == http.MethodGet && count == 1 {
++			return http.StatusNotFound
++		}
++		return 0
++	}
++	server.take()
++	manager := CreateSnapshotManager(CreateConfig(), storage)
++	cache, err := CreateFileStorage(t.TempDir(), false, 1)
++	if err != nil {
++		t.Fatalf("CreateFileStorage: %v", err)
++	}
++	manager.snapshotCache = cache
++	outcome = runWorkerErrorsOperation(t, func() bool {
++		return manager.PruneSnapshots("vm1@host1", "vm1@host1", nil, nil, nil, true, false, nil, false, false,
++			false, 1)
++	})
++	requests, _ := server.take()
++	if slices.ContainsFunc(requests, func(request string) bool { return !strings.HasPrefix(request, "GET ") }) {
++		t.Errorf("the server got %q, want only GET", requests)
++	}
++	if want := map[string]string{chunk: "content"}; !maps.Equal(server.files, want) {
++		t.Errorf("the server has the files %v, want %v", server.files, want)
++	}
++	expectWorkerErrorsException(t, outcome, "SNAPSHOT_LIST")
++}
++
++// TestRcloneS3Region_Rclone checks concurrent first downloads and deletes on a bucket on AWS in
++// another region than that of the storage, as those of benchmark.
++func TestRcloneS3Region_Rclone(t *testing.T) {
++	config := CreateConfig()
++	download := func(storage Storage, thread int) error {
++		chunk := CreateChunk(config, true)
++		if err := storage.DownloadFile(thread, "chunks/ab", chunk); err != nil {
++			return err
++		}
++		if got := string(chunk.GetBytes()); got != "content" {
++			return fmt.Errorf("read %q, want content", got)
++		}
++		return nil
++	}
++	tests := []struct {
++		name string
++		run  func(storage Storage, thread int) error
++		want map[string]string
++	}{
++		{name: "download", run: download, want: map[string]string{"bucket/dir/chunks/ab": "content"}},
++		{name: "delete", run: func(storage Storage, thread int) error {
++			return storage.DeleteFile(thread, "chunks/ab")
++		}, want: map[string]string{}},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			server := newRcloneS3TestServer(t)
++			server.region = "eu-west-1"
++			storage, outcome := createRcloneS3TestStorage(t, "s3://amazon.com/bucket/dir", nil)
++			if outcome.recovered != nil {
++				t.Fatalf("CreateStorage() panicked with %#v", outcome.recovered)
++			}
++			server.files["bucket/dir/chunks/ab"] = "content"
++			var group sync.WaitGroup
++			for thread := range 4 {
++				group.Add(1)
++				go func() {
++					defer group.Done()
++					if err := tt.run(storage, thread); err != nil {
++						t.Errorf("%s of the thread %d = %v", tt.name, thread, err)
++					}
++				}()
++			}
++			group.Wait()
++			if !maps.Equal(server.files, tt.want) {
++				t.Errorf("the server has the files %v, want %v", server.files, tt.want)
++			}
++		})
++	}
++}
++
+ // downloadRetryStorage fails the first failures calls of DownloadFile with err, every call if failures
+ // is negative.
+ type downloadRetryStorage struct {
+diff -ruN -x .git a/src/duplicacy_rclones3.go b/src/duplicacy_rclones3.go
+--- a/src/duplicacy_rclones3.go	1970-01-01 00:00:00.000000000 +0000
++++ b/src/duplicacy_rclones3.go	2026-12-31 17:13:53.893814705 +0000
+@@ -0,0 +1,166 @@
++// Copyright (c) Acrosync LLC. All rights reserved.
++// Free for personal use and commercial trial
++// Commercial use requires per-user licenses available from https://duplicacy.com
++
++package duplicacy
++
++import (
++	"context"
++	"crypto/hmac"
++	"crypto/sha1"
++	"encoding/base64"
++	"errors"
++	"fmt"
++	"io"
++	"maps"
++	"net/http"
++	"net/url"
++	"path"
++	"slices"
++	"strconv"
++	"strings"
++	"time"
++
++	_ "github.com/rclone/rclone/backend/s3"
++	"github.com/rclone/rclone/fs/config/configmap"
++	"github.com/rclone/rclone/fs/fshttp"
++	"github.com/rclone/rclone/lib/encoder"
++)
++
++// createRcloneS3Storage opens location, which is '<bucket>[/<directory>]', for the schemes
++// s3, s3c, minio, minios and wasabi with the requests that their native storages sent. An
++// empty endpoint stands for AWS.
++func createRcloneS3Storage(storageName string, scheme string, region string,
++	endpoint string, location string, accessKey string, secretKey string,
++	threads int) (storage *RcloneStorage, err error) {
++	bucket, directory, _ := strings.Cut(location, "/")
++	if bucket == "" {
++		return nil, errors.New("the URL has no bucket")
++	}
++	// rclone sends anonymous requests without the keys
++	if accessKey == "" || secretKey == "" {
++		return nil, errors.New("the access key or the secret key is empty")
++	}
++
++	var prefix string
++	if scheme == "s3c" {
++		// goamz put the directory before every key as it is, while rclone trims all the
++		// slashes around the root and writes other names for the parts '.' and '..'
++		prefix = strings.TrimSuffix(directory, "/")
++		parts := strings.Split(prefix, "/")
++		if directory != "" && (prefix == "" || strings.HasSuffix(prefix, "/")) ||
++			slices.Contains(parts, ".") || slices.Contains(parts, "..") {
++			return nil, fmt.Errorf("the directory %q of the URL has a '.' or '..' part or "+
++				"more than one slash at the end", directory)
++		}
++	} else {
++		// The SDK of the native storages cleaned the path of a request
++		prefix = strings.TrimPrefix(path.Clean("/"+directory), "/")
++	}
++	// With the slash at the end rclone doesn't look for a file at the root
++	root := bucket + "/"
++	rcloneRoot := root
++	if prefix != "" {
++		root += prefix + "/"
++		// rclone reads '␁' of a root as the byte 1. The translation back of its own encoding
++		// of s3 doubles '‛', while the one of the raw encoding keeps every character
++		rcloneRoot += encoder.EncodeRaw.ToStandardPath(prefix) + "/"
++	}
++
++	isPathStyle := scheme == "minio" || scheme == "minios" || scheme == "s3c"
++	options := configmap.Simple{
++		// The other providers may override force_path_style
++		"provider":          "Other",
++		"access_key_id":     accessKey,
++		"secret_access_key": secretKey,
++		"acl":               "private",
++		"force_path_style":  strconv.FormatBool(isPathStyle),
++		"encoding":          "Raw",
++		// Otherwise rclone creates a missing bucket and reads every uploaded file back
++		"no_check_bucket": "true",
++		"no_head":         "true",
++		// Google changes the first header, so its signature fails, and rejects x-id
++		"use_accept_encoding_gzip": "false",
++		"sign_accept_encoding":     "false",
++		"use_x_id":                 "false",
++	}
++	if region != "" {
++		options["region"] = region
++	}
++	if endpoint != "" {
++		protocol := "https://"
++		if scheme == "minio" {
++			protocol = "http://"
++		}
++		options["endpoint"] = protocol + endpoint
++	}
++	if scheme == "s3c" {
++		options["v2_auth"] = "true"
++	}
++	storage, err = createRcloneStorage(storageName, "s3", rcloneRoot, options, threads, nil)
++	if err != nil {
++		return nil, err
++	}
++
++	// With no_head_object every file seems to exist, so only the downloads and the deletes use it
++	downloadOptions := maps.Clone(options)
++	downloadOptions["no_head_object"] = "true"
++	downloads, err := createRcloneStorage(storageName, "s3", rcloneRoot, downloadOptions,
++		threads, nil)
++	if err != nil {
++		return nil, err
++	}
++	storage.downloadFs = downloads.fs
++	storage.forbiddenIsMissing = true
++	if scheme == "wasabi" {
++		storage.StrongConsistent = true
++		storage.move = newWasabiMove(storage.ctx, endpoint, root, accessKey, secretKey)
++	}
++	return storage, nil
++}
++
++// newWasabiMove returns a function that renames a file under root with the request MOVE of
++// Wasabi. A copy would be billed as a new object for the minimum storage duration.
++func newWasabiMove(ctx context.Context, endpoint string, root string, accessKey string,
++	secretKey string) func(from string, to string) error {
++	client := fshttp.NewClientCustom(ctx, nil)
++	_, directory, _ := strings.Cut(root, "/")
++	return func(from string, to string) error {
++		source := "/" + root + from
++		address := url.URL{Scheme: "https", Host: endpoint, Path: source}
++		request, err := http.NewRequestWithContext(ctx, "MOVE", address.String(), nil)
++		if err != nil {
++			return err
++		}
++		date := time.Now().Format(time.RFC1123Z)
++		signer := hmac.New(sha1.New, []byte(secretKey))
++		fmt.Fprintf(signer, "MOVE\n\n\n%s\n%s", date, source)
++		signature := base64.StdEncoding.EncodeToString(signer.Sum(nil))
++		request.Header.Set("Authorization", "AWS "+accessKey+":"+signature)
++		request.Header.Set("Date", date)
++		// The new name is relative to the bucket
++		request.Header.Set("Destination", directory+to)
++		request.Header.Set("Overwrite", "true")
++		response, err := client.Do(request)
++		if err != nil {
++			return err
++		}
++		defer response.Body.Close()
++		// The client follows 301, 302 and 303 with GET, whose 200 would look like a move
++		if method := response.Request.Method; method != "MOVE" {
++			return fmt.Errorf("the server has redirected MOVE, and the client has sent %s instead", method)
++		}
++		if response.StatusCode != http.StatusOK {
++			return errors.New(response.Status)
++		}
++		// The connection is reused only after the whole body has been read
++		_, err = io.Copy(io.Discard, response.Body)
++		return err
++	}
++}
++
++// isRcloneForbidden tells whether the server has answered with the status 403.
++func isRcloneForbidden(err error) bool {
++	var response interface{ HTTPStatusCode() int }
++	return errors.As(err, &response) && response.HTTPStatusCode() == http.StatusForbidden
++}
+diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage.go
+--- a/src/duplicacy_rclonestorage.go	2026-12-31 08:34:35.077426686 +0000
++++ b/src/duplicacy_rclonestorage.go	2026-12-31 17:13:53.893814705 +0000
+@@ -7,26 +7,40 @@
+ import (
+ 	"bytes"
+ 	"context"
++	"crypto/md5"
++	"encoding/hex"
+ 	"errors"
+ 	"fmt"
+ 	"io"
+ 	"math/rand"
+ 	"os"
+ 	"path"
++	"slices"
+ 	"strings"
++	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/rclone/rclone/fs"
+ 	"github.com/rclone/rclone/fs/config/configmap"
++	"github.com/rclone/rclone/fs/fserrors"
++	"github.com/rclone/rclone/fs/hash"
+ 	"github.com/rclone/rclone/fs/object"
+ )
+ 
+ // RcloneContextFunction, unless nil, returns the base context and the name of the rclone file system
+-// of the storage named storageName. CreateRcloneStorage calls it once: the backend gets the context
+-// without its cancellation, a nil context stands for context.Background() and an empty name for
+-// storageName.
++// of the storage named storageName. CreateRcloneStorage calls it once, and CreateStorage twice for the
++// schemes s3, s3c, minio, minios and wasabi, whose downloads and deletes have a file system of their
++// own. The backend gets the context without its cancellation, a nil context stands for context.Background() and an empty
++// name for storageName.
+ var RcloneContextFunction func(storageName string) (ctx context.Context, fsName string)
+ 
++// uploadAttempts is how many times UploadFile tries to upload a file.
++const uploadAttempts = 4
++
++// uploadRetryDelay is the wait before the second attempt, which doubles before each next one.
++var uploadRetryDelay = time.Second
++
+ // RcloneStorage is a storage on a file system of an rclone backend. It never touches the global state
+ // of rclone: the logger, the signal handlers and the accounting belong to the program. The texts of its
+ // errors don't show the values of the options.
+@@ -42,6 +56,19 @@
+ 	// chunk. The callers see 'chunks/<id>.fsl' in either case. Set it before the storage is used.
+ 	FossilDirectory bool
+ 
++	// downloadFs, unless nil, is the file system for DownloadFile and DeleteFile, which don't look for
++	// a file first. Only the S3 schemes have one.
++	downloadFs fs.Fs
++	// The requests of downloadFs go one at a time until one of them has succeeded: rclone switches
++	// the region of the bucket on the first redirect without any synchronization.
++	downloadMutex     sync.Mutex
++	downloadSucceeded atomic.Bool
++	// forbiddenIsMissing makes GetFileInfo take a file for missing if the server answers 403 to HEAD,
++	// as AWS does for a missing file to a key that may not list the bucket.
++	forbiddenIsMissing bool
++	// move, unless nil, renames a file instead of the backend.
++	move func(from string, to string) error
++
+ 	fs              fs.Fs
+ 	options         *rcloneOptions
+ 	ctx             context.Context
+@@ -157,7 +184,8 @@
+ 
+ // ListFiles return the list of files and subdirectories under 'dir', one level deep. Subdirectories
+ // end with '/' and have the size 0, 'snapshots' gives only subdirectories and 'snapshots/<id>' only
+-// files. A missing directory has no entries.
++// files. A missing directory has no entries, except on the S3 schemes: S3 has no directories, so a
++// listing that the server answers with 404 is an error there.
+ func (storage *RcloneStorage) ListFiles(threadIndex int, dir string) (files []string, sizes []int64, err error) {
+ 	defer func() { err = storage.options.mask(err) }()
+ 	dir = strings.TrimSuffix(dir, "/")
+@@ -203,7 +231,7 @@
+ // list returns the entries of the directory of the file system as ListFiles does.
+ func (storage *RcloneStorage) list(dir string) (files []string, sizes []int64, err error) {
+ 	entries, err := storage.fs.List(storage.ctx, dir)
+-	if errors.Is(err, fs.ErrorDirNotFound) {
++	if errors.Is(err, fs.ErrorDirNotFound) && storage.downloadFs == nil {
+ 		return nil, nil, nil
+ 	}
+ 	if err != nil {
+@@ -243,10 +271,14 @@
+ // DeleteFile deletes the file or the empty directory at 'filePath'. A missing one is not an error.
+ func (storage *RcloneStorage) DeleteFile(threadIndex int, filePath string) (err error) {
+ 	defer func() { err = storage.options.mask(err) }()
+-	file, err := storage.fs.NewObject(storage.ctx, storage.convertFilePath(filePath))
+-	if err == nil {
+-		err = file.Remove(storage.ctx)
+-	} else if errors.Is(err, fs.ErrorIsDir) {
++	err = storage.withDownloadFs(func(source fs.Fs) error {
++		file, err := source.NewObject(storage.ctx, storage.convertFilePath(filePath))
++		if err != nil {
++			return err
++		}
++		return file.Remove(storage.ctx)
++	})
++	if errors.Is(err, fs.ErrorIsDir) {
+ 		err = storage.fs.Rmdir(storage.ctx, filePath)
+ 	}
+ 	if err != nil && !isRcloneNotFound(err) {
+@@ -263,7 +295,12 @@
+ 	if path.Clean(storage.convertFilePath(from)) == path.Clean(storage.convertFilePath(to)) {
+ 		return nil
+ 	}
+-	if err = storage.transfer(threadIndex, from, to); err != nil {
++	if storage.move != nil {
++		err = storage.move(from, to)
++	} else {
++		err = storage.transfer(threadIndex, from, to)
++	}
++	if err != nil {
+ 		return fmt.Errorf("Failed to move the file %s to %s: %w", from, to, err)
+ 	}
+ 	return nil
+@@ -322,25 +359,93 @@
+ func (storage *RcloneStorage) GetFileInfo(threadIndex int, filePath string) (exist bool, isDir bool, size int64, err error) {
+ 	defer func() { err = storage.options.mask(err) }()
+ 	file, err := storage.fs.NewObject(storage.ctx, storage.convertFilePath(filePath))
++	if errors.Is(err, fs.ErrorObjectNotFound) && storage.downloadFs != nil && filePath == "config" {
++		exist, size, err = storage.findConfig()
++		if err != nil {
++			return false, false, 0, fmt.Errorf("Failed to get the information about %s: %w", filePath, err)
++		}
++		return exist, false, size, nil
++	}
+ 	switch {
+ 	case err == nil:
+ 		return true, false, file.Size(), nil
+ 	case errors.Is(err, fs.ErrorIsDir), errors.Is(err, fs.ErrorNotAFile):
+ 		return true, true, 0, nil
+-	case errors.Is(err, fs.ErrorObjectNotFound), errors.Is(err, fs.ErrorDirNotFound):
++	case errors.Is(err, fs.ErrorObjectNotFound), errors.Is(err, fs.ErrorDirNotFound),
++		storage.forbiddenIsMissing && isRcloneForbidden(err):
+ 		return false, false, 0, nil
+ 	}
+ 	return false, false, 0, fmt.Errorf("Failed to get the information about %s: %w", filePath, err)
+ }
+ 
++// findConfig checks with GET that the config, which HEAD has not found, is missing: rclone takes
++// 405 to HEAD for a missing file, and init would replace the config on a server without HEAD.
++func (storage *RcloneStorage) findConfig() (exist bool, size int64, err error) {
++	file, reader, err := storage.open("config")
++	if err == nil {
++		return true, file.Size(), reader.Close()
++	}
++	if !errors.Is(err, fs.ErrorObjectNotFound) {
++		return false, 0, err
++	}
++	// rclone takes 405 to GET for a missing file too, so only the listing tells them apart
++	files, _, err := storage.list("")
++	if err != nil {
++		return false, 0, err
++	}
++	if slices.Contains(files, "config") {
++		return false, 0, errors.New("the listing has the file that the server doesn't give")
++	}
++	return false, 0, nil
++}
++
++// withDownloadFs calls request with the file system that doesn't look for a file first: downloadFs
++// if there is one.
++func (storage *RcloneStorage) withDownloadFs(request func(source fs.Fs) error) (err error) {
++	if storage.downloadFs == nil {
++		return request(storage.fs)
++	}
++	if !storage.downloadSucceeded.Load() {
++		storage.downloadMutex.Lock()
++		if storage.downloadSucceeded.Load() {
++			storage.downloadMutex.Unlock()
++		} else {
++			defer storage.downloadMutex.Unlock()
++		}
++	}
++	if err = request(storage.downloadFs); err == nil {
++		storage.downloadSucceeded.Store(true)
++	}
++	return err
++}
++
++// open finds the file at filePath and starts to read it.
++func (storage *RcloneStorage) open(filePath string) (file fs.Object, reader io.ReadCloser, err error) {
++	err = storage.withDownloadFs(func(source fs.Fs) (err error) {
++		file, err = source.NewObject(storage.ctx, storage.convertFilePath(filePath))
++		if err != nil {
++			return fmt.Errorf("Failed to find the file %s: %w", filePath, err)
++		}
++		reader, err = file.Open(storage.ctx)
++		if err != nil {
++			return fmt.Errorf("Failed to open the file %s: %w", file.Remote(), err)
++		}
++		return nil
++	})
++	if err != nil {
++		return nil, nil, err
++	}
++	return file, reader, nil
++}
++
+ // DownloadFile reads the file at 'filePath' into the chunk.
+ func (storage *RcloneStorage) DownloadFile(threadIndex int, filePath string, chunk *Chunk) (err error) {
+ 	defer func() { err = storage.options.mask(err) }()
+-	file, err := storage.fs.NewObject(storage.ctx, storage.convertFilePath(filePath))
++	file, reader, err := storage.open(filePath)
+ 	if err != nil {
+-		return fmt.Errorf("Failed to find the file %s: %w", filePath, err)
++		return err
+ 	}
+-	return storage.read(file, chunk)
++	return storage.copy(file, reader, chunk)
+ }
+ 
+ // read copies the content of the file to the writer within the download rate limit.
+@@ -349,6 +454,11 @@
+ 	if err != nil {
+ 		return fmt.Errorf("Failed to open the file %s: %w", file.Remote(), err)
+ 	}
++	return storage.copy(file, reader, writer)
++}
++
++// copy copies the opened content of the file to the writer and closes the reader.
++func (storage *RcloneStorage) copy(file fs.Object, reader io.ReadCloser, writer io.Writer) (err error) {
+ 	if _, err = RateLimitedCopy(writer, reader, storage.DownloadRateLimit/storage.numberOfThreads); err != nil {
+ 		reader.Close()
+ 		return fmt.Errorf("Failed to read the file %s: %w", file.Remote(), err)
+@@ -363,35 +473,54 @@
+ // UploadFile writes 'content' to the file at 'filePath' and replaces an existing file. A backend like
+ // local or sftp shows a file while it is being written, so there the content goes to a temporary file
+ // that is moved to 'filePath': an interrupted upload would otherwise leave an incomplete chunk that later
+-// backups take for an uploaded one.
++// backups take for an uploaded one. A temporary failure of the upload is retried unless the operation has
++// been canceled, since a backend can't repeat a request whose content it reads from a stream.
+ func (storage *RcloneStorage) UploadFile(threadIndex int, filePath string, content []byte) (err error) {
+ 	defer func() { err = storage.options.mask(err) }()
+ 	features := storage.fs.Features()
+ 	target := storage.convertFilePath(filePath)
+-	if features.PartialUploads && features.Move != nil {
+-		letters := "abcdefghijklmnopqrstuvwxyz"
+-		suffix := make([]byte, 8)
+-		for i := range suffix {
+-			suffix[i] = letters[rand.Intn(len(letters))]
+-		}
+-		// Prune removes the files with this extension that an interrupted upload has left. That of a fossil
+-		// is next to the chunk, since every file in the directory of the fossils is listed as a fossil
+-		temporaryPath := filePath + "." + string(suffix) + ".tmp"
+-		var temporaryFile fs.Object
+-		if temporaryFile, err = storage.put(temporaryPath, content); err != nil {
+-			storage.DeleteFile(threadIndex, temporaryPath)
+-		} else if _, err = features.Move(storage.ctx, temporaryFile, target); err != nil {
++	isPartial := features.PartialUploads && features.Move != nil
++	uploadPath := target
++	var file fs.Object
++	delay := uploadRetryDelay
++	for attempt := 1; ; attempt++ {
++		if isPartial {
++			letters := "abcdefghijklmnopqrstuvwxyz"
++			suffix := make([]byte, 8)
++			for i := range suffix {
++				suffix[i] = letters[rand.Intn(len(letters))]
++			}
++			// Prune removes the files with this extension that an interrupted upload has left. That of a fossil
++			// is next to the chunk, since every file in the directory of the fossils is listed as a fossil
++			uploadPath = filePath + "." + string(suffix) + ".tmp"
++		}
++		if file, err = storage.put(uploadPath, content); err == nil {
++			break
++		}
++		if isPartial {
++			storage.DeleteFile(threadIndex, uploadPath)
++		}
++		if attempt == uploadAttempts || !isRcloneTemporary(err) || IsCancelRequested() {
++			break
++		}
++		LOG_WARN("UPLOAD_RETRY", "Failed to upload the file %s: %v; retrying", filePath, storage.options.mask(err))
++		time.Sleep(delay)
++		delay *= 2
++		if IsCancelRequested() {
++			break
++		}
++	}
++	if err == nil && isPartial {
++		if _, err = features.Move(storage.ctx, file, target); err != nil {
+ 			// A failed Move may have removed the file at 'filePath', like that of sftp on a server without
+ 			// posix-rename, and then the temporary file is the only copy
+ 			if _, findErr := storage.fs.NewObject(storage.ctx, target); findErr == nil {
+-				storage.DeleteFile(threadIndex, temporaryPath)
++				storage.DeleteFile(threadIndex, uploadPath)
+ 			} else {
+ 				err = fmt.Errorf("%w; the temporary file %s may be left, since the check of the file gave: %v",
+-					err, temporaryPath, findErr)
++					err, uploadPath, findErr)
+ 			}
+ 		}
+-	} else {
+-		_, err = storage.put(target, content)
+ 	}
+ 	if err != nil {
+ 		return fmt.Errorf("Failed to upload the file %s: %w", filePath, err)
+@@ -399,6 +528,14 @@
+ 	return nil
+ }
+ 
++// isRcloneTemporary tells whether an upload is worth another attempt: rclone itself would repeat it, or
++// S3 has received other content than was sent, which the native storage retried too.
++func isRcloneTemporary(err error) bool {
++	// A presigned upload of rclone has the code only in the text of its error
++	return !errors.Is(err, context.Canceled) && (fserrors.IsRetryError(err) || fserrors.ShouldRetry(err) ||
++		strings.Contains(err.Error(), "XAmzContentSHA256Mismatch"))
++}
++
+ // put writes the content to the file within the upload rate limit.
+ func (storage *RcloneStorage) put(filePath string, content []byte) (file fs.Object, err error) {
+ 	var reader io.Reader = bytes.NewReader(content)
+@@ -407,7 +544,15 @@
+ 		// doesn't get it
+ 		reader = struct{ io.Reader }{CreateRateLimitedReader(content, rate)}
+ 	}
+-	info := object.NewStaticObjectInfo(filePath, time.Now(), int64(len(content)), true, nil, nil)
++	var hashes map[hash.Type]string
++	// A backend with partial uploads, like sftp, needs no hash for a write and may run commands on the
++	// server to know its hashes
++	if !storage.fs.Features().PartialUploads && storage.fs.Hashes().Contains(hash.MD5) {
++		sum := md5.Sum(content)
++		// The server can check the content, and S3 requires that for a bucket with object lock
++		hashes = map[hash.Type]string{hash.MD5: hex.EncodeToString(sum[:])}
++	}
++	info := object.NewStaticObjectInfo(filePath, time.Now(), int64(len(content)), true, hashes, nil)
+ 	return storage.fs.Put(storage.ctx, reader, info)
+ }
+ 
+diff -ruN -x .git a/src/duplicacy_s3cstorage.go b/src/duplicacy_s3cstorage.go
+--- a/src/duplicacy_s3cstorage.go	2026-12-31 08:34:34.757419026 +0000
++++ b/src/duplicacy_s3cstorage.go	1970-01-01 00:00:00.000000000 +0000
+@@ -1,196 +0,0 @@
+-// Copyright (c) Acrosync LLC. All rights reserved.
+-// Free for personal use and commercial trial
+-// Commercial use requires per-user licenses available from https://duplicacy.com
+-
+-package duplicacy
+-
+-import (
+-	"time"
+-
+-	"github.com/gilbertchen/goamz/aws"
+-	"github.com/gilbertchen/goamz/s3"
+-)
+-
+-// S3CStorage is a storage backend for s3 compatible storages that require V2 Signing.
+-type S3CStorage struct {
+-	StorageBase
+-
+-	buckets    []*s3.Bucket
+-	storageDir string
+-}
+-
+-// CreateS3CStorage creates a amazon s3 storage object.
+-func CreateS3CStorage(regionName string, endpoint string, bucketName string, storageDir string,
+-	accessKey string, secretKey string, threads int) (storage *S3CStorage, err error) {
+-
+-	var region aws.Region
+-
+-	if endpoint == "" {
+-		if regionName == "" {
+-			regionName = "us-east-1"
+-		}
+-		region = aws.Regions[regionName]
+-	} else {
+-		region = aws.Region{Name: regionName, S3Endpoint: "https://" + endpoint}
+-	}
+-
+-	auth := aws.Auth{AccessKey: accessKey, SecretKey: secretKey}
+-
+-	var buckets []*s3.Bucket
+-	for i := 0; i < threads; i++ {
+-		s3Client := s3.New(auth, region)
+-		s3Client.AttemptStrategy = aws.AttemptStrategy{
+-			Min:   8,
+-			Total: 300 * time.Second,
+-			Delay: 1000 * time.Millisecond,
+-		}
+-
+-		bucket := s3Client.Bucket(bucketName)
+-		buckets = append(buckets, bucket)
+-	}
+-
+-	if len(storageDir) > 0 && storageDir[len(storageDir)-1] != '/' {
+-		storageDir += "/"
+-	}
+-
+-	storage = &S3CStorage{
+-		buckets:    buckets,
+-		storageDir: storageDir,
+-	}
+-
+-	storage.DerivedStorage = storage
+-	storage.SetDefaultNestingLevels([]int{0}, 0)
+-	return storage, nil
+-}
+-
+-// ListFiles return the list of files and subdirectories under 'dir' (non-recursively)
+-func (storage *S3CStorage) ListFiles(threadIndex int, dir string) (files []string, sizes []int64, err error) {
+-	if len(dir) > 0 && dir[len(dir)-1] != '/' {
+-		dir += "/"
+-	}
+-
+-	dirLength := len(storage.storageDir + dir)
+-	if dir == "snapshots/" {
+-		results, err := storage.buckets[threadIndex].List(storage.storageDir+dir, "/", "", 100)
+-		if err != nil {
+-			return nil, nil, err
+-		}
+-
+-		for _, subDir := range results.CommonPrefixes {
+-			files = append(files, subDir[dirLength:])
+-		}
+-		return files, nil, nil
+-	} else if IsChunkDirectory(dir) {
+-		marker := ""
+-		for {
+-			results, err := storage.buckets[threadIndex].List(storage.storageDir+dir, "", marker, 1000)
+-			if err != nil {
+-				return nil, nil, err
+-			}
+-
+-			for _, object := range results.Contents {
+-				files = append(files, object.Key[dirLength:])
+-				sizes = append(sizes, object.Size)
+-			}
+-
+-			if !results.IsTruncated {
+-				break
+-			}
+-
+-			marker = results.Contents[len(results.Contents)-1].Key
+-		}
+-		return files, sizes, nil
+-
+-	} else {
+-
+-		results, err := storage.buckets[threadIndex].List(storage.storageDir+dir, "", "", 1000)
+-		if err != nil {
+-			return nil, nil, err
+-		}
+-
+-		for _, object := range results.Contents {
+-			files = append(files, object.Key[dirLength:])
+-		}
+-		return files, nil, nil
+-	}
+-}
+-
+-// DeleteFile deletes the file or directory at 'filePath'.
+-func (storage *S3CStorage) DeleteFile(threadIndex int, filePath string) (err error) {
+-	return storage.buckets[threadIndex].Del(storage.storageDir + filePath)
+-}
+-
+-// MoveFile renames the file.
+-func (storage *S3CStorage) MoveFile(threadIndex int, from string, to string) (err error) {
+-
+-	options := s3.CopyOptions{ContentType: "application/duplicacy"}
+-	_, err = storage.buckets[threadIndex].PutCopy(storage.storageDir+to, s3.Private, options, storage.buckets[threadIndex].Name+"/"+storage.storageDir+from)
+-	if err != nil {
+-		return nil
+-	}
+-
+-	return storage.DeleteFile(threadIndex, from)
+-}
+-
+-// CreateDirectory creates a new directory.
+-func (storage *S3CStorage) CreateDirectory(threadIndex int, dir string) (err error) {
+-	return nil
+-}
+-
+-// GetFileInfo returns the information about the file or directory at 'filePath'.
+-func (storage *S3CStorage) GetFileInfo(threadIndex int, filePath string) (exist bool, isDir bool, size int64, err error) {
+-
+-	response, err := storage.buckets[threadIndex].Head(storage.storageDir+filePath, nil)
+-	if err != nil {
+-		if e, ok := err.(*s3.Error); ok && (e.StatusCode == 403 || e.StatusCode == 404) {
+-			return false, false, 0, nil
+-		} else {
+-			return false, false, 0, err
+-		}
+-	}
+-
+-	if response.StatusCode == 403 || response.StatusCode == 404 {
+-		return false, false, 0, nil
+-	} else {
+-		return true, false, response.ContentLength, nil
+-	}
+-}
+-
+-// DownloadFile reads the file at 'filePath' into the chunk.
+-func (storage *S3CStorage) DownloadFile(threadIndex int, filePath string, chunk *Chunk) (err error) {
+-
+-	readCloser, err := storage.buckets[threadIndex].GetReader(storage.storageDir + filePath)
+-	if err != nil {
+-		return err
+-	}
+-
+-	defer readCloser.Close()
+-
+-	_, err = RateLimitedCopy(chunk, readCloser, storage.DownloadRateLimit/len(storage.buckets))
+-	return err
+-
+-}
+-
+-// UploadFile writes 'content' to the file at 'filePath'.
+-func (storage *S3CStorage) UploadFile(threadIndex int, filePath string, content []byte) (err error) {
+-
+-	options := s3.Options{}
+-	reader := CreateRateLimitedReader(content, storage.UploadRateLimit/len(storage.buckets))
+-	return storage.buckets[threadIndex].PutReader(storage.storageDir+filePath, reader, int64(len(content)), "application/duplicacy", s3.Private, options)
+-}
+-
+-// If a local snapshot cache is needed for the storage to avoid downloading/uploading chunks too often when
+-// managing snapshots.
+-func (storage *S3CStorage) IsCacheNeeded() bool { return true }
+-
+-// If the 'MoveFile' method is implemented.
+-func (storage *S3CStorage) IsMoveFileImplemented() bool { return true }
+-
+-// If the storage can guarantee strong consistency.
+-func (storage *S3CStorage) IsStrongConsistent() bool { return false }
+-
+-// If the storage supports fast listing of files names.
+-func (storage *S3CStorage) IsFastListing() bool { return true }
+-
+-// Enable the test mode.
+-func (storage *S3CStorage) EnableTestMode() {}
+diff -ruN -x .git a/src/duplicacy_s3storage.go b/src/duplicacy_s3storage.go
+--- a/src/duplicacy_s3storage.go	2026-12-31 08:34:34.757419026 +0000
++++ b/src/duplicacy_s3storage.go	1970-01-01 00:00:00.000000000 +0000
+@@ -1,256 +0,0 @@
+-// Copyright (c) Acrosync LLC. All rights reserved.
+-// Free for personal use and commercial trial
+-// Commercial use requires per-user licenses available from https://duplicacy.com
+-
+-// NOTE: The code in the Wasabi storage module relies on all functions
+-// in this one except MoveFile(), IsMoveFileImplemented() and
+-// IsStrongConsistent().  Changes to the API here will need to be
+-// reflected there.
+-
+-package duplicacy
+-
+-import (
+-	"reflect"
+-	"strings"
+-
+-	"github.com/aws/aws-sdk-go/aws"
+-	"github.com/aws/aws-sdk-go/aws/awserr"
+-	"github.com/aws/aws-sdk-go/aws/credentials"
+-	"github.com/aws/aws-sdk-go/aws/session"
+-	"github.com/aws/aws-sdk-go/service/s3"
+-)
+-
+-type S3Storage struct {
+-	StorageBase
+-
+-	client          *s3.S3
+-	bucket          string
+-	storageDir      string
+-	numberOfThreads int
+-}
+-
+-// CreateS3Storage creates a amazon s3 storage object.
+-func CreateS3Storage(regionName string, endpoint string, bucketName string, storageDir string,
+-	accessKey string, secretKey string, threads int,
+-	isSSLSupported bool, isMinioCompatible bool) (storage *S3Storage, err error) {
+-
+-	token := ""
+-
+-	auth := credentials.NewStaticCredentials(accessKey, secretKey, token)
+-
+-	if regionName == "" && endpoint == "" {
+-		defaultRegionConfig := &aws.Config{
+-			Region:      aws.String("us-east-1"),
+-			Credentials: auth,
+-		}
+-
+-		s3Client := s3.New(session.New(defaultRegionConfig))
+-
+-		response, err := s3Client.GetBucketLocation(&s3.GetBucketLocationInput{Bucket: aws.String(bucketName)})
+-
+-		if err != nil {
+-			return nil, err
+-		}
+-
+-		regionName = "us-east-1"
+-		if response.LocationConstraint != nil {
+-			regionName = *response.LocationConstraint
+-		}
+-	}
+-
+-	s3Config := &aws.Config{
+-		Region:           aws.String(regionName),
+-		Credentials:      auth,
+-		Endpoint:         aws.String(endpoint),
+-		S3ForcePathStyle: aws.Bool(isMinioCompatible),
+-		DisableSSL:       aws.Bool(!isSSLSupported),
+-	}
+-
+-	if len(storageDir) > 0 && storageDir[len(storageDir)-1] != '/' {
+-		storageDir += "/"
+-	}
+-
+-	storage = &S3Storage{
+-		client:          s3.New(session.New(s3Config)),
+-		bucket:          bucketName,
+-		storageDir:      storageDir,
+-		numberOfThreads: threads,
+-	}
+-
+-	storage.DerivedStorage = storage
+-	storage.SetDefaultNestingLevels([]int{0}, 0)
+-	return storage, nil
+-}
+-
+-// ListFiles return the list of files and subdirectories under 'dir' (non-recursively)
+-func (storage *S3Storage) ListFiles(threadIndex int, dir string) (files []string, sizes []int64, err error) {
+-	if len(dir) > 0 && dir[len(dir)-1] != '/' {
+-		dir += "/"
+-	}
+-
+-	if dir == "snapshots/" {
+-		dir = storage.storageDir + dir
+-		input := s3.ListObjectsInput{
+-			Bucket:    aws.String(storage.bucket),
+-			Prefix:    aws.String(dir),
+-			Delimiter: aws.String("/"),
+-			MaxKeys:   aws.Int64(1000),
+-		}
+-
+-		output, err := storage.client.ListObjects(&input)
+-		if err != nil {
+-			return nil, nil, err
+-		}
+-
+-		for _, subDir := range output.CommonPrefixes {
+-			files = append(files, (*subDir.Prefix)[len(dir):])
+-		}
+-		return files, nil, nil
+-	} else {
+-		dir = storage.storageDir + dir
+-		marker := ""
+-		for {
+-			input := s3.ListObjectsInput{
+-				Bucket:  aws.String(storage.bucket),
+-				Prefix:  aws.String(dir),
+-				MaxKeys: aws.Int64(1000),
+-				Marker:  aws.String(marker),
+-			}
+-
+-			output, err := storage.client.ListObjects(&input)
+-			if err != nil {
+-				return nil, nil, err
+-			}
+-
+-			for _, object := range output.Contents {
+-				files = append(files, (*object.Key)[len(dir):])
+-				sizes = append(sizes, *object.Size)
+-			}
+-
+-			if !*output.IsTruncated {
+-				break
+-			}
+-
+-			marker = *output.Contents[len(output.Contents)-1].Key
+-		}
+-		return files, sizes, nil
+-	}
+-
+-}
+-
+-// DeleteFile deletes the file or directory at 'filePath'.
+-func (storage *S3Storage) DeleteFile(threadIndex int, filePath string) (err error) {
+-	input := &s3.DeleteObjectInput{
+-		Bucket: aws.String(storage.bucket),
+-		Key:    aws.String(storage.storageDir + filePath),
+-	}
+-	_, err = storage.client.DeleteObject(input)
+-	return err
+-}
+-
+-// MoveFile renames the file.
+-func (storage *S3Storage) MoveFile(threadIndex int, from string, to string) (err error) {
+-
+-	input := &s3.CopyObjectInput{
+-		Bucket:     aws.String(storage.bucket),
+-		CopySource: aws.String(storage.bucket + "/" + storage.storageDir + from),
+-		Key:        aws.String(storage.storageDir + to),
+-	}
+-
+-	_, err = storage.client.CopyObject(input)
+-	if err != nil {
+-		return err
+-	}
+-
+-	return storage.DeleteFile(threadIndex, from)
+-
+-}
+-
+-// CreateDirectory creates a new directory.
+-func (storage *S3Storage) CreateDirectory(threadIndex int, dir string) (err error) {
+-	return nil
+-}
+-
+-// GetFileInfo returns the information about the file or directory at 'filePath'.
+-func (storage *S3Storage) GetFileInfo(threadIndex int, filePath string) (exist bool, isDir bool, size int64, err error) {
+-
+-	input := &s3.HeadObjectInput{
+-		Bucket: aws.String(storage.bucket),
+-		Key:    aws.String(storage.storageDir + filePath),
+-	}
+-
+-	output, err := storage.client.HeadObject(input)
+-	if err != nil {
+-		if e, ok := err.(awserr.RequestFailure); ok && (e.StatusCode() == 403 || e.StatusCode() == 404) {
+-			return false, false, 0, nil
+-		} else {
+-			return false, false, 0, err
+-		}
+-	}
+-
+-	if output == nil || output.ContentLength == nil {
+-		return false, false, 0, nil
+-	} else {
+-		return true, false, *output.ContentLength, nil
+-	}
+-}
+-
+-// DownloadFile reads the file at 'filePath' into the chunk.
+-func (storage *S3Storage) DownloadFile(threadIndex int, filePath string, chunk *Chunk) (err error) {
+-
+-	input := &s3.GetObjectInput{
+-		Bucket: aws.String(storage.bucket),
+-		Key:    aws.String(storage.storageDir + filePath),
+-	}
+-
+-	output, err := storage.client.GetObject(input)
+-	if err != nil {
+-		return err
+-	}
+-
+-	defer output.Body.Close()
+-
+-	_, err = RateLimitedCopy(chunk, output.Body, storage.DownloadRateLimit/storage.numberOfThreads)
+-	return err
+-
+-}
+-
+-// UploadFile writes 'content' to the file at 'filePath'.
+-func (storage *S3Storage) UploadFile(threadIndex int, filePath string, content []byte) (err error) {
+-
+-	attempts := 0
+-
+-	for {
+-		input := &s3.PutObjectInput{
+-			Bucket:      aws.String(storage.bucket),
+-			Key:         aws.String(storage.storageDir + filePath),
+-			ACL:         aws.String(s3.ObjectCannedACLPrivate),
+-			Body:        CreateRateLimitedReader(content, storage.UploadRateLimit/storage.numberOfThreads),
+-			ContentType: aws.String("application/duplicacy"),
+-		}
+-
+-		_, err = storage.client.PutObject(input)
+-		if err == nil || attempts >= 3 || !strings.Contains(err.Error(), "XAmzContentSHA256Mismatch") {
+-			return err
+-		}
+-
+-		LOG_INFO("S3_RETRY", "Retrying on %s: %v", reflect.TypeOf(err), err)
+-		attempts += 1
+-	}
+-}
+-
+-// If a local snapshot cache is needed for the storage to avoid downloading/uploading chunks too often when
+-// managing snapshots.
+-func (storage *S3Storage) IsCacheNeeded() bool { return true }
+-
+-// If the 'MoveFile' method is implemented.
+-func (storage *S3Storage) IsMoveFileImplemented() bool { return true }
+-
+-// If the storage can guarantee strong consistency.
+-func (storage *S3Storage) IsStrongConsistent() bool { return false }
+-
+-// If the storage supports fast listing of files names.
+-func (storage *S3Storage) IsFastListing() bool { return true }
+-
+-// Enable the test mode.
+-func (storage *S3Storage) EnableTestMode() {}
+diff -ruN -x .git a/src/duplicacy_storage.go b/src/duplicacy_storage.go
+--- a/src/duplicacy_storage.go	2026-12-31 08:34:35.081426782 +0000
++++ b/src/duplicacy_storage.go	2026-12-31 10:54:20.863957077 +0000
+@@ -586,77 +586,39 @@
+ 		return sftpStorage
+ 	} else if matched[1] == "s3" || matched[1] == "s3c" || matched[1] == "minio" || matched[1] == "minios" {
+ 
+-		// urlRegex := regexp.MustCompile(`^(\w+)://([\w\-]+@)?([^/]+)(/(.+))?`)
+-
+-		region := matched[2]
++		region := strings.TrimSuffix(matched[2], "@")
+ 		endpoint := matched[3]
+-		bucket := matched[5]
+-
+-		if region != "" {
+-			region = region[:len(region)-1]
+-		}
+-
+ 		if strings.EqualFold(endpoint, "amazon") || strings.EqualFold(endpoint, "amazon.com") {
+ 			endpoint = ""
+ 		}
+ 
+-		storageDir := ""
+-		if strings.Contains(bucket, "/") {
+-			firstSlash := strings.Index(bucket, "/")
+-			storageDir = bucket[firstSlash+1:]
+-			bucket = bucket[:firstSlash]
+-		}
+-
+ 		accessKey := GetPassword(preference, "s3_id", "Enter S3 Access Key ID:", true, resetPassword)
+ 		secretKey := GetPassword(preference, "s3_secret", "Enter S3 Secret Access Key:", true, resetPassword)
+ 
+-		var err error
+-
++		storageType := "S3"
+ 		if matched[1] == "s3c" {
+-			storage, err = CreateS3CStorage(region, endpoint, bucket, storageDir, accessKey, secretKey, threads)
+-			if err != nil {
+-				LOG_ERROR("STORAGE_CREATE", "Failed to load the S3C storage at %s: %v", storageURL, err)
+-				return nil
+-			}
+-		} else {
+-			isMinioCompatible := (matched[1] == "minio" || matched[1] == "minios")
+-			isSSLSupported := (matched[1] == "s3" || matched[1] == "minios")
+-			storage, err = CreateS3Storage(region, endpoint, bucket, storageDir, accessKey, secretKey, threads, isSSLSupported, isMinioCompatible)
+-			if err != nil {
+-				LOG_ERROR("STORAGE_CREATE", "Failed to load the S3 storage at %s: %v", storageURL, err)
+-				return nil
+-			}
++			storageType = "S3C"
++		}
++		s3Storage, err := createRcloneS3Storage(preference.Name, matched[1], region, endpoint, matched[5],
++			accessKey, secretKey, threads)
++		if err != nil {
++			LOG_ERROR("STORAGE_CREATE", "Failed to load the %s storage at %s: %v", storageType, storageURL, err)
++			return nil
+ 		}
+ 		SavePassword(preference, "s3_id", accessKey)
+ 		SavePassword(preference, "s3_secret", secretKey)
+ 
+-		return storage
++		return s3Storage
+ 
+ 	} else if matched[1] == "wasabi" {
+ 
+-		region := matched[2]
+-		endpoint := matched[3]
+-		bucket := matched[5]
+-
+-		if region != "" {
+-			region = region[:len(region)-1]
+-		}
+-
+ 		key := GetPassword(preference, "wasabi_key",
+ 			"Enter Wasabi key:", true, resetPassword)
+ 		secret := GetPassword(preference, "wasabi_secret",
+ 			"Enter Wasabi secret:", true, resetPassword)
+ 
+-		storageDir := ""
+-		if strings.Contains(bucket, "/") {
+-			firstSlash := strings.Index(bucket, "/")
+-			storageDir = bucket[firstSlash+1:]
+-			bucket = bucket[:firstSlash]
+-		}
+-
+-		storage, err := CreateWasabiStorage(region, endpoint,
+-			bucket, storageDir, key, secret, threads)
+-
++		wasabiStorage, err := createRcloneS3Storage(preference.Name, matched[1],
++			strings.TrimSuffix(matched[2], "@"), matched[3], matched[5], key, secret, threads)
+ 		if err != nil {
+ 			LOG_ERROR("STORAGE_CREATE", "Failed to load the Wasabi storage at %s: %v", storageURL, err)
+ 			return nil
+@@ -665,7 +627,7 @@
+ 		SavePassword(preference, "wasabi_key", key)
+ 		SavePassword(preference, "wasabi_secret", secret)
+ 
+-		return storage
++		return wasabiStorage
+ 
+ 	} else if matched[1] == "dropbox" {
+ 		storageDir := matched[3] + matched[5]
+diff -ruN -x .git a/src/duplicacy_storage_test.go b/src/duplicacy_storage_test.go
+--- a/src/duplicacy_storage_test.go	2026-12-31 08:34:35.081426782 +0000
++++ b/src/duplicacy_storage_test.go	2026-12-31 15:05:06.690766062 +0000
+@@ -32,6 +32,10 @@
+ var testErasureCoding = flag.Bool("erasure-coding", false, "enable Erasure Coding")
+ var testSeparateMetadata = flag.Bool("separate-metadata", false, "store metadata chunks under their own directory")
+ 
++// testS3Schemes are the schemes of the storages of test_storage.conf that rclone opens as S3.
++var testS3Schemes = map[string]string{"s3": "s3", "gcs-s3": "s3", "wasabi": "wasabi", "s3c": "s3c",
++	"digitalocean": "s3c", "minio": "minio", "minios": "minios"}
++
+ func loadStorage(localStoragePath string, threads int) (Storage, error) {
+ 
+ 	if *testStorageName == "" || *testStorageName == "file" {
+@@ -79,30 +83,22 @@
+ 		storage, err := CreateSFTPStorageWithPassword(config["server"], port, config["username"], config["directory"], 2, config["password"], threads)
+ 		storage.SetDefaultNestingLevels([]int{2, 3}, 2)
+ 		return storage, err
+-	} else if *testStorageName == "s3" {
+-		storage, err := CreateS3Storage(config["region"], config["endpoint"], config["bucket"], config["directory"], config["access_key"], config["secret_key"], threads, true, false)
+-		storage.SetDefaultNestingLevels([]int{2, 3}, 2)
+-		return storage, err
+-	} else if *testStorageName == "wasabi" {
+-		storage, err := CreateWasabiStorage(config["region"], config["endpoint"], config["bucket"], config["directory"], config["access_key"], config["secret_key"], threads)
+-		storage.SetDefaultNestingLevels([]int{2, 3}, 2)
+-		return storage, err
+-	} else if *testStorageName == "s3c" {
+-		storage, err := CreateS3CStorage(config["region"], config["endpoint"], config["bucket"], config["directory"], config["access_key"], config["secret_key"], threads)
+-		storage.SetDefaultNestingLevels([]int{2, 3}, 2)
+-		return storage, err
+-	} else if *testStorageName == "digitalocean" {
+-		storage, err := CreateS3CStorage(config["region"], config["endpoint"], config["bucket"], config["directory"], config["access_key"], config["secret_key"], threads)
+-		storage.SetDefaultNestingLevels([]int{2, 3}, 2)
+-		return storage, err
+-	} else if *testStorageName == "minio" {
+-		storage, err := CreateS3Storage(config["region"], config["endpoint"], config["bucket"], config["directory"], config["access_key"], config["secret_key"], threads, false, true)
+-		storage.SetDefaultNestingLevels([]int{2, 3}, 2)
+-		return storage, err
+-	} else if *testStorageName == "minios" {
+-		storage, err := CreateS3Storage(config["region"], config["endpoint"], config["bucket"], config["directory"], config["access_key"], config["secret_key"], threads, true, true)
++	} else if scheme, found := testS3Schemes[*testStorageName]; found {
++		endpoint := config["endpoint"]
++		if endpoint == "" {
++			endpoint = "amazon.com"
++		}
++		url := scheme + "://" + config["region"] + "@" + endpoint + "/" + config["bucket"] + "/" + config["directory"]
++		if config["region"] == "" {
++			url = strings.Replace(url, "@", "", 1)
++		}
++		// The variables of the keys of the default storage would override those of the file
++		storage := CreateStorage(Preference{Name: "test", StorageURL: url, Keys: map[string]string{
++			"s3_id": config["access_key"], "s3_secret": config["secret_key"],
++			"wasabi_key": config["access_key"], "wasabi_secret": config["secret_key"],
++		}}, false, threads).(*RcloneStorage)
+ 		storage.SetDefaultNestingLevels([]int{2, 3}, 2)
+-		return storage, err
++		return storage, nil
+ 	} else if *testStorageName == "dropbox" {
+ 		storage, err := CreateDropboxStorage(config["token"], config["directory"], 1, threads)
+ 		storage.SetDefaultNestingLevels([]int{2, 3}, 2)
+@@ -111,10 +107,6 @@
+ 		storage, err := CreateB2Storage(config["account"], config["key"], "", config["bucket"], config["directory"], threads)
+ 		storage.SetDefaultNestingLevels([]int{2, 3}, 2)
+ 		return storage, err
+-	} else if *testStorageName == "gcs-s3" {
+-		storage, err := CreateS3Storage(config["region"], config["endpoint"], config["bucket"], config["directory"], config["access_key"], config["secret_key"], threads, true, false)
+-		storage.SetDefaultNestingLevels([]int{2, 3}, 2)
+-		return storage, err
+ 	} else if *testStorageName == "gcs" {
+ 		storage, err := CreateGCSStorage(config["token_file"], config["bucket"], config["directory"], threads)
+ 		storage.SetDefaultNestingLevels([]int{2, 3}, 2)
+diff -ruN -x .git a/src/duplicacy_wasabistorage.go b/src/duplicacy_wasabistorage.go
+--- a/src/duplicacy_wasabistorage.go	2026-12-31 08:34:34.761419122 +0000
++++ b/src/duplicacy_wasabistorage.go	1970-01-01 00:00:00.000000000 +0000
+@@ -1,192 +0,0 @@
+-//
+-// Storage module for Wasabi (https://www.wasabi.com)
+-//
+-
+-// Wasabi is nominally compatible with AWS S3, but the copy-and-delete
+-// method used for renaming objects creates additional expense under
+-// Wasabi's billing system.  This module is a pass-through to the
+-// existing S3 module for everything other than that one operation.
+-//
+-// This module copyright 2017 Mark Feit (https://github.com/markfeit)
+-// and may be distributed under the same terms as Duplicacy.
+-
+-package duplicacy
+-
+-import (
+-	"crypto/hmac"
+-	"crypto/sha1"
+-	"encoding/base64"
+-	"errors"
+-	"fmt"
+-	"net/http"
+-	"time"
+-)
+-
+-type WasabiStorage struct {
+-	StorageBase
+-
+-	s3         *S3Storage
+-	region     string
+-	endpoint   string
+-	bucket     string
+-	storageDir string
+-	key        string
+-	secret     string
+-	client     *http.Client
+-}
+-
+-// See the Storage interface in duplicacy_storage.go for function
+-// descriptions.
+-
+-func CreateWasabiStorage(
+-	regionName string, endpoint string,
+-	bucketName string, storageDir string,
+-	accessKey string, secretKey string,
+-	threads int,
+-) (storage *WasabiStorage, err error) {
+-
+-	s3storage, error := CreateS3Storage(regionName, endpoint, bucketName,
+-		storageDir, accessKey, secretKey, threads,
+-		true,  // isSSLSupported
+-		false, // isMinioCompatible
+-	)
+-
+-	if err != nil {
+-		return nil, error
+-	}
+-
+-	wasabi := &WasabiStorage{
+-
+-		// Pass-through to existing S3 module
+-		s3: s3storage,
+-
+-		// Local copies required for renaming
+-		region:     regionName,
+-		endpoint:   endpoint,
+-		bucket:     bucketName,
+-		storageDir: storageDir,
+-		key:        accessKey,
+-		secret:     secretKey,
+-		client:     &http.Client{},
+-	}
+-
+-	wasabi.DerivedStorage = wasabi
+-	wasabi.SetDefaultNestingLevels([]int{0}, 0)
+-
+-	return wasabi, nil
+-}
+-
+-func (storage *WasabiStorage) ListFiles(
+-	threadIndex int, dir string,
+-) (files []string, sizes []int64, err error) {
+-	return storage.s3.ListFiles(threadIndex, dir)
+-}
+-
+-func (storage *WasabiStorage) DeleteFile(
+-	threadIndex int, filePath string,
+-) (err error) {
+-	return storage.s3.DeleteFile(threadIndex, filePath)
+-
+-}
+-
+-// This is a lightweight implementation of a call to Wasabi for a
+-// rename.  It's designed to get the job done with as few dependencies
+-// on other packages as possible rather than being somethng
+-// general-purpose and reusable.
+-func (storage *WasabiStorage) MoveFile(threadIndex int, from string, to string) (err error) {
+-
+-	var fromPath string
+-	// The from path includes the bucket.  Take care not to include an empty storageDir
+-	// string as Wasabi's backend will return 404 on URLs with double slashes.
+-	if storage.storageDir == "" {
+-		fromPath = fmt.Sprintf("/%s/%s", storage.bucket, from)
+-	} else {
+-		fromPath = fmt.Sprintf("/%s/%s/%s", storage.bucket, storage.storageDir, from)
+-	}
+-
+-	object := fmt.Sprintf("https://%s@%s%s", storage.region, storage.endpoint, fromPath)
+-
+-	toPath := to
+-	// The object's new name is relative to the top of the bucket.
+-	if storage.storageDir != "" {
+-		toPath = fmt.Sprintf("%s/%s", storage.storageDir, to)
+-	}
+-
+-	timestamp := time.Now().Format(time.RFC1123Z)
+-
+-	signingString := fmt.Sprintf("MOVE\n\n\n%s\n%s", timestamp, fromPath)
+-
+-	signer := hmac.New(sha1.New, []byte(storage.secret))
+-	signer.Write([]byte(signingString))
+-
+-	signature := base64.StdEncoding.EncodeToString(signer.Sum(nil))
+-
+-	authorization := fmt.Sprintf("AWS %s:%s", storage.key, signature)
+-
+-	request, err := http.NewRequest("MOVE", object, nil)
+-	if err != nil {
+-		return err
+-	}
+-	request.Header.Add("Authorization", authorization)
+-	request.Header.Add("Date", timestamp)
+-	request.Header.Add("Destination", toPath)
+-	request.Header.Add("Host", storage.endpoint)
+-	request.Header.Add("Overwrite", "true")
+-
+-	response, err := storage.client.Do(request)
+-	if err != nil {
+-		return err
+-	}
+-	defer response.Body.Close()
+-
+-	if response.StatusCode != 200 {
+-		return errors.New(response.Status)
+-	}
+-
+-	return nil
+-}
+-
+-func (storage *WasabiStorage) CreateDirectory(
+-	threadIndex int, dir string,
+-) (err error) {
+-	return storage.s3.CreateDirectory(threadIndex, dir)
+-}
+-
+-func (storage *WasabiStorage) GetFileInfo(
+-	threadIndex int, filePath string,
+-) (exist bool, isDir bool, size int64, err error) {
+-	return storage.s3.GetFileInfo(threadIndex, filePath)
+-}
+-
+-func (storage *WasabiStorage) DownloadFile(
+-	threadIndex int, filePath string, chunk *Chunk,
+-) (err error) {
+-	return storage.s3.DownloadFile(threadIndex, filePath, chunk)
+-}
+-
+-func (storage *WasabiStorage) UploadFile(
+-	threadIndex int, filePath string, content []byte,
+-) (err error) {
+-	return storage.s3.UploadFile(threadIndex, filePath, content)
+-}
+-
+-func (storage *WasabiStorage) IsCacheNeeded() bool {
+-	return storage.s3.IsCacheNeeded()
+-}
+-
+-func (storage *WasabiStorage) IsMoveFileImplemented() bool {
+-	// This is implemented locally since S3 does a copy and delete
+-	return true
+-}
+-
+-func (storage *WasabiStorage) IsStrongConsistent() bool {
+-	// Wasabi has it, S3 doesn't.
+-	return true
+-}
+-
+-func (storage *WasabiStorage) IsFastListing() bool {
+-	return storage.s3.IsFastListing()
+-}
+-
+-func (storage *WasabiStorage) EnableTestMode() {
+-}

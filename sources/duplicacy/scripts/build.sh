@@ -3,7 +3,7 @@ set -euo pipefail
 # cspell:ignore ldflags trimpath goproxy modzip
 # cspell:ignore duplicacy gilbertchen xargs GOARCH lzma gomod endgroup GOARM riscv ppc
 # cspell:ignore GOFLAGS GOMODCACHE GONOSUMDB GOSUMDB modcacherw modcache qemu aarch
-# cspell:ignore urandom sftp logf highwayhash ERASURECODE reread rclone Rclone
+# cspell:ignore urandom sftp logf highwayhash ERASURECODE reread rclone Rclone rustfs
 MODULE='duplicacy.invalid/v3'
 MODZIP_DIR="${GRAVES_SOURCE_DIR:?}/../../_shared/modzip"
 EXTRA_DIR="${GRAVES_SOURCE_DIR:?}/extra-modules"
@@ -60,6 +60,9 @@ declare -A SRC_PACKS=(
     TestRcloneStorage_CreateDirectory TestRcloneStorage_DeleteFile
     TestRcloneStorage_ListFiles TestRcloneStorage_MoveFile
     TestRcloneStorage_UploadFile TestRcloneStorage_UploadFile_LeftTemporary
+    TestRcloneStorage_UploadFile_Retry TestCreateStorage_RcloneS3
+    TestRcloneS3Requests_Rclone TestRcloneS3Faults_Rclone
+    TestConfigStorage_RcloneS3 TestPruneSnapshots_RcloneS3 TestRcloneS3Region_Rclone
     TestRedirectStandardLog TestStorage_Rclone
     TestSavePassword TestSnapshotManager_CheckSnapshots_LogErrors
     TestSnapshotManager_PruneSnapshots_LogErrors TestSnapshot_ListLocalFiles
@@ -220,8 +223,18 @@ others)
   step_begin 'go test ./src/internal/...'
   go test -count=1 ./src/internal/...
   step_end
+  programs="$(mktemp -d)"
+  step_begin 'rustfs and duplicacy 3.3.1'
+  unzip -q -d "${programs}" \
+    "${GRAVES_DOWNLOADS_DIR:?}/rustfs-linux-x86_64-musl-v1.0.7.zip" rustfs
+  cp "${GRAVES_DOWNLOADS_DIR}/duplicacy_linux_x64_3.3.1" "${programs}/duplicacy"
+  chmod +x "${programs}/rustfs" "${programs}/duplicacy"
+  step_end
   step_begin 'go test ./duplicacy'
-  go test -count=1 ./duplicacy
+  # Without the variables the test of the compatibility with 3.3.1 is skipped
+  DUPLICACY_TEST_RUSTFS="${programs}/rustfs" \
+    DUPLICACY_TEST_UPSTREAM="${programs}/duplicacy" go test -count=1 ./duplicacy
+  rm -rf "${programs}"
   step_end
   step_begin 'go build duplicacy_main'
   go build -o duplicacy_main ./duplicacy

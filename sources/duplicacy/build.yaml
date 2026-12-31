@@ -1,4 +1,5 @@
 # cspell:ignore gomod freebsd riscv ppc qemu aarch multiarch gilbertchen rclone goproxy
+# cspell:ignore rustfs
 ---
 upstream:
   url: https://github.com/gilbertchen/duplicacy.git
@@ -11,7 +12,7 @@ shared: [_shared/helpers/batches.sh, _shared/modzip/**]
 # p1 of ./src and the other Go and integration tests, tests-p2 the pack p2, the stress run
 # of a test of patch 002 and the arm64 checks under QEMU user mode.
 tests:
-  timeout: 18
+  timeout: 21
   patches: &patches [patches]
   downloads:
     # The GOPROXY archive of the patched rclone module, which prepare puts in place of
@@ -29,6 +30,15 @@ tests:
       tag: v3.0.1
       asset: duplicacy_linux_arm64_3.0.1
       sha256: ba9ce79764a38e1db41ddffec9dfff19440ab4d1b93a4628eccc1c071f96347c
+    # The S3 server and the official CLI for the compatibility test of ./duplicacy
+    - repo: rustfs/rustfs
+      tag: 1.0.7
+      asset: rustfs-linux-x86_64-musl-v1.0.7.zip
+      sha256: c90a40ba8cdc1468c71029a4d65fdd13449720183d3a8e00bc61ab09fcd448a5
+    - repo: gilbertchen/duplicacy
+      tag: v3.3.1
+      asset: duplicacy_linux_x64_3.3.1
+      sha256: 3ab76827dded13cf935a1886216145e6316b74fbe981e4cb4b298db8fa01c117
   cache:
     paths: ["~/go/pkg/mod", "~/.cache/go-build"]
     key_files: ["scripts/**", "patches/**"]
