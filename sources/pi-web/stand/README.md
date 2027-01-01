@@ -17,7 +17,7 @@ Browser scenarios of pi-web built from the patched upstream tree on the Pi of th
 
 ## Scenarios
 
-The table lists every check of the stand of `20261214-01-warming-sessions` under `/workspace/vscode/raven/man4llm/raven/update-graves/pi-web/` and where it lives. Parts 105, 108, and 109 are ported.
+The table lists every check of the stand of `20261214-01-warming-sessions` under `/workspace/vscode/agent/man4llm/raven/update-graves/pi-web/` and where it lives. Parts 105, 108, and 109 are ported.
 
 <!-- prettier-ignore -->
 | Check | Source                                                                     | Lines | Part | File                                               | Changes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |

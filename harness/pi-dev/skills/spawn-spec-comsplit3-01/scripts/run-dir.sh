@@ -13,7 +13,7 @@ fail() {
   exit "${2:-1}"
 }
 
-specs="${SPECS_REPO:-/workspace/vscode/raven/man4llm}"
+specs="${SPECS_REPO:-/workspace/vscode/agent/man4llm}"
 
 # Print the project directory of the specs repository for a main work tree.
 project_dir() {

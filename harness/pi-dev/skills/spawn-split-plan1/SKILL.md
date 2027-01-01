@@ -14,7 +14,7 @@ disable-model-invocation: true
 
 ## Результат
 
-Каталог плана `PLAN_DIR` в репозитории спек – серия документов по образцу успешных серий `raven/update-graves/duplicacy/20261102-01-p002`, `raven/mega-doub/20261102-01-refactor2` и `raven/mega-doub/20260915-01-draft` в `/workspace/vscode/raven/man4llm`:
+Каталог плана `PLAN_DIR` в репозитории спек – серия документов по образцу успешных серий `raven/update-graves/duplicacy/20261102-01-p002`, `raven/mega-doub/20261102-01-refactor2` и `raven/mega-doub/20260915-01-draft` в `/workspace/vscode/agent/man4llm`:
 
 - `00-overview.md` – общий документ серии: база, факты, раскладка, контракты, владение файлами, тесты, обязательные «Общие правила прогонов», шаблон `task.md`, порядок частей и слияний;
 - `w0-skeleton.md` – волна 0, одна часть: каркас, контракты и характеризационные тесты;

@@ -11,7 +11,7 @@ if [[ "$#" -lt 2 ]]; then
   echo 'usage: precedents.sh <owner/repo> <exclude-run-rel|-> [<keyword>...]' >&2
   exit 2
 fi
-specs="${SPECS_REPO:-/workspace/vscode/raven/man4llm}"
+specs="${SPECS_REPO:-/workspace/vscode/agent/man4llm}"
 project="${1%/}"
 exclude="${2%/}"
 shift 2

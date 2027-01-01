@@ -12,7 +12,7 @@ if [[ "$#" -ne 1 ]]; then
   echo 'usage: commit-specs.sh <run-dir>' >&2
   exit 2
 fi
-specs="${SPECS_REPO:-/workspace/vscode/raven/man4llm}"
+specs="${SPECS_REPO:-/workspace/vscode/agent/man4llm}"
 run="${1%/}"
 name="${ORCH_NAME:-Moderator}"
 email="${ORCH_EMAIL:-moderator@models.dev}"

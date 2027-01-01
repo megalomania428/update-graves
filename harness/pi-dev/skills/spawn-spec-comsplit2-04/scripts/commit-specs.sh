@@ -12,7 +12,7 @@ if [[ "$#" -ne 1 ]]; then
   echo 'usage: commit-specs.sh <run-dir>' >&2
   exit 2
 fi
-specs="${SPECS_REPO:-/workspace/vscode/raven/man4llm}"
+specs="${SPECS_REPO:-/workspace/vscode/agent/man4llm}"
 run="${1%/}"
 top="$(git -C "${specs}" rev-parse --show-toplevel)" ||
   fail "not a specs repository: ${specs}" 2
