@@ -63,6 +63,9 @@ declare -A SRC_PACKS=(
     TestRcloneStorage_UploadFile_Retry TestCreateStorage_RcloneS3
     TestRcloneS3Requests_Rclone TestRcloneS3Faults_Rclone
     TestConfigStorage_RcloneS3 TestPruneSnapshots_RcloneS3 TestRcloneS3Region_Rclone
+    TestCreateStorage_RcloneSchemes Test_newSwiftConnection Test_readGCSTokenFile
+    TestRcloneSwift_Rclone TestRcloneGCS_Rclone TestRcloneAzure_Rclone
+    TestRcloneSMB_Rclone
     TestRedirectStandardLog TestStorage_Rclone
     TestSavePassword TestSnapshotManager_CheckSnapshots_LogErrors
     TestSnapshotManager_PruneSnapshots_LogErrors TestSnapshot_ListLocalFiles

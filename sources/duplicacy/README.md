@@ -1,7 +1,7 @@
 # Duplicacy with patches
 
 <!-- markdownlint-disable MD013 -->
-<!-- cspell:ignore duplicacy gilbertchen goproxy GONOSUMDB GOPRIVATE GONOPROXY dpx Keychain xattr setfattr Setxattr pipefail GOARM riscv ppc goroutines errorf keyring HMACSHA Hubic gomod highwayhash qemu aarch multiarch GOARCH rclone configmap atexit CONTIMEOUT BWLIMIT TPSLIMIT MODTIME GZIP ALIVES chunker gphotos fichier internxt jottacloud yandex onedrive pikpak protondrive iclouddrive filefabric NFSv minio minios wasabi rustfs goamz Ceph GMT HMAC awserr fserrors fshttp -->
+<!-- cspell:ignore duplicacy gilbertchen goproxy GONOSUMDB GOPRIVATE GONOPROXY dpx Keychain xattr setfattr Setxattr pipefail GOARM riscv ppc goroutines errorf keyring HMACSHA Hubic gomod highwayhash qemu aarch multiarch GOARCH rclone configmap atexit CONTIMEOUT BWLIMIT TPSLIMIT MODTIME GZIP ALIVES chunker gphotos fichier internxt jottacloud yandex onedrive pikpak protondrive iclouddrive filefabric NFSv minio minios wasabi rustfs goamz Ceph GMT HMAC awserr fserrors fshttp azureblob googlecloudstorage storj swifttest devstoreaccount uplink endpiont Keystone Samba samba configstruct -->
 
 Patched build of the [Duplicacy](https://github.com/gilbertchen/duplicacy) CLI, distributed in [GitHub Releases](https://github.com/megalomania428/update-graves/releases) as binaries and as a file-based GOPROXY with the Go module `duplicacy.invalid/v3`.
 
@@ -13,9 +13,11 @@ The tests jobs `tests` and `tests-p2` run all upstream Go tests and integration 
 
 `tests` also checks with the S3 server `rustfs` 1.0.7 and the official `duplicacy_linux_x64_3.3.1` that each CLI reads, restores and prunes the `s3`, `minio` and `minios` storages of the other, and the same without the prune for `wasabi`. `rustfs` doesn't accept the signature of `s3c`: for that scheme the test takes the program `minio` from the variable `DUPLICACY_TEST_MINIO`, which the job doesn't set.
 
+The same is checked for `swift` with the server `swifttest` of `github.com/ncw/swift`. The requests of `gcs` and `azure` are checked only against stub servers. For `storj` the tests check only the translation of the URL and the keys, and for `smb` also that opening connects to the server and returns the error of the connection without the password.
+
 The targets `bin-1` to `bin-4` build three platforms each, listed in `PLATFORMS_LIST` of their step, and `gomod` builds the GOPROXY archive, each in a separate job that renames the module in its own clone and restores the Go caches of the tests job, so a failed consumer check of `gomod` keeps the binaries published.
 
-Every job downloads `rclone-1_76_0-p003-goproxy.txz` of the release `rclone-v1.76.0p003` of this repository, pinned by its SHA-256 in `downloads` of `build.yaml`, and `prepare` requires `github.com/rclone/rclone v1.76.0`, replaces it with `rclone.invalid v1.76.0-p003` from that archive and runs `go mod tidy`, so the patches leave `go.mod` and `go.sum` of the upstream intact. The tidy raises the requirements that rclone shares with the upstream for the binaries and the module alike, for example `google.golang.org/api` from v0.21.0 to v0.304.0, which the Google Drive and Google Cloud Storage storages of the upstream are built with; the tests don't reach these services.
+Every job downloads `rclone-1_76_0-p003-goproxy.txz` of the release `rclone-v1.76.0p003` of this repository, pinned by its SHA-256 in `downloads` of `build.yaml`, and `prepare` requires `github.com/rclone/rclone v1.76.0`, replaces it with `rclone.invalid v1.76.0-p003` from that archive and runs `go mod tidy`, so the patches leave `go.mod` and `go.sum` of the upstream intact. The tidy raises the requirements that rclone shares with the upstream for the binaries and the module alike, for example `google.golang.org/api` from v0.21.0 to v0.304.0, which the Google Drive storage of the upstream is built with; the tests don't reach this service.
 
 A release has these assets, where `<version>` is the file-name form `3_3_0-p005`:
 
@@ -77,6 +79,57 @@ These things differ from the native storages of the upstream:
 As before, the status 403 to `HEAD` means that the file is missing, since AWS answers so to a key without the permission to list the bucket. 403 to `GET`, a listing or `DELETE` is an error. So a key that may write but not read `config` makes the storage look new, and `init` would replace `config`.
 
 `wasabi` renames a file with the request `MOVE` of Wasabi, as before: a copy would be billed as a new object.
+
+## GCS, Azure, Swift, Storj and SMB storages
+
+The schemes `gcs`, `azure`, `swift`, `storj` and `smb` keep their URLs, keys and the layout of the storage, but work through the backends of rclone. Duplicacy 3.3.1 opens such a storage under the same URL, and the other way round. The options `rclone_*` don't apply to them, while the [`RCLONE_*` variables of the global flags](#list-of-patches) do.
+
+### Options of rclone
+
+`gcs://<bucket>/<directory>` uses `google cloud storage`, always with `encoding=Raw`, `bucket_policy_only=true` and `no_check_bucket=true`, so no ACL is sent and no bucket is created. The key `gcs_token` is the path of a file:
+
+- the key of a service account goes to `service_account_credentials`;
+- of another file `client_id`, `client_secret` and `token` go to the options of the same names, `end_point.AuthURL` to `auth_url` and `end_point.TokenURL` to `token_url`.
+
+`end_point.AuthStyle` has no option in rclone, so the client authenticates in the header first and, if that fails, in the body of the request.
+
+`azure://<account>/<container>` uses `azureblob`: the account goes to `account` and the key `azure_key` to `key`, always with `encoding=Raw`, `hns=false`, `no_check_container=true` and `chunk_size=256Mi`. The account `devstoreaccount1` sets `use_emulator=true` instead of the account and the key.
+
+`swift://<user>@<address>/<version>/<container>/<directory>?<arguments>` uses `swift` with `encoding=Raw`. The backend has no options for some arguments, so the storage gives it a ready connection of `github.com/ncw/swift` and not options:
+
+- the user goes to `UserName`, the key `swift_key` to `ApiKey`, and the argument `protocol` with the address and the version to `AuthUrl`;
+- the arguments of the user and the project go to the fields of the same names: `domain`, `domain_id`, `user`, `user_id`, `tenant`, `tenant_id`, `tenant_domain`, `tenant_domain_id` and `trust_id`;
+- so do `region`, `auth_version`, `user_agent`, `retries`, `timeout` and `connection_timeout`;
+- `endpiont_type`, spelled so as before, goes to `EndpointType`;
+- `storage_dir` is the container and the directory if the URL has none.
+
+`storj://<satellite>/<bucket>/<directory>` uses `storj`: the satellite and the keys `storj_key` and `storj_passphrase` give an access grant, which goes to `access_grant`.
+
+`smb://<user>@<server>:<port>/<share>/<directory>` uses `smb`: `host`, `port`, `user`, `pass` from the key `smb_password`, an empty `domain` and `encoding=Raw`.
+
+### Differences from the native storages
+
+- A directory that rclone would change is an error when the storage is opened:
+  - for `gcs` more than one slash at the end;
+  - for `swift` and `storj` also an empty part, `.` or `..`, and for `storj` characters that aren't in the Unicode form NFC;
+  - for `azure` a slash after the container.
+- Move the objects of such a storage under a plain directory with another client first. For `azure://<account>/<container>/` they have names with a slash at the start: remove it.
+- `azure`, `swift`, `storj` and `smb` list the root when the storage is opened, and a missing container, bucket, share or directory is an error. `gcs` finds a missing bucket only at the first listing or upload.
+- `storj` creates the bucket again if it is deleted while a command runs. An upload of `swift` to a deleted container fails, and the container isn't created.
+- A download and a deletion ask for the metadata of the file first, one more request for each chunk.
+- `gcs` reports an error of an upload, which the native storage lost.
+- `gcs` rejects a file of `gcs_token` without `client_id`, `end_point.TokenURL` or a token. As before, a renewed token isn't written to the file.
+- `swift` applies `timeout` and `connection_timeout` to a request. The native storage stopped working `timeout` seconds, 60 by default, after it was opened.
+- `swift` sends the token, the key and the user name on a redirect only to the same host and its subdomains, on any port, while 3.3.1 sent them to any host:
+  - a storage that needs them on another host is an error;
+  - the storage address from the authentication is not a redirect and gets the token.
+- `storj` reports a refused access to a file as an error, not as a missing file. Reading a storage of 3.3.1 and the other way round was checked by hand for this scheme.
+- `smb` doesn't ask the server to write a file to the disk before the file gets its name:
+  - after a failure of the server a chunk of the last seconds may be incomplete, and later backups take it for a good one;
+  - so run `check -chunks` after such a failure.
+- `smb` reports a failed renaming of an uploaded file as an error also if a file with this name exists.
+- New objects of `swift` get the `Content-Type` that rclone takes from the extension of the name, not `application/duplicacy`.
+- Requests to a server that keeps answering 429 or 503 may take minutes to fail, an upload to `azure` about 7. `RCLONE_LOW_LEVEL_RETRIES`, 10 by default, changes the number of attempts.
 
 ## rclone storages
 
@@ -221,6 +274,8 @@ The values of the inner options aren't hidden in errors, and `ask_password` of a
 
   The options that the backend of the storage changes, such as a renewed OAuth token, take effect in the running storage at once. The package variable `RcloneOptionFunction`, unless nil, gets each change with the name of the storage, in the order of the changes and from any goroutine, so that a program can save it. The calls for storages of one name come one at a time.
 
+  Of the other schemes only `gcs` calls it, with the renewed `token` of a `gcs_token` file. A program must not save it as the option `rclone_token`: a `gcs` storage reads no `rclone_*` options.
+
   The CLI sets it to the exported `SaveRcloneToken`, which saves the option `token` where `CreateStorage` has read it, only during such a call and only over a token that the storage has had. In the preference file it replaces only the bytes of this value, and `SavePreferences` keeps a token saved this way.
 
   A loaded `Preference` remembers its directory and gets the token there, while one that the program has built belongs to the current preference path. On Windows the storage also remembers the keyring file that it has read the token from.
@@ -251,13 +306,13 @@ The values of the inner options aren't hidden in errors, and `ask_password` of a
 
   `SetRateLimits` limits the storage like the others: the limit in KiB/s is divided by the number of threads without a remainder, so a limit below the number of threads is no limit.
 
-  The CLI imports every backend of rclone, which makes the `linux-amd64` binary about 98 MB instead of 49 MB. It writes the records of rclone to its log with the ID `RCLONE_LOG`: warnings and errors as `WARN`, notices as `INFO`, information as `TRACE` and debug records as `DEBUG`.
+  The CLI imports every backend of rclone, which makes the `linux-amd64` binary about 77 MB instead of the 40 MB of Duplicacy 3.3.1. It writes the records of rclone to its log with the ID `RCLONE_LOG`: warnings and errors as `WARN`, notices as `INFO`, information as `TRACE` and debug records as `DEBUG`.
 
   The options `-v` and `-d` don't change the level of rclone, which gives only notices and above by default: to see the rest, set `RCLONE_LOG_LEVEL=DEBUG` and use `-d`.
 
   The signal handler of rclone is off, so an interrupt works as without rclone.
 
-  The CLI honors the `RCLONE_*` variables of the global flags of rclone, only for its rclone storages and the [S3 schemes](#s3-storages). These have an effect:
+  The CLI honors the `RCLONE_*` variables of the global flags of rclone, only for its rclone storages, the [S3 schemes](#s3-storages) and [`gcs`, `azure`, `swift`, `storj` and `smb`](#gcs-azure-swift-storj-and-smb-storages). These have an effect:
 
   - TLS and proxy: `RCLONE_CA_CERT`, `RCLONE_CLIENT_CERT`, `RCLONE_CLIENT_KEY`, `RCLONE_CLIENT_PASS`, `RCLONE_NO_CHECK_CERTIFICATE` and `RCLONE_HTTP_PROXY`;
   - connections: `RCLONE_CONTIMEOUT`, `RCLONE_TIMEOUT`, `RCLONE_EXPECT_CONTINUE_TIMEOUT`, `RCLONE_LOW_LEVEL_RETRIES`, `RCLONE_MAX_CONNECTIONS`, `RCLONE_TRANSFERS` and `RCLONE_CHECKERS`;
@@ -277,15 +332,19 @@ The values of the inner options aren't hidden in errors, and `ask_password` of a
 
   The `cache` backend with a non-empty `tmp_upload_path` is not supported, also inside wrapping backends. It reports success before the background upload ends, so a process exit can silently lose a backup. The upload honors `RCLONE_SIZE_ONLY`, `RCLONE_IGNORE_EXISTING`, `RCLONE_UPDATE` and `RCLONE_IMMUTABLE`, so the storage may keep an old file. rclone itself considers `cache` deprecated.
 
-  `RCLONE_NO_CHECK_CERTIFICATE=true` turns off the TLS verification of every rclone storage and S3 scheme of the CLI, also when it was set for rclone itself.
+  `RCLONE_NO_CHECK_CERTIFICATE=true` turns off the TLS verification of every rclone storage and S3 scheme of the CLI and of `gcs`, `azure` and `swift`, also when it was set for rclone itself.
 
   `RCLONE_DUMP` together with `RCLONE_LOG_LEVEL=DEBUG` and `-d` writes HTTP requests and responses to the log: `auth` includes the authorization headers, `bodies` the content, and even without `auth` rclone hides only the headers `Authorization` and `X-Auth-Token`. Don't keep such a log.
 
 - `007-rclone-backends` – `CreateStorage` opens the schemes `s3`, `s3c`, `minio`, `minios` and `wasabi` with the storage of patch `006` on the `s3` backend of rclone, as described in [S3 storages](#s3-storages), and the native storages with `CreateS3Storage`, `CreateS3CStorage` and `CreateWasabiStorage` are removed.
 
-  The module no longer requires `aws-sdk-go` and `goamz`, so `Exception.Err` holds the errors of `aws-sdk-go-v2` instead of `awserr`.
+  It also opens `gcs`, `azure`, `swift`, `storj` and `smb` with that storage on the backends `google cloud storage`, `azureblob`, `swift`, `storj` and `smb`, as described in [GCS, Azure, Swift, Storj and SMB storages](#gcs-azure-swift-storj-and-smb-storages).
 
-  Importing the library now registers the backends `s3` and `crypt` of rclone, so `rclone://s3` and `rclone://crypt` work in every program that embeds it. It still registers no other backend. Besides the packages of patch `006` the library imports `backend/s3`, `fs/fserrors`, `fs/fshttp`, `fs/hash` and `lib/encoder`.
+  Their native storages with `CreateGCSStorage`, `CreateAzureStorage`, `CreateSwiftStorage`, `CreateStorjStorage` and `CreateSambaStorage` and the type `GCSConfig` are removed. `samba://` is still a directory of the local system.
+
+  The module no longer requires `aws-sdk-go`, `goamz`, `cloud.google.com/go/storage` and the old Azure SDK, so `Exception.Err` holds the errors of `aws-sdk-go-v2` instead of `awserr` and those of the libraries of rclone for the other schemes.
+
+  Importing the library now registers the backends `s3`, `crypt`, `google cloud storage`, `azureblob`, `swift`, `storj` and `smb` of rclone, so `rclone://s3` and the like work in every program that embeds it. It still registers no other backend. Besides the packages of patch `006` the library imports these backends, `fs/config/configstruct`, `fs/fserrors`, `fs/fshttp`, `fs/hash` and `lib/encoder`.
 
   The library doesn't configure the logger, the signal handlers or the accounting of rclone, which belong to the program. The `init` functions of the imported packages still set hooks such as `fs.ConfigFileGet` and `fs.StatsGroupFromContext`, and an upload of 200 MiB or more, which `s3` sends in parts, starts the signal handler of `lib/atexit`.
 
@@ -293,7 +352,9 @@ The values of the inner options aren't hidden in errors, and `ask_password` of a
 
   A download sends one `GET` and a deletion one `DELETE`, without a `HEAD` first, through a second file system of rclone with `no_head_object`, for which `CreateStorage` calls `RcloneContextFunction` once more. Its requests go one at a time until one has succeeded, since rclone switches the region of a bucket without synchronization.
 
-  A listing that the server answers with 404, as for a missing bucket, is an error: unlike on `rclone://`, it doesn't make the directory empty.
+  A listing that the server answers with 404, as for a missing bucket, is an error for these schemes and for `gcs`, `azure`, `swift` and `storj`: unlike on `rclone://`, it doesn't make the directory empty.
+
+  The access grant of `storj` is requested without the context of `RcloneContextFunction`; everything else of the five schemes uses it, and `CreateStorage` calls the function once for each of them.
 
   `UploadFile` of every rclone storage, `rclone://` included, tries a temporary failure or the S3 error `XAmzContentSHA256Mismatch` up to four times, with a new temporary file on a backend that needs one, and logs `UPLOAD_RETRY`. The waits are 1, 2 and 4 seconds. It doesn't retry after `RequestCancel` or a failed move.
 
