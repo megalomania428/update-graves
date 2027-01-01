@@ -8,9 +8,10 @@ Browser scenarios of pi-web built from the patched upstream tree on the Pi of th
 ## Layout
 
 - `lib/stand.ts` – the frame: the stub of the Anthropic API, an isolated pi-web whose idle sessions warm their cache, registered projects and the browser helpers on Playwright.
-- `extensions/` – the Pi extensions that a scenario copies into its profile: the notice command of E1 and the input hook of G1.
+- `extensions/` – the Pi extensions that a scenario copies into its profile: the notice command of E1, the input hook of G1 and the background work of `background/`.
 - `warming/window.ts` – the warming list requests of the page and the rows of the open window.
 - `warming/activity.ts` – the flames, the prompt Stop and the wait for warming in the status.
+- `background/calls.ts` – the tool calls of a parent, its completion notices and the commands of the background work.
 - `<area>/<name>.test.ts` – one scenario per file, run in a container of its own.
 - `image/package.json` and `image/package-lock.json` – the Playwright of the image of the stand, which also installs its Chromium; after a change of the version in `package.json`, `npm install --package-lock-only` in `image/` with Node 24 renews the lock, and `playwright` in `TYPESCRIPT_STANDARD_PRE_COMMANDS` of `.megalinter/.megalinter.yml` takes the same version.
 - `durations.json` – the measured seconds of every scenario, the input of `--batch`.
@@ -43,6 +44,11 @@ The table lists every check of the stand of `20261214-01-warming-sessions` under
 | I1    | `20261214-01-warming-sessions/logs-executor-07/stand-src/scn9.cjs:56-78`   | 23    | 105  | `warming/dated-model-id.test.ts`                   | Ported. Fixed waits at lines 72 (6000 ms) became event waits or a named `observe()` window.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 
 For part 109, the Changes entries describe setup and waits. The old `setup.cjs` shared sessions across checks; each port creates its own sessions so any batch or single-file run starts independently.
+
+`background/` comes from no earlier stand: it checks the background work of patch `021`, added by `20270101-01-web-background-work`. Its scenarios use no browser and no other extension package:
+
+- `background/extension-work.test.ts` – an extension registers work: `list_subsessions`, `yield_to_subsessions` and the notice of a child name it, its message wakes the parent that yielded, and after `finished` nothing names it.
+- `background/without-work.test.ts` – no extension registers work: both tools and the notice of a child answer with the texts they had before.
 
 Holds of long work, decision A03 of `20261226-01-stands-ci`. Where a scenario checks that work is going on, its port holds the work until a marker file or an event that the scenario releases after its checks. Where the length itself is checked, it stays a named constant of the stand. Holds of a fixed length in the sources of parts 108 and 109:
 

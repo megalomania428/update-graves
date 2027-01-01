@@ -36,6 +36,10 @@ const QUESTION = {
   }]
 }
 
+// The prompt `CALL <tool>` makes the stub call that tool with these arguments.
+export const CHILD_PROMPT = 'child task'
+const CALL_INPUT: Record<string, Entry> = { spawn_subsession: { prompt: CHILD_PROMPT } }
+
 export interface Stub {
   port: number
   // Answers with a dated model id that the model registry does not know.
@@ -75,15 +79,22 @@ async function startStub (): Promise<Stub> {
       const warm = request.max_tokens === 1
       const ask = request.stream === true && !warm && !toolResult && /\bASK\b/.test(lastUser) &&
         Array.isArray(request.tools) && request.tools.some((tool) => tool.name === 'ask_user')
+      const called = /^CALL (\w+)$/.exec(lastUser)?.[1]
+      const call = request.stream === true && !warm && !toolResult && called !== undefined &&
+        Array.isArray(request.tools) && request.tools.some((tool) => tool.name === called)
+      const use = ask
+        ? { name: 'ask_user', input: QUESTION }
+        : call ? { name: called, input: CALL_INPUT[called] ?? {} } : undefined
       const slow = request.stream === true && !warm && !ask && !toolResult &&
         /\bSLOW\b/.test(lastUser)
-      const kind = warm ? 'warm' : ask ? 'ask' : slow ? 'slow' : 'plain'
+      const kind = warm ? 'warm' : ask ? 'ask' : call ? 'call' : slow ? 'slow' : 'plain'
       stub.journal.push({
         at: Date.now(),
         url: req.url,
         kind,
         model: request.model,
         lastUser,
+        toolResult,
         stream: request.stream === true
       })
       const requested = String(request.model ?? 'fake-model')
@@ -119,13 +130,13 @@ async function startStub (): Promise<Stub> {
           usage: { ...USAGE, output_tokens: 1 }
         }
       })
-      if (ask) {
+      if (use !== undefined) {
         send('content_block_start', {
           index: 0,
-          content_block: { type: 'tool_use', id: `toolu_${n}`, name: 'ask_user', input: {} }
+          content_block: { type: 'tool_use', id: `toolu_${n}`, name: use.name, input: {} }
         })
         send('content_block_delta', {
-          index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify(QUESTION) }
+          index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify(use.input) }
         })
       } else {
         send('content_block_start', { index: 0, content_block: { type: 'text', text: '' } })
@@ -143,7 +154,7 @@ async function startStub (): Promise<Stub> {
         send('content_block_stop', { index: 0 })
         send('message_delta', {
           delta: {
-            stop_reason: ask ? 'tool_use' : warm ? 'max_tokens' : 'end_turn',
+            stop_reason: use !== undefined ? 'tool_use' : warm ? 'max_tokens' : 'end_turn',
             stop_sequence: null
           },
           usage: { ...USAGE, output_tokens: 5 }
@@ -384,6 +395,11 @@ export async function boot (projectNames: string[] = ['p1'],
   }
 }
 
+export function logFailure (s: Stand): void {
+  console.log('LOG:', s.logText().slice(-3000))
+  console.log('STUB:', JSON.stringify(s.stub.journal).slice(-2000))
+}
+
 // Runs the body of a scenario with a browser and always stops the browser and pi-web.
 export async function withBrowser (s: Stand, body: (page: Page) => Promise<void>,
   beforeNavigation?: (page: Page) => void | Promise<void>): Promise<void> {
@@ -396,8 +412,7 @@ export async function withBrowser (s: Stand, body: (page: Page) => Promise<void>
     await page.getByRole('button', { name: 'Show Actions' }).first().waitFor()
     await body(page)
   } catch (error) {
-    console.log('LOG:', s.logText().slice(-3000))
-    console.log('STUB:', JSON.stringify(s.stub.journal).slice(-2000))
+    logFailure(s)
     throw error
   } finally {
     try {

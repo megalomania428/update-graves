@@ -12,15 +12,15 @@ Patched build of [pi-web](https://github.com/jmfederico/pi-web), distributed as 
 The versions of this recipe are listed only here; the rest of this README refers to this section. They come from `upstream.ref`, `upstream.patch` and `upstream.patch_width` of `build.yaml` and the version of `pi2lc/package.json`, and the `TAG4REL` command of the root `README.md` names the same tag.
 
 - Upstream: `v1.202609.0`.
-- Release: package version `1.202609.0-p025`, tag `pi-web-v1.202609.0p025`, asset `pi-web-1_202609_0-p025.tgz`.
+- Release: package version `1.202609.0-p026`, tag `pi-web-v1.202609.0p026`, asset `pi-web-1_202609_0-p026.tgz`.
 - `pi2lc` in the same release: `0.1.1`, asset `pi2lc-0.1.1.tgz`.
-- Pull requests and manual builds: `1.202609.0-p025.dev.<run>.<attempt>` in the shared `v999` draft.
+- Pull requests and manual builds: `1.202609.0-p026.dev.<run>.<attempt>` in the shared `v999` draft.
 - Requires Pi `0.85.1` of the [`pi` recipe](../pi/README.md); prompt cache warming of patch `020` needs its release `p003` or later.
 - Asset URLs for the commands of this README:
 
 ```bash
-PI_WEB_URL='https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p025/pi-web-1_202609_0-p025.tgz'
-PI2LC_URL='https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p025/pi2lc-0.1.1.tgz'
+PI_WEB_URL='https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p026/pi-web-1_202609_0-p026.tgz'
+PI2LC_URL='https://github.com/megalomania428/update-graves/releases/download/pi-web-v1.202609.0p026/pi2lc-0.1.1.tgz'
 ```
 
 ## Installation
@@ -239,6 +239,13 @@ The package requires Node.js >=22.19.0 and is not a standalone executable. Nativ
   - `GET /sessions/target?cwd=<absolute path>` answers `{ cwd, sessionDir, registered }` and creates nothing; the session daemon announces it with `sessions.target` in `GET /runtime`
     - `registered` says whether `cwd` is a workspace of a registered project, by the rule `spawn_session` keeps to; then `cwd` is that workspace's path, otherwise the requested one
     - `sessionDir` is the session directory of that `cwd`, where `POST /sessions` accepts a ready session file; a request without `cwd` is 400
+  - an extension registers unfinished background work of its session with a `custom` entry `pi-web.background-work`, announced with `sessions.background-work` in `GET /runtime`: `data: { version: 1, id, state: "started", label }` starts it and `{ version: 1, id, state: "finished" }` ends it
+    - `id` has 1 to 200 characters and `label` is as `POST /sessions` takes it; a session may have several works, a repeated `started` renames the work, an unknown `finished` changes nothing and a malformed entry is ignored
+    - while there is such work, `yield_to_subsessions` ends the run also without working children, `list_subsessions` shows `- <label> [working]` under `Background work:`, and the `Still working` line of completion notices names `background work "<label>"`; without it their answers are as before
+    - nothing else counts it as work: the status, Stop, archiving, cleanup, `/reload`, forks, `idleOnly` and cache warming treat the session as idle
+    - only entries appended by the extensions of the open session count, from `session_start` on, never those read from its file
+    - the registrations live in memory and end with a close, a switch to a fork or a clone, `/reload` or a daemon restart
+    - pi-web sends nothing when the work ends: the extension first sends its own message with `triggerTurn: true` and `deliverAs: "followUp"` and then appends `finished`, so a parent that yields at that moment still wakes
 - `022-single-pi-peer` – Pi is the only peer dependency:
   - `@earendil-works/pi-ai` and `@earendil-works/pi-agent-core` stay only as dev dependencies for types and tests, so npm installs no copies of them next to Pi
   - the server has its own string enum schema for `thinkingLevel` of `spawn_session` and `spawn_subsession` and its own model comparison instead of those of `pi-ai`, with the same JSON schema and result
