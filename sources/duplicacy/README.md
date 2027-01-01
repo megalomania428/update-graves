@@ -1,7 +1,7 @@
 # Duplicacy with patches
 
 <!-- markdownlint-disable MD013 -->
-<!-- cspell:ignore duplicacy gilbertchen goproxy GONOSUMDB GOPRIVATE GONOPROXY dpx Keychain xattr setfattr Setxattr pipefail GOARM riscv ppc goroutines errorf keyring HMACSHA Hubic gomod highwayhash qemu aarch multiarch GOARCH rclone configmap atexit CONTIMEOUT BWLIMIT TPSLIMIT MODTIME GZIP ALIVES chunker gphotos fichier internxt jottacloud yandex onedrive pikpak protondrive iclouddrive filefabric NFSv minio minios wasabi rustfs goamz Ceph GMT HMAC awserr fserrors fshttp azureblob googlecloudstorage storj swifttest devstoreaccount uplink endpiont Keystone Samba samba configstruct -->
+<!-- cspell:ignore duplicacy gilbertchen goproxy GONOSUMDB GOPRIVATE GONOPROXY dpx Keychain xattr setfattr Setxattr pipefail GOARM riscv ppc goroutines errorf keyring HMACSHA Hubic gomod highwayhash qemu aarch multiarch GOARCH rclone configmap atexit CONTIMEOUT BWLIMIT TPSLIMIT MODTIME GZIP ALIVES chunker gphotos fichier internxt jottacloud yandex onedrive pikpak protondrive iclouddrive filefabric NFSv minio minios wasabi rustfs goamz Ceph GMT HMAC awserr fserrors fshttp azureblob googlecloudstorage storj swifttest devstoreaccount uplink endpiont Keystone Samba samba configstruct sftpc sshd hashcheck modtime arcfour libssh -->
 
 Patched build of the [Duplicacy](https://github.com/gilbertchen/duplicacy) CLI, distributed in [GitHub Releases](https://github.com/megalomania428/update-graves/releases) as binaries and as a file-based GOPROXY with the Go module `duplicacy.invalid/v3`.
 
@@ -14,6 +14,8 @@ The tests jobs `tests` and `tests-p2` run all upstream Go tests and integration 
 `tests` also checks with the S3 server `rustfs` 1.0.7 and the official `duplicacy_linux_x64_3.3.1` that each CLI reads, restores and prunes the `s3`, `minio` and `minios` storages of the other, and the same without the prune for `wasabi`. `rustfs` doesn't accept the signature of `s3c`: for that scheme the test takes the program `minio` from the variable `DUPLICACY_TEST_MINIO`, which the job doesn't set.
 
 The same is checked for `swift` with the server `swifttest` of `github.com/ncw/swift`. The requests of `gcs` and `azure` are checked only against stub servers. For `storj` the tests check only the translation of the URL and the keys, and for `smb` also that opening connects to the server and returns the error of the connection without the password.
+
+`sftp` and `sftpc` are checked against an SSH server of the tests: the logins, `known_hosts`, lost connections, a server without `posix-rename@openssh.com`, and backup, prune and restore.
 
 The targets `bin-1` to `bin-4` build three platforms each, listed in `PLATFORMS_LIST` of their step, and `gomod` builds the GOPROXY archive, each in a separate job that renames the module in its own clone and restores the Go caches of the tests job, so a failed consumer check of `gomod` keeps the binaries published.
 
@@ -131,6 +133,35 @@ The schemes `gcs`, `azure`, `swift`, `storj` and `smb` keep their URLs, keys and
 - New objects of `swift` get the `Content-Type` that rclone takes from the extension of the name, not `application/duplicacy`.
 - Requests to a server that keeps answering 429 or 503 may take minutes to fail, an upload to `azure` about 7. `RCLONE_LOW_LEVEL_RETRIES`, 10 by default, changes the number of attempts.
 
+## SFTP storages
+
+The schemes `sftp` and `sftpc` keep their URLs, keys and the layout of the storage, but work through the `sftp` backend of rclone. Duplicacy 3.3.1 opens such a storage under the same URL, and the other way round. The options `rclone_*` don't apply to them, while the [`RCLONE_*` variables of the global flags](#list-of-patches) do.
+
+The backend has no options for the logins and the `known_hosts` file of Duplicacy, so the storage gives it a ready configuration of SSH:
+
+- the user, the server, the port and the directory come from the URL: `sftp://<user>@<server>:<port>/<directory>`, with a second slash before an absolute directory;
+- the logins are the same as before, in the same order:
+  - the password and keyboard-interactive with `ssh_password`, then the keys of `SSH_AUTH_SOCK` and the file `ssh_key_file` with `ssh_passphrase` and the certificate `<file>-cert.pub`;
+  - if the environment or the preferences set `ssh_key_file`, the keys come first, while a path from the keyring doesn't change the order;
+  - once the storage is opened, the next connections start with the method that has logged in, so a server doesn't get the rejected ones again first;
+- `sftpc` also offers old ciphers and key exchanges, such as `arcfour` and `diffie-hellman-group1-sha1`;
+- the options are always `encoding=Raw`, `shell_type=none`, `disable_hashcheck=true` and `set_modtime=false`, so no command runs on the server.
+
+The key of a server is written to `known_hosts` in the preference directory at the first connection and checked at every later one. A line has the IP address and the port, `192.0.2.1:22 ssh-ed25519 …`, and not the name from the URL. After a planned change of the key remove the line of the server.
+
+These things differ from the native storage:
+
+- rclone usually has one connection for each thread, not one for the storage, and some commands, such as `prune -exhaustive`, open one more. It closes the idle ones after a minute.
+  - Use fewer `-threads` with a server that limits them, such as by `MaxStartups` of `sshd`.
+- After a lost connection some operations are tried again:
+  - an upload and a download of a chunk, up to four times each, and a check of a file, once more;
+  - a listing, a renaming and a deletion aren't: the command fails, and it can be started again.
+- A refused connection is an error after about 10 seconds, not at once. `RCLONE_LOW_LEVEL_RETRIES`, 10 by default, changes the number of attempts.
+- The directory is listed when the storage is opened, so the user needs the permission to read it. A missing directory is an error, as before.
+- A renaming replaces an existing file. A server without `posix-rename@openssh.com` deletes that file first; see `006-rclone-storage` below for an upload interrupted there.
+- A missing subdirectory has no entries instead of being an error, and a link to a directory is listed as a directory.
+- `sftp://<server>//` is the root of the file system of the server. The native storage crashed on it.
+
 ## rclone storages
 
 `rclone://<backend>/<path>` opens a storage on any backend of rclone. `<backend>` is the name of the backend in rclone, such as `s3`, `onedrive` or `sftp`; `gcs` stands for `google cloud storage` and `gphotos` for `google photos`. `<path>` is the root of the storage on the backend and may be empty.
@@ -238,6 +269,9 @@ The values of the inner options aren't hidden in errors, and `ask_password` of a
 - `dropbox`, `box`, `onedrive` and `yandex` don't replace an existing file when they move another one to its name: the move fails, and both files stay.
 - `drive` and `mega` keep both files under the same name after such a move.
 - `cache` with a non-empty `tmp_upload_path` is not supported; see `006-rclone-storage` below.
+- `compress` and `chunker` over the `sftp` backend, and `union` with writes to several storages, should not be used:
+  - `pkg/sftp`, the SFTP library of rclone `v1.76.0`, can lose the refusal of the server to write, for example on a full disk, and then a small file is silently truncated;
+  - the `sftp` backend and the `sftp://` and `sftpc://` schemes are protected by a check of the size of the written file.
 
 ## List of patches
 
@@ -312,7 +346,7 @@ The values of the inner options aren't hidden in errors, and `ask_password` of a
 
   The signal handler of rclone is off, so an interrupt works as without rclone.
 
-  The CLI honors the `RCLONE_*` variables of the global flags of rclone, only for its rclone storages, the [S3 schemes](#s3-storages) and [`gcs`, `azure`, `swift`, `storj` and `smb`](#gcs-azure-swift-storj-and-smb-storages). These have an effect:
+  The CLI honors the `RCLONE_*` variables of the global flags of rclone, only for its rclone storages, the [S3 schemes](#s3-storages), [`gcs`, `azure`, `swift`, `storj` and `smb`](#gcs-azure-swift-storj-and-smb-storages) and [`sftp` and `sftpc`](#sftp-storages). These have an effect:
 
   - TLS and proxy: `RCLONE_CA_CERT`, `RCLONE_CLIENT_CERT`, `RCLONE_CLIENT_KEY`, `RCLONE_CLIENT_PASS`, `RCLONE_NO_CHECK_CERTIFICATE` and `RCLONE_HTTP_PROXY`;
   - connections: `RCLONE_CONTIMEOUT`, `RCLONE_TIMEOUT`, `RCLONE_EXPECT_CONTINUE_TIMEOUT`, `RCLONE_LOW_LEVEL_RETRIES`, `RCLONE_MAX_CONNECTIONS`, `RCLONE_TRANSFERS` and `RCLONE_CHECKERS`;
@@ -342,9 +376,13 @@ The values of the inner options aren't hidden in errors, and `ask_password` of a
 
   Their native storages with `CreateGCSStorage`, `CreateAzureStorage`, `CreateSwiftStorage`, `CreateStorjStorage` and `CreateSambaStorage` and the type `GCSConfig` are removed. `samba://` is still a directory of the local system.
 
+  The schemes `sftp` and `sftpc` open that storage on the backend `sftp`, as described in [SFTP storages](#sftp-storages). Their `IsFastListing` is true when all read nesting levels are at most 1, as for the native storage, although the backend has no `ListR`. The native storage with `CreateSFTPStorage`, `CreateSFTPStorageWithPassword` and `CloseSFTPStorage` is removed.
+
+  The connections of an SFTP storage log in at the same time. Once the storage is opened, they take the passwords that opened it, don't ask again and try the method that has logged in first.
+
   The module no longer requires `aws-sdk-go`, `goamz`, `cloud.google.com/go/storage` and the old Azure SDK, so `Exception.Err` holds the errors of `aws-sdk-go-v2` instead of `awserr` and those of the libraries of rclone for the other schemes.
 
-  Importing the library now registers the backends `s3`, `crypt`, `google cloud storage`, `azureblob`, `swift`, `storj` and `smb` of rclone, so `rclone://s3` and the like work in every program that embeds it. It still registers no other backend. Besides the packages of patch `006` the library imports these backends, `fs/config/configstruct`, `fs/fserrors`, `fs/fshttp`, `fs/hash` and `lib/encoder`.
+  Importing the library now registers the backends `s3`, `crypt`, `google cloud storage`, `azureblob`, `swift`, `storj`, `smb` and `sftp` of rclone, so `rclone://s3` and the like work in every program that embeds it. It still registers no other backend. Besides the packages of patch `006` the library imports these backends, `fs/config/configstruct`, `fs/fserrors`, `fs/fshttp`, `fs/hash` and `lib/encoder`.
 
   The library doesn't configure the logger, the signal handlers or the accounting of rclone, which belong to the program. The `init` functions of the imported packages still set hooks such as `fs.ConfigFileGet` and `fs.StatsGroupFromContext`, and an upload of 200 MiB or more, which `s3` sends in parts, starts the signal handler of `lib/atexit`.
 
@@ -354,8 +392,10 @@ The values of the inner options aren't hidden in errors, and `ask_password` of a
 
   A listing that the server answers with 404, as for a missing bucket, is an error for these schemes and for `gcs`, `azure`, `swift` and `storj`: unlike on `rclone://`, it doesn't make the directory empty.
 
-  The access grant of `storj` is requested without the context of `RcloneContextFunction`; everything else of the five schemes uses it, and `CreateStorage` calls the function once for each of them.
+  The access grant of `storj` is requested without the context of `RcloneContextFunction`; everything else of the five schemes and of `sftp` uses it, and `CreateStorage` calls the function once for each of them.
 
-  `UploadFile` of every rclone storage, `rclone://` included, tries a temporary failure or the S3 error `XAmzContentSHA256Mismatch` up to four times, with a new temporary file on a backend that needs one, and logs `UPLOAD_RETRY`. The waits are 1, 2 and 4 seconds. It doesn't retry after `RequestCancel` or a failed move.
+  `UploadFile` of every rclone storage, `rclone://` included, tries a temporary failure, a lost SSH connection or the S3 error `XAmzContentSHA256Mismatch` up to four times, with a new temporary file on a backend that needs one, and logs `UPLOAD_RETRY`. The waits are 1, 2 and 4 seconds. It doesn't retry after `RequestCancel` or a failed move.
+
+  `DownloadFile` adds `io.ErrUnexpectedEOF` to the error of a lost SSH connection, also on `rclone://sftp`, so the download of a chunk is tried again, except after `RequestCancel`.
 
   `UploadFile` also gives the MD5 of the content to a backend that knows it, so that the server can check it, but not to one with partial uploads, such as `local` and `sftp`. S3 requires the MD5 for a bucket with object lock.

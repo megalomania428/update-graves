@@ -1,6 +1,6 @@
 diff -ruN -x .git a/ACKNOWLEDGEMENTS.md b/ACKNOWLEDGEMENTS.md
---- a/ACKNOWLEDGEMENTS.md	2026-12-31 19:38:36.728674881 +0000
-+++ b/ACKNOWLEDGEMENTS.md	2026-12-31 19:38:37.248687970 +0000
+--- a/ACKNOWLEDGEMENTS.md	2027-01-01 08:20:21.748766355 +0000
++++ b/ACKNOWLEDGEMENTS.md	2027-01-01 08:20:22.120776240 +0000
 @@ -7,8 +7,6 @@
  |https://github.com/bkaradzic/go-lz4        |  BSD-2-Clause |
  |https://github.com/Azure/azure-sdk-for-go  |  Apache-2.0 |
@@ -11,8 +11,8 @@ diff -ruN -x .git a/ACKNOWLEDGEMENTS.md b/ACKNOWLEDGEMENTS.md
  |https://github.com/tmc/keyring             |  ISC |
  |https://github.com/pcwizz/xattr            |  BSD-2-Clause |
 diff -ruN -x .git a/duplicacy/duplicacy_rclone_unix_test.go b/duplicacy/duplicacy_rclone_unix_test.go
---- a/duplicacy/duplicacy_rclone_unix_test.go	2026-12-31 19:38:37.188686459 +0000
-+++ b/duplicacy/duplicacy_rclone_unix_test.go	2026-12-31 22:14:01.528822378 +0000
+--- a/duplicacy/duplicacy_rclone_unix_test.go	2027-01-01 08:20:22.088775389 +0000
++++ b/duplicacy/duplicacy_rclone_unix_test.go	2027-01-01 08:20:22.120776240 +0000
 @@ -9,8 +9,22 @@
  import (
  	"bytes"
@@ -366,7 +366,7 @@ diff -ruN -x .git a/duplicacy/duplicacy_rclone_unix_test.go b/duplicacy/duplicac
  // that the RCLONE_* variables of the global flags of rclone apply to it, except those that skip writes.
  func TestRcloneProcess_Rclone(t *testing.T) {
 diff -ruN -x .git a/src/duplicacy_azurestorage.go b/src/duplicacy_azurestorage.go
---- a/src/duplicacy_azurestorage.go	2026-12-31 19:38:36.772675989 +0000
+--- a/src/duplicacy_azurestorage.go	2027-01-01 08:20:21.800767737 +0000
 +++ b/src/duplicacy_azurestorage.go	1970-01-01 00:00:00.000000000 +0000
 @@ -1,201 +0,0 @@
 -// Copyright (c) Acrosync LLC. All rights reserved.
@@ -570,8 +570,197 @@ diff -ruN -x .git a/src/duplicacy_azurestorage.go b/src/duplicacy_azurestorage.g
 -
 -// Enable the test mode.
 -func (storage *AzureStorage) EnableTestMode() {}
+diff -ruN -x .git a/src/duplicacy_embedding_test.go b/src/duplicacy_embedding_test.go
+--- a/src/duplicacy_embedding_test.go	2027-01-01 08:20:22.092775496 +0000
++++ b/src/duplicacy_embedding_test.go	2027-01-01 10:20:32.321720971 +0000
+@@ -224,14 +224,7 @@
+ // which accepts only the password login of user with password and serves the file system
+ // of the process, and returns its address.  The server stops after the test.
+ func startSFTPServer(t *testing.T, user string, password string) string {
+-	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	hostKey, err := ssh.NewSignerFromKey(privateKey)
+-	if err != nil {
+-		t.Fatal(err)
+-	}
++	_, hostKey := newSSHTestKey(t)
+ 	config := &ssh.ServerConfig{
+ 		PasswordCallback: func(metadata ssh.ConnMetadata,
+ 			secret []byte) (*ssh.Permissions, error) {
+@@ -242,22 +235,108 @@
+ 		},
+ 	}
+ 	config.AddHostKey(hostKey)
++	return newSFTPTestServer(t, config, nil).address
++}
++
++// newSSHTestKey returns a new private key and its signer.
++func newSSHTestKey(t *testing.T) (key ed25519.PrivateKey, signer ssh.Signer) {
++	_, key, err := ed25519.GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	signer, err = ssh.NewSignerFromKey(key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return key, signer
++}
++
++// sftpTestServer is an SSH server with the SFTP subsystem on the loopback interface.
++type sftpTestServer struct {
++	address string
++
++	lock        sync.Mutex
++	config      *ssh.ServerConfig // Of the next connections
++	connections []net.Conn
++	accepted    int // The number of all the connections
++	closed      bool
++	// After so many bytes from or to the clients all the connections break, once; 0 is never
++	readLimit, writeLimit int
++}
++
++// sftpTestConnection counts the bytes for the limits of the server.
++type sftpTestConnection struct {
++	net.Conn
++	server *sftpTestServer
++}
++
++func (connection *sftpTestConnection) Read(buffer []byte) (n int, err error) {
++	n, err = connection.Conn.Read(buffer)
++	connection.server.spend(&connection.server.readLimit, n)
++	return n, err
++}
++
++func (connection *sftpTestConnection) Write(buffer []byte) (n int, err error) {
++	n, err = connection.Conn.Write(buffer)
++	connection.server.spend(&connection.server.writeLimit, n)
++	return n, err
++}
++
++func (server *sftpTestServer) spend(limit *int, n int) {
++	server.lock.Lock()
++	defer server.lock.Unlock()
++	if *limit == 0 {
++		return
++	}
++	if *limit = max(*limit-n, 0); *limit == 0 {
++		server.closeConnections()
++	}
++}
++
++// closeConnections needs the lock.
++func (server *sftpTestServer) closeConnections() {
++	for _, connection := range server.connections {
++		connection.Close()
++	}
++	server.connections = nil
++}
++
++// disconnect breaks the connections; the server accepts new ones.
++func (server *sftpTestServer) disconnect() {
++	server.lock.Lock()
++	defer server.lock.Unlock()
++	server.closeConnections()
++}
++
++// change changes the fields of the server under its lock.
++func (server *sftpTestServer) change(change func()) {
++	server.lock.Lock()
++	defer server.lock.Unlock()
++	change()
++}
++
++// count returns how many connections the server has accepted.
++func (server *sftpTestServer) count() int {
++	server.lock.Lock()
++	defer server.lock.Unlock()
++	return server.accepted
++}
++
++// newSFTPTestServer starts a server, which stops after the test. Without handlers it serves
++// the file system of the process.
++func newSFTPTestServer(t *testing.T, config *ssh.ServerConfig, handlers *sftp.Handlers) *sftpTestServer {
+ 	listener, err := net.Listen("tcp", "127.0.0.1:0")
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	var lock sync.Mutex
+-	var connections []net.Conn
+-	closed := false
++	server := &sftpTestServer{address: listener.Addr().String(), config: config}
+ 	var group sync.WaitGroup
+ 	t.Cleanup(func() {
+ 		listener.Close()
+-		lock.Lock()
+-		closed = true
+-		for _, connection := range connections {
+-			connection.Close()
+-		}
+-		lock.Unlock()
++		server.change(func() {
++			server.closed = true
++			server.closeConnections()
++		})
+ 		group.Wait()
+ 	})
+ 	group.Add(1)
+@@ -268,27 +347,30 @@
+ 			if err != nil {
+ 				return
+ 			}
+-			lock.Lock()
+-			if closed {
+-				lock.Unlock()
++			server.lock.Lock()
++			if server.closed {
++				server.lock.Unlock()
+ 				connection.Close()
+ 				return
+ 			}
+-			connections = append(connections, connection)
++			connection = &sftpTestConnection{connection, server}
++			server.connections = append(server.connections, connection)
++			server.accepted++
++			config := server.config
+ 			group.Add(1)
+-			lock.Unlock()
++			server.lock.Unlock()
+ 			go func() {
+ 				defer group.Done()
+-				serveSFTPConnection(connection, config)
++				serveSFTPConnection(connection, config, handlers)
+ 			}()
+ 		}
+ 	}()
+-	return listener.Addr().String()
++	return server
+ }
+ 
+ // serveSFTPConnection serves the SFTP subsystem on the session channels of an SSH connection
+ // until the connection is closed.
+-func serveSFTPConnection(connection net.Conn, config *ssh.ServerConfig) {
++func serveSFTPConnection(connection net.Conn, config *ssh.ServerConfig, handlers *sftp.Handlers) {
+ 	defer connection.Close()
+ 	_, channels, requests, err := ssh.NewServerConn(connection, config)
+ 	if err != nil {
+@@ -311,6 +393,12 @@
+ 				request.Reply(request.Type == "subsystem" && sftpSubsystem, nil)
+ 			}
+ 		}()
++		if handlers != nil {
++			server := sftp.NewRequestServer(channel, *handlers)
++			server.Serve()
++			server.Close()
++			continue
++		}
+ 		server, err := sftp.NewServer(channel)
+ 		if err != nil {
+ 			channel.Close()
 diff -ruN -x .git a/src/duplicacy_gcsstorage.go b/src/duplicacy_gcsstorage.go
---- a/src/duplicacy_gcsstorage.go	2026-12-31 19:38:36.780676190 +0000
+--- a/src/duplicacy_gcsstorage.go	2027-01-01 08:20:21.808767949 +0000
 +++ b/src/duplicacy_gcsstorage.go	1970-01-01 00:00:00.000000000 +0000
 @@ -1,289 +0,0 @@
 -// Copyright (c) Acrosync LLC. All rights reserved.
@@ -864,8 +1053,8 @@ diff -ruN -x .git a/src/duplicacy_gcsstorage.go b/src/duplicacy_gcsstorage.go
 -// Enable the test mode.
 -func (storage *GCSStorage) EnableTestMode() { storage.TestMode = true }
 diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
---- a/src/duplicacy_rclone_test.go	2026-12-31 19:38:37.196686661 +0000
-+++ b/src/duplicacy_rclone_test.go	2027-01-01 06:00:18.826586611 +0000
+--- a/src/duplicacy_rclone_test.go	2027-01-01 08:20:22.092775496 +0000
++++ b/src/duplicacy_rclone_test.go	2027-01-01 10:20:32.333721262 +0000
 @@ -7,9 +7,27 @@
  import (
  	"bytes"
@@ -894,7 +1083,7 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
  	"os"
  	"os/exec"
  	"path"
-@@ -17,19 +35,27 @@
+@@ -17,19 +35,28 @@
  	"reflect"
  	"regexp"
  	"runtime"
@@ -909,6 +1098,7 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +	"github.com/cloudsoda/go-smb2"
 +	"github.com/ncw/swift/v2"
 +	"github.com/ncw/swift/v2/swifttest"
++	"github.com/pkg/sftp"
  	_ "github.com/rclone/rclone/backend/local"
  	_ "github.com/rclone/rclone/backend/memory"
  	"github.com/rclone/rclone/backend/overview"
@@ -922,7 +1112,7 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
  )
  
  // rcloneTestFiles are the files of the storages of newRcloneTestStorage.
-@@ -63,6 +89,7 @@
+@@ -63,6 +90,7 @@
  	contexts     []context.Context
  	puts         []string
  	mkdirs       []string
@@ -930,7 +1120,7 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
  }
  
  func resetRcloneTestRecord() {
-@@ -76,6 +103,7 @@
+@@ -76,6 +104,7 @@
  	rcloneTestRecord.contexts = nil
  	rcloneTestRecord.puts = nil
  	rcloneTestRecord.mkdirs = nil
@@ -938,7 +1128,7 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
  }
  
  func recordRcloneTestContext(ctx context.Context) {
-@@ -108,7 +136,7 @@
+@@ -108,7 +137,7 @@
  
  // rcloneTestFaults are the errors of the writing calls of the test backends: Put, Remove, Move, Copy,
  // Mkdir and Rmdir. A Put that fails on a backend with PartialUploads leaves half of the content, as a
@@ -947,7 +1137,7 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
  // removed the target before, and MoveDone is that of a Move that has moved the file. Size, whatever its
  // error, makes the size of the objects unknown.
  var rcloneTestFaults map[string]error
-@@ -181,6 +209,13 @@
+@@ -181,6 +210,13 @@
  	fs.Fs
  }
  
@@ -961,7 +1151,7 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
  func (f *rcloneTestFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
  	recordRcloneTestContext(ctx)
  	if dir == "fail" {
-@@ -209,7 +244,12 @@
+@@ -209,7 +245,12 @@
  	rcloneTestRecord.Lock()
  	rcloneTestRecord.puts = append(rcloneTestRecord.puts, src.Remote())
  	rcloneTestRecord.Unlock()
@@ -975,7 +1165,7 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
  		if f.Fs.Features().PartialUploads {
  			half := src.Size() / 2
  			info := object.NewStaticObjectInfo(src.Remote(), src.ModTime(ctx), half, true, nil, nil)
-@@ -952,6 +992,13 @@
+@@ -952,6 +993,13 @@
  					t.Errorf("the backend got the files %v, want one like %s", puts, tt.wantPut)
  				}
  			}
@@ -989,7 +1179,7 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
  			changes := map[string]*string{}
  			if tt.wantIs == nil {
  				changes[tt.filePath] = rcloneTestContent(tt.content)
-@@ -961,6 +1008,77 @@
+@@ -961,6 +1009,79 @@
  	}
  }
  
@@ -1013,6 +1203,8 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +			wantPuts: 4, wantErr: true},
 +		{name: "retry error always", backend: "duplicacytestlocal", faults: map[string]error{"Put": temporary},
 +			wantPuts: 4, wantErr: true},
++		{name: "lost SSH connection once", backend: "duplicacytestlocal",
++			faults: map[string]error{"PutOnce": fmt.Errorf("Update: %w", sftp.ErrSSHFxConnectionLost)}, wantPuts: 2},
 +		{name: "other error", backend: "duplicacytest", faults: map[string]error{"PutOnce": errRcloneTestWrite},
 +			wantPuts: 1, wantErr: true},
 +		{name: "canceled context", backend: "duplicacytest",
@@ -1067,7 +1259,59 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
  // TestRcloneStorage_UploadFile_LeftTemporary checks that the only copy of the content survives a failed
  // Move and that the error doesn't claim where it is: the target is missing after it or can't be checked.
  func TestRcloneStorage_UploadFile_LeftTemporary(t *testing.T) {
-@@ -1970,8 +2088,8 @@
+@@ -1334,9 +1455,20 @@
+ }
+ 
+ func newRcloneTestRepository(t *testing.T, backend string) *rcloneTestRepository {
++	registerRcloneTestBackend()
++	storage, err := CreateRcloneStorage("default", backend, t.TempDir(), nil, 2)
++	if err != nil {
++		t.Fatal(err)
++	}
++	// Otherwise a prune keeps the fossils for half a day after a new backup
++	storage.StrongConsistent = true
++	return newRcloneTestRepositoryOn(t, storage)
++}
++
++// newRcloneTestRepositoryOn creates the repository on an empty storage.
++func newRcloneTestRepositoryOn(t *testing.T, storage *RcloneStorage) *rcloneTestRepository {
+ 	saveWorkerErrorsGlobals(t)
+ 	collectWorkerErrorsLogs()
+-	registerRcloneTestBackend()
+ 	repository := &rcloneTestRepository{t: t, dir: filepath.Join(t.TempDir(), "repository")}
+ 	if err := os.MkdirAll(filepath.Join(repository.dir, ".duplicacy"), 0700); err != nil {
+ 		t.Fatal(err)
+@@ -1344,12 +1476,6 @@
+ 	for _, file := range []string{"file1", "file2"} {
+ 		createRandomFile(filepath.Join(repository.dir, file), 1000000)
+ 	}
+-	storage, err := CreateRcloneStorage("default", backend, t.TempDir(), nil, 2)
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	// Otherwise a prune keeps the fossils for half a day after a new backup
+-	storage.StrongConsistent = true
+ 	repository.storage = storage
+ 	repository.expect("ConfigStorage", func() bool {
+ 		return ConfigStorage(storage, 16384, 100, 64*1024, 256*1024, 16*1024, "", nil, false, "", 0, 0)
+@@ -1396,14 +1522,13 @@
+ 	for _, fossilDirectory := range []bool{false, true} {
+ 		for _, exhaustive := range []bool{false, true} {
+ 			t.Run(fmt.Sprintf("fossil directory %t, exhaustive %t", fossilDirectory, exhaustive), func(t *testing.T) {
+-				runRcloneTestCycle(t, fossilDirectory, exhaustive)
++				runRcloneTestCycle(t, newRcloneTestRepository(t, "local"), fossilDirectory, exhaustive)
+ 			})
+ 		}
+ 	}
+ }
+ 
+-func runRcloneTestCycle(t *testing.T, fossilDirectory bool, exhaustive bool) {
+-	repository := newRcloneTestRepository(t, "local")
++func runRcloneTestCycle(t *testing.T, repository *rcloneTestRepository, fossilDirectory bool, exhaustive bool) {
+ 	repository.storage.FossilDirectory = fossilDirectory
+ 	fossils, others := `^(chunks|metadata)/.*\.fsl$`, `^(metadata-)?fossils/`
+ 	if fossilDirectory {
+@@ -1970,8 +2095,8 @@
  	}
  }
  
@@ -1078,7 +1322,7 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
  func TestDependencies_Rclone(t *testing.T) {
  	// go list -deps sees only the files of its GOOS
  	packages := map[string]bool{}
-@@ -1993,6 +2111,7 @@
+@@ -1993,6 +2118,7 @@
  	}{
  		{name: "rclone fs", pkg: "github.com/rclone/rclone/fs", want: true},
  		{name: "configmap", pkg: "github.com/rclone/rclone/fs/config/configmap", want: true},
@@ -1086,14 +1330,14 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
  		{name: "fs/log", pkg: "github.com/rclone/rclone/fs/log", want: false},
  	}
  	for _, tt := range tests {
-@@ -2003,14 +2122,2221 @@
+@@ -2003,14 +2129,2234 @@
  		})
  	}
  	t.Run("backends", func(t *testing.T) {
 +		// fs reads the descriptions of the backends from backend/overview, which registers none, and s3
 +		// imports crypt through fs/operations
 +		want := []string{"azureblob", "azureblob/auth", "crypt", "crypt/pkcs7", "googlecloudstorage",
-+			"overview", "s3", "smb", "storj", "swift"}
++			"overview", "s3", "sftp", "smb", "storj", "swift"}
 +		var got []string
  		for name := range packages {
 -			// fs reads the descriptions of the backends from backend/overview, which registers none
@@ -1977,6 +2221,8 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +			isChecked: true, options: configmap.Simple{"host": host, "port": port, "user": user,
 +				"pass": "password", "domain": "", "encoding": "Raw"}}
 +	}
++	sftp := rcloneLocation{backend: "sftp", isConsistent: true, readLevels: []int{2, 3}, writeLevel: 2,
++		isFastWhenFlat: true, isChecked: true, options: configmap.Simple{"encoding": "Raw"}}
 +
 +	type flags struct {
 +		isStrongConsistent   bool
@@ -1992,6 +2238,7 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +		"swift":                {false, true, []int{1}, 1, root},
 +		"storj":                {false, true, []int{2, 3}, 2, root},
 +		"smb":                  {true, false, []int{2, 3}, 2, root},
++		"sftp":                 {true, false, []int{2, 3}, 2, root},
 +	}
 +
 +	tests := []struct {
@@ -2062,6 +2309,16 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +		{name: "smb without a slash after the share", url: "smb://user@server.test/share",
 +			wantError: "No share name specified"},
 +		{name: "smb with an empty share", url: "smb://user@server.test//a", wantError: "the URL has no share"},
++
++		{name: "sftp", url: "sftp://user@server.test/a/b", want: sftp, wantRoot: "a/b"},
++		{name: "sftp with an absolute path", url: "sftp://server.test:2222//srv/a b%20я?#/", want: sftp,
++			wantRoot: "/srv/a b%20я?#"},
++		{name: "sftp with a path to clean", url: "sftp://user@server.test/../a//./b//", want: sftp,
++			wantRoot: "．．/a/b"}, // The backend translates the dots back
++		{name: "sftp with the root of the server", url: "sftp://user@server.test//", want: sftp, wantRoot: "/"},
++		{name: "sftpc", url: "sftpc://user@server.test/a", want: sftp, wantRoot: "a"},
++		{name: "sftp without a directory", url: "sftp://user@server.test/",
++			wantError: "The SFTP storage directory can't be empty"},
 +	}
 +	for _, tt := range tests {
 +		t.Run(tt.name, func(t *testing.T) {
@@ -2092,7 +2349,7 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +				}
 +				got.options["pass"] = plain
 +			}
-+			if (got.open != nil) != (got.backend == "swift") {
++			if (got.open != nil) != (got.backend == "swift" || got.backend == "sftp") {
 +				t.Errorf("%s has its own function to open it: %t", got.backend, got.open != nil)
 +			}
 +			got.open = nil
@@ -2682,7 +2939,7 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +			defer lock.Unlock()
 +			if token == "" || !slices.Equal(got, tt.isOwn) {
 +				t.Errorf("the hops got the token %v, want %v", got, tt.isOwn)
- 			}
++			}
 +		})
 +	}
 +
@@ -2738,7 +2995,7 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
 +			}
 +			if got := requests.Load(); (got > 0) != tt.isReached {
 +				t.Errorf("the foreign host got %d requests, want them: %v", got, tt.isReached)
-+			}
+ 			}
 +		})
 +	}
 +
@@ -3312,9 +3569,1276 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
  }
  
  // downloadRetryStorage fails the first failures calls of DownloadFile with err, every call if failures
+diff -ruN -x .git a/src/duplicacy_rclone_unix_test.go b/src/duplicacy_rclone_unix_test.go
+--- a/src/duplicacy_rclone_unix_test.go	2027-01-01 08:20:22.096775602 +0000
++++ b/src/duplicacy_rclone_unix_test.go	2027-01-01 17:19:18.369971433 +0000
+@@ -8,10 +8,15 @@
+ 
+ import (
+ 	"bytes"
++	"context"
++	"crypto/ed25519"
++	"crypto/rand"
+ 	"encoding/binary"
+ 	"encoding/json"
++	"encoding/pem"
+ 	"errors"
+ 	"fmt"
++	"io"
+ 	"log"
+ 	"log/slog"
+ 	"maps"
+@@ -20,21 +25,28 @@
+ 	"os"
+ 	"os/exec"
+ 	"os/signal"
++	"path"
+ 	"path/filepath"
+ 	"reflect"
++	"regexp"
+ 	"runtime"
++	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"syscall"
+ 	"testing"
+ 	"time"
+ 
++	"github.com/pkg/sftp"
+ 	"github.com/pkg/xattr"
+ 	_ "github.com/rclone/rclone/backend/sftp"
+ 	"github.com/rclone/rclone/fs"
+ 	"github.com/rclone/rclone/fs/config/configmap"
+ 	"github.com/rclone/rclone/fs/config/obscure"
++	"golang.org/x/crypto/ssh"
++	"golang.org/x/crypto/ssh/agent"
+ )
+ 
+ // setRcloneTestOptions sets the environment and the keyring of a test of the options. The other variables of
+@@ -251,6 +263,1218 @@
+ 	}
+ }
+ 
++// sftpLoginServer is an SFTP server that records the logins and accepts one kind of them.
++type sftpLoginServer struct {
++	*sftpTestServer
++	password  string
++	key       ed25519.PrivateKey // Of the user
++	authority ssh.Signer         // Of the certificates of the user
++	hostKey   ssh.Signer
++	newConfig func(hostKey ssh.Signer) *ssh.ServerConfig
++
++	methodsLock sync.Mutex
++	methods     []string // In the order of the tries, without none
++}
++
++// newSFTPLoginServer starts a server that accepts the user with the password, interactive, key or
++// certificate of the server, or by a confirmation that asks no question, as accept tells, and
++// rejects the other logins.
++func newSFTPLoginServer(t *testing.T, accept string, handlers *sftp.Handlers) *sftpLoginServer {
++	key, signer := newSSHTestKey(t)
++	_, authority := newSSHTestKey(t)
++	_, hostKey := newSSHTestKey(t)
++	server := &sftpLoginServer{password: rand.Text(), key: key, authority: authority, hostKey: hostKey}
++	check := func(method string, isRight bool) (*ssh.Permissions, error) {
++		if method == accept && isRight {
++			return nil, nil
++		}
++		return nil, errors.New("rejected by the test")
++	}
++	isSame := func(first ssh.PublicKey, second ssh.PublicKey) bool {
++		return bytes.Equal(first.Marshal(), second.Marshal())
++	}
++	checker := &ssh.CertChecker{
++		IsUserAuthority: func(key ssh.PublicKey) bool {
++			return accept == "certificate" && isSame(key, authority.PublicKey())
++		},
++		UserKeyFallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
++			return check("key", isSame(key, signer.PublicKey()))
++		},
++	}
++	server.newConfig = func(hostKey ssh.Signer) *ssh.ServerConfig {
++		config := &ssh.ServerConfig{
++			PasswordCallback: func(_ ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
++				return check("password", string(password) == server.password)
++			},
++			KeyboardInteractiveCallback: func(_ ssh.ConnMetadata,
++				ask ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
++				if accept == "confirmation" {
++					_, err := ask("", "", nil, nil)
++					return nil, err
++				}
++				answers, err := ask("", "", []string{"Password: "}, []bool{false})
++				if err != nil {
++					return nil, err
++				}
++				return check("interactive", len(answers) == 1 && answers[0] == server.password)
++			},
++			PublicKeyCallback: checker.Authenticate,
++			AuthLogCallback: func(metadata ssh.ConnMetadata, method string, _ error) {
++				server.methodsLock.Lock()
++				defer server.methodsLock.Unlock()
++				if metadata.User() != "user" {
++					method += " of " + metadata.User()
++				}
++				if method != "none" {
++					server.methods = append(server.methods, method)
++				}
++			},
++		}
++		config.AddHostKey(hostKey)
++		return config
++	}
++	server.sftpTestServer = newSFTPTestServer(t, server.newConfig(hostKey), handlers)
++	return server
++}
++
++// writeKey writes the key of the user, encrypted unless passphrase is empty, and returns the file. With
++// isCertified the certificate of the authority is next to it.
++func (server *sftpLoginServer) writeKey(t *testing.T, passphrase string, isCertified bool) string {
++	t.Helper()
++	block, err := ssh.MarshalPrivateKey(server.key, "")
++	if passphrase != "" {
++		block, err = ssh.MarshalPrivateKeyWithPassphrase(server.key, "", []byte(passphrase))
++	}
++	if err != nil {
++		t.Fatal(err)
++	}
++	file := filepath.Join(t.TempDir(), "key")
++	if err := os.WriteFile(file, pem.EncodeToMemory(block), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if isCertified {
++		signer, err := ssh.NewSignerFromKey(server.key)
++		if err != nil {
++			t.Fatal(err)
++		}
++		certificate := &ssh.Certificate{Key: signer.PublicKey(), CertType: ssh.UserCert,
++			ValidPrincipals: []string{"user"}, ValidBefore: ssh.CertTimeInfinity}
++		if err := certificate.SignCert(rand.Reader, server.authority); err != nil {
++			t.Fatal(err)
++		}
++		if err := os.WriteFile(file+"-cert.pub", ssh.MarshalAuthorizedKey(certificate), 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	return file
++}
++
++// startSSHTestAgent starts an agent with the key and returns its socket.
++func startSSHTestAgent(t *testing.T, key ed25519.PrivateKey) string {
++	t.Helper()
++	keyring := agent.NewKeyring()
++	if err := keyring.Add(agent.AddedKey{PrivateKey: key}); err != nil {
++		t.Fatal(err)
++	}
++	// The path of a socket is short, and that of t.TempDir has the name of the test
++	directory, err := os.MkdirTemp("", "agent")
++	if err != nil {
++		t.Fatal(err)
++	}
++	// A longer path doesn't fit into the address of a socket
++	if len(filepath.Join(directory, "s")) > 100 {
++		if err := os.Remove(directory); err != nil {
++			t.Fatal(err)
++		}
++		if directory, err = os.MkdirTemp("/tmp", "agent"); err != nil {
++			t.Fatal(err)
++		}
++	}
++	t.Cleanup(func() { os.RemoveAll(directory) })
++	socket := filepath.Join(directory, "s")
++	listener, err := net.Listen("unix", socket)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { listener.Close() })
++	go func() {
++		for {
++			connection, err := listener.Accept()
++			if err != nil {
++				return
++			}
++			go func() {
++				defer connection.Close()
++				agent.ServeAgent(keyring, connection)
++			}()
++		}
++	}()
++	return socket
++}
++
++// setSFTPTestOptions prepares a test of an SFTP storage in the background mode: its environment has only
++// the given variables of SSH, and known_hosts is in a new directory.
++func setSFTPTestOptions(t *testing.T, environment map[string]string, keyring map[string]string) *workerErrorsLogs {
++	for _, name := range []string{"DUPLICACY_SSH_PASSWORD", "DUPLICACY_SSH_KEY_FILE", "DUPLICACY_SSH_PASSPHRASE",
++		"SSH_AUTH_SOCK"} {
++		// t.Setenv restores the variable after the test; the variable must be absent
++		t.Setenv(name, "")
++		os.Unsetenv(name)
++	}
++	logs := setRcloneTestOptions(t, environment, keyring)
++	RunInBackground = true
++	SetDuplicacyPreferencePath(t.TempDir())
++	return logs
++}
++
++// openSFTPTestStorage calls CreateStorage for the storage default.
++func openSFTPTestStorage(t *testing.T, url string, keys map[string]string,
++	threads int) (*RcloneStorage, workerErrorsOutcome) {
++	t.Helper()
++	var storage *RcloneStorage
++	outcome := runWorkerErrorsOperation(t, func() bool {
++		preference := Preference{Name: "default", StorageURL: url, Keys: keys}
++		storage, _ = CreateStorage(preference, false, threads).(*RcloneStorage)
++		return storage != nil
++	})
++	return storage, outcome
++}
++
++// mustOpenSFTPTestStorage opens the directory of the server with its password.
++func mustOpenSFTPTestStorage(t *testing.T, server *sftpLoginServer, directory string, threads int) *RcloneStorage {
++	t.Helper()
++	storage, outcome := openSFTPTestStorage(t, "sftp://user@"+server.address+"/"+directory,
++		map[string]string{"ssh_password": server.password}, threads)
++	if outcome.recovered != nil || storage == nil {
++		t.Fatalf("CreateStorage() panicked with %#v", outcome.recovered)
++	}
++	return storage
++}
++
++// TestSFTPLogin_Rclone checks which logins the scheme sftp tries with the values of each source, their
++// order, what is saved after a success and that a rejected login isn't repeated.
++func TestSFTPLogin_Rclone(t *testing.T) {
++	password, interactive, publicKey := "password", "keyboard-interactive", "publickey"
++	tests := []struct {
++		name   string
++		accept string
++		// The values with the names of those in the loop stand for them
++		keys         map[string]string
++		environment  map[string]string
++		keyring      map[string]string
++		isForeground bool
++		want         []string
++		wantSaved    map[string]string
++		wantErr      string // A part of the message, unless empty
++	}{
++		{name: "password in the keys", accept: "password", keys: map[string]string{"ssh_password": "<password>"},
++			want: []string{password}},
++		{name: "password in the environment", accept: "password",
++			environment: map[string]string{"DUPLICACY_SSH_PASSWORD": "<password>"}, want: []string{password}},
++		{name: "password in the keyring", accept: "password", keyring: map[string]string{"ssh_password": "<password>"},
++			want: []string{password}},
++		{name: "keyboard-interactive", accept: "interactive", keys: map[string]string{"ssh_password": "<password>"},
++			want: []string{password, interactive}},
++		{name: "wrong password", accept: "password", keys: map[string]string{"ssh_password": "wrong-secret"},
++			want: []string{password, interactive}, wantErr: "attempted methods [none password keyboard-interactive]"},
++		{name: "no values", accept: "password", wantErr: "attempted methods [none]"},
++
++		{name: "key in the keys", accept: "key", keys: map[string]string{"ssh_key_file": "<key>"},
++			want: []string{publicKey}},
++		{name: "key in the environment", accept: "key",
++			environment: map[string]string{"DUPLICACY_SSH_KEY_FILE": "<key>"}, want: []string{publicKey}},
++		{name: "key in the keyring", accept: "key", keyring: map[string]string{"ssh_key_file": "<key>"},
++			want: []string{publicKey}},
++		{name: "encrypted key", accept: "key",
++			keys: map[string]string{"ssh_key_file": "<encrypted key>", "ssh_passphrase": "a phrase"},
++			want: []string{publicKey}},
++		{name: "encrypted key with a wrong phrase", accept: "key",
++			keys:    map[string]string{"ssh_key_file": "<encrypted key>", "ssh_passphrase": "wrong-secret"},
++			wantErr: "ssh: handshake failed: "},
++		{name: "certificate", accept: "certificate", keys: map[string]string{"ssh_key_file": "<certified key>"},
++			want: []string{publicKey}},
++		{name: "key before the password", accept: "password",
++			keys: map[string]string{"ssh_key_file": "<key>", "ssh_password": "<password>"},
++			want: []string{publicKey, password}},
++
++		{name: "agent", accept: "key", environment: map[string]string{"SSH_AUTH_SOCK": "<agent>"},
++			want: []string{publicKey}},
++		{name: "agent after a wrong password", accept: "key", keys: map[string]string{"ssh_password": "wrong-secret"},
++			environment: map[string]string{"SSH_AUTH_SOCK": "<agent>"}, want: []string{password, interactive, publicKey}},
++		{name: "another agent before the key", accept: "key", keys: map[string]string{"ssh_key_file": "<key>"},
++			environment: map[string]string{"SSH_AUTH_SOCK": "<another agent>"}, want: []string{publicKey, publicKey}},
++
++		// A value of the keys or the environment isn't saved to the keyring
++		{name: "password in the keys in the foreground", accept: "password", isForeground: true,
++			keys: map[string]string{"ssh_password": "<password>"}, want: []string{password}},
++		{name: "password in the environment in the foreground", accept: "password", isForeground: true,
++			environment: map[string]string{"DUPLICACY_SSH_PASSWORD": "<password>"}, want: []string{password}},
++		{name: "key in the keys in the foreground", accept: "key", isForeground: true,
++			keys: map[string]string{"ssh_key_file": "<key>"}, want: []string{publicKey}},
++		{name: "key in the environment in the foreground", accept: "key", isForeground: true,
++			environment: map[string]string{"DUPLICACY_SSH_KEY_FILE": "<key>"}, want: []string{publicKey}},
++		{name: "password in the keyring in the foreground", accept: "password", isForeground: true,
++			keyring: map[string]string{"ssh_password": "<password>"}, want: []string{password},
++			wantSaved: map[string]string{"ssh_password": "<password>"}},
++		{name: "key in the keyring in the foreground", accept: "key", isForeground: true,
++			keyring: map[string]string{"ssh_password": "wrong-secret", "ssh_key_file": "<encrypted key>",
++				"ssh_passphrase": "a phrase"},
++			want:      []string{password, interactive, publicKey},
++			wantSaved: map[string]string{"ssh_key_file": "<encrypted key>", "ssh_passphrase": "a phrase"}},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			server := newSFTPLoginServer(t, tt.accept, nil)
++			anotherKey, _ := newSSHTestKey(t)
++			values := map[string]string{"<password>": server.password, "<key>": server.writeKey(t, "", false),
++				"<encrypted key>": server.writeKey(t, "a phrase", false),
++				"<certified key>": server.writeKey(t, "", true),
++				"<agent>":         startSSHTestAgent(t, server.key),
++				"<another agent>": startSSHTestAgent(t, anotherKey)}
++			replace := func(named map[string]string) map[string]string {
++				result := map[string]string{}
++				for key, value := range named {
++					result[key] = value
++					if real, found := values[value]; found {
++						result[key] = real
++					}
++				}
++				return result
++			}
++			logs := setSFTPTestOptions(t, replace(tt.environment), replace(tt.keyring))
++			RunInBackground = !tt.isForeground
++			// In the foreground a missing value is asked for, and a terminal would wait for it
++			setKeyringTestInput(t, "")
++			saved := map[string]string{}
++			KeyringSet = func(key string, value string) error {
++				saved[key] = value
++				return nil
++			}
++
++			url := "sftp://user@" + server.address + "/" + t.TempDir()
++			storage, outcome := openSFTPTestStorage(t, url, replace(tt.keys), 1)
++			if tt.wantErr != "" {
++				expectWorkerErrorsException(t, outcome, "STORAGE_CREATE")
++				message := outcome.recovered.(Exception).Message
++				if !strings.HasPrefix(message, "Failed to load the SFTP storage at "+url+": ") ||
++					!strings.Contains(message, tt.wantErr) || strings.Contains(message, "wrong-secret") {
++					t.Errorf("the message is %q", message)
++				}
++			} else if outcome.recovered != nil {
++				t.Fatalf("CreateStorage() panicked with %#v, log:\n%s", outcome.recovered, logs)
++			} else if got := storage.fs.String(); got != url {
++				// An empty server is the loopback interface too, so the connection doesn't show it
++				t.Errorf("the storage is opened at %s, want %s", got, url)
++			}
++			server.methodsLock.Lock()
++			defer server.methodsLock.Unlock()
++			if !slices.Equal(server.methods, tt.want) {
++				t.Errorf("the server got the logins %v, want %v", server.methods, tt.want)
++			}
++			if count := server.count(); count != 1 {
++				t.Errorf("the server got %d connections, want 1", count)
++			}
++			if want := replace(tt.wantSaved); !maps.Equal(saved, want) {
++				t.Errorf("the keyring got %v, want %v", saved, want)
++			}
++		})
++	}
++}
++
++// TestSFTPHostKey_Rclone checks that the key of a new server goes to known_hosts, that another key of a
++// known one is an error and that the file of the native storage suits a URL with a name.
++func TestSFTPHostKey_Rclone(t *testing.T) {
++	logs := setSFTPTestOptions(t, nil, nil)
++	server := newSFTPLoginServer(t, "password", nil)
++	keys := map[string]string{"ssh_password": server.password}
++	directory := t.TempDir()
++	hostFile := filepath.Join(preferencePath, "known_hosts")
++	line := server.address + " " + string(ssh.MarshalAuthorizedKey(server.hostKey.PublicKey()))
++	expectFile := func(want string) {
++		t.Helper()
++		if content, err := os.ReadFile(hostFile); err != nil || string(content) != want {
++			t.Errorf("known_hosts has %q, %v, want %q", content, err, want)
++		}
++	}
++	mustOpenSFTPTestStorage(t, server, directory, 1)
++	expectFile(line)
++	if stat, err := os.Stat(hostFile); err != nil || stat.Mode() != 0600 {
++		t.Errorf("Stat() of known_hosts = %v, %v, want the mode 0600", stat, err)
++	}
++	mustOpenSFTPTestStorage(t, server, directory, 1)
++	expectFile(line)
++
++	// A line that isn't for the address doesn't matter, and a server is known by its address
++	known := "garbage\n192.0.2.1:22 ssh-ed25519 AAAA\n" + line
++	if err := os.WriteFile(hostFile, []byte(known), 0600); err != nil {
++		t.Fatal(err)
++	}
++	_, port, err := net.SplitHostPort(server.address)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, outcome := openSFTPTestStorage(t, "sftp://user@localhost:"+port+"/"+directory, keys, 1); outcome.recovered != nil {
++		t.Errorf("CreateStorage() by the name panicked with %#v", outcome.recovered)
++	}
++	expectFile(known)
++
++	_, anotherKey := newSSHTestKey(t)
++	server.change(func() { server.config = server.newConfig(anotherKey) })
++	url := "sftp://user@" + server.address + "/" + directory
++	_, outcome := openSFTPTestStorage(t, url, keys, 1)
++	expectWorkerErrorsException(t, outcome, "STORAGE_CREATE")
++	want := "The host key for '" + server.address + "' has changed"
++	if message := outcome.recovered.(Exception).Message; !strings.Contains(message, want) {
++		t.Errorf("the message is %q, want %q in it", message, want)
++	}
++	for _, logID := range []string{"WARN HOSTKEY_OLD ", "WARN HOSTKEY_NEW "} {
++		if !strings.Contains(logs.String(), logID) {
++			t.Errorf("no record %q in the log:\n%s", logID, logs)
++		}
++	}
++	expectFile(known)
++
++	preferencePath = ""
++	_, outcome = openSFTPTestStorage(t, url, keys, 1)
++	expectWorkerErrorsException(t, outcome, "STORAGE_CREATE")
++	want = "the preference path is not set"
++	if message := outcome.recovered.(Exception).Message; !strings.Contains(message, want) {
++		t.Errorf("the message is %q, want %q in it", message, want)
++	}
++}
++
++// TestSFTPHostKeys_Rclone checks that simultaneous checks of the keys of several addresses, as
++// of a server name with several IP addresses, record every address.
++func TestSFTPHostKeys_Rclone(t *testing.T) {
++	setSFTPTestOptions(t, nil, nil)
++	_, key := newSSHTestKey(t)
++	_, anotherKey := newSSHTestKey(t)
++	var addresses []net.Addr
++	var want []string
++	for i := range 50 {
++		address := &net.TCPAddr{IP: net.IPv4(192, 0, 2, byte(i+1)), Port: 22}
++		addresses = append(addresses, address)
++		want = append(want, address.String()+" "+strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key.PublicKey()))))
++	}
++	slices.Sort(want)
++	for round := range 10 {
++		SetDuplicacyPreferencePath(t.TempDir())
++		start := make(chan struct{})
++		var group sync.WaitGroup
++		for _, address := range addresses {
++			group.Go(func() {
++				<-start
++				if err := checkHostKeyLocked("server:22", address, key.PublicKey()); err != nil {
++					t.Error(err)
++				}
++			})
++		}
++		close(start)
++		group.Wait()
++
++		content, err := os.ReadFile(filepath.Join(preferencePath, "known_hosts"))
++		if err != nil {
++			t.Fatal(err)
++		}
++		lines, isWhole := strings.CutSuffix(string(content), "\n")
++		got := strings.Split(lines, "\n")
++		slices.Sort(got)
++		if !isWhole || !slices.Equal(got, want) {
++			t.Fatalf("round %d: known_hosts has %q, want a line for each address", round, content)
++		}
++		for _, address := range addresses {
++			err := checkHostKeyLocked("server:22", address, anotherKey.PublicKey())
++			if err == nil || !strings.Contains(err.Error(), "has changed") {
++				t.Fatalf("round %d: another key of %s gives %v, want \"has changed\"", round, address, err)
++			}
++		}
++	}
++
++	// A storage that CreateStorage opens checks the key of its server under the same lock
++	server := newSFTPLoginServer(t, "password", nil)
++	var isReleased atomic.Bool
++	released := make(chan struct{})
++	knownHostsLock.Lock()
++	go func() {
++		defer close(released)
++		// Far longer than an opening that doesn't wait for the lock takes
++		time.Sleep(time.Second)
++		isReleased.Store(true)
++		knownHostsLock.Unlock()
++	}()
++	defer func() { <-released }()
++	mustOpenSFTPTestStorage(t, server, t.TempDir(), 1)
++	if !isReleased.Load() {
++		t.Error("CreateStorage() has checked the host key while known_hosts was locked")
++	}
++}
++
++// TestSFTPStorage_Rclone checks the directory of the URL, the files in it and the old algorithms of sftpc.
++func TestSFTPStorage_Rclone(t *testing.T) {
++	setSFTPTestOptions(t, nil, nil)
++	server := newSFTPLoginServer(t, "password", nil)
++	keys := map[string]string{"ssh_password": server.password}
++
++	t.Run("operations", func(t *testing.T) {
++		directory := t.TempDir()
++		working, err := os.Getwd()
++		if err != nil {
++			t.Fatal(err)
++		}
++		relative, err := filepath.Rel(working, directory)
++		if err != nil {
++			t.Fatal(err)
++		}
++		storage := mustOpenSFTPTestStorage(t, server, relative, 1)
++		if !reflect.DeepEqual(storage.readLevels, []int{2, 3}) || storage.writeLevel != 2 ||
++			!storage.IsStrongConsistent() || !storage.IsCacheNeeded() || storage.IsFastListing() {
++			t.Errorf("the storage has the levels %v, %d, consistent %t, cached %t, fast %t", storage.readLevels,
++				storage.writeLevel, storage.IsStrongConsistent(), storage.IsCacheNeeded(), storage.IsFastListing())
++		}
++		checkRcloneSchemeStorage(t, storage)
++		var files []string
++		err = filepath.WalkDir(directory, func(path string, entry os.DirEntry, err error) error {
++			if err == nil && !entry.IsDir() {
++				files = append(files, strings.TrimPrefix(path, directory+"/"))
++			}
++			return err
++		})
++		if want := []string{"chunks/ab.fsl", "config", "snapshots/repo/1"}; err != nil || !slices.Equal(files, want) {
++			t.Errorf("the directory has the files %v, %v, want %v", files, err, want)
++		}
++		storage.SetDefaultNestingLevels([]int{1}, 1)
++		if !storage.IsFastListing() {
++			t.Error("IsFastListing() = false with one level, want true")
++		}
++	})
++
++	t.Run("wrong directories", func(t *testing.T) {
++		directory := t.TempDir()
++		if err := os.WriteFile(filepath.Join(directory, "file"), nil, 0600); err != nil {
++			t.Fatal(err)
++		}
++		for name, want := range map[string]error{"file": fs.ErrorIsFile, "missing": fs.ErrorDirNotFound} {
++			_, outcome := openSFTPTestStorage(t, "sftp://user@"+server.address+"/"+directory+"/"+name, keys, 1)
++			expectWorkerErrorsException(t, outcome, "STORAGE_CREATE")
++			if exception := outcome.recovered.(Exception); !errors.Is(exception.Err, want) {
++				t.Errorf("the error of %s is %v, want %v in it", name, exception.Err, want)
++			}
++		}
++	})
++
++	t.Run("old algorithms", func(t *testing.T) {
++		for _, config := range []ssh.Config{{Ciphers: []string{"arcfour256"}},
++			{KeyExchanges: []string{"diffie-hellman-group1-sha1"}}} {
++			old := server.newConfig(server.hostKey)
++			old.Config = config
++			server.change(func() { server.config = old })
++			for scheme, isOpened := range map[string]bool{"sftp": false, "sftpc": true} {
++				_, outcome := openSFTPTestStorage(t, scheme+"://user@"+server.address+"/"+t.TempDir(), keys, 1)
++				if (outcome.recovered == nil) != isOpened {
++					t.Errorf("CreateStorage() of %s on a server with %v panicked with %#v", scheme, config, outcome.recovered)
++				}
++			}
++		}
++	})
++}
++
++// TestSFTPConnections_Rclone checks what follows a lost connection: an upload is repeated, the error of a
++// download makes the chunk operator repeat it, and the new logins ask for no password.
++func TestSFTPConnections_Rclone(t *testing.T) {
++	content := bytes.Repeat([]byte("0123456789abcdef"), 1<<18)
++	prepare := func(t *testing.T, keyring map[string]string) *workerErrorsLogs {
++		logs := setSFTPTestOptions(t, nil, keyring)
++		setUploadRetryDelay(t)
++		return logs
++	}
++	expectContent := func(t *testing.T, file string) {
++		t.Helper()
++		if got, err := os.ReadFile(file); err != nil || !bytes.Equal(got, content) {
++			t.Errorf("the file %s has %d bytes, %v, want the %d uploaded ones", file, len(got), err, len(content))
++		}
++	}
++
++	t.Run("upload", func(t *testing.T) {
++		logs := prepare(t, nil)
++		server := newSFTPLoginServer(t, "password", nil)
++		directory := t.TempDir()
++		storage := mustOpenSFTPTestStorage(t, server, directory, 1)
++		server.change(func() { server.readLimit = len(content) / 4 })
++		if err := storage.UploadFile(0, "file", content); err != nil {
++			t.Fatalf("UploadFile() = %v", err)
++		}
++		if count := strings.Count(logs.String(), "WARN UPLOAD_RETRY "); count != 1 {
++			t.Errorf("%d records UPLOAD_RETRY, want 1:\n%s", count, logs)
++		}
++		expectContent(t, filepath.Join(directory, "file"))
++		if entries, err := os.ReadDir(directory); err != nil || len(entries) != 1 {
++			t.Errorf("the directory has %v, %v, want only the file", entries, err)
++		}
++	})
++
++	t.Run("download", func(t *testing.T) {
++		prepare(t, nil)
++		server := newSFTPLoginServer(t, "password", nil)
++		directory := t.TempDir()
++		if err := os.WriteFile(filepath.Join(directory, "file"), content, 0600); err != nil {
++			t.Fatal(err)
++		}
++		storage := mustOpenSFTPTestStorage(t, server, directory, 1)
++		download := func() error {
++			chunk := CreateChunk(CreateConfig(), true)
++			err := storage.DownloadFile(0, "file", chunk)
++			if err == nil && !bytes.Equal(chunk.GetBytes(), content) {
++				t.Errorf("DownloadFile() read %d bytes, want %d", chunk.GetLength(), len(content))
++			}
++			return err
++		}
++		// reconnect waits until the storage has a new connection: a broken one may be reused once
++		reconnect := func() {
++			t.Helper()
++			var err error
++			for i := 0; i < 100; i++ {
++				if _, _, _, err = storage.GetFileInfo(0, "file"); err == nil {
++					return
++				}
++				time.Sleep(50 * time.Millisecond)
++			}
++			t.Fatalf("GetFileInfo() = %v", err)
++		}
++		for _, isCanceled := range []bool{false, true} {
++			if isCanceled {
++				RequestCancel()
++				t.Cleanup(ResetCancel)
++			}
++			server.change(func() { server.writeLimit = len(content) / 4 })
++			err := download()
++			if !errors.Is(err, sftp.ErrSSHFxConnectionLost) || errors.Is(err, io.ErrUnexpectedEOF) == isCanceled {
++				t.Errorf("DownloadFile() on a lost connection = %v, canceled %t", err, isCanceled)
++			}
++			reconnect()
++		}
++		if err := download(); err != nil {
++			t.Errorf("DownloadFile() on a new connection = %v", err)
++		}
++	})
++
++	t.Run("logins", func(t *testing.T) {
++		server := newSFTPLoginServer(t, "password", nil)
++		prepare(t, map[string]string{"ssh_password": server.password})
++		var reads atomic.Int32
++		keyringGet := KeyringGet
++		KeyringGet = func(key string) (string, error) {
++			reads.Add(1)
++			return keyringGet(key)
++		}
++		directory := t.TempDir()
++		storage, outcome := openSFTPTestStorage(t, "sftp://user@"+server.address+"/"+directory, nil, 4)
++		if outcome.recovered != nil {
++			t.Fatalf("CreateStorage() panicked with %#v", outcome.recovered)
++		}
++		opened := reads.Load()
++		server.disconnect()
++		var group sync.WaitGroup
++		for i := 0; i < 4; i++ {
++			group.Add(1)
++			go func() {
++				defer group.Done()
++				if err := storage.UploadFile(i, fmt.Sprintf("file%d", i), content); err != nil {
++					t.Errorf("UploadFile() of the thread %d = %v", i, err)
++				}
++			}()
++		}
++		group.Wait()
++		for i := 0; i < 4; i++ {
++			expectContent(t, filepath.Join(directory, fmt.Sprintf("file%d", i)))
++		}
++		if count := server.count(); count < 2 {
++			t.Errorf("the server got %d connections, want new ones", count)
++		}
++		if got := reads.Load(); opened == 0 || got != opened {
++			t.Errorf("the keyring was read %d times to open the storage and %d later, want some and 0", opened, got-opened)
++		}
++	})
++}
++
++// sftpRenameFault breaks the connections instead of a renaming while isOn.
++type sftpRenameFault struct {
++	sftp.FileCmder
++	isOn       atomic.Bool
++	disconnect func()
++}
++
++func (fault *sftpRenameFault) Filecmd(request *sftp.Request) error {
++	if request.Method == "Rename" && fault.isOn.Load() {
++		fault.disconnect()
++		return errors.New("test failure of the renaming")
++	}
++	return fault.FileCmder.Filecmd(request)
++}
++
++// TestSFTPRename_Rclone checks a server without posix-rename, whose renaming doesn't replace a file: the
++// storage does, and the content of an upload whose renaming is interrupted stays in the temporary file.
++func TestSFTPRename_Rclone(t *testing.T) {
++	setSFTPTestOptions(t, nil, nil)
++	// The server of the cleanup below has to stop first
++	t.Cleanup(func() {
++		sftp.SetSFTPExtensions("hardlink@openssh.com", "posix-rename@openssh.com", "statvfs@openssh.com")
++	})
++	if err := sftp.SetSFTPExtensions("hardlink@openssh.com"); err != nil {
++		t.Fatal(err)
++	}
++	handlers := sftp.InMemHandler()
++	fault := &sftpRenameFault{FileCmder: handlers.FileCmd}
++	handlers.FileCmd = fault
++	server := newSFTPLoginServer(t, "password", &handlers)
++	fault.disconnect = server.disconnect
++	// The root of the files of the server
++	storage := mustOpenSFTPTestStorage(t, server, "/", 1)
++	expectContents := func(want map[string]string) {
++		t.Helper()
++		if got := rcloneTestContents(t, storage); !maps.Equal(got, want) {
++			t.Errorf("the server has the files %v, want %v", got, want)
++		}
++	}
++	for _, content := range []string{"old", "new"} {
++		if err := storage.UploadFile(0, "config", []byte(content)); err != nil {
++			t.Fatalf("UploadFile() = %v", err)
++		}
++	}
++	if err := storage.UploadFile(0, "other", []byte("other")); err != nil {
++		t.Fatalf("UploadFile() = %v", err)
++	}
++	expectContents(map[string]string{"config": "new", "other": "other"})
++	if err := storage.MoveFile(0, "other", "config"); err != nil {
++		t.Errorf("MoveFile() = %v", err)
++	}
++	expectContents(map[string]string{"config": "other"})
++
++	fault.isOn.Store(true)
++	err := storage.UploadFile(0, "config", []byte("newest"))
++	fault.isOn.Store(false)
++	if err == nil {
++		t.Fatal("UploadFile() has succeeded without the renaming")
++	}
++	temporary := regexp.MustCompile(`config\.[a-z]{8}\.tmp`).FindString(err.Error())
++	if temporary == "" {
++		t.Fatalf("the error doesn't name the temporary file: %v", err)
++	}
++	expectContents(map[string]string{temporary: "newest"})
++}
++
++// sftpMkdirFault refuses every directory, which another client has made by then if isMade.
++type sftpMkdirFault struct {
++	sftp.FileCmder
++	isMade atomic.Bool
++	count  atomic.Int32
++}
++
++func (fault *sftpMkdirFault) Filecmd(request *sftp.Request) error {
++	if request.Method != "Mkdir" {
++		return fault.FileCmder.Filecmd(request)
++	}
++	fault.count.Add(1)
++	if fault.isMade.Load() {
++		if err := fault.FileCmder.Filecmd(request); err != nil {
++			return err
++		}
++	}
++	return sftp.ErrSSHFxFailure
++}
++
++// sftpWriteFault counts the files opened for writing and refuses their content while isOn, after
++// the server has kept half of it if isPartial.
++type sftpWriteFault struct {
++	sftp.FileWriter
++	isOn      atomic.Bool
++	isPartial bool
++	count     atomic.Int32
++}
++
++func (fault *sftpWriteFault) Filewrite(request *sftp.Request) (io.WriterAt, error) {
++	fault.count.Add(1)
++	// The file is there even if its content is refused, as on a full disk
++	writer, err := fault.FileWriter.Filewrite(request)
++	if err != nil || !fault.isOn.Load() {
++		return writer, err
++	}
++	return &sftpRefusingWriter{writer: writer, isPartial: fault.isPartial}, nil
++}
++
++type sftpRefusingWriter struct {
++	writer    io.WriterAt
++	isPartial bool
++}
++
++func (refusing *sftpRefusingWriter) WriteAt(content []byte, offset int64) (int, error) {
++	if refusing.isPartial {
++		if _, err := refusing.writer.WriteAt(content[:len(content)/2], offset); err != nil {
++			return 0, err
++		}
++	}
++	return 0, sftp.ErrSSHFxFailure
++}
++
++// TestSFTPMkdirRace_Rclone checks an upload whose directories another client makes at the same
++// time, and that no other refusal of the server is repeated.
++func TestSFTPMkdirRace_Rclone(t *testing.T) {
++	tests := []struct {
++		name       string
++		isMade     bool
++		isRefused  bool // The content of the file
++		isCanceled bool
++		wantMkdirs int32
++		wantWrites int32
++		wantErr    string // A part of the error, unless empty
++	}{
++		{name: "made by another client", isMade: true, wantMkdirs: 2, wantWrites: 1},
++		{name: "not made", wantMkdirs: 2, wantErr: "mkdir "},
++		{name: "canceled", isMade: true, isCanceled: true, wantMkdirs: 1, wantErr: "mkdir "},
++		{name: "refused content", isRefused: true, wantWrites: 1, wantErr: "SSH_FX_FAILURE"},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			logs := setSFTPTestOptions(t, nil, nil)
++			setUploadRetryDelay(t)
++			handlers := sftp.InMemHandler()
++			mkdirFault := &sftpMkdirFault{FileCmder: handlers.FileCmd}
++			mkdirFault.isMade.Store(tt.isMade)
++			writeFault := &sftpWriteFault{FileWriter: handlers.FilePut}
++			handlers.FileCmd, handlers.FilePut = mkdirFault, writeFault
++			server := newSFTPLoginServer(t, "password", &handlers)
++			storage := mustOpenSFTPTestStorage(t, server, "/", 1)
++			if tt.isRefused {
++				// The directories are made first, so that only the content is refused
++				mkdirFault.isMade.Store(true)
++				if err := storage.UploadFile(0, "chunks/ab/other", []byte("other")); err != nil {
++					t.Fatalf("UploadFile() = %v", err)
++				}
++				mkdirFault.count.Store(0)
++				writeFault.count.Store(0)
++				writeFault.isOn.Store(true)
++			}
++			if tt.isCanceled {
++				RequestCancel()
++				t.Cleanup(ResetCancel)
++			}
++			// A content of several packets, whose refusal pkg/sftp reports itself
++			err := storage.UploadFile(0, "chunks/ab/cdef", make([]byte, 1<<17))
++			if tt.wantErr == "" && err != nil {
++				t.Errorf("UploadFile() = %v", err)
++			} else if tt.wantErr != "" &&
++				(err == nil || !strings.Contains(err.Error(), tt.wantErr)) {
++				t.Errorf("UploadFile() = %v, want %q in it", err, tt.wantErr)
++			}
++			if got := mkdirFault.count.Load(); got != tt.wantMkdirs {
++				t.Errorf("the server got %d Mkdir, want %d", got, tt.wantMkdirs)
++			}
++			if got := writeFault.count.Load(); got != tt.wantWrites {
++				t.Errorf("the server got %d files to write, want %d", got, tt.wantWrites)
++			}
++			if strings.Contains(logs.String(), "UPLOAD_RETRY") {
++				t.Errorf("the upload was retried:\n%s", logs)
++			}
++		})
++	}
++
++	t.Run("two storages", func(t *testing.T) {
++		setSFTPTestOptions(t, nil, nil)
++		server := newSFTPLoginServer(t, "password", nil)
++		directory := t.TempDir()
++		storages := []*RcloneStorage{
++			mustOpenSFTPTestStorage(t, server, directory, 1),
++			mustOpenSFTPTestStorage(t, server, directory, 1),
++		}
++		for i := range 50 {
++			start := make(chan struct{})
++			var group sync.WaitGroup
++			for j, storage := range storages {
++				group.Go(func() {
++					<-start
++					file := fmt.Sprintf("chunks/%02x/%d", i, j)
++					if err := storage.UploadFile(0, file, []byte("content")); err != nil {
++						t.Errorf("UploadFile() = %v", err)
++					}
++				})
++			}
++			close(start)
++			group.Wait()
++		}
++	})
++}
++
++// TestSFTPRefusedContent_Rclone checks that an upload whose content the server hasn't taken as a
++// whole fails and keeps the previous file, also when pkg/sftp loses the refusal.
++func TestSFTPRefusedContent_Rclone(t *testing.T) {
++	const file = "chunks/ab/cdef"
++	tests := []struct {
++		name      string
++		size      int
++		isRefused bool
++		isPartial bool
++		wantErr   string // A part of the error of a refused content
++	}{
++		{name: "empty file", size: 0},
++		{name: "7 bytes", size: 7},
++		{name: "32 KiB", size: 32 << 10},
++		{name: "128 KiB", size: 128 << 10},
++		{name: "7 bytes refused", size: 7, isRefused: true, wantErr: "0 bytes of 7"},
++		{name: "7 bytes kept in part", size: 7, isRefused: true, isPartial: true,
++			wantErr: "3 bytes of 7"},
++		{name: "32 KiB refused", size: 32 << 10, isRefused: true, wantErr: "SSH_FX_FAILURE"},
++		{name: "32 KiB kept in part", size: 32 << 10, isRefused: true, isPartial: true,
++			wantErr: "SSH_FX_FAILURE"},
++		{name: "40000 bytes kept in part", size: 40000, isRefused: true, isPartial: true,
++			wantErr: "SSH_FX_FAILURE"},
++		{name: "128 KiB refused", size: 128 << 10, isRefused: true, wantErr: "SSH_FX_FAILURE"},
++		{name: "128 KiB kept in part", size: 128 << 10, isRefused: true, isPartial: true,
++			wantErr: "SSH_FX_FAILURE"},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			logs := setSFTPTestOptions(t, nil, nil)
++			setUploadRetryDelay(t)
++			handlers := sftp.InMemHandler()
++			fault := &sftpWriteFault{FileWriter: handlers.FilePut, isPartial: tt.isPartial}
++			handlers.FilePut = fault
++			server := newSFTPLoginServer(t, "password", &handlers)
++			storage := mustOpenSFTPTestStorage(t, server, "/", 1)
++			if err := storage.UploadFile(0, file, []byte("previous")); err != nil {
++				t.Fatalf("UploadFile() = %v", err)
++			}
++			fault.count.Store(0)
++			fault.isOn.Store(tt.isRefused)
++			content := strings.Repeat("x", tt.size)
++			err := storage.UploadFile(0, file, []byte(content))
++			fault.isOn.Store(false)
++			want := content
++			if tt.isRefused {
++				want = "previous"
++				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
++					t.Errorf("UploadFile() = %v, want %q in it", err, tt.wantErr)
++				}
++			} else if err != nil {
++				t.Errorf("UploadFile() = %v", err)
++			}
++			got := rcloneTestContents(t, storage)
++			if !maps.Equal(got, map[string]string{file: want}) {
++				for name, stored := range got {
++					t.Logf("%s has %d bytes", name, len(stored))
++				}
++				t.Errorf("the server must have only %s with %d bytes", file, len(want))
++			}
++			if count := fault.count.Load(); count != 1 {
++				t.Errorf("the server got %d files to write, want 1", count)
++			}
++			if strings.Contains(logs.String(), "UPLOAD_RETRY") {
++				t.Errorf("the upload was retried:\n%s", logs)
++			}
++		})
++	}
++}
++
++// TestSFTPMethodOrder_Rclone checks which logins the connections after the opening try.
++func TestSFTPMethodOrder_Rclone(t *testing.T) {
++	password, interactive, publicKey := "password", "keyboard-interactive", "publickey"
++	tests := []struct {
++		name   string
++		accept string
++		// steps are the methods that the server requires one after another, unless empty
++		steps        []string
++		isForeground bool
++		isAgent      bool
++		// isKeyFile and isPassword put the values into the keys of the storage
++		isKeyFile  bool
++		isPassword bool
++		want       []string // Of the first connection
++		wantNext   []string // Of each next one
++	}{
++		{name: "agent after an empty password", accept: "key", isForeground: true, isAgent: true,
++			want: []string{password, interactive, publicKey}, wantNext: []string{publicKey}},
++		{name: "password then key", steps: []string{password, publicKey}, isKeyFile: true,
++			isPassword: true, want: []string{password, publicKey},
++			wantNext: []string{password, publicKey}},
++		{name: "key then password", steps: []string{publicKey, password}, isKeyFile: true,
++			isPassword: true, want: []string{publicKey, password},
++			wantNext: []string{publicKey, password}},
++		{name: "confirmation without a question", accept: "confirmation", isPassword: true,
++			want: []string{password, interactive}, wantNext: []string{interactive}},
++		{name: "password", accept: "password", isPassword: true, want: []string{password},
++			wantNext: []string{password}},
++		{name: "key", accept: "key", isKeyFile: true, want: []string{publicKey},
++			wantNext: []string{publicKey}},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			server := newSFTPLoginServer(t, tt.accept, nil)
++			environment := map[string]string{}
++			if tt.isAgent {
++				environment["SSH_AUTH_SOCK"] = startSSHTestAgent(t, server.key)
++			}
++			setSFTPTestOptions(t, environment, nil)
++			RunInBackground = !tt.isForeground
++			// An empty line for each of the two tries of the password
++			setKeyringTestInput(t, "\n\n")
++			setUploadRetryDelay(t)
++			if tt.steps != nil {
++				requireSFTPTestSteps(t, server, tt.steps)
++			}
++			keys := map[string]string{}
++			if tt.isKeyFile {
++				keys["ssh_key_file"] = server.writeKey(t, "", false)
++			}
++			if tt.isPassword {
++				keys["ssh_password"] = server.password
++			}
++			url := "sftp://user@" + server.address + "/" + t.TempDir()
++			storage, outcome := openSFTPTestStorage(t, url, keys, 4)
++			if outcome.recovered != nil {
++				t.Fatalf("CreateStorage() panicked with %#v", outcome.recovered)
++			}
++			server.disconnect()
++			var group sync.WaitGroup
++			for i := range 4 {
++				group.Go(func() {
++					file := fmt.Sprintf("file%d", i)
++					if err := storage.UploadFile(i, file, []byte("content")); err != nil {
++						t.Errorf("UploadFile() = %v", err)
++					}
++				})
++			}
++			group.Wait()
++			connections := server.count()
++			if connections < 2 {
++				t.Errorf("the server got %d connections, want new ones", connections)
++			}
++			server.methodsLock.Lock()
++			defer server.methodsLock.Unlock()
++			if len(server.methods) < len(tt.want) ||
++				!slices.Equal(server.methods[:len(tt.want)], tt.want) {
++				t.Fatalf("the server got the logins %v, want %v first", server.methods, tt.want)
++			}
++			// The connections log in at the same time, so their logins are counted together
++			got := map[string]int{}
++			for _, method := range server.methods[len(tt.want):] {
++				got[method]++
++			}
++			want := map[string]int{}
++			for _, method := range tt.wantNext {
++				want[method] += connections - 1
++			}
++			if !maps.Equal(got, want) {
++				t.Errorf("%d next connections tried %v, want %v", connections-1, got, want)
++			}
++		})
++	}
++}
++
++// requireSFTPTestSteps makes the server require the password and the key in the order of steps.
++func requireSFTPTestSteps(t *testing.T, server *sftpLoginServer, steps []string) {
++	t.Helper()
++	signer, err := ssh.NewSignerFromKey(server.key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	config := server.newConfig(server.hostKey)
++	password := func(next error) func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) {
++		return func(_ ssh.ConnMetadata, secret []byte) (*ssh.Permissions, error) {
++			if string(secret) != server.password {
++				return nil, errors.New("rejected by the test")
++			}
++			return nil, next
++		}
++	}
++	key := func(next error) func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) {
++		return func(_ ssh.ConnMetadata, offered ssh.PublicKey) (*ssh.Permissions, error) {
++			if !bytes.Equal(offered.Marshal(), signer.PublicKey().Marshal()) {
++				return nil, errors.New("rejected by the test")
++			}
++			return nil, next
++		}
++	}
++	config.KeyboardInteractiveCallback = nil
++	if steps[0] == "password" {
++		config.PublicKeyCallback = nil
++		config.PasswordCallback = password(&ssh.PartialSuccessError{
++			Next: ssh.ServerAuthCallbacks{PublicKeyCallback: key(nil)}})
++	} else {
++		config.PasswordCallback = nil
++		config.PublicKeyCallback = key(&ssh.PartialSuccessError{
++			Next: ssh.ServerAuthCallbacks{PasswordCallback: password(nil)}})
++	}
++	server.change(func() { server.config = config })
++}
++
++// sftpListFault breaks the connections instead of the next checks of a file, and resolves the
++// links.
++type sftpListFault struct {
++	sftp.FileLister
++	links      map[string]string // The targets of the relative paths
++	faults     atomic.Int32      // How many checks are to break
++	checks     atomic.Int32
++	disconnect func()
++}
++
++func (fault *sftpListFault) Filelist(request *sftp.Request) (sftp.ListerAt, error) {
++	if request.Method == "Stat" {
++		fault.checks.Add(1)
++		if fault.faults.Add(-1) >= 0 {
++			fault.disconnect()
++			return nil, errors.New("test failure of the check")
++		}
++	}
++	return fault.FileLister.Filelist(request)
++}
++
++// RealPath resolves the links, as OpenSSH does and the server of the test doesn't by itself.
++func (fault *sftpListFault) RealPath(name string) (string, error) {
++	if target, found := fault.links[path.Clean(name)]; found {
++		return target, nil
++	}
++	return path.Join("/", name), nil
++}
++
++// newSFTPListFaultServer starts a server of files in memory with the fault.
++func newSFTPListFaultServer(t *testing.T) (*sftpLoginServer, *sftpListFault) {
++	handlers := sftp.InMemHandler()
++	fault := &sftpListFault{FileLister: handlers.FileList}
++	handlers.FileList = fault
++	server := newSFTPLoginServer(t, "password", &handlers)
++	fault.disconnect = server.disconnect
++	return server, fault
++}
++
++// TestSFTPGetFileInfo_Rclone checks that a check of a file is repeated once after a lost
++// connection.
++func TestSFTPGetFileInfo_Rclone(t *testing.T) {
++	tests := []struct {
++		name       string
++		faults     int32
++		isCanceled bool
++		wantChecks int32
++		isLost     bool
++	}{
++		{name: "one lost connection", faults: 1, wantChecks: 2},
++		{name: "two lost connections", faults: 2, wantChecks: 2, isLost: true},
++		{name: "canceled", faults: 1, isCanceled: true, wantChecks: 1, isLost: true},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			setSFTPTestOptions(t, nil, nil)
++			server, fault := newSFTPListFaultServer(t)
++			storage := mustOpenSFTPTestStorage(t, server, "/", 1)
++			if err := storage.UploadFile(0, "file", []byte("content")); err != nil {
++				t.Fatalf("UploadFile() = %v", err)
++			}
++			if tt.isCanceled {
++				RequestCancel()
++				t.Cleanup(ResetCancel)
++			}
++			fault.checks.Store(0)
++			fault.faults.Store(tt.faults)
++			exist, _, size, err := storage.GetFileInfo(0, "file")
++			if tt.isLost && !errors.Is(err, sftp.ErrSSHFxConnectionLost) {
++				t.Errorf("GetFileInfo() = %v, want a lost connection", err)
++			} else if !tt.isLost && (err != nil || !exist || size != 7) {
++				t.Errorf("GetFileInfo() = %t, %d, %v, want true, 7, nil", exist, size, err)
++			}
++			if got := fault.checks.Load(); got != tt.wantChecks {
++				t.Errorf("the server got %d checks, want %d", got, tt.wantChecks)
++			}
++		})
++	}
++}
++
++// TestSFTPSymlinkRoot_Rclone checks a relative root that is a link to a directory with a file of
++// the name of the link next to it, and a relative root that is a file.
++func TestSFTPSymlinkRoot_Rclone(t *testing.T) {
++	setSFTPTestOptions(t, nil, nil)
++	server, fault := newSFTPListFaultServer(t)
++	fault.links = map[string]string{"repo": "/srv/data", "file": "/srv/repo"}
++	root := mustOpenSFTPTestStorage(t, server, "/", 1)
++	for _, file := range []string{"srv/data/old", "srv/repo"} {
++		if err := root.UploadFile(0, file, []byte("content")); err != nil {
++			t.Fatalf("UploadFile() = %v", err)
++		}
++	}
++
++	storage := mustOpenSFTPTestStorage(t, server, "repo", 1)
++	if err := storage.UploadFile(0, "chunks/ab", []byte("new")); err != nil {
++		t.Fatalf("UploadFile() = %v", err)
++	}
++	for _, file := range []string{"srv/data/old", "srv/data/chunks/ab"} {
++		if exist, isDir, _, err := root.GetFileInfo(0, file); err != nil || !exist || isDir {
++			t.Errorf("GetFileInfo(%s) = %t, %t, %v, want a file", file, exist, isDir, err)
++		}
++	}
++	files, _, err := storage.ListFiles(0, "")
++	slices.Sort(files)
++	if want := []string{"chunks/", "old"}; err != nil || !slices.Equal(files, want) {
++		t.Errorf("ListFiles() = %v, %v, want %v", files, err, want)
++	}
++
++	_, outcome := openSFTPTestStorage(t, "sftp://user@"+server.address+"/file",
++		map[string]string{"ssh_password": server.password}, 1)
++	expectWorkerErrorsException(t, outcome, "STORAGE_CREATE")
++}
++
++// TestCreateStorage_RcloneSFTPContext checks that the backend sftp gets the context and the name
++// of the program.
++func TestCreateStorage_RcloneSFTPContext(t *testing.T) {
++	for _, scheme := range []string{"sftp", "sftpc"} {
++		t.Run(scheme, func(t *testing.T) {
++			setSFTPTestOptions(t, nil, nil)
++			server := newSFTPLoginServer(t, "password", nil)
++			saved := RcloneContextFunction
++			t.Cleanup(func() { RcloneContextFunction = saved })
++			var timeout time.Duration
++			calls := 0
++			RcloneContextFunction = func(storageName string) (context.Context, string) {
++				calls++
++				ctx, config := fs.AddConfig(context.Background())
++				config.LowLevelRetries = 1
++				if timeout != 0 {
++					config.ConnectTimeout = fs.Duration(timeout)
++				}
++				return ctx, "consumer"
++			}
++			open := func() (*RcloneStorage, workerErrorsOutcome) {
++				return openSFTPTestStorage(t, scheme+"://user@"+server.address+"/"+t.TempDir(),
++					map[string]string{"ssh_password": server.password}, 1)
++			}
++			storage, outcome := open()
++			if outcome.recovered != nil || storage == nil {
++				t.Fatalf("CreateStorage() panicked with %#v", outcome.recovered)
++			}
++			if name := storage.fs.Name(); name != "consumer" || calls != 1 {
++				t.Errorf("the name is %q after %d calls of RcloneContextFunction, "+
++					"want consumer after 1", name, calls)
++			}
++			// No connection is made so fast, and only the context of the program asks for that
++			timeout = time.Nanosecond
++			_, outcome = open()
++			expectWorkerErrorsException(t, outcome, "STORAGE_CREATE")
++			var timedOut net.Error
++			if err := outcome.recovered.(Exception).Err; !errors.As(err, &timedOut) ||
++				!timedOut.Timeout() {
++				t.Errorf("the error is %v, want a timeout of the connection", err)
++			}
++		})
++	}
++}
++
++// TestBackupCycle_RcloneSFTP backs up, prunes with fossils, checks and restores through the library on sftp.
++func TestBackupCycle_RcloneSFTP(t *testing.T) {
++	for _, exhaustive := range []bool{false, true} {
++		t.Run(fmt.Sprintf("exhaustive %t", exhaustive), func(t *testing.T) {
++			setSFTPTestOptions(t, nil, nil)
++			server := newSFTPLoginServer(t, "password", nil)
++			storage := mustOpenSFTPTestStorage(t, server, t.TempDir(), 2)
++			runRcloneTestCycle(t, newRcloneTestRepositoryOn(t, storage), false, exhaustive)
++		})
++	}
++}
++
+ // TestSaveRcloneToken checks that a token that the backend renews is saved where it was read and that a
+ // failure gives one warning without the token.
+ func TestSaveRcloneToken(t *testing.T) {
 diff -ruN -x .git a/src/duplicacy_rcloneoptions.go b/src/duplicacy_rcloneoptions.go
---- a/src/duplicacy_rcloneoptions.go	2026-12-31 19:38:37.196686661 +0000
-+++ b/src/duplicacy_rcloneoptions.go	2027-01-01 00:12:56.070889185 +0000
+--- a/src/duplicacy_rcloneoptions.go	2027-01-01 08:20:22.096775602 +0000
++++ b/src/duplicacy_rcloneoptions.go	2027-01-01 08:20:22.124776346 +0000
 @@ -223,11 +223,9 @@
  
  func (err *rcloneMaskedError) Unwrap() error { return err.err }
@@ -3353,7 +4877,7 @@ diff -ruN -x .git a/src/duplicacy_rcloneoptions.go b/src/duplicacy_rcloneoptions
  	}
 diff -ruN -x .git a/src/duplicacy_rclones3.go b/src/duplicacy_rclones3.go
 --- a/src/duplicacy_rclones3.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_rclones3.go	2026-12-31 22:14:01.532822476 +0000
++++ b/src/duplicacy_rclones3.go	2027-01-01 08:20:22.128776452 +0000
 @@ -0,0 +1,167 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
@@ -3524,8 +5048,8 @@ diff -ruN -x .git a/src/duplicacy_rclones3.go b/src/duplicacy_rclones3.go
 +}
 diff -ruN -x .git a/src/duplicacy_rcloneschemes.go b/src/duplicacy_rcloneschemes.go
 --- a/src/duplicacy_rcloneschemes.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_rcloneschemes.go	2026-12-31 20:41:17.874284162 +0000
-@@ -0,0 +1,277 @@
++++ b/src/duplicacy_rcloneschemes.go	2027-01-01 10:20:32.337721359 +0000
+@@ -0,0 +1,280 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
 +// Commercial use requires per-user licenses available from https://duplicacy.com
@@ -3555,7 +5079,7 @@ diff -ruN -x .git a/src/duplicacy_rcloneschemes.go b/src/duplicacy_rcloneschemes
 +	"storj.io/uplink"
 +)
 +
-+// rcloneLocation is what a URL of the schemes gcs, azure, swift, storj and smb means for rclone.
++// rcloneLocation is what a URL of the schemes gcs, azure, swift, storj, smb and sftp means for rclone.
 +type rcloneLocation struct {
 +	backend string
 +	root    string
@@ -3568,6 +5092,8 @@ diff -ruN -x .git a/src/duplicacy_rcloneschemes.go b/src/duplicacy_rcloneschemes
 +
 +	// hasBucket makes a listing of a missing bucket an error
 +	hasBucket bool
++	// isFastWhenFlat makes the listing of the chunks count as fast with one level of directories
++	isFastWhenFlat bool
 +	// isChecked makes a missing bucket or directory an error when the storage is opened
 +	isChecked bool
 +}
@@ -3583,8 +5109,9 @@ diff -ruN -x .git a/src/duplicacy_rcloneschemes.go b/src/duplicacy_rcloneschemes
 +	storage.StrongConsistent = location.isConsistent
 +	storage.SetDefaultNestingLevels(location.readLevels, location.writeLevel)
 +	storage.missingBucketIsError = location.hasBucket
++	storage.isFastWhenFlat = location.isFastWhenFlat
 +	if location.isChecked {
-+		// rclone would create a missing container of swift, bucket of storj or directory of smb
++		// rclone would create a missing container of swift, bucket of storj or directory of smb and sftp
 +		if _, err = storage.fs.List(storage.ctx, ""); err != nil {
 +			return nil, storage.options.mask(fmt.Errorf("Failed to list the root of the storage: %w", err))
 +		}
@@ -3803,10 +5330,168 @@ diff -ruN -x .git a/src/duplicacy_rcloneschemes.go b/src/duplicacy_rcloneschemes
 +		isChecked:    true,
 +	}, nil
 +}
+diff -ruN -x .git a/src/duplicacy_rclonesftp.go b/src/duplicacy_rclonesftp.go
+--- a/src/duplicacy_rclonesftp.go	1970-01-01 00:00:00.000000000 +0000
++++ b/src/duplicacy_rclonesftp.go	2027-01-01 15:29:18.285879987 +0000
+@@ -0,0 +1,154 @@
++// Copyright (c) Acrosync LLC. All rights reserved.
++// Free for personal use and commercial trial
++// Commercial use requires per-user licenses available from https://duplicacy.com
++
++package duplicacy
++
++import (
++	"context"
++	"net"
++	"path"
++	"slices"
++	"strconv"
++	"strings"
++	"sync"
++
++	rclone_sftp "github.com/rclone/rclone/backend/sftp"
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/fs/config/configmap"
++	"github.com/rclone/rclone/fs/config/configstruct"
++	"github.com/rclone/rclone/lib/encoder"
++	"golang.org/x/crypto/ssh"
++)
++
++// sftpLogin gives the passwords to the SSH connections of a storage. rclone opens one for
++// each thread, and they log in at the same time.
++type sftpLogin struct {
++	preference    Preference
++	resetPassword bool
++
++	lock     sync.Mutex // Also keeps two connections from asking at once
++	values   map[string]string
++	isOpened bool
++	// lastMethod is the method that was tried last until the storage has been opened
++	lastMethod string
++}
++
++// sftpAuthMethod is an authentication method with the name that sftpLogin knows it by.
++type sftpAuthMethod struct {
++	ssh.AuthMethod
++	name string
++}
++
++// use is called by the callback of the method with this name.
++func (login *sftpLogin) use(name string) {
++	login.lock.Lock()
++	defer login.lock.Unlock()
++	if !login.isOpened {
++		login.lastMethod = name
++	}
++}
++
++// getPassword is GetPassword that remembers the values. After the storage has been opened, a
++// value is asked only if it wasn't before. Until then a rejected password may be asked again.
++func (login *sftpLogin) getPassword(passwordType string, prompt string, showPassword bool) string {
++	login.lock.Lock()
++	defer login.lock.Unlock()
++	if _, found := login.values[passwordType]; !found || !login.isOpened {
++		login.values[passwordType] = GetPassword(login.preference, passwordType, prompt,
++			showPassword, login.resetPassword)
++	}
++	return login.values[passwordType]
++}
++
++// finish tells that the storage has been opened and returns the values that it took. The method
++// that has completed the login goes first, so that the next connections don't repeat the rejected
++// ones, which a server may count as an attack. rclone reads methods at every connection, so there
++// must be no connection being made.
++func (login *sftpLogin) finish(methods []ssh.AuthMethod) (keyFile string, passphrase string,
++	password string) {
++	login.lock.Lock()
++	defer login.lock.Unlock()
++	login.isOpened = true
++	index := slices.IndexFunc(methods, func(method ssh.AuthMethod) bool {
++		named, ok := method.(sftpAuthMethod)
++		return ok && named.name == login.lastMethod
++	})
++	if index > 0 {
++		last := methods[index]
++		copy(methods[1:index+1], methods[:index])
++		methods[0] = last
++	}
++	return login.values["ssh_key_file"], login.values["ssh_passphrase"], login.values["ssh_password"]
++}
++
++// knownHostsLock is shared by all storages: they have one known_hosts file.
++var knownHostsLock sync.Mutex
++
++// checkHostKeyLocked lets one connection at a time into checkHostKey: the connections of a
++// storage check their keys at the same time, and checkHostKey reads the file and appends to it.
++func checkHostKeyLocked(hostname string, remote net.Addr, key ssh.PublicKey) error {
++	knownHostsLock.Lock()
++	defer knownHostsLock.Unlock()
++	return checkHostKey(hostname, remote, key)
++}
++
++// newSFTPLocation translates sftp://username@server:port/directory, and sftpc:// if
++// isCompatible. The options of rclone can't express the logins and the known_hosts file of
++// duplicacy, so the backend gets a ready configuration of SSH.
++func newSFTPLocation(server string, port int, username string, directory string, isCompatible bool,
++	authMethods []ssh.AuthMethod, hostKeyCallback ssh.HostKeyCallback) *rcloneLocation {
++	sshConfig := &ssh.ClientConfig{
++		User:            username,
++		Auth:            authMethods,
++		HostKeyCallback: hostKeyCallback,
++	}
++	if isCompatible {
++		sshConfig.Ciphers = []string{
++			"aes128-ctr", "aes192-ctr", "aes256-ctr",
++			"aes128-gcm@openssh.com",
++			"chacha20-poly1305@openssh.com",
++			"arcfour256", "arcfour128", "arcfour",
++			"aes128-cbc",
++			"3des-cbc",
++		}
++		sshConfig.KeyExchanges = []string{
++			"curve25519-sha256@libssh.org",
++			"ecdh-sha2-nistp256", "ecdh-sha2-nistp384", "ecdh-sha2-nistp521",
++			"diffie-hellman-group1-sha1", "diffie-hellman-group14-sha1",
++			"diffie-hellman-group-exchange-sha1", "diffie-hellman-group-exchange-sha256",
++		}
++	}
++	open := func(ctx context.Context, name string, root string, config configmap.Mapper,
++		values *rcloneOptions) (fs.Fs, error) {
++		options := new(rclone_sftp.Options)
++		if err := configstruct.Set(config, options); err != nil {
++			return nil, err
++		}
++		// Among the options of the storage these would be hidden in its errors, even a user
++		// name of one letter in the middle of a word
++		options.Host, options.Port, options.User = server, strconv.Itoa(port), username
++		// The native storage ran no commands on the server and didn't set the times
++		options.ShellType, options.DisableHashCheck, options.SetModTime = "none", true, false
++		// rclone looks for a file of the last name of a relative root next to the target of the
++		// root, which is another place if the root is a symlink. A slash stops that
++		if root != "" && !path.IsAbs(root) && !strings.HasSuffix(root, "/") {
++			root += "/"
++		}
++		// Without NewFs the option connections must stay 0: rclone would panic
++		return rclone_sftp.NewFsWithConnection(ctx, new(rclone_sftp.Fs), name, root, config,
++			options, sshConfig)
++	}
++	return &rcloneLocation{
++		backend: "sftp",
++		// The native storage cleaned the path of every file
++		root:           encoder.EncodeRaw.ToStandardPath(path.Clean(directory)),
++		options:        configmap.Simple{"encoding": "Raw"},
++		open:           open,
++		isConsistent:   true,
++		readLevels:     []int{2, 3},
++		writeLevel:     2,
++		isFastWhenFlat: true,
++		isChecked:      true,
++	}
++}
 diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage.go
---- a/src/duplicacy_rclonestorage.go	2026-12-31 19:38:37.196686661 +0000
-+++ b/src/duplicacy_rclonestorage.go	2026-12-31 22:14:01.532822476 +0000
-@@ -7,26 +7,40 @@
+--- a/src/duplicacy_rclonestorage.go	2027-01-01 08:20:22.096775602 +0000
++++ b/src/duplicacy_rclonestorage.go	2027-01-01 16:07:52.420279943 +0000
+@@ -7,26 +7,41 @@
  import (
  	"bytes"
  	"context"
@@ -3824,6 +5509,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +	"sync/atomic"
  	"time"
  
++	"github.com/pkg/sftp"
  	"github.com/rclone/rclone/fs"
  	"github.com/rclone/rclone/fs/config/configmap"
 +	"github.com/rclone/rclone/fs/fserrors"
@@ -3850,7 +5536,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  // RcloneStorage is a storage on a file system of an rclone backend. It never touches the global state
  // of rclone: the logger, the signal handlers and the accounting belong to the program. The texts of its
  // errors don't show the values of the options.
-@@ -42,6 +56,22 @@
+@@ -42,6 +57,25 @@
  	// chunk. The callers see 'chunks/<id>.fsl' in either case. Set it before the storage is used.
  	FossilDirectory bool
  
@@ -3867,13 +5553,16 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +	// missingBucketIsError makes ListFiles return the error of a missing bucket or container. The
 +	// services with buckets have no directories, so it can't be a missing directory.
 +	missingBucketIsError bool
++	// isFastWhenFlat makes IsFastListing true without ListR while the chunks are at most one
++	// directory deep.
++	isFastWhenFlat bool
 +	// move, unless nil, renames a file instead of the backend.
 +	move func(from string, to string) error
 +
  	fs              fs.Fs
  	options         *rcloneOptions
  	ctx             context.Context
-@@ -61,6 +91,11 @@
+@@ -61,6 +95,11 @@
  	return "", false
  }
  
@@ -3885,7 +5574,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  // CreateRcloneStorage opens root on the rclone backend named backend, which must be registered in the
  // process. The options of the backend are the given options over its defaults, which neither the rclone
  // config file nor the RCLONE_* environment variables change. The global configuration of rclone that
-@@ -77,6 +112,13 @@
+@@ -77,6 +116,13 @@
  func createRcloneStorage(storageName string, backend string, root string,
  	options configmap.Simple, threads int,
  	tokenSource *rcloneTokenSource) (storage *RcloneStorage, err error) {
@@ -3899,7 +5588,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  	var ctx context.Context
  	fsName := ""
  	if RcloneContextFunction != nil {
-@@ -116,7 +158,12 @@
+@@ -116,7 +162,12 @@
  	config.AddSetter(values)
  	config.AddGetter(rcloneDefaults(info.Options), configmap.PriorityDefault)
  	// A root that is a file gives a file system of its parent together with fs.ErrorIsFile
@@ -3913,7 +5602,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  	if err != nil {
  		return nil, values.mask(fmt.Errorf("Failed to open the rclone storage %s at %s: %w", backend, root, err))
  	}
-@@ -157,7 +204,8 @@
+@@ -157,7 +208,8 @@
  
  // ListFiles return the list of files and subdirectories under 'dir', one level deep. Subdirectories
  // end with '/' and have the size 0, 'snapshots' gives only subdirectories and 'snapshots/<id>' only
@@ -3923,7 +5612,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  func (storage *RcloneStorage) ListFiles(threadIndex int, dir string) (files []string, sizes []int64, err error) {
  	defer func() { err = storage.options.mask(err) }()
  	dir = strings.TrimSuffix(dir, "/")
-@@ -203,7 +251,7 @@
+@@ -203,7 +255,7 @@
  // list returns the entries of the directory of the file system as ListFiles does.
  func (storage *RcloneStorage) list(dir string) (files []string, sizes []int64, err error) {
  	entries, err := storage.fs.List(storage.ctx, dir)
@@ -3932,7 +5621,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  		return nil, nil, nil
  	}
  	if err != nil {
-@@ -243,10 +291,14 @@
+@@ -243,10 +295,14 @@
  // DeleteFile deletes the file or the empty directory at 'filePath'. A missing one is not an error.
  func (storage *RcloneStorage) DeleteFile(threadIndex int, filePath string) (err error) {
  	defer func() { err = storage.options.mask(err) }()
@@ -3951,7 +5640,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  		err = storage.fs.Rmdir(storage.ctx, filePath)
  	}
  	if err != nil && !isRcloneNotFound(err) {
-@@ -263,7 +315,12 @@
+@@ -263,7 +319,12 @@
  	if path.Clean(storage.convertFilePath(from)) == path.Clean(storage.convertFilePath(to)) {
  		return nil
  	}
@@ -3965,10 +5654,14 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  		return fmt.Errorf("Failed to move the file %s to %s: %w", from, to, err)
  	}
  	return nil
-@@ -322,25 +379,93 @@
+@@ -322,25 +383,103 @@
  func (storage *RcloneStorage) GetFileInfo(threadIndex int, filePath string) (exist bool, isDir bool, size int64, err error) {
  	defer func() { err = storage.options.mask(err) }()
  	file, err := storage.fs.NewObject(storage.ctx, storage.convertFilePath(filePath))
++	// The native SFTP storage reconnected, and nothing above repeats a check
++	if errors.Is(err, sftp.ErrSSHFxConnectionLost) && !IsCancelRequested() {
++		file, err = storage.fs.NewObject(storage.ctx, storage.convertFilePath(filePath))
++	}
 +	if errors.Is(err, fs.ErrorObjectNotFound) && storage.downloadFs != nil && filePath == "config" {
 +		exist, size, err = storage.findConfig()
 +		if err != nil {
@@ -4051,8 +5744,15 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +
  // DownloadFile reads the file at 'filePath' into the chunk.
  func (storage *RcloneStorage) DownloadFile(threadIndex int, filePath string, chunk *Chunk) (err error) {
- 	defer func() { err = storage.options.mask(err) }()
+-	defer func() { err = storage.options.mask(err) }()
 -	file, err := storage.fs.NewObject(storage.ctx, storage.convertFilePath(filePath))
++	defer func() {
++		// The chunk operator tries a download again only after io.ErrUnexpectedEOF
++		if errors.Is(err, sftp.ErrSSHFxConnectionLost) && !IsCancelRequested() {
++			err = fmt.Errorf("%w: %w", err, io.ErrUnexpectedEOF)
++		}
++		err = storage.options.mask(err)
++	}()
 +	file, reader, err := storage.open(filePath)
  	if err != nil {
 -		return fmt.Errorf("Failed to find the file %s: %w", filePath, err)
@@ -4063,7 +5763,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  }
  
  // read copies the content of the file to the writer within the download rate limit.
-@@ -349,6 +474,11 @@
+@@ -349,6 +488,11 @@
  	if err != nil {
  		return fmt.Errorf("Failed to open the file %s: %w", file.Remote(), err)
  	}
@@ -4075,7 +5775,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  	if _, err = RateLimitedCopy(writer, reader, storage.DownloadRateLimit/storage.numberOfThreads); err != nil {
  		reader.Close()
  		return fmt.Errorf("Failed to read the file %s: %w", file.Remote(), err)
-@@ -363,35 +493,54 @@
+@@ -363,35 +507,54 @@
  // UploadFile writes 'content' to the file at 'filePath' and replaces an existing file. A backend like
  // local or sftp shows a file while it is being written, so there the content goes to a temporary file
  // that is moved to 'filePath': an interrupted upload would otherwise leave an incomplete chunk that later
@@ -4114,7 +5814,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +			// is next to the chunk, since every file in the directory of the fossils is listed as a fossil
 +			uploadPath = filePath + "." + string(suffix) + ".tmp"
 +		}
-+		if file, err = storage.put(uploadPath, content); err == nil {
++		if file, err = storage.putWithDirectory(uploadPath, content); err == nil {
 +			break
 +		}
 +		if isPartial {
@@ -4148,26 +5848,58 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  	}
  	if err != nil {
  		return fmt.Errorf("Failed to upload the file %s: %w", filePath, err)
-@@ -399,6 +548,14 @@
+@@ -399,6 +562,45 @@
  	return nil
  }
  
-+// isRcloneTemporary tells whether an upload is worth another attempt: rclone itself would repeat it, or
-+// S3 has received other content than was sent, which the native storage retried too.
++// isRcloneTemporary tells whether an upload is worth another attempt: rclone itself would repeat it, the
++// SSH connection has been lost, or S3 has received other content than was sent. The native storages
++// retried the last two as well.
 +func isRcloneTemporary(err error) bool {
 +	// A presigned upload of rclone has the code only in the text of its error
 +	return !errors.Is(err, context.Canceled) && (fserrors.IsRetryError(err) || fserrors.ShouldRetry(err) ||
++		errors.Is(err, sftp.ErrSSHFxConnectionLost) ||
 +		strings.Contains(err.Error(), "XAmzContentSHA256Mismatch"))
++}
++
++// isRcloneMkdirRefused tells whether an SFTP server has refused to make a directory. SFTP has no
++// status for an existing one, and a refused write differs only in the text of rclone.
++func isRcloneMkdirRefused(err error) bool {
++	var status *sftp.StatusError
++	return errors.As(err, &status) && status.FxCode() == sftp.ErrSSHFxFailure &&
++		strings.Contains(err.Error(), "mkdir \"")
++}
++
++// putWithDirectory is put that tries again at once if another client has made a directory of the
++// file between the check and the creation of it by rclone.
++func (storage *RcloneStorage) putWithDirectory(filePath string,
++	content []byte) (file fs.Object, err error) {
++	file, err = storage.put(filePath, content)
++	// Each level of the directories can be lost to another client only once
++	for level := strings.Count(filePath, "/"); level > 0; level-- {
++		if err == nil || !isRcloneMkdirRefused(err) || IsCancelRequested() {
++			break
++		}
++		// Mkdir succeeds if the directory is there by now
++		if mkdirErr := storage.fs.Mkdir(storage.ctx, path.Dir(filePath)); mkdirErr == nil {
++			file, err = storage.put(filePath, content)
++		} else if strings.HasSuffix(err.Error(), mkdirErr.Error()) {
++			// The same directory is refused again, so it isn't there
++			break
++		}
++	}
++	return file, err
 +}
 +
  // put writes the content to the file within the upload rate limit.
  func (storage *RcloneStorage) put(filePath string, content []byte) (file fs.Object, err error) {
  	var reader io.Reader = bytes.NewReader(content)
-@@ -407,7 +564,15 @@
+@@ -407,8 +609,21 @@
  		// doesn't get it
  		reader = struct{ io.Reader }{CreateRateLimitedReader(content, rate)}
  	}
 -	info := object.NewStaticObjectInfo(filePath, time.Now(), int64(len(content)), true, nil, nil)
+-	return storage.fs.Put(storage.ctx, reader, info)
 +	var hashes map[hash.Type]string
 +	// A backend with partial uploads, like sftp, needs no hash for a write and may run commands on the
 +	// server to know its hashes
@@ -4177,12 +5909,33 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +		hashes = map[hash.Type]string{hash.MD5: hex.EncodeToString(sum[:])}
 +	}
 +	info := object.NewStaticObjectInfo(filePath, time.Now(), int64(len(content)), true, hashes, nil)
- 	return storage.fs.Put(storage.ctx, reader, info)
++	file, err = storage.fs.Put(storage.ctx, reader, info)
++	// pkg/sftp loses the refusal of the last packet, so a truncated file looks uploaded
++	if err == nil && storage.fs.Features().PartialUploads && file.Size() != int64(len(content)) {
++		return nil, fmt.Errorf("the file has %d bytes of %d after the upload", file.Size(), len(content))
++	}
++	return file, err
  }
  
+ // If a local snapshot cache is needed for the storage to avoid downloading/uploading chunks too often when
+@@ -421,8 +636,12 @@
+ // If the storage can guarantee strong consistency.
+ func (storage *RcloneStorage) IsStrongConsistent() bool { return storage.StrongConsistent }
+ 
+-// If the storage supports fast listing of files names: the backend has ListR.
+-func (storage *RcloneStorage) IsFastListing() bool { return storage.fs.Features().ListR != nil }
++// If the storage supports fast listing of files names: the backend has ListR, or the scheme has few
++// directories to list.
++func (storage *RcloneStorage) IsFastListing() bool {
++	return storage.fs.Features().ListR != nil ||
++		storage.isFastWhenFlat && slices.Max(storage.readLevels) <= 1
++}
+ 
+ // EnableTestMode does nothing: the storage has no retries or client of its own to test.
+ func (storage *RcloneStorage) EnableTestMode() {}
 diff -ruN -x .git a/src/duplicacy_rcloneswift.go b/src/duplicacy_rcloneswift.go
 --- a/src/duplicacy_rcloneswift.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_rcloneswift.go	2027-01-01 05:14:02.202557127 +0000
++++ b/src/duplicacy_rcloneswift.go	2027-01-01 08:20:22.128776452 +0000
 @@ -0,0 +1,333 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
@@ -4518,7 +6271,7 @@ diff -ruN -x .git a/src/duplicacy_rcloneswift.go b/src/duplicacy_rcloneswift.go
 +	return err
 +}
 diff -ruN -x .git a/src/duplicacy_s3cstorage.go b/src/duplicacy_s3cstorage.go
---- a/src/duplicacy_s3cstorage.go	2026-12-31 19:38:36.784676290 +0000
+--- a/src/duplicacy_s3cstorage.go	2027-01-01 08:20:21.812768056 +0000
 +++ b/src/duplicacy_s3cstorage.go	1970-01-01 00:00:00.000000000 +0000
 @@ -1,196 +0,0 @@
 -// Copyright (c) Acrosync LLC. All rights reserved.
@@ -4718,7 +6471,7 @@ diff -ruN -x .git a/src/duplicacy_s3cstorage.go b/src/duplicacy_s3cstorage.go
 -// Enable the test mode.
 -func (storage *S3CStorage) EnableTestMode() {}
 diff -ruN -x .git a/src/duplicacy_s3storage.go b/src/duplicacy_s3storage.go
---- a/src/duplicacy_s3storage.go	2026-12-31 19:38:36.784676290 +0000
+--- a/src/duplicacy_s3storage.go	2027-01-01 08:20:21.812768056 +0000
 +++ b/src/duplicacy_s3storage.go	1970-01-01 00:00:00.000000000 +0000
 @@ -1,256 +0,0 @@
 -// Copyright (c) Acrosync LLC. All rights reserved.
@@ -4978,7 +6731,7 @@ diff -ruN -x .git a/src/duplicacy_s3storage.go b/src/duplicacy_s3storage.go
 -// Enable the test mode.
 -func (storage *S3Storage) EnableTestMode() {}
 diff -ruN -x .git a/src/duplicacy_sambastorage.go b/src/duplicacy_sambastorage.go
---- a/src/duplicacy_sambastorage.go	2026-12-31 19:38:37.168685956 +0000
+--- a/src/duplicacy_sambastorage.go	2027-01-01 08:20:22.068774858 +0000
 +++ b/src/duplicacy_sambastorage.go	1970-01-01 00:00:00.000000000 +0000
 @@ -1,253 +0,0 @@
 -// Copyright (c) Acrosync LLC. All rights reserved.
@@ -5234,9 +6987,375 @@ diff -ruN -x .git a/src/duplicacy_sambastorage.go b/src/duplicacy_sambastorage.g
 -
 -// Enable the test mode.
 -func (storage *SambaStorage) EnableTestMode() {}
+diff -ruN -x .git a/src/duplicacy_sftpstorage.go b/src/duplicacy_sftpstorage.go
+--- a/src/duplicacy_sftpstorage.go	2027-01-01 08:20:22.068774858 +0000
++++ b/src/duplicacy_sftpstorage.go	1970-01-01 00:00:00.000000000 +0000
+@@ -1,362 +0,0 @@
+-// Copyright (c) Acrosync LLC. All rights reserved.
+-// Free for personal use and commercial trial
+-// Commercial use requires per-user licenses available from https://duplicacy.com
+-
+-package duplicacy
+-
+-import (
+-	"fmt"
+-	"io"
+-	"math/rand"
+-	"net"
+-	"os"
+-	"path"
+-	"runtime"
+-	"strings"
+-	"time"
+-	"sync"
+-
+-	"github.com/pkg/sftp"
+-	"golang.org/x/crypto/ssh"
+-)
+-
+-type SFTPStorage struct {
+-	StorageBase
+-
+-	client          *sftp.Client
+-	clientLock      sync.Mutex
+-	minimumNesting  int // The minimum level of directories to dive into before searching for the chunk file.
+-	storageDir      string
+-	numberOfThreads int
+-	numberOfTries   int
+-	serverAddress   string
+-	sftpConfig      *ssh.ClientConfig
+-}
+-
+-func CreateSFTPStorageWithPassword(server string, port int, username string, storageDir string,
+-	minimumNesting int, password string, threads int) (storage *SFTPStorage, err error) {
+-
+-	authMethods := []ssh.AuthMethod{ssh.Password(password)}
+-
+-	hostKeyCallback := func(hostname string, remote net.Addr,
+-		key ssh.PublicKey) error {
+-		return nil
+-	}
+-
+-	return CreateSFTPStorage(false, server, port, username, storageDir, minimumNesting, authMethods, hostKeyCallback, threads)
+-}
+-
+-func CreateSFTPStorage(compatibilityMode bool, server string, port int, username string, storageDir string, minimumNesting int,
+-	authMethods []ssh.AuthMethod,
+-	hostKeyCallback func(hostname string, remote net.Addr,
+-		key ssh.PublicKey) error, threads int) (storage *SFTPStorage, err error) {
+-
+-	sftpConfig := &ssh.ClientConfig{
+-		User:            username,
+-		Auth:            authMethods,
+-		HostKeyCallback: hostKeyCallback,
+-	}
+-
+-	if compatibilityMode {
+-		sftpConfig.Ciphers = []string{
+-			"aes128-ctr", "aes192-ctr", "aes256-ctr",
+-			"aes128-gcm@openssh.com",
+-			"chacha20-poly1305@openssh.com",
+-			"arcfour256", "arcfour128", "arcfour",
+-			"aes128-cbc",
+-			"3des-cbc",
+-		}
+-		sftpConfig.KeyExchanges = [] string {
+-			"curve25519-sha256@libssh.org",
+-			"ecdh-sha2-nistp256", "ecdh-sha2-nistp384", "ecdh-sha2-nistp521",
+-			"diffie-hellman-group1-sha1", "diffie-hellman-group14-sha1",
+-			"diffie-hellman-group-exchange-sha1", "diffie-hellman-group-exchange-sha256",
+-		}
+-	}
+-
+-	serverAddress := fmt.Sprintf("%s:%d", server, port)
+-	connection, err := ssh.Dial("tcp", serverAddress, sftpConfig)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	client, err := sftp.NewClient(connection)
+-	if err != nil {
+-		connection.Close()
+-		return nil, err
+-	}
+-
+-	for storageDir[len(storageDir)-1] == '/' {
+-		storageDir = storageDir[:len(storageDir)-1]
+-	}
+-
+-	fileInfo, err := client.Stat(storageDir)
+-	if err != nil {
+-		return nil, fmt.Errorf("Can't access the storage path %s: %w", storageDir, err)
+-	}
+-
+-	if !fileInfo.IsDir() {
+-		return nil, fmt.Errorf("The storage path %s is not a directory", storageDir)
+-	}
+-
+-	storage = &SFTPStorage{
+-		client:          client,
+-		storageDir:      storageDir,
+-		minimumNesting:  minimumNesting,
+-		numberOfThreads: threads,
+-		numberOfTries:   8,
+-		serverAddress:   serverAddress,
+-		sftpConfig:      sftpConfig,
+-	}
+-
+-	// Random number fo generating the temporary chunk file suffix.
+-	rand.Seed(time.Now().UnixNano())
+-
+-	runtime.SetFinalizer(storage, CloseSFTPStorage)
+-
+-	storage.DerivedStorage = storage
+-	storage.SetDefaultNestingLevels([]int{2, 3}, 2)
+-	return storage, nil
+-}
+-
+-func CloseSFTPStorage(storage *SFTPStorage) {
+-	if storage.client != nil {
+-		storage.client.Close()
+-		storage.client = nil
+-	}
+-}
+-
+-func (storage *SFTPStorage) getSFTPClient() *sftp.Client {
+-	storage.clientLock.Lock()
+-	defer storage.clientLock.Unlock()
+-	return storage.client
+-}
+-
+-func (storage *SFTPStorage) retry(f func () error) error {
+-	delay := time.Second
+-	for i := 0;; i++ {
+-		err := f()
+-		if err != nil && strings.Contains(err.Error(), "EOF") && i < storage.numberOfTries {
+-			LOG_WARN("SFTP_RETRY", "Encountered an error (%v); retry after %d second(s)", err, delay/time.Second)
+-			time.Sleep(delay)
+-			delay *= 2
+-
+-			storage.clientLock.Lock()
+-			connection, err := ssh.Dial("tcp", storage.serverAddress, storage.sftpConfig)
+-			if err != nil {
+-				LOG_WARN("SFTP_RECONNECT", "Failed to connect to %s: %v; retrying", storage.serverAddress, err)
+-				storage.clientLock.Unlock()
+-				continue
+-			}
+-
+-			client, err := sftp.NewClient(connection)
+-			if err != nil {
+-				LOG_WARN("SFTP_RECONNECT", "Failed to create a new SFTP client to %s: %v; retrying", storage.serverAddress, err)
+-				connection.Close()
+-				storage.clientLock.Unlock()
+-				continue
+-			}
+-			storage.client = client
+-			storage.clientLock.Unlock()
+-			continue
+-		}
+-		return err
+-	}
+-}
+-// ListFiles return the list of files and subdirectories under 'file' (non-recursively)
+-func (storage *SFTPStorage) ListFiles(threadIndex int, dirPath string) (files []string, sizes []int64, err error) {
+-
+-	var entries []os.FileInfo
+-	err = storage.retry(func() error {
+-		entries, err = storage.getSFTPClient().ReadDir(path.Join(storage.storageDir, dirPath))
+-		return err
+-	})
+-	if err != nil {
+-		return nil, nil, err
+-	}
+-
+-	for _, entry := range entries {
+-		name := entry.Name()
+-		if entry.IsDir() && name[len(name)-1] != '/' {
+-			name += "/"
+-		}
+-
+-		files = append(files, name)
+-		sizes = append(sizes, entry.Size())
+-	}
+-
+-	return files, sizes, nil
+-}
+-
+-// DeleteFile deletes the file or directory at 'filePath'.
+-func (storage *SFTPStorage) DeleteFile(threadIndex int, filePath string) (err error) {
+-	fullPath := path.Join(storage.storageDir, filePath)
+-	var fileInfo os.FileInfo
+-	err = storage.retry(func() error {
+-		fileInfo, err = storage.getSFTPClient().Stat(fullPath)
+-		return err
+-	})
+-	if err != nil {
+-		if os.IsNotExist(err) {
+-			LOG_TRACE("SFTP_STORAGE", "File %s has disappeared before deletion", filePath)
+-			return nil
+-		}
+-		return err
+-	}
+-	if fileInfo == nil {
+-		return nil
+-	}
+-	return storage.retry(func() error { return storage.getSFTPClient().Remove(path.Join(storage.storageDir, filePath)) })
+-}
+-
+-// MoveFile renames the file.
+-func (storage *SFTPStorage) MoveFile(threadIndex int, from string, to string) (err error) {
+-	toPath := path.Join(storage.storageDir, to)
+-	var fileInfo os.FileInfo
+-	err = storage.retry(func() error {
+-		fileInfo, err = storage.getSFTPClient().Stat(toPath)
+-		return err
+-	})
+-	if fileInfo != nil {
+-		return fmt.Errorf("The destination file %s already exists", toPath)
+-	}
+-	err = storage.retry(func() error { return storage.getSFTPClient().Rename(path.Join(storage.storageDir, from),
+-		path.Join(storage.storageDir, to)) })
+-	return err
+-}
+-
+-// CreateDirectory creates a new directory.
+-func (storage *SFTPStorage) CreateDirectory(threadIndex int, dirPath string) (err error) {
+-	fullPath := path.Join(storage.storageDir, dirPath)
+-	var fileInfo os.FileInfo
+-	err = storage.retry(func() error {
+-		fileInfo, err = storage.getSFTPClient().Stat(fullPath)
+-		return err
+-	})
+-	if fileInfo != nil && fileInfo.IsDir() {
+-		return nil
+-	}
+-	return storage.retry(func() error { return storage.getSFTPClient().Mkdir(path.Join(storage.storageDir, dirPath)) })
+-}
+-
+-// GetFileInfo returns the information about the file or directory at 'filePath'.
+-func (storage *SFTPStorage) GetFileInfo(threadIndex int, filePath string) (exist bool, isDir bool, size int64, err error) {
+-	var fileInfo os.FileInfo
+-	err = storage.retry(func() error {
+-		fileInfo, err = storage.getSFTPClient().Stat(path.Join(storage.storageDir, filePath))
+-		return err
+-	})
+-
+-	if err != nil {
+-		if os.IsNotExist(err) {
+-			return false, false, 0, nil
+-		} else {
+-			return false, false, 0, err
+-		}
+-	}
+-
+-	if fileInfo == nil {
+-		return false, false, 0, nil
+-	}
+-
+-	return true, fileInfo.IsDir(), fileInfo.Size(), nil
+-}
+-
+-// DownloadFile reads the file at 'filePath' into the chunk.
+-func (storage *SFTPStorage) DownloadFile(threadIndex int, filePath string, chunk *Chunk) (err error) {
+-	return storage.retry(func() error {
+-		file, err := storage.getSFTPClient().Open(path.Join(storage.storageDir, filePath))
+-
+-		if err != nil {
+-			return err
+-		}
+-
+-		defer file.Close()
+-		if _, err = RateLimitedCopy(chunk, file, storage.DownloadRateLimit/storage.numberOfThreads); err != nil {
+-			return err
+-		}
+-		return nil
+-	})
+-}
+-
+-// UploadFile writes 'content' to the file at 'filePath'.
+-func (storage *SFTPStorage) UploadFile(threadIndex int, filePath string, content []byte) (err error) {
+-
+-	fullPath := path.Join(storage.storageDir, filePath)
+-
+-	dirs := strings.Split(filePath, "/")
+-	fullDir := path.Dir(fullPath)
+-	return storage.retry(func() error {
+-
+-		if len(dirs) > 1 {
+-			_, err := storage.getSFTPClient().Stat(fullDir)
+-			if os.IsNotExist(err) {
+-				for i := range dirs[1 : len(dirs)-1] {
+-					subDir := path.Join(storage.storageDir, path.Join(dirs[0:i+2]...))
+-					// We don't check the error; just keep going blindly
+-					storage.getSFTPClient().Mkdir(subDir)
+-				}
+-			}
+-		}
+-
+-		letters := "abcdefghijklmnopqrstuvwxyz"
+-		suffix := make([]byte, 8)
+-		for i := range suffix {
+-			suffix[i] = letters[rand.Intn(len(letters))]
+-		}
+-
+-		temporaryFile := fullPath + "." + string(suffix) + ".tmp"
+-
+-		file, err := storage.getSFTPClient().OpenFile(temporaryFile, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+-		if err != nil {
+-			return err
+-		}
+-
+-		reader := CreateRateLimitedReader(content, storage.UploadRateLimit/storage.numberOfThreads)
+-		_, err = io.Copy(file, reader)
+-		if err != nil {
+-			file.Close()
+-			return err
+-		}
+-
+-		err = file.Close()
+-		if err != nil {
+-			return err
+-		}
+-
+-		err = storage.getSFTPClient().Rename(temporaryFile, fullPath)
+-		if err != nil {
+-			if _, err = storage.getSFTPClient().Stat(fullPath); err == nil {
+-				storage.getSFTPClient().Remove(temporaryFile)
+-				return nil
+-			} else {
+-				return fmt.Errorf("Uploaded file but failed to store it at %s: %v", fullPath, err)
+-			}
+-		}
+-
+-		return nil
+-	})
+-}
+-
+-// If a local snapshot cache is needed for the storage to avoid downloading/uploading chunks too often when
+-// managing snapshots.
+-func (storage *SFTPStorage) IsCacheNeeded() bool { return true }
+-
+-// If the 'MoveFile' method is implemented.
+-func (storage *SFTPStorage) IsMoveFileImplemented() bool { return true }
+-
+-// If the storage can guarantee strong consistency.
+-func (storage *SFTPStorage) IsStrongConsistent() bool { return true }
+-
+-// If the storage supports fast listing of files names.
+-func (storage *SFTPStorage) IsFastListing() bool {
+-	for _, level := range storage.readLevels {
+-		if level > 1 {
+-			return false
+-		}
+-	}
+-	return true
+-}
+-
+-// Enable the test mode.
+-func (storage *SFTPStorage) EnableTestMode() {}
 diff -ruN -x .git a/src/duplicacy_storage.go b/src/duplicacy_storage.go
---- a/src/duplicacy_storage.go	2026-12-31 19:38:37.208686963 +0000
-+++ b/src/duplicacy_storage.go	2026-12-31 22:14:01.532822476 +0000
+--- a/src/duplicacy_storage.go	2027-01-01 08:20:22.100775708 +0000
++++ b/src/duplicacy_storage.go	2027-01-01 17:19:03.481614645 +0000
 @@ -412,6 +412,13 @@
  		return rcloneStorage
  	}
@@ -5251,7 +7370,97 @@ diff -ruN -x .git a/src/duplicacy_storage.go b/src/duplicacy_storage.go
  	// Added \! to matched[2] because OneDrive drive ids contain ! (e.g. "b!xxx")
  	urlRegex := regexp.MustCompile(`^([\w-]+)://([\w\-@\.\!]+@)?([^/]+)(/(.+))?`)
  
-@@ -586,77 +593,39 @@
+@@ -443,21 +450,21 @@
+ 
+ 		// If ssh_key_file is set, skip password-based login
+ 		keyFile := GetPasswordFromPreference(preference, "ssh_key_file")
+-		passphrase := ""
++		login := &sftpLogin{preference: preference, resetPassword: resetPassword, values: map[string]string{}}
+ 
+-		password := ""
+ 		passwordCallback := func() (string, error) {
+ 			LOG_DEBUG("SSH_PASSWORD", "Attempting password login")
+-			password = GetPassword(preference, "ssh_password", "Enter SSH password:", false, resetPassword)
+-			return password, nil
++			login.use("password")
++			return login.getPassword("ssh_password", "Enter SSH password:", false), nil
+ 		}
+ 
+ 		keyboardInteractive := func(user, instruction string, questions []string, echos []bool) (answers []string,
+ 			err error) {
++			// A server may complete this method without a question
++			login.use("keyboard-interactive")
+ 			if len(questions) == 1 {
+ 				LOG_DEBUG("SSH_INTERACTIVE", "Attempting keyboard interactive login")
+-				password = GetPassword(preference, "ssh_password", "Enter SSH password:", false, resetPassword)
+-				answers = []string{password}
++				answers = []string{login.getPassword("ssh_password", "Enter SSH password:", false)}
+ 				return answers, nil
+ 			} else {
+ 				return nil, nil
+@@ -466,6 +473,7 @@
+ 
+ 		publicKeysCallback := func() ([]ssh.Signer, error) {
+ 			LOG_DEBUG("SSH_PUBLICKEY", "Attempting public key authentication")
++			login.use("publickey")
+ 
+ 			signers := []ssh.Signer{}
+ 
+@@ -485,8 +493,7 @@
+ 				}
+ 			}
+ 
+-			keyFile = GetPassword(preference, "ssh_key_file", "Enter the path of the private key file:",
+-				true, resetPassword)
++			keyFile := login.getPassword("ssh_key_file", "Enter the path of the private key file:", true)
+ 
+ 			var keySigner ssh.Signer
+ 			var err error
+@@ -503,7 +510,7 @@
+ 					if err != nil {
+ 						if _, ok := err.(*ssh.PassphraseMissingError); ok {
+ 							LOG_TRACE("SSH_PUBLICKEY", "The private key file is encrypted")
+-							passphrase = GetPassword(preference, "ssh_passphrase", "Enter the passphrase to decrypt the private key file:", false, resetPassword)
++							passphrase := login.getPassword("ssh_passphrase", "Enter the passphrase to decrypt the private key file:", false)
+ 							if len(passphrase) == 0 {
+ 								LOG_INFO("SSH_PUBLICKEY", "No passphrase to descrypt the private key file %s", keyFile)
+ 							} else {
+@@ -556,25 +563,26 @@
+ 		}
+ 
+ 		passwordAuthMethods := []ssh.AuthMethod{
+-			ssh.PasswordCallback(passwordCallback),
+-			ssh.KeyboardInteractive(keyboardInteractive),
++			sftpAuthMethod{ssh.PasswordCallback(passwordCallback), "password"},
++			sftpAuthMethod{ssh.KeyboardInteractive(keyboardInteractive), "keyboard-interactive"},
+ 		}
+ 		keyFileAuthMethods := []ssh.AuthMethod{
+-			ssh.PublicKeysCallback(publicKeysCallback),
++			sftpAuthMethod{ssh.PublicKeysCallback(publicKeysCallback), "publickey"},
+ 		}
+ 		authMethods := sftpAuthMethods(preference, keyFile, passwordAuthMethods,
+ 			keyFileAuthMethods)
+ 
+-		hostKeyChecker := func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+-			return checkHostKey(hostname, remote, key)
+-		}
+-
+-		sftpStorage, err := CreateSFTPStorage(matched[1] == "sftpc", server, port, username, storageDir, 2, authMethods, hostKeyChecker, threads)
++		sftpStorage, err := openLocation(newSFTPLocation(server, port, username, storageDir, matched[1] == "sftpc",
++			authMethods, checkHostKeyLocked), nil)
+ 		if err != nil {
+ 			LOG_ERROR("STORAGE_CREATE", "Failed to load the SFTP storage at %s: %v", storageURL, err)
+ 			return nil
+ 		}
+ 
++		usedKeyFile, passphrase, password := login.finish(authMethods)
++		if keyFile == "" {
++			keyFile = usedKeyFile
++		}
+ 		if keyFile != "" {
+ 			SavePassword(preference, "ssh_key_file", keyFile)
+ 			if passphrase != "" {
+@@ -586,77 +594,39 @@
  		return sftpStorage
  	} else if matched[1] == "s3" || matched[1] == "s3c" || matched[1] == "minio" || matched[1] == "minios" {
  
@@ -5341,7 +7550,7 @@ diff -ruN -x .git a/src/duplicacy_storage.go b/src/duplicacy_storage.go
  		if err != nil {
  			LOG_ERROR("STORAGE_CREATE", "Failed to load the Wasabi storage at %s: %v", storageURL, err)
  			return nil
-@@ -665,7 +634,7 @@
+@@ -665,7 +635,7 @@
  		SavePassword(preference, "wasabi_key", key)
  		SavePassword(preference, "wasabi_secret", secret)
  
@@ -5350,7 +7559,7 @@ diff -ruN -x .git a/src/duplicacy_storage.go b/src/duplicacy_storage.go
  
  	} else if matched[1] == "dropbox" {
  		storageDir := matched[3] + matched[5]
-@@ -722,7 +691,7 @@
+@@ -722,7 +692,7 @@
  		prompt := fmt.Sprintf("Enter the Access Key for the Azure storage account %s:", account)
  		accessKey := GetPassword(preference, "azure_key", prompt, true, resetPassword)
  
@@ -5359,7 +7568,7 @@ diff -ruN -x .git a/src/duplicacy_storage.go b/src/duplicacy_storage.go
  		if err != nil {
  			LOG_ERROR("STORAGE_CREATE", "Failed to load the Azure storage at %s: %v", storageURL, err)
  			return nil
-@@ -745,7 +714,7 @@
+@@ -745,7 +715,7 @@
  		storageDir := matched[5]
  		prompt := fmt.Sprintf("Enter the path of the Google Cloud Storage token file (downloadable from https://duplicacy.com/gcs_start) or the service account credential file:")
  		tokenFile := GetPassword(preference, "gcs_token", prompt, true, resetPassword)
@@ -5368,7 +7577,7 @@ diff -ruN -x .git a/src/duplicacy_storage.go b/src/duplicacy_storage.go
  		if err != nil {
  			LOG_ERROR("STORAGE_CREATE", "Failed to load the Google Cloud Storage backend at %s: %v", storageURL, err)
  			return nil
-@@ -822,7 +791,7 @@
+@@ -822,7 +792,7 @@
  	} else if matched[1] == "swift" {
  		prompt := fmt.Sprintf("Enter the OpenStack Swift key:")
  		key := GetPassword(preference, "swift_key", prompt, true, resetPassword)
@@ -5377,7 +7586,7 @@ diff -ruN -x .git a/src/duplicacy_storage.go b/src/duplicacy_storage.go
  		if err != nil {
  			LOG_ERROR("STORAGE_CREATE", "Failed to load the OpenStack Swift storage at %s: %v", storageURL, err)
  			return nil
-@@ -879,7 +848,8 @@
+@@ -879,7 +849,8 @@
  		}
  		apiKey := GetPassword(preference, "storj_key", "Enter the API access key:", true, resetPassword)
  		passphrase := GetPassword(preference, "storj_passphrase", "Enter the passphrase:", true, resetPassword)
@@ -5387,7 +7596,7 @@ diff -ruN -x .git a/src/duplicacy_storage.go b/src/duplicacy_storage.go
  		if err != nil {
  			LOG_ERROR("STORAGE_CREATE", "Failed to load the Storj storage at %s: %v", storageURL, err)
  			return nil
-@@ -915,7 +885,8 @@
+@@ -915,7 +886,8 @@
  
  		prompt := fmt.Sprintf("Enter the SAMBA password:")
  		password := GetPassword(preference, "smb_password", prompt, true, resetPassword)
@@ -5398,9 +7607,17 @@ diff -ruN -x .git a/src/duplicacy_storage.go b/src/duplicacy_storage.go
  			LOG_ERROR("STORAGE_CREATE", "Failed to load the SAMBA storage at %s: %v", storageURL, err)
  			return nil
 diff -ruN -x .git a/src/duplicacy_storage_test.go b/src/duplicacy_storage_test.go
---- a/src/duplicacy_storage_test.go	2026-12-31 19:38:37.208686963 +0000
-+++ b/src/duplicacy_storage_test.go	2026-12-31 22:14:01.532822476 +0000
-@@ -32,6 +32,18 @@
+--- a/src/duplicacy_storage_test.go	2027-01-01 08:20:22.100775708 +0000
++++ b/src/duplicacy_storage_test.go	2027-01-01 10:20:32.341721456 +0000
+@@ -14,7 +14,6 @@
+ 	"os"
+ 	"path"
+ 	"runtime/debug"
+-	"strconv"
+ 	"strings"
+ 	"testing"
+ 	"time"
+@@ -32,6 +31,18 @@
  var testErasureCoding = flag.Bool("erasure-coding", false, "enable Erasure Coding")
  var testSeparateMetadata = flag.Bool("separate-metadata", false, "store metadata chunks under their own directory")
  
@@ -5419,10 +7636,14 @@ diff -ruN -x .git a/src/duplicacy_storage_test.go b/src/duplicacy_storage_test.g
  func loadStorage(localStoragePath string, threads int) (Storage, error) {
  
  	if *testStorageName == "" || *testStorageName == "file" {
-@@ -79,30 +91,22 @@
- 		storage, err := CreateSFTPStorageWithPassword(config["server"], port, config["username"], config["directory"], 2, config["password"], threads)
+@@ -75,34 +86,32 @@
  		storage.SetDefaultNestingLevels([]int{2, 3}, 2)
  		return storage, err
+ 	} else if *testStorageName == "sftp" {
+-		port, _ := strconv.Atoi(config["port"])
+-		storage, err := CreateSFTPStorageWithPassword(config["server"], port, config["username"], config["directory"], 2, config["password"], threads)
+-		storage.SetDefaultNestingLevels([]int{2, 3}, 2)
+-		return storage, err
 -	} else if *testStorageName == "s3" {
 -		storage, err := CreateS3Storage(config["region"], config["endpoint"], config["bucket"], config["directory"], config["access_key"], config["secret_key"], threads, true, false)
 -		storage.SetDefaultNestingLevels([]int{2, 3}, 2)
@@ -5441,10 +7662,16 @@ diff -ruN -x .git a/src/duplicacy_storage_test.go b/src/duplicacy_storage_test.g
 -		return storage, err
 -	} else if *testStorageName == "minio" {
 -		storage, err := CreateS3Storage(config["region"], config["endpoint"], config["bucket"], config["directory"], config["access_key"], config["secret_key"], threads, false, true)
--		storage.SetDefaultNestingLevels([]int{2, 3}, 2)
--		return storage, err
--	} else if *testStorageName == "minios" {
--		storage, err := CreateS3Storage(config["region"], config["endpoint"], config["bucket"], config["directory"], config["access_key"], config["secret_key"], threads, true, true)
++		if preferencePath == "" {
++			// The key of the server goes to known_hosts there
++			directory, err := os.MkdirTemp("", "duplicacy_sftp_test")
++			if err != nil {
++				return nil, err
++			}
++			SetDuplicacyPreferencePath(directory)
++		}
++		return loadSchemeStorage("sftp://"+config["username"]+"@"+config["server"]+":"+config["port"]+"/"+
++			config["directory"], map[string]string{"ssh_password": config["password"]}, threads)
 +	} else if scheme, found := testS3Schemes[*testStorageName]; found {
 +		endpoint := config["endpoint"]
 +		if endpoint == "" {
@@ -5461,11 +7688,15 @@ diff -ruN -x .git a/src/duplicacy_storage_test.go b/src/duplicacy_storage_test.g
 +		}}, false, threads).(*RcloneStorage)
  		storage.SetDefaultNestingLevels([]int{2, 3}, 2)
 -		return storage, err
+-	} else if *testStorageName == "minios" {
+-		storage, err := CreateS3Storage(config["region"], config["endpoint"], config["bucket"], config["directory"], config["access_key"], config["secret_key"], threads, true, true)
+-		storage.SetDefaultNestingLevels([]int{2, 3}, 2)
+-		return storage, err
 +		return storage, nil
  	} else if *testStorageName == "dropbox" {
  		storage, err := CreateDropboxStorage(config["token"], config["directory"], 1, threads)
  		storage.SetDefaultNestingLevels([]int{2, 3}, 2)
-@@ -111,22 +115,12 @@
+@@ -111,22 +120,12 @@
  		storage, err := CreateB2Storage(config["account"], config["key"], "", config["bucket"], config["directory"], threads)
  		storage.SetDefaultNestingLevels([]int{2, 3}, 2)
  		return storage, err
@@ -5493,7 +7724,7 @@ diff -ruN -x .git a/src/duplicacy_storage_test.go b/src/duplicacy_storage_test.g
  	} else if *testStorageName == "acd" {
  		storage, err := CreateACDStorage(config["token_file"], config["storage_path"], threads)
  		storage.SetDefaultNestingLevels([]int{2, 3}, 2)
-@@ -160,9 +154,7 @@
+@@ -160,9 +159,7 @@
  		storage.SetDefaultNestingLevels([]int{2, 3}, 2)
  		return storage, err
  	} else if *testStorageName == "memset" {
@@ -5504,7 +7735,7 @@ diff -ruN -x .git a/src/duplicacy_storage_test.go b/src/duplicacy_storage_test.g
  	} else if *testStorageName == "pcloud" || *testStorageName == "box" {
  		storage, err := CreateWebDAVStorage(config["host"], 0, config["username"], config["password"], config["storage_path"], false, threads)
  		if err != nil {
-@@ -178,27 +170,11 @@
+@@ -178,27 +175,11 @@
  		storage.SetDefaultNestingLevels([]int{2, 3}, 2)
  		return storage, err
  	} else if *testStorageName == "storj" {
@@ -5537,7 +7768,7 @@ diff -ruN -x .git a/src/duplicacy_storage_test.go b/src/duplicacy_storage_test.g
  
  	return nil, fmt.Errorf("Invalid storage named: %s", *testStorageName)
 diff -ruN -x .git a/src/duplicacy_storjstorage.go b/src/duplicacy_storjstorage.go
---- a/src/duplicacy_storjstorage.go	2026-12-31 19:38:37.168685956 +0000
+--- a/src/duplicacy_storjstorage.go	2027-01-01 08:20:22.068774858 +0000
 +++ b/src/duplicacy_storjstorage.go	1970-01-01 00:00:00.000000000 +0000
 @@ -1,184 +0,0 @@
 -// Copyright (c) Acrosync LLC. All rights reserved.
@@ -5726,7 +7957,7 @@ diff -ruN -x .git a/src/duplicacy_storjstorage.go b/src/duplicacy_storjstorage.g
 -func (storage *StorjStorage) EnableTestMode() {}
 \ No newline at end of file
 diff -ruN -x .git a/src/duplicacy_swiftstorage.go b/src/duplicacy_swiftstorage.go
---- a/src/duplicacy_swiftstorage.go	2026-12-31 19:38:37.092684043 +0000
+--- a/src/duplicacy_swiftstorage.go	2027-01-01 08:20:22.000773052 +0000
 +++ b/src/duplicacy_swiftstorage.go	1970-01-01 00:00:00.000000000 +0000
 @@ -1,272 +0,0 @@
 -// Copyright (c) Acrosync LLC. All rights reserved.
@@ -6002,7 +8233,7 @@ diff -ruN -x .git a/src/duplicacy_swiftstorage.go b/src/duplicacy_swiftstorage.g
 -func (storage *SwiftStorage) EnableTestMode() {
 -}
 diff -ruN -x .git a/src/duplicacy_wasabistorage.go b/src/duplicacy_wasabistorage.go
---- a/src/duplicacy_wasabistorage.go	2026-12-31 19:38:36.788676391 +0000
+--- a/src/duplicacy_wasabistorage.go	2027-01-01 08:20:21.820768268 +0000
 +++ b/src/duplicacy_wasabistorage.go	1970-01-01 00:00:00.000000000 +0000
 @@ -1,192 +0,0 @@
 -//
