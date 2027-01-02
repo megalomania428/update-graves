@@ -1,19 +1,27 @@
-# cspell:ignore gomod freebsd riscv ppc qemu aarch multiarch gilbertchen
+# cspell:ignore gomod freebsd riscv ppc qemu aarch multiarch gilbertchen rclone goproxy
+# cspell:ignore rustfs
 ---
 upstream:
   url: https://github.com/gilbertchen/duplicacy.git
   ref: c8530c4d0fd4b607fd3e0fd98db359f6d7a15a19
   version: 3.3.0
-  patch: 4
+  patch: 5
   patch_width: 3
 shared: [_shared/helpers/batches.sh, _shared/modzip/**]
 # The tests are split between the tests jobs by their measured time: tests runs the pack
 # p1 of ./src and the other Go and integration tests, tests-p2 the pack p2, the stress run
 # of a test of patch 002 and the arm64 checks under QEMU user mode.
 tests:
-  timeout: 10
+  timeout: 24
   patches: &patches [patches]
   downloads:
+    # The GOPROXY archive of the patched rclone module, which prepare puts in place of
+    # github.com/rclone/rclone; every job downloads it.
+    - &rclone
+      repo: megalomania428/update-graves
+      tag: rclone-v1.76.0p003
+      asset: rclone-1_76_0-p003-goproxy.txz
+      sha256: 05a1ecbbb681fb46bd1c45f8bbe99ae21a69e6627786555d3a5b5be44c53431f
     - repo: multiarch/qemu-user-static
       tag: v7.2.0-1
       asset: qemu-aarch64-static
@@ -22,6 +30,15 @@ tests:
       tag: v3.0.1
       asset: duplicacy_linux_arm64_3.0.1
       sha256: ba9ce79764a38e1db41ddffec9dfff19440ab4d1b93a4628eccc1c071f96347c
+    # The S3 server and the official CLI for the compatibility test of ./duplicacy
+    - repo: rustfs/rustfs
+      tag: 1.0.7
+      asset: rustfs-linux-x86_64-musl-v1.0.7.zip
+      sha256: c90a40ba8cdc1468c71029a4d65fdd13449720183d3a8e00bc61ab09fcd448a5
+    - repo: gilbertchen/duplicacy
+      tag: v3.3.1
+      asset: duplicacy_linux_x64_3.3.1
+      sha256: 3ab76827dded13cf935a1886216145e6316b74fbe981e4cb4b298db8fa01c117
   cache:
     paths: ["~/go/pkg/mod", "~/.cache/go-build"]
     key_files: ["scripts/**", "patches/**"]
@@ -32,7 +49,7 @@ tests:
     - bash scripts/build.sh others
   jobs:
     - name: p2
-      timeout: 10
+      timeout: 21
       steps:
         - bash scripts/build.sh prepare
         - bash scripts/build.sh test p2
@@ -42,32 +59,36 @@ tests:
 # job; gomod is separate, so a failed consumer check keeps the binaries published.
 targets:
   - name: bin-1
-    timeout: 10
+    timeout: 13
     patches: *patches
+    downloads: [*rclone]
     steps:
       - &prepare bash scripts/build.sh prepare
       - >-
         PLATFORMS_LIST='linux/amd64 linux/arm64 linux/386'
         bash scripts/build.sh bin
   - name: bin-2
-    timeout: 10
+    timeout: 13
     patches: *patches
+    downloads: [*rclone]
     steps:
       - *prepare
       - >-
         PLATFORMS_LIST='linux/arm linux/riscv64 linux/ppc64le'
         bash scripts/build.sh bin
   - name: bin-3
-    timeout: 10
+    timeout: 13
     patches: *patches
+    downloads: [*rclone]
     steps:
       - *prepare
       - >-
         PLATFORMS_LIST='darwin/amd64 darwin/arm64 windows/amd64'
         bash scripts/build.sh bin
   - name: bin-4
-    timeout: 10
+    timeout: 13
     patches: *patches
+    downloads: [*rclone]
     steps:
       - *prepare
       - >-
@@ -75,6 +96,7 @@ targets:
         bash scripts/build.sh bin
   - name: gomod
     patches: *patches
+    downloads: [*rclone]
     steps:
       - *prepare
       - bash scripts/build.sh gomod
