@@ -1,6 +1,6 @@
 diff -ruN -x .git a/ACKNOWLEDGEMENTS.md b/ACKNOWLEDGEMENTS.md
---- a/ACKNOWLEDGEMENTS.md	2027-01-01 18:30:44.001195357 +0000
-+++ b/ACKNOWLEDGEMENTS.md	2027-01-01 18:30:44.533209110 +0000
+--- a/ACKNOWLEDGEMENTS.md	2027-01-02 06:16:23.022886138 +0000
++++ b/ACKNOWLEDGEMENTS.md	2027-01-02 06:16:23.418895667 +0000
 @@ -7,8 +7,6 @@
  |https://github.com/bkaradzic/go-lz4        |  BSD-2-Clause |
  |https://github.com/Azure/azure-sdk-for-go  |  Apache-2.0 |
@@ -10,9 +10,28 @@ diff -ruN -x .git a/ACKNOWLEDGEMENTS.md b/ACKNOWLEDGEMENTS.md
  |https://github.com/howeyc/gopass           |  ISC |
  |https://github.com/tmc/keyring             |  ISC |
  |https://github.com/pcwizz/xattr            |  BSD-2-Clause |
+diff -ruN -x .git a/duplicacy/duplicacy_rclone.go b/duplicacy/duplicacy_rclone.go
+--- a/duplicacy/duplicacy_rclone.go	2027-01-02 06:16:23.378894704 +0000
++++ b/duplicacy/duplicacy_rclone.go	2027-01-02 08:32:31.702648472 +0000
+@@ -12,6 +12,7 @@
+ 	"github.com/rclone/rclone/fs"
+ 	"github.com/rclone/rclone/lib/atexit"
+ 
++	"github.com/gilbertchen/duplicacy/duplicacy/internal/rcloneconfig"
+ 	"github.com/gilbertchen/duplicacy/src"
+ )
+ 
+@@ -19,6 +20,7 @@
+ // signal handler of rclone, which would exit the process before the handler of main() saves the incomplete
+ // snapshot.
+ func init() {
++	rcloneconfig.Restore()
+ 	fs.SetLogger(rcloneLogHandler{})
+ 	atexit.IgnoreSignals()
+ 	duplicacy.RcloneOptionFunction = duplicacy.SaveRcloneToken
 diff -ruN -x .git a/duplicacy/duplicacy_rclone_unix_test.go b/duplicacy/duplicacy_rclone_unix_test.go
---- a/duplicacy/duplicacy_rclone_unix_test.go	2027-01-01 18:30:44.497208179 +0000
-+++ b/duplicacy/duplicacy_rclone_unix_test.go	2027-01-01 18:30:44.537209214 +0000
+--- a/duplicacy/duplicacy_rclone_unix_test.go	2027-01-02 06:16:23.378894704 +0000
++++ b/duplicacy/duplicacy_rclone_unix_test.go	2027-01-02 10:19:52.633124941 +0000
 @@ -9,8 +9,22 @@
  import (
  	"bytes"
@@ -63,7 +82,14 @@ diff -ruN -x .git a/duplicacy/duplicacy_rclone_unix_test.go b/duplicacy/duplicac
  	case "SIGINT", "SIGTERM":
  		number := syscall.SIGINT
  		if mode == "SIGTERM" {
-@@ -53,6 +75,301 @@
+@@ -49,10 +71,348 @@
+ 	case "writes":
+ 		config := fs.GetConfig(context.Background())
+ 		fmt.Printf("dry run %v, interactive %v\n", config.DryRun, config.Interactive)
++	case "config":
++		value, found := os.LookupEnv("RCLONE_CONFIG")
++		fmt.Printf("RCLONE_CONFIG %q %v\n", value, found)
+ 	}
  	os.Exit(0)
  }
  
@@ -362,11 +388,86 @@ diff -ruN -x .git a/duplicacy/duplicacy_rclone_unix_test.go b/duplicacy/duplicac
 +	run(isUpstreamCreator, "creator", "check", "-chunks")
 +}
 +
++// TestRcloneStandardError_Rclone checks in a child process that the CLI writes nothing to the standard error
++// at start, also without a home directory, and that it leaves RCLONE_CONFIG as the user has set it.
++func TestRcloneStandardError_Rclone(t *testing.T) {
++	tests := []struct {
++		name       string
++		mode       string
++		env        []string
++		wantOutput string
++	}{
++		{name: "help without a home directory", mode: "command", wantOutput: "VERSION:"},
++		{name: "help with a home directory", mode: "command", env: []string{"HOME=" + t.TempDir()},
++			wantOutput: "VERSION:"},
++		{name: "help with the variable", mode: "command", env: []string{"RCLONE_CONFIG=/missing/file"},
++			wantOutput: "VERSION:"},
++		{name: "variable not set", mode: "config", wantOutput: `RCLONE_CONFIG "" false`},
++		{name: "variable set", mode: "config", env: []string{"RCLONE_CONFIG=/missing/file"},
++			wantOutput: `RCLONE_CONFIG "/missing/file" true`},
++		{name: "empty variable", mode: "config", env: []string{"RCLONE_CONFIG="},
++			wantOutput: `RCLONE_CONFIG "" true`},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			command := exec.Command(os.Args[0], "-test.run=^TestRcloneProcess_Rclone$")
++			// Without PATH rclone can't find the home directory by a command either
++			command.Env = append([]string{rcloneChildMode + "=" + tt.mode, rcloneChildArguments + "=-h",
++				"DBUS_SESSION_BUS_ADDRESS=unix:path=" + filepath.Join(t.TempDir(), "no-bus"),
++				// A test binary built with -cover warns on the standard error without it
++				"GOCOVERDIR=" + t.TempDir()}, tt.env...)
++			var output, standardError bytes.Buffer
++			command.Stdout, command.Stderr = &output, &standardError
++			if err := command.Run(); err != nil || !strings.Contains(output.String(), tt.wantOutput) {
++				t.Errorf("child: %v, want the output %q:\n%s", err, tt.wantOutput, output.String())
++			}
++			if standardError.Len() > 0 {
++				t.Errorf("the standard error of the child isn't empty:\n%s", standardError.String())
++			}
++		})
++	}
++}
++
  // TestRcloneProcess_Rclone checks in a child process that rclone doesn't handle the signals of the CLI and
  // that the RCLONE_* variables of the global flags of rclone apply to it, except those that skip writes.
  func TestRcloneProcess_Rclone(t *testing.T) {
+diff -ruN -x .git a/duplicacy/internal/rcloneconfig/rcloneconfig.go b/duplicacy/internal/rcloneconfig/rcloneconfig.go
+--- a/duplicacy/internal/rcloneconfig/rcloneconfig.go	1970-01-01 00:00:00.000000000 +0000
++++ b/duplicacy/internal/rcloneconfig/rcloneconfig.go	2027-01-02 10:19:52.633124941 +0000
+@@ -0,0 +1,31 @@
++// Copyright (c) Acrosync LLC. All rights reserved.
++// Free for personal use and commercial trial
++// Commercial use requires per-user licenses available from https://duplicacy.com
++
++// Package rcloneconfig keeps rclone from reporting in its init(), before the CLI can set a logger, that
++// it finds no directory for its config file, which the CLI doesn't read. With RCLONE_CONFIG set, rclone
++// still looks for the directory, but neither creates it nor reports that. Go initializes the packages
++// whose imports are ready in the order of their paths, so this package imports only os to come before
++// rclone.
++package rcloneconfig
++
++import "os"
++
++const variable = "RCLONE_CONFIG"
++
++// isAdded tells that the variable comes from this package and not from the user.
++var isAdded bool
++
++func init() {
++	if _, found := os.LookupEnv(variable); !found {
++		isAdded = os.Setenv(variable, os.DevNull) == nil
++	}
++}
++
++// Restore removes the variable that this package has added, so that processes started later don't get it.
++// Those that the init() of other packages start before it do.
++func Restore() {
++	if isAdded {
++		os.Unsetenv(variable)
++	}
++}
 diff -ruN -x .git a/src/duplicacy_azurestorage.go b/src/duplicacy_azurestorage.go
---- a/src/duplicacy_azurestorage.go	2027-01-01 18:30:44.037196288 +0000
+--- a/src/duplicacy_azurestorage.go	2027-01-02 06:16:23.062887100 +0000
 +++ b/src/duplicacy_azurestorage.go	1970-01-01 00:00:00.000000000 +0000
 @@ -1,201 +0,0 @@
 -// Copyright (c) Acrosync LLC. All rights reserved.
@@ -571,8 +672,8 @@ diff -ruN -x .git a/src/duplicacy_azurestorage.go b/src/duplicacy_azurestorage.g
 -// Enable the test mode.
 -func (storage *AzureStorage) EnableTestMode() {}
 diff -ruN -x .git a/src/duplicacy_embedding_test.go b/src/duplicacy_embedding_test.go
---- a/src/duplicacy_embedding_test.go	2027-01-01 18:30:44.505208386 +0000
-+++ b/src/duplicacy_embedding_test.go	2027-01-01 18:30:44.537209214 +0000
+--- a/src/duplicacy_embedding_test.go	2027-01-02 06:16:23.382894800 +0000
++++ b/src/duplicacy_embedding_test.go	2027-01-02 06:16:23.422895763 +0000
 @@ -224,14 +224,7 @@
  // which accepts only the password login of user with password and serves the file system
  // of the process, and returns its address.  The server stops after the test.
@@ -760,7 +861,7 @@ diff -ruN -x .git a/src/duplicacy_embedding_test.go b/src/duplicacy_embedding_te
  		if err != nil {
  			channel.Close()
 diff -ruN -x .git a/src/duplicacy_gcdstorage.go b/src/duplicacy_gcdstorage.go
---- a/src/duplicacy_gcdstorage.go	2027-01-01 18:30:44.465207352 +0000
+--- a/src/duplicacy_gcdstorage.go	2027-01-02 06:16:23.350894030 +0000
 +++ b/src/duplicacy_gcdstorage.go	1970-01-01 00:00:00.000000000 +0000
 @@ -1,916 +0,0 @@
 -// Copyright (c) Acrosync LLC. All rights reserved.
@@ -1680,7 +1781,7 @@ diff -ruN -x .git a/src/duplicacy_gcdstorage.go b/src/duplicacy_gcdstorage.go
 -// Enable the test mode.
 -func (storage *GCDStorage) EnableTestMode() { storage.TestMode = true }
 diff -ruN -x .git a/src/duplicacy_gcsstorage.go b/src/duplicacy_gcsstorage.go
---- a/src/duplicacy_gcsstorage.go	2027-01-01 18:30:44.045196494 +0000
+--- a/src/duplicacy_gcsstorage.go	2027-01-02 06:16:23.070887293 +0000
 +++ b/src/duplicacy_gcsstorage.go	1970-01-01 00:00:00.000000000 +0000
 @@ -1,289 +0,0 @@
 -// Copyright (c) Acrosync LLC. All rights reserved.
@@ -1973,8 +2074,8 @@ diff -ruN -x .git a/src/duplicacy_gcsstorage.go b/src/duplicacy_gcsstorage.go
 -// Enable the test mode.
 -func (storage *GCSStorage) EnableTestMode() { storage.TestMode = true }
 diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
---- a/src/duplicacy_rclone_test.go	2027-01-01 18:30:44.509208489 +0000
-+++ b/src/duplicacy_rclone_test.go	2027-01-02 00:07:48.720012001 +0000
+--- a/src/duplicacy_rclone_test.go	2027-01-02 06:16:23.382894800 +0000
++++ b/src/duplicacy_rclone_test.go	2027-01-02 06:16:23.426895859 +0000
 @@ -7,9 +7,27 @@
  import (
  	"bytes"
@@ -5234,8 +5335,8 @@ diff -ruN -x .git a/src/duplicacy_rclone_test.go b/src/duplicacy_rclone_test.go
  // is negative.
  type downloadRetryStorage struct {
 diff -ruN -x .git a/src/duplicacy_rclone_unix_test.go b/src/duplicacy_rclone_unix_test.go
---- a/src/duplicacy_rclone_unix_test.go	2027-01-01 18:30:44.509208489 +0000
-+++ b/src/duplicacy_rclone_unix_test.go	2027-01-01 18:30:44.541209317 +0000
+--- a/src/duplicacy_rclone_unix_test.go	2027-01-02 06:16:23.386894897 +0000
++++ b/src/duplicacy_rclone_unix_test.go	2027-01-02 10:19:52.633124941 +0000
 @@ -8,10 +8,15 @@
  
  import (
@@ -5281,7 +5382,7 @@ diff -ruN -x .git a/src/duplicacy_rclone_unix_test.go b/src/duplicacy_rclone_uni
  )
  
  // setRcloneTestOptions sets the environment and the keyring of a test of the options. The other variables of
-@@ -251,6 +263,1218 @@
+@@ -251,6 +263,1302 @@
  	}
  }
  
@@ -6497,12 +6598,96 @@ diff -ruN -x .git a/src/duplicacy_rclone_unix_test.go b/src/duplicacy_rclone_uni
 +	}
 +}
 +
++// TestRcloneStorage_UploadFile_LocalReason checks that the error of a failed rename of the temporary file on
++// the backend local has the reason of the system, and that the error of another backend stays.
++func TestRcloneStorage_UploadFile_LocalReason(t *testing.T) {
++	const chunk = "chunks/ab/cdef"
++	tests := []struct {
++		name    string
++		backend string
++		// isLocal makes the test backend count as the backend local
++		isLocal bool
++		// from is the file to move to filePath, or empty for an upload
++		from     string
++		filePath string
++		faults   map[string]error
++		wantIs   error
++		changes  map[string]*string
++		// reopen, unless nil, returns the root to open the storage with again from inside its directory
++		reopen func(directory string) string
++	}{
++		{name: "upload over a directory", backend: "local", filePath: "empty", wantIs: os.ErrExist},
++		{name: "move over a directory", backend: "local", from: chunk, filePath: "empty", wantIs: os.ErrExist},
++		{name: "root with dots", backend: "local", filePath: "empty", wantIs: os.ErrExist,
++			reopen: func(directory string) string { return "../" + filepath.Base(directory) }},
++		{name: "root dot", backend: "local", filePath: "empty", wantIs: os.ErrExist,
++			reopen: func(string) string { return "." }},
++		{name: "empty root", backend: "local", filePath: "empty", wantIs: os.ErrExist,
++			reopen: func(string) string { return "" }},
++		{name: "second rename succeeds", backend: "duplicacytestlocal", isLocal: true, filePath: "config",
++			faults:  map[string]error{"MoveOnce": fs.ErrorCantMove},
++			changes: map[string]*string{"config": rcloneTestContent("changed")}},
++		{name: "another backend", backend: "duplicacytestlocal", filePath: "config",
++			faults: map[string]error{"MoveOnce": fs.ErrorCantMove}, wantIs: fs.ErrorCantMove},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			storage := newRcloneTestStorage(t, tt.backend)
++			if tt.reopen != nil {
++				directory := storage.fs.Root()
++				t.Chdir(directory)
++				var err error
++				storage, err = CreateRcloneStorage("default", tt.backend, tt.reopen(directory), nil, 1)
++				if err != nil {
++					t.Fatalf("CreateRcloneStorage() error = %v", err)
++				}
++			}
++			if tt.isLocal {
++				storage.isLocalBackend = true
++			}
++			setRcloneTestFaults(t, tt.faults, false)
++			var err error
++			if tt.from != "" {
++				err = storage.MoveFile(0, tt.from, tt.filePath)
++			} else {
++				err = storage.UploadFile(0, tt.filePath, []byte("changed"))
++			}
++			if !errors.Is(err, tt.wantIs) {
++				t.Fatalf("error = %v, want %v", err, tt.wantIs)
++			}
++			if tt.wantIs != os.ErrExist {
++				expectRcloneTestContents(t, storage, tt.changes)
++				return
++			}
++			if errors.Is(err, fs.ErrorCantMove) {
++				t.Errorf("error = %v, want it without %v", err, fs.ErrorCantMove)
++			}
++			contents := rcloneTestContents(t, storage)
++			if got := contents[chunk]; got != rcloneTestFiles[chunk] {
++				t.Errorf("the content of %s = %q, want %q", chunk, got, rcloneTestFiles[chunk])
++			}
++			// The temporary file stays, since the check of the target fails
++			want := "changed"
++			if tt.from != "" {
++				want = rcloneTestFiles[tt.from]
++			}
++			isLeft := false
++			for name, content := range contents {
++				isLeft = isLeft || strings.HasPrefix(name, tt.filePath+".") && strings.HasSuffix(name, ".tmp") && content == want
++			}
++			if !isLeft {
++				t.Errorf("no temporary file with the content %q in %v", want, contents)
++			}
++		})
++	}
++}
++
  // TestSaveRcloneToken checks that a token that the backend renews is saved where it was read and that a
  // failure gives one warning without the token.
  func TestSaveRcloneToken(t *testing.T) {
 diff -ruN -x .git a/src/duplicacy_rclonedrive.go b/src/duplicacy_rclonedrive.go
 --- a/src/duplicacy_rclonedrive.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_rclonedrive.go	2027-01-02 00:04:13.618801528 +0000
++++ b/src/duplicacy_rclonedrive.go	2027-01-02 06:16:23.430895955 +0000
 @@ -0,0 +1,345 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
@@ -6850,8 +7035,8 @@ diff -ruN -x .git a/src/duplicacy_rclonedrive.go b/src/duplicacy_rclonedrive.go
 +	return nil
 +}
 diff -ruN -x .git a/src/duplicacy_rcloneoptions.go b/src/duplicacy_rcloneoptions.go
---- a/src/duplicacy_rcloneoptions.go	2027-01-01 18:30:44.509208489 +0000
-+++ b/src/duplicacy_rcloneoptions.go	2027-01-01 18:30:44.545209420 +0000
+--- a/src/duplicacy_rcloneoptions.go	2027-01-02 06:16:23.386894897 +0000
++++ b/src/duplicacy_rcloneoptions.go	2027-01-02 06:16:23.430895955 +0000
 @@ -223,11 +223,9 @@
  
  func (err *rcloneMaskedError) Unwrap() error { return err.err }
@@ -6890,7 +7075,7 @@ diff -ruN -x .git a/src/duplicacy_rcloneoptions.go b/src/duplicacy_rcloneoptions
  	}
 diff -ruN -x .git a/src/duplicacy_rclones3.go b/src/duplicacy_rclones3.go
 --- a/src/duplicacy_rclones3.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_rclones3.go	2027-01-01 18:30:44.545209420 +0000
++++ b/src/duplicacy_rclones3.go	2027-01-02 06:16:23.430895955 +0000
 @@ -0,0 +1,167 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
@@ -7061,7 +7246,7 @@ diff -ruN -x .git a/src/duplicacy_rclones3.go b/src/duplicacy_rclones3.go
 +}
 diff -ruN -x .git a/src/duplicacy_rcloneschemes.go b/src/duplicacy_rcloneschemes.go
 --- a/src/duplicacy_rcloneschemes.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_rcloneschemes.go	2027-01-02 00:01:12.578415728 +0000
++++ b/src/duplicacy_rcloneschemes.go	2027-01-02 06:16:23.430895955 +0000
 @@ -0,0 +1,288 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
@@ -7353,7 +7538,7 @@ diff -ruN -x .git a/src/duplicacy_rcloneschemes.go b/src/duplicacy_rcloneschemes
 +}
 diff -ruN -x .git a/src/duplicacy_rclonesftp.go b/src/duplicacy_rclonesftp.go
 --- a/src/duplicacy_rclonesftp.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_rclonesftp.go	2027-01-01 18:30:44.549209523 +0000
++++ b/src/duplicacy_rclonesftp.go	2027-01-02 06:16:23.434896051 +0000
 @@ -0,0 +1,154 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
@@ -7510,9 +7695,9 @@ diff -ruN -x .git a/src/duplicacy_rclonesftp.go b/src/duplicacy_rclonesftp.go
 +	}
 +}
 diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage.go
---- a/src/duplicacy_rclonestorage.go	2027-01-01 18:30:44.509208489 +0000
-+++ b/src/duplicacy_rclonestorage.go	2027-01-01 23:55:24.605984250 +0000
-@@ -7,26 +7,41 @@
+--- a/src/duplicacy_rclonestorage.go	2027-01-02 06:16:23.386894897 +0000
++++ b/src/duplicacy_rclonestorage.go	2027-01-02 10:19:52.601124160 +0000
+@@ -7,26 +7,42 @@
  import (
  	"bytes"
  	"context"
@@ -7524,6 +7709,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  	"math/rand"
  	"os"
  	"path"
++	"path/filepath"
 +	"slices"
  	"strings"
 +	"sync"
@@ -7557,7 +7743,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  // RcloneStorage is a storage on a file system of an rclone backend. It never touches the global state
  // of rclone: the logger, the signal handlers and the accounting belong to the program. The texts of its
  // errors don't show the values of the options.
-@@ -38,10 +53,31 @@
+@@ -38,10 +54,36 @@
  	StrongConsistent bool
  
  	// FossilDirectory keeps the fossil of 'chunks/<id>' in 'fossils/<id>' and that of 'metadata/<id>' in
@@ -7582,6 +7768,11 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +	// isFastWhenFlat makes IsFastListing true without ListR while the chunks are at most one
 +	// directory deep.
 +	isFastWhenFlat bool
++	// isLocalBackend is true on the backend local itself, but not on a backend that wraps it.
++	isLocalBackend bool
++	// root is the one the storage was opened with. Root() of the backend local renames its parts '.' and
++	// '..', so that the system can't find the path.
++	root string
 +	// move, unless nil, renames a file instead of the backend.
 +	move func(from string, to string) error
 +	// remove, unless nil, removes a file instead of its Remove.
@@ -7590,7 +7781,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  	fs              fs.Fs
  	options         *rcloneOptions
  	ctx             context.Context
-@@ -61,6 +97,11 @@
+@@ -61,6 +103,11 @@
  	return "", false
  }
  
@@ -7602,7 +7793,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  // CreateRcloneStorage opens root on the rclone backend named backend, which must be registered in the
  // process. The options of the backend are the given options over its defaults, which neither the rclone
  // config file nor the RCLONE_* environment variables change. The global configuration of rclone that
-@@ -77,6 +118,13 @@
+@@ -77,6 +124,13 @@
  func createRcloneStorage(storageName string, backend string, root string,
  	options configmap.Simple, threads int,
  	tokenSource *rcloneTokenSource) (storage *RcloneStorage, err error) {
@@ -7616,7 +7807,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  	var ctx context.Context
  	fsName := ""
  	if RcloneContextFunction != nil {
-@@ -116,7 +164,12 @@
+@@ -116,7 +170,12 @@
  	config.AddSetter(values)
  	config.AddGetter(rcloneDefaults(info.Options), configmap.PriorityDefault)
  	// A root that is a file gives a file system of its parent together with fs.ErrorIsFile
@@ -7630,7 +7821,16 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  	if err != nil {
  		return nil, values.mask(fmt.Errorf("Failed to open the rclone storage %s at %s: %w", backend, root, err))
  	}
-@@ -157,7 +210,8 @@
+@@ -130,6 +189,8 @@
+ 		CacheNeeded:      !isLocal,
+ 		StrongConsistent: isLocal,
+ 
++		isLocalBackend:  backend == "local",
++		root:            root,
+ 		fs:              f,
+ 		options:         values,
+ 		ctx:             ctx,
+@@ -157,7 +218,8 @@
  
  // ListFiles return the list of files and subdirectories under 'dir', one level deep. Subdirectories
  // end with '/' and have the size 0, 'snapshots' gives only subdirectories and 'snapshots/<id>' only
@@ -7640,7 +7840,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  func (storage *RcloneStorage) ListFiles(threadIndex int, dir string) (files []string, sizes []int64, err error) {
  	defer func() { err = storage.options.mask(err) }()
  	dir = strings.TrimSuffix(dir, "/")
-@@ -203,7 +257,7 @@
+@@ -203,7 +265,7 @@
  // list returns the entries of the directory of the file system as ListFiles does.
  func (storage *RcloneStorage) list(dir string) (files []string, sizes []int64, err error) {
  	entries, err := storage.fs.List(storage.ctx, dir)
@@ -7649,7 +7849,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  		return nil, nil, nil
  	}
  	if err != nil {
-@@ -243,10 +297,17 @@
+@@ -243,10 +305,17 @@
  // DeleteFile deletes the file or the empty directory at 'filePath'. A missing one is not an error.
  func (storage *RcloneStorage) DeleteFile(threadIndex int, filePath string) (err error) {
  	defer func() { err = storage.options.mask(err) }()
@@ -7671,7 +7871,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  		err = storage.fs.Rmdir(storage.ctx, filePath)
  	}
  	if err != nil && !isRcloneNotFound(err) {
-@@ -263,7 +324,12 @@
+@@ -263,7 +332,12 @@
  	if path.Clean(storage.convertFilePath(from)) == path.Clean(storage.convertFilePath(to)) {
  		return nil
  	}
@@ -7685,7 +7885,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  		return fmt.Errorf("Failed to move the file %s to %s: %w", from, to, err)
  	}
  	return nil
-@@ -322,25 +388,103 @@
+@@ -322,25 +396,103 @@
  func (storage *RcloneStorage) GetFileInfo(threadIndex int, filePath string) (exist bool, isDir bool, size int64, err error) {
  	defer func() { err = storage.options.mask(err) }()
  	file, err := storage.fs.NewObject(storage.ctx, storage.convertFilePath(filePath))
@@ -7794,7 +7994,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  }
  
  // read copies the content of the file to the writer within the download rate limit.
-@@ -349,6 +493,11 @@
+@@ -349,6 +501,11 @@
  	if err != nil {
  		return fmt.Errorf("Failed to open the file %s: %w", file.Remote(), err)
  	}
@@ -7806,7 +8006,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  	if _, err = RateLimitedCopy(writer, reader, storage.DownloadRateLimit/storage.numberOfThreads); err != nil {
  		reader.Close()
  		return fmt.Errorf("Failed to read the file %s: %w", file.Remote(), err)
-@@ -363,35 +512,54 @@
+@@ -363,35 +520,58 @@
  // UploadFile writes 'content' to the file at 'filePath' and replaces an existing file. A backend like
  // local or sftp shows a file while it is being written, so there the content goes to a temporary file
  // that is moved to 'filePath': an interrupted upload would otherwise leave an incomplete chunk that later
@@ -7862,7 +8062,11 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
 +		}
 +	}
 +	if err == nil && isPartial {
-+		if _, err = features.Move(storage.ctx, file, target); err != nil {
++		_, err = features.Move(storage.ctx, file, target)
++		if storage.isLocalBackend && errors.Is(err, fs.ErrorCantMove) {
++			err = storage.renameLocal(uploadPath, target, err)
++		}
++		if err != nil {
  			// A failed Move may have removed the file at 'filePath', like that of sftp on a server without
  			// posix-rename, and then the temporary file is the only copy
  			if _, findErr := storage.fs.NewObject(storage.ctx, target); findErr == nil {
@@ -7879,10 +8083,23 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  	}
  	if err != nil {
  		return fmt.Errorf("Failed to upload the file %s: %w", filePath, err)
-@@ -399,6 +567,45 @@
+@@ -399,6 +579,58 @@
  	return nil
  }
  
++// renameLocal tries the rename again that Move of the backend local has failed to do with moveErr. Move gives
++// the reason only in a debug record, unless the file is missing or the permission is refused.
++func (storage *RcloneStorage) renameLocal(from string, to string, moveErr error) error {
++	// Join cleans the path as the backend does
++	root := filepath.FromSlash(storage.root)
++	err := os.Rename(filepath.Join(root, from), filepath.Join(root, to))
++	// Move reports a missing file itself, so the option encoding has given the file another name
++	if errors.Is(err, os.ErrNotExist) {
++		return moveErr
++	}
++	return err
++}
++
 +// isRcloneTemporary tells whether an upload is worth another attempt: rclone itself would repeat it, the
 +// SSH connection has been lost, or S3 has received other content than was sent. The native storages
 +// retried the last two as well.
@@ -7925,7 +8142,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  // put writes the content to the file within the upload rate limit.
  func (storage *RcloneStorage) put(filePath string, content []byte) (file fs.Object, err error) {
  	var reader io.Reader = bytes.NewReader(content)
-@@ -407,8 +614,21 @@
+@@ -407,8 +639,21 @@
  		// doesn't get it
  		reader = struct{ io.Reader }{CreateRateLimitedReader(content, rate)}
  	}
@@ -7949,7 +8166,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  }
  
  // If a local snapshot cache is needed for the storage to avoid downloading/uploading chunks too often when
-@@ -421,8 +641,12 @@
+@@ -421,8 +666,12 @@
  // If the storage can guarantee strong consistency.
  func (storage *RcloneStorage) IsStrongConsistent() bool { return storage.StrongConsistent }
  
@@ -7966,7 +8183,7 @@ diff -ruN -x .git a/src/duplicacy_rclonestorage.go b/src/duplicacy_rclonestorage
  func (storage *RcloneStorage) EnableTestMode() {}
 diff -ruN -x .git a/src/duplicacy_rcloneswift.go b/src/duplicacy_rcloneswift.go
 --- a/src/duplicacy_rcloneswift.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/duplicacy_rcloneswift.go	2027-01-01 18:30:44.549209523 +0000
++++ b/src/duplicacy_rcloneswift.go	2027-01-02 06:16:23.434896051 +0000
 @@ -0,0 +1,333 @@
 +// Copyright (c) Acrosync LLC. All rights reserved.
 +// Free for personal use and commercial trial
@@ -8302,7 +8519,7 @@ diff -ruN -x .git a/src/duplicacy_rcloneswift.go b/src/duplicacy_rcloneswift.go
 +	return err
 +}
 diff -ruN -x .git a/src/duplicacy_s3cstorage.go b/src/duplicacy_s3cstorage.go
---- a/src/duplicacy_s3cstorage.go	2027-01-01 18:30:44.049196597 +0000
+--- a/src/duplicacy_s3cstorage.go	2027-01-02 06:16:23.070887293 +0000
 +++ b/src/duplicacy_s3cstorage.go	1970-01-01 00:00:00.000000000 +0000
 @@ -1,196 +0,0 @@
 -// Copyright (c) Acrosync LLC. All rights reserved.
@@ -8502,7 +8719,7 @@ diff -ruN -x .git a/src/duplicacy_s3cstorage.go b/src/duplicacy_s3cstorage.go
 -// Enable the test mode.
 -func (storage *S3CStorage) EnableTestMode() {}
 diff -ruN -x .git a/src/duplicacy_s3storage.go b/src/duplicacy_s3storage.go
---- a/src/duplicacy_s3storage.go	2027-01-01 18:30:44.049196597 +0000
+--- a/src/duplicacy_s3storage.go	2027-01-02 06:16:23.070887293 +0000
 +++ b/src/duplicacy_s3storage.go	1970-01-01 00:00:00.000000000 +0000
 @@ -1,256 +0,0 @@
 -// Copyright (c) Acrosync LLC. All rights reserved.
@@ -8762,7 +8979,7 @@ diff -ruN -x .git a/src/duplicacy_s3storage.go b/src/duplicacy_s3storage.go
 -// Enable the test mode.
 -func (storage *S3Storage) EnableTestMode() {}
 diff -ruN -x .git a/src/duplicacy_sambastorage.go b/src/duplicacy_sambastorage.go
---- a/src/duplicacy_sambastorage.go	2027-01-01 18:30:44.473207559 +0000
+--- a/src/duplicacy_sambastorage.go	2027-01-02 06:16:23.354894126 +0000
 +++ b/src/duplicacy_sambastorage.go	1970-01-01 00:00:00.000000000 +0000
 @@ -1,253 +0,0 @@
 -// Copyright (c) Acrosync LLC. All rights reserved.
@@ -9019,7 +9236,7 @@ diff -ruN -x .git a/src/duplicacy_sambastorage.go b/src/duplicacy_sambastorage.g
 -// Enable the test mode.
 -func (storage *SambaStorage) EnableTestMode() {}
 diff -ruN -x .git a/src/duplicacy_sftpstorage.go b/src/duplicacy_sftpstorage.go
---- a/src/duplicacy_sftpstorage.go	2027-01-01 18:30:44.473207559 +0000
+--- a/src/duplicacy_sftpstorage.go	2027-01-02 06:16:23.358894223 +0000
 +++ b/src/duplicacy_sftpstorage.go	1970-01-01 00:00:00.000000000 +0000
 @@ -1,362 +0,0 @@
 -// Copyright (c) Acrosync LLC. All rights reserved.
@@ -9385,8 +9602,8 @@ diff -ruN -x .git a/src/duplicacy_sftpstorage.go b/src/duplicacy_sftpstorage.go
 -// Enable the test mode.
 -func (storage *SFTPStorage) EnableTestMode() {}
 diff -ruN -x .git a/src/duplicacy_storage.go b/src/duplicacy_storage.go
---- a/src/duplicacy_storage.go	2027-01-01 18:30:44.513208593 +0000
-+++ b/src/duplicacy_storage.go	2027-01-01 21:12:32.950890409 +0000
+--- a/src/duplicacy_storage.go	2027-01-02 06:16:23.390894993 +0000
++++ b/src/duplicacy_storage.go	2027-01-02 06:16:23.434896051 +0000
 @@ -412,6 +412,13 @@
  		return rcloneStorage
  	}
@@ -9647,8 +9864,8 @@ diff -ruN -x .git a/src/duplicacy_storage.go b/src/duplicacy_storage.go
  			LOG_ERROR("STORAGE_CREATE", "Failed to load the SAMBA storage at %s: %v", storageURL, err)
  			return nil
 diff -ruN -x .git a/src/duplicacy_storage_test.go b/src/duplicacy_storage_test.go
---- a/src/duplicacy_storage_test.go	2027-01-01 18:30:44.513208593 +0000
-+++ b/src/duplicacy_storage_test.go	2027-01-01 21:12:32.962890692 +0000
+--- a/src/duplicacy_storage_test.go	2027-01-02 06:16:23.390894993 +0000
++++ b/src/duplicacy_storage_test.go	2027-01-02 06:16:23.438896148 +0000
 @@ -14,7 +14,6 @@
  	"os"
  	"path"
@@ -9830,7 +10047,7 @@ diff -ruN -x .git a/src/duplicacy_storage_test.go b/src/duplicacy_storage_test.g
  
  	return nil, fmt.Errorf("Invalid storage named: %s", *testStorageName)
 diff -ruN -x .git a/src/duplicacy_storjstorage.go b/src/duplicacy_storjstorage.go
---- a/src/duplicacy_storjstorage.go	2027-01-01 18:30:44.473207559 +0000
+--- a/src/duplicacy_storjstorage.go	2027-01-02 06:16:23.358894223 +0000
 +++ b/src/duplicacy_storjstorage.go	1970-01-01 00:00:00.000000000 +0000
 @@ -1,184 +0,0 @@
 -// Copyright (c) Acrosync LLC. All rights reserved.
@@ -10019,7 +10236,7 @@ diff -ruN -x .git a/src/duplicacy_storjstorage.go b/src/duplicacy_storjstorage.g
 -func (storage *StorjStorage) EnableTestMode() {}
 \ No newline at end of file
 diff -ruN -x .git a/src/duplicacy_swiftstorage.go b/src/duplicacy_swiftstorage.go
---- a/src/duplicacy_swiftstorage.go	2027-01-01 18:30:44.329203836 +0000
+--- a/src/duplicacy_swiftstorage.go	2027-01-02 06:16:23.274892201 +0000
 +++ b/src/duplicacy_swiftstorage.go	1970-01-01 00:00:00.000000000 +0000
 @@ -1,272 +0,0 @@
 -// Copyright (c) Acrosync LLC. All rights reserved.
@@ -10295,7 +10512,7 @@ diff -ruN -x .git a/src/duplicacy_swiftstorage.go b/src/duplicacy_swiftstorage.g
 -func (storage *SwiftStorage) EnableTestMode() {
 -}
 diff -ruN -x .git a/src/duplicacy_wasabistorage.go b/src/duplicacy_wasabistorage.go
---- a/src/duplicacy_wasabistorage.go	2027-01-01 18:30:44.057196804 +0000
+--- a/src/duplicacy_wasabistorage.go	2027-01-02 06:16:23.078887485 +0000
 +++ b/src/duplicacy_wasabistorage.go	1970-01-01 00:00:00.000000000 +0000
 @@ -1,192 +0,0 @@
 -//
@@ -10491,8 +10708,8 @@ diff -ruN -x .git a/src/duplicacy_wasabistorage.go b/src/duplicacy_wasabistorage
 -func (storage *WasabiStorage) EnableTestMode() {
 -}
 diff -ruN -x .git a/src/duplicacy_workererrors_test.go b/src/duplicacy_workererrors_test.go
---- a/src/duplicacy_workererrors_test.go	2027-01-01 18:30:44.473207559 +0000
-+++ b/src/duplicacy_workererrors_test.go	2027-01-01 21:12:32.966890786 +0000
+--- a/src/duplicacy_workererrors_test.go	2027-01-02 06:16:23.358894223 +0000
++++ b/src/duplicacy_workererrors_test.go	2027-01-02 06:16:23.438896148 +0000
 @@ -7,27 +7,19 @@
  import (
  	"bytes"

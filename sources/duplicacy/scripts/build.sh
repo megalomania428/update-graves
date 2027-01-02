@@ -62,6 +62,7 @@ declare -A SRC_PACKS=(
     TestRcloneStorage_CreateDirectory TestRcloneStorage_DeleteFile
     TestRcloneStorage_ListFiles TestRcloneStorage_MoveFile
     TestRcloneStorage_UploadFile TestRcloneStorage_UploadFile_LeftTemporary
+    TestRcloneStorage_UploadFile_LocalReason
     TestRcloneStorage_UploadFile_Retry TestCreateStorage_RcloneS3
     TestRcloneS3Requests_Rclone TestRcloneS3Faults_Rclone
     TestConfigStorage_RcloneS3 TestPruneSnapshots_RcloneS3 TestRcloneS3Region_Rclone
@@ -196,8 +197,8 @@ prepare)
   cd "${GRAVES_UPSTREAM_DIR:?}"
   step_begin 'rename module'
   go mod edit -module "${MODULE}"
-  grep -rlZ --include='*.go' 'github.com/gilbertchen/duplicacy/src' . |
-    xargs -0 sed -i "s#github.com/gilbertchen/duplicacy/src#${MODULE}/src#g"
+  grep -rlZ --include='*.go' 'github.com/gilbertchen/duplicacy/' . |
+    xargs -0 sed -i "s#github.com/gilbertchen/duplicacy/#${MODULE}/#g"
   step_end
   step_begin 'rclone module'
   rclone_proxy
