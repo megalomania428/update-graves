@@ -1,6 +1,6 @@
 diff -ruN -x .git a/docs/configuration.md b/docs/configuration.md
---- a/docs/configuration.md	2026-12-31 18:37:05.736129819 +0000
-+++ b/docs/configuration.md	2026-12-31 09:16:15.633336985 +0000
+--- a/docs/configuration.md	2027-01-01 23:54:52.357202695 +0000
++++ b/docs/configuration.md	2027-01-01 23:54:52.465205312 +0000
 @@ -522,7 +522,8 @@
      "stopRun": "auto",
      "steerRun": "auto",
@@ -21,8 +21,8 @@ diff -ruN -x .git a/docs/configuration.md b/docs/configuration.md
  
  ```json
 diff -ruN -x .git a/docs/extension-api.md b/docs/extension-api.md
---- a/docs/extension-api.md	2026-12-31 09:16:14.973321169 +0000
-+++ b/docs/extension-api.md	2026-12-31 09:16:15.633336985 +0000
+--- a/docs/extension-api.md	2027-01-01 18:43:16.176092509 +0000
++++ b/docs/extension-api.md	2027-01-01 23:54:52.465205312 +0000
 @@ -114,7 +114,7 @@
  });
  ```
@@ -56,8 +56,8 @@ diff -ruN -x .git a/docs/extension-api.md b/docs/extension-api.md
  Structured delegation progress updates carry `runId` as soon as foreground execution allocates it, so a caller can retain the package-owned revival target even if its own tool turn is interrupted before the terminal response. Foreground `details.results[]` rows also include a numeric `index` that is unique within the run and stable across partial progress snapshots and the final result; use `(runId, index)` instead of row position to correlate single, counted parallel, and chain children.
  
 diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
---- a/docs/tool-reference.md	2026-12-31 18:37:05.736129819 +0000
-+++ b/docs/tool-reference.md	2026-12-31 09:16:15.633336985 +0000
+--- a/docs/tool-reference.md	2027-01-01 23:54:52.357202695 +0000
++++ b/docs/tool-reference.md	2027-01-01 23:54:52.465205312 +0000
 @@ -92,7 +92,7 @@
  |-------|------|---------|-------------|
  | `agent` | string | - | One direct child or agent-management target. Workflow child agents are set inside `runs.run` or `runs.all`. |
@@ -191,8 +191,8 @@ diff -ruN -x .git a/docs/tool-reference.md b/docs/tool-reference.md
  
  Orca progress tabs are a global, opt-in observer, not an agent runner. Enable them in the extension config:
 diff -ruN -x .git a/src/extension/control-notices.ts b/src/extension/control-notices.ts
---- a/src/extension/control-notices.ts	2026-12-31 09:16:14.993321648 +0000
-+++ b/src/extension/control-notices.ts	2026-12-31 09:16:15.633336985 +0000
+--- a/src/extension/control-notices.ts	2027-01-01 18:43:16.196093002 +0000
++++ b/src/extension/control-notices.ts	2027-01-01 23:54:52.473205507 +0000
 @@ -10,6 +10,8 @@
  	asyncDir?: string;
  	childIntercomTarget?: string;
@@ -212,8 +212,8 @@ diff -ruN -x .git a/src/extension/control-notices.ts b/src/extension/control-not
  }
  
 diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
---- a/src/extension/index.ts	2026-12-31 18:37:05.736129819 +0000
-+++ b/src/extension/index.ts	2026-12-31 09:16:15.633336985 +0000
+--- a/src/extension/index.ts	2027-01-01 23:54:52.361202792 +0000
++++ b/src/extension/index.ts	2027-01-01 23:54:52.473205507 +0000
 @@ -47,9 +47,12 @@
  import { registerPromptTemplateDelegationBridge } from "../slash/prompt-template-bridge.ts";
  import { registerMainWatchdog } from "../watchdog/register-main.ts";
@@ -270,7 +270,7 @@ diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
  	});
  
  
-@@ -1145,8 +1162,12 @@
+@@ -1146,8 +1163,12 @@
  		herdrStatusBridge.agentStarted();
  	});
  
@@ -283,7 +283,7 @@ diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
  	});
  
  	pi.on("session_before_compact", (event) => {
-@@ -1155,7 +1176,8 @@
+@@ -1156,7 +1177,8 @@
  
  	pi.on("session_compact", (event) => {
  		if (event.reason !== "manual") return;
@@ -293,7 +293,7 @@ diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
  		if (!hasActiveAsyncWork || !withLastUiContext(() => true)) return;
  		pi.sendMessage(
  			{
-@@ -1193,6 +1215,14 @@
+@@ -1194,6 +1216,14 @@
  		});
  		rpcBridge.emitReady(ctx);
  		restoreCallerOwnedWebCompletions(state, ctx, pi);
@@ -309,8 +309,8 @@ diff -ruN -x .git a/src/extension/index.ts b/src/extension/index.ts
  		supervisorChannel.activateTransport();
  	});
 diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
---- a/src/extension/rpc.ts	2026-12-31 09:16:14.993321648 +0000
-+++ b/src/extension/rpc.ts	2026-12-31 09:16:15.637337081 +0000
+--- a/src/extension/rpc.ts	2027-01-01 18:43:16.196093002 +0000
++++ b/src/extension/rpc.ts	2027-01-01 23:54:52.473205507 +0000
 @@ -7,6 +7,7 @@
  import { reconcileAsyncRun } from "../runs/background/stale-run-reconciler.ts";
  import type { SubagentParamsLike } from "../runs/foreground/subagent-executor.ts";
@@ -698,8 +698,8 @@ diff -ruN -x .git a/src/extension/rpc.ts b/src/extension/rpc.ts
  }
  
 diff -ruN -x .git a/src/extension/schemas.ts b/src/extension/schemas.ts
---- a/src/extension/schemas.ts	2026-12-31 18:37:05.736129819 +0000
-+++ b/src/extension/schemas.ts	2026-12-31 09:16:15.637337081 +0000
+--- a/src/extension/schemas.ts	2027-01-01 23:54:52.361202792 +0000
++++ b/src/extension/schemas.ts	2027-01-01 23:54:52.473205507 +0000
 @@ -304,12 +304,13 @@
  	index: Type.Optional(Type.Integer({ minimum: 0, description: "Zero-based child/transcript index." })),
  	childId: Type.Optional(Type.String({ minLength: 1, maxLength: 256, description: "Child-scoped stop identity." })),
@@ -718,8 +718,8 @@ diff -ruN -x .git a/src/extension/schemas.ts b/src/extension/schemas.ts
  	steeringRecovery: Type.Optional(Type.Boolean({ description: "steer: pause/revive after missed acknowledgment; default true in direct steer mode, forced false by extension RPC for exact ownership." })),
  	additional: Type.Optional(Type.Integer({ minimum: 1, description: "grant-spawn-budget: root interactive parent + native user confirmation only; total grants capped at original configured cap." })),
 diff -ruN -x .git a/src/extension/steering-notices.ts b/src/extension/steering-notices.ts
---- a/src/extension/steering-notices.ts	2026-12-31 09:16:14.993321648 +0000
-+++ b/src/extension/steering-notices.ts	2026-12-31 09:16:15.637337081 +0000
+--- a/src/extension/steering-notices.ts	2027-01-01 18:43:16.200093101 +0000
++++ b/src/extension/steering-notices.ts	2027-01-01 23:54:52.473205507 +0000
 @@ -7,6 +7,8 @@
  	source?: "async";
  	asyncDir?: string;
@@ -737,8 +737,8 @@ diff -ruN -x .git a/src/extension/steering-notices.ts b/src/extension/steering-n
 +	}, { triggerTurn: input.details.callerOwned !== true });
  }
 diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/native-supervisor-channel.ts
---- a/src/intercom/native-supervisor-channel.ts	2026-12-31 18:37:05.740129912 +0000
-+++ b/src/intercom/native-supervisor-channel.ts	2026-12-31 09:16:15.637337081 +0000
+--- a/src/intercom/native-supervisor-channel.ts	2027-01-01 23:54:52.361202792 +0000
++++ b/src/intercom/native-supervisor-channel.ts	2027-01-01 23:54:52.477205603 +0000
 @@ -2,13 +2,37 @@
  import * as fs from "node:fs";
  import * as path from "node:path";
@@ -2260,7 +2260,7 @@ diff -ruN -x .git a/src/intercom/native-supervisor-channel.ts b/src/intercom/nat
  			seenFiles.clear();
 diff -ruN -x .git a/src/intercom/peer-sender.ts b/src/intercom/peer-sender.ts
 --- a/src/intercom/peer-sender.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/intercom/peer-sender.ts	2026-12-31 09:16:15.641337177 +0000
++++ b/src/intercom/peer-sender.ts	2027-01-01 23:54:52.477205603 +0000
 @@ -0,0 +1,240 @@
 +import * as fs from "node:fs";
 +import * as path from "node:path";
@@ -2503,8 +2503,8 @@ diff -ruN -x .git a/src/intercom/peer-sender.ts b/src/intercom/peer-sender.ts
 +	return lines;
 +}
 diff -ruN -x .git a/src/intercom/supervisor-ui.ts b/src/intercom/supervisor-ui.ts
---- a/src/intercom/supervisor-ui.ts	2026-12-31 09:16:15.001321840 +0000
-+++ b/src/intercom/supervisor-ui.ts	2026-12-31 09:16:15.641337177 +0000
+--- a/src/intercom/supervisor-ui.ts	2027-01-01 18:43:16.204093200 +0000
++++ b/src/intercom/supervisor-ui.ts	2027-01-01 23:54:52.477205603 +0000
 @@ -1,9 +1,16 @@
  import type { EntryRenderOptions, MessageRenderOptions, Theme } from "@earendil-works/pi-coding-agent";
  import { truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
@@ -2684,8 +2684,8 @@ diff -ruN -x .git a/src/intercom/supervisor-ui.ts b/src/intercom/supervisor-ui.t
 +	return new SupervisorCardComponent("✉ Note from peer session", lines, theme, options.expanded);
  }
 diff -ruN -x .git a/src/policy/authority.ts b/src/policy/authority.ts
---- a/src/policy/authority.ts	2026-12-31 09:16:15.005321936 +0000
-+++ b/src/policy/authority.ts	2026-12-31 09:16:15.641337177 +0000
+--- a/src/policy/authority.ts	2027-01-01 18:43:16.208093298 +0000
++++ b/src/policy/authority.ts	2027-01-01 23:54:52.477205603 +0000
 @@ -7,6 +7,7 @@
  	"steerRun",
  	"inspectorOpen",
@@ -2703,8 +2703,8 @@ diff -ruN -x .git a/src/policy/authority.ts b/src/policy/authority.ts
  
  export function resolveAuthorityDecision(input: {
 diff -ruN -x .git a/src/runs/background/async-execution.ts b/src/runs/background/async-execution.ts
---- a/src/runs/background/async-execution.ts	2026-12-31 09:16:15.009322032 +0000
-+++ b/src/runs/background/async-execution.ts	2026-12-31 09:16:15.641337177 +0000
+--- a/src/runs/background/async-execution.ts	2027-01-01 18:43:16.208093298 +0000
++++ b/src/runs/background/async-execution.ts	2027-01-01 23:54:52.477205603 +0000
 @@ -324,6 +324,8 @@
  	workflowKey?: string;
  	lane?: WorkflowLaneMetadata;
@@ -2747,8 +2747,8 @@ diff -ruN -x .git a/src/runs/background/async-execution.ts b/src/runs/background
  			agent,
  			task: task?.trim() ? PROMPT_REDACTED : undefined,
 diff -ruN -x .git a/src/runs/background/async-job-tracker.ts b/src/runs/background/async-job-tracker.ts
---- a/src/runs/background/async-job-tracker.ts	2026-12-31 09:16:15.009322032 +0000
-+++ b/src/runs/background/async-job-tracker.ts	2026-12-31 09:16:15.641337177 +0000
+--- a/src/runs/background/async-job-tracker.ts	2027-01-01 18:43:16.208093298 +0000
++++ b/src/runs/background/async-job-tracker.ts	2027-01-01 23:54:52.477205603 +0000
 @@ -165,6 +165,7 @@
  			toolCallId: run.toolCallId,
  			status: run.state,
@@ -2798,8 +2798,8 @@ diff -ruN -x .git a/src/runs/background/async-job-tracker.ts b/src/runs/backgrou
  			description: info.goal ?? info.task,
  			agents,
 diff -ruN -x .git a/src/runs/background/async-resume.ts b/src/runs/background/async-resume.ts
---- a/src/runs/background/async-resume.ts	2026-12-31 09:16:15.009322032 +0000
-+++ b/src/runs/background/async-resume.ts	2026-12-31 09:16:15.641337177 +0000
+--- a/src/runs/background/async-resume.ts	2027-01-01 18:43:16.208093298 +0000
++++ b/src/runs/background/async-resume.ts	2027-01-01 23:54:52.477205603 +0000
 @@ -60,6 +60,8 @@
  	launchContractDigest?: string;
  	runner?: NonNullable<AsyncStatus["steps"]>[number]["runner"];
@@ -2867,8 +2867,8 @@ diff -ruN -x .git a/src/runs/background/async-resume.ts b/src/runs/background/as
  }
  
 diff -ruN -x .git a/src/runs/background/async-status.ts b/src/runs/background/async-status.ts
---- a/src/runs/background/async-status.ts	2026-12-31 09:16:15.009322032 +0000
-+++ b/src/runs/background/async-status.ts	2026-12-31 09:16:15.645337273 +0000
+--- a/src/runs/background/async-status.ts	2027-01-01 18:43:16.212093397 +0000
++++ b/src/runs/background/async-status.ts	2027-01-01 23:54:52.477205603 +0000
 @@ -96,6 +96,7 @@
  	asyncDir: string;
  	toolCallId?: string;
@@ -2886,8 +2886,8 @@ diff -ruN -x .git a/src/runs/background/async-status.ts b/src/runs/background/as
  		...(status.error ? { error: status.error } : {}),
  		activityState,
 diff -ruN -x .git a/src/runs/background/notify.ts b/src/runs/background/notify.ts
---- a/src/runs/background/notify.ts	2026-12-31 09:16:15.013322128 +0000
-+++ b/src/runs/background/notify.ts	2026-12-31 09:16:15.645337273 +0000
+--- a/src/runs/background/notify.ts	2027-01-01 18:43:16.212093397 +0000
++++ b/src/runs/background/notify.ts	2027-01-01 23:54:52.485205797 +0000
 @@ -129,6 +129,8 @@
  	parallelHandoff?: ParallelHandoffReference;
  	scheduleOrigin?: ScheduleOrigin;
@@ -2944,8 +2944,8 @@ diff -ruN -x .git a/src/runs/background/notify.ts b/src/runs/background/notify.t
  			emit([item]);
  			return completion;
 diff -ruN -x .git a/src/runs/background/result-watcher.ts b/src/runs/background/result-watcher.ts
---- a/src/runs/background/result-watcher.ts	2026-12-31 09:16:15.013322128 +0000
-+++ b/src/runs/background/result-watcher.ts	2026-12-31 09:16:15.645337273 +0000
+--- a/src/runs/background/result-watcher.ts	2027-01-01 18:43:16.216093496 +0000
++++ b/src/runs/background/result-watcher.ts	2027-01-01 23:54:52.485205797 +0000
 @@ -532,7 +532,9 @@
  
  			const intercomTarget = data.intercomTarget?.trim();
@@ -2976,8 +2976,8 @@ diff -ruN -x .git a/src/runs/background/result-watcher.ts b/src/runs/background/
  					...(nestedChildren?.length ? { nestedChildren } : {}),
  					...(Array.isArray(data.results) ? {
 diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-status.ts
---- a/src/runs/background/run-status.ts	2026-12-31 09:16:15.017322223 +0000
-+++ b/src/runs/background/run-status.ts	2026-12-31 09:16:15.645337273 +0000
+--- a/src/runs/background/run-status.ts	2027-01-01 18:43:16.216093496 +0000
++++ b/src/runs/background/run-status.ts	2027-01-01 23:54:52.485205797 +0000
 @@ -2,6 +2,7 @@
  import * as path from "node:path";
  import type { AgentToolResult } from "@earendil-works/pi-agent-core";
@@ -3144,8 +3144,8 @@ diff -ruN -x .git a/src/runs/background/run-status.ts b/src/runs/background/run-
  				try {
  					return { content: [{ type: "text", text: formatAsyncResultTranscript(data, resultPath, { index: params.index, lines: params.lines }) }], details: { mode: "single", results: [] } };
 diff -ruN -x .git a/src/runs/background/stale-run-reconciler.ts b/src/runs/background/stale-run-reconciler.ts
---- a/src/runs/background/stale-run-reconciler.ts	2026-12-31 09:16:15.017322223 +0000
-+++ b/src/runs/background/stale-run-reconciler.ts	2026-12-31 09:16:15.645337273 +0000
+--- a/src/runs/background/stale-run-reconciler.ts	2027-01-01 18:43:16.220093594 +0000
++++ b/src/runs/background/stale-run-reconciler.ts	2027-01-01 23:54:52.485205797 +0000
 @@ -20,6 +20,7 @@
  	pid?: number;
  	sessionId?: string;
@@ -3171,8 +3171,8 @@ diff -ruN -x .git a/src/runs/background/stale-run-reconciler.ts b/src/runs/backg
  			state: "failed",
  			summary: message,
 diff -ruN -x .git a/src/runs/background/subagent-runner.ts b/src/runs/background/subagent-runner.ts
---- a/src/runs/background/subagent-runner.ts	2026-12-31 18:37:05.592126474 +0000
-+++ b/src/runs/background/subagent-runner.ts	2026-12-31 09:16:15.649337369 +0000
+--- a/src/runs/background/subagent-runner.ts	2027-01-01 23:54:52.137197363 +0000
++++ b/src/runs/background/subagent-runner.ts	2027-01-01 23:54:52.493205991 +0000
 @@ -118,6 +118,7 @@
  } from "../shared/long-running-guard.ts";
  import { parseSessionTokens } from "../../shared/session-tokens.ts";
@@ -3343,8 +3343,8 @@ diff -ruN -x .git a/src/runs/background/subagent-runner.ts b/src/runs/background
  			intercomTarget: config.controlIntercomTarget,
  			shareUrl,
 diff -ruN -x .git a/src/runs/background/wait-subscriptions.ts b/src/runs/background/wait-subscriptions.ts
---- a/src/runs/background/wait-subscriptions.ts	2026-12-31 09:16:15.021322319 +0000
-+++ b/src/runs/background/wait-subscriptions.ts	2026-12-31 09:16:15.649337369 +0000
+--- a/src/runs/background/wait-subscriptions.ts	2027-01-01 18:43:16.224093693 +0000
++++ b/src/runs/background/wait-subscriptions.ts	2027-01-01 23:54:52.493205991 +0000
 @@ -58,6 +58,8 @@
  	now?: () => number;
  	pollIntervalMs?: number;
@@ -3406,8 +3406,8 @@ diff -ruN -x .git a/src/runs/background/wait-subscriptions.ts b/src/runs/backgro
  			fs.mkdirSync(subscriptionsDir, { recursive: true });
  			writeAtomicJson(subscriptionFile(subscriptionsDir, record.token), record);
 diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foreground/subagent-executor.ts
---- a/src/runs/foreground/subagent-executor.ts	2026-12-31 18:37:05.744130005 +0000
-+++ b/src/runs/foreground/subagent-executor.ts	2026-12-31 15:51:20.841624947 +0000
+--- a/src/runs/foreground/subagent-executor.ts	2027-01-01 23:54:52.365202888 +0000
++++ b/src/runs/foreground/subagent-executor.ts	2027-01-01 23:54:52.573207930 +0000
 @@ -7,7 +7,7 @@
  import { getArtifactsDir, getProjectArtifactPackagingWarning, getProjectSubagentsDir } from "../../shared/artifacts.ts";
  import { writeAtomicJson } from "../../shared/atomic-json.ts";
@@ -3421,13 +3421,13 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  import { retainLiveForegroundNestedRoute } from "../../integrations/pi-web-session-liveness.ts";
  import { hasWebChildCompanionForRun } from "../../web/registry.ts";
  import { readCallerOwnedRuns } from "../../web/caller-completions.ts";
--import { allocateWebChildSessionFileFor, findWebChildren, findWebChildStopAddresses, releaseWebChildClaim, stopWebChildByLedger, webChildSessionFactoryFor, webForegroundByDefault, webLaunchRefusal } from "../../web/host-integration.ts";
-+import { allocateWebChildSessionFileFor, findWebChildren, findWebChildStopAddresses, releaseWebChildClaim, stopWebChildByLedger, openWebPeerSessionFor, piWebDaemonForLaunch, webChildSessionFactoryFor, webForegroundByDefault, webLaunchRefusal } from "../../web/host-integration.ts";
+-import { allocateWebChildSessionFileFor, findWebChildren, findWebChildStopAddresses, piWebDaemonForLaunch, releaseWebChildClaim, stopWebChildByLedger, webChildSessionFactoryFor, webForegroundByDefault, webLaunchRefusal } from "../../web/host-integration.ts";
++import { allocateWebChildSessionFileFor, findWebChildren, findWebChildStopAddresses, openWebPeerSessionFor, piWebDaemonForLaunch, releaseWebChildClaim, stopWebChildByLedger, webChildSessionFactoryFor, webForegroundByDefault, webLaunchRefusal } from "../../web/host-integration.ts";
 +import { isWebChildSession } from "../../web/companion.ts";
+ import { startWebBackgroundWorkflow, webWorkflowStartedText, type WebBackgroundWorkflow } from "../../web/background-workflow.ts";
  import { abortWebChildTurn, continueWebChild, resolveLedger, unreadWebChildrenNote, webChildResumeRefusal, webChildrenListText, webChildrenStatusLines, webChildStatus, webChildTurns } from "../../web/slash.ts";
  import { findWebChildLedgers, readWebChildPolicy, registerWebChildFork, releaseWebChildFork, removeWebForkFiles, resolveBesideWebChildren, takeWebFork, type WebChildFork } from "../../web/policy.ts";
- import type { WebChildSessionFactory } from "../../web/child-session-factory.ts";
-@@ -81,6 +82,7 @@
+@@ -82,6 +83,7 @@
  import { finalizeSingleOutput, injectSingleOutputInstruction, normalizeSingleOutputOverride, outputPathMappingFromTask, resolveSingleOutputPath, validateFileOnlyOutputMode } from "../shared/single-output.ts";
  import { assertJsonSchemaObject, cleanupStructuredOutputRuntime, createStructuredOutputRuntime } from "../shared/structured-output.ts";
  import { compactForegroundDetails, getSingleResultOutput, readStatus, resolveChildCwd, sumResultsCost, sumResultsUsage, toAgentToolUsage } from "../../shared/utils.ts";
@@ -3435,7 +3435,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  import { createTaskMutationArbiter } from "../shared/llm-intent-arbiter.ts";
  import { discardPreservedWorktrees, formatParallelHandoffError, formatParallelHandoffReference, formatStoredParallelHandoffCleanup, parallelHandoffPath, readParallelHandoffManifest, recordParallelHandoffMerge, recordParallelHandoffSupersession, writeParallelHandoffGroup, writeWorktreeSetupHandoff } from "../shared/parallel-handoff.ts";
  import { summarizeContextModes, type ContextMode, type ContextSummary } from "../shared/context-mode.ts";
-@@ -217,7 +219,7 @@
+@@ -218,7 +220,7 @@
  } from "../../shared/types.ts";
  import { deriveChildSessionName } from "../../shared/child-session-name.ts";
  
@@ -3444,7 +3444,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  const DESTRUCTIVE_MANAGEMENT_ACTIONS = new Set(["delete", "eject", "disable", "reset", "mission.close", "worktree.discard", "refine.rollback", "inspector.close", "project.close", "stop", "interrupt", "schedule.delete"]);
  
  function resolveSteerDeliveryMode(mode: SubagentParamsLike["mode"]): SteerDeliveryMode | undefined {
-@@ -325,8 +327,9 @@
+@@ -326,8 +328,9 @@
  	supersession?: unknown;
  	index?: number;
  	childId?: string;
@@ -3455,7 +3455,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  	topic?: string;
  	chainName?: string;
  	config?: unknown;
-@@ -540,6 +543,8 @@
+@@ -541,6 +544,8 @@
  	capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
  	runFanoutBudget: RunFanoutBudgetDescriptor;
  	topLevelAsyncCapacityEligible: boolean;
@@ -3463,8 +3463,8 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
 +	callerOwned?: boolean;
  	/** PI WEB: the single child starts as a tracked session of the daemon and its tool call returns at once. */
  	webAsync?: boolean;
- 	/** The signal of the parent's tool call; a `workflowScript` step has its own `signal` as well. */
-@@ -552,6 +557,77 @@
+ 	/** PI WEB: this run is a step of a background workflow. */
+@@ -555,6 +560,77 @@
  	return requestedCwd ? path.resolve(runtimeCwd, requestedCwd) : runtimeCwd;
  }
  
@@ -3542,7 +3542,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  function loadWorkflowScriptPath(params: SubagentParamsLike, runtimeCwd: string): { params?: SubagentParamsLike; error?: string } {
  	if (params.workflowScriptPath === undefined) return { params };
  	const scriptPath = path.resolve(resolveRequestedCwd(runtimeCwd, params.cwd), params.workflowScriptPath);
-@@ -1691,6 +1767,8 @@
+@@ -1694,6 +1770,8 @@
  	intercomBridge: IntercomBridgeState;
  	parentSessionFile: string | null;
  	absoluteDeadlineAt?: number;
@@ -3551,7 +3551,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  }): Promise<AgentToolResult<Details>> {
  	if (input.target.kind === "live" || input.target.state === "running" || input.target.state === "queued") {
  		return { content: [{ type: "text", text: `External-job run '${input.target.runId}' is still running. Wait for completion, then use subagent({ action: "resume", id: "${input.target.runId}", message: "..." }).` }], isError: true, details: { mode: "management", results: [] } };
-@@ -1784,6 +1862,7 @@
+@@ -1787,6 +1865,7 @@
  		capabilityCeiling: resolveCurrentSubagentCapabilityCeiling(currentSessionId),
  		runFanoutBudget: createRunFanoutBudget(runId, resolveMaxSubagentSpawnsPerRun(input.deps.config.maxSubagentSpawnsPerRun)),
  		activeAsyncCapacity,
@@ -3559,7 +3559,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		externalJobFollowUp: { sourceRunId: input.target.runId, sourceStepIndex: input.target.index, parentProviderJobId: externalJob.providerJobId, requestId, requestDigest },
  	}));
  	if (result.isError) {
-@@ -1900,6 +1979,8 @@
+@@ -1903,6 +1982,8 @@
  	parentModel?: ParentModel;
  	absoluteDeadlineAt?: number;
  	signal?: AbortSignal;
@@ -3568,7 +3568,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  }): Promise<AgentToolResult<Details>> {
  	const followUp = (input.params.message ?? input.params.task ?? "").trim();
  	const attachChain = (input.params.chain?.length ?? 0) > 0 ? input.params.chain as ChainStep[] : undefined;
-@@ -1938,6 +2019,12 @@
+@@ -1941,6 +2022,12 @@
  		return { content: [{ type: "text", text: message }], isError: true, details: { mode: "management", results: [] } };
  	}
  
@@ -3581,7 +3581,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  	if (target.kind === "live" && !attachChain) {
  		return {
  			content: [{
-@@ -2022,6 +2109,7 @@
+@@ -2025,6 +2112,7 @@
  			intercomBridge,
  			parentSessionFile,
  			absoluteDeadlineAt: input.absoluteDeadlineAt,
@@ -3589,7 +3589,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		});
  	}
  
-@@ -2226,6 +2314,7 @@
+@@ -2229,6 +2317,7 @@
  		sessionRoot: input.deps.getSubagentSessionRoot(parentSessionFile ?? revivalSessionFile),
  		...(recoveryDescriptor?.sessionDir ? { sessionDir: recoveryDescriptor.sessionDir } : {}),
  		sessionFile: revivalSessionFile,
@@ -3597,7 +3597,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		revivalLease: {
  			sessionFile: revivalSessionFile,
  			runId,
-@@ -3523,6 +3612,7 @@
+@@ -3526,6 +3615,7 @@
  			workflowKey: params.workflowKey,
  			lane: params.lane,
  			workflowAwaitAsync: params.workflowAwaitAsync,
@@ -3605,7 +3605,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		}));
  		return waitForWorkflowAsyncSingleResult(params, asyncResult, { runId: id, task: params.task ?? "", signal: data.signal, state: deps.state, kill: deps.kill });
  	}
-@@ -5156,6 +5246,8 @@
+@@ -5161,6 +5251,8 @@
  	const delegatedZeroToolBudgets = new WeakSet<object>();
  	const delegatedExecutions = new WeakSet<object>();
  	const publicExecutions = new WeakSet<object>();
@@ -3614,7 +3614,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  	const workflowResourcePermits = new WeakMap<object, WorkflowResourcePermit>();
  	const workflowPermitContexts = new WeakMap<object, { root: WorkflowChildPermit } | { child: WorkflowChildPermitContext }>();
  	const warnedArtifactPackageDirs = new Set<string>();
-@@ -5176,6 +5268,7 @@
+@@ -5182,6 +5274,7 @@
  		const allowZeroToolBudget = delegatedZeroToolBudgets.has(params);
  		const delegatedExecution = delegatedExecutions.has(params);
  		const publicExecution = publicExecutions.has(params);
@@ -3622,7 +3622,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		const workflowResourcePermit = workflowResourcePermits.get(params);
  		const workflowPermitContext = workflowPermitContexts.get(params);
  		const webResumeSessionFile = webResumeSessionFiles.get(params);
-@@ -6471,7 +6564,11 @@
+@@ -6546,7 +6639,11 @@
  					return { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true, details: { mode: "management", results: [] } };
  				}
  			}
@@ -3635,7 +3635,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  			if (policyAction) {
  				// Child-safe mode is a hard capability boundary; the policy is an operator
  				// preference. Refuse first, so the gate never prompts for an action that is
-@@ -6489,6 +6586,7 @@
+@@ -6564,6 +6661,7 @@
  					if (!confirmed) return { content: [{ type: "text", text: `Action '${action}' canceled; authority was not granted.` }], details: { mode: "management", results: [] } };
  				}
  			}
@@ -3643,7 +3643,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  			if ((HERDR_PROJECT_PANE_ACTIONS as readonly string[]).includes(action)) {
  				if (deps.allowMutatingManagementActions === false && MUTATING_MANAGEMENT_ACTIONS.has(action)) {
  					return { content: [{ type: "text", text: `Action '${action}' is not available from child-safe subagent fanout mode.` }], isError: true, details: { mode: "management", results: [] } };
-@@ -6734,8 +6832,9 @@
+@@ -6809,8 +6907,9 @@
  						? { ...result, content: result.content.map((item, index) => index === 0 && item.type === "text" ? { ...item, text: `${item.text}${unread}` } : item) }
  						: result;
  				};
@@ -3655,7 +3655,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  				}
  				const inPiWebParent = webForegroundByDefault(ctx);
  				if (targetRunId) {
-@@ -6802,7 +6901,7 @@
+@@ -6878,7 +6977,7 @@
  					if (workflowPermitContext) workflowPermitContexts.set(next, workflowPermitContext);
  					return execute(_id, next, signal, onUpdate, ctx, preserveActiveSession, parentModelOverride);
  				}
@@ -3664,23 +3664,23 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  			}
  			if (action === "steer") {
  				if (paramsWithResolvedCwd.mode !== undefined && resolveSteerDeliveryMode(paramsWithResolvedCwd.mode) === undefined) {
-@@ -7639,6 +7738,7 @@
+@@ -7716,6 +7815,7 @@
  			effectiveAsync: effectiveAsync && !webAsync,
  			...(webAsync ? { webAsync } : {}),
  			parentSignal: workflowParentSignal ?? signal,
 +			...(callerOwned ? { callerOwned: true } : {}),
+ 			webWorkflowStep,
  			asyncRunId,
  			controlConfig,
- 			...(delegatedExecution ? { suppressUnchangedDelegationUpdates: true } : {}),
-@@ -7883,6 +7983,7 @@
+@@ -7961,6 +8061,7 @@
  	): Promise<AgentToolResult<Details>> => {
  		const normalizedAction = typeof params.action === "string" ? params.action.trim() : params.action;
  		let requestParams = normalizedAction ? { ...params, action: normalizedAction } : params;
 +		if (requestParams !== params && callerOwnedExecutions.has(params)) callerOwnedExecutions.add(requestParams);
  		if (normalizedAction) return execute(id, requestParams, signal, onUpdate, ctx).then(withAggregatedToolUsage);
- 		// Same PI WEB default as in execute, decided before the foreground guard.
- 		if (isWebForegroundWorkflowCall(requestParams) && webForegroundByDefault(ctx)) requestParams = { ...requestParams, async: false };
-@@ -7906,6 +8007,8 @@
+ 		const { depth } = checkSubagentDepth(deps.config.maxSubagentDepth, deps.childRuntime);
+ 		const dispatchParams = applyForceTopLevelAsyncOverride(requestParams, depth, deps.config.forceTopLevelAsync === true);
+@@ -7982,6 +8083,8 @@
  		onUpdate: ((r: AgentToolResult<Details>) => void) | undefined,
  		ctx: ExtensionContext,
  	): Promise<AgentToolResult<Details>> => {
@@ -3689,7 +3689,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  		const normalized = normalizePublicSubagentExecution(params);
  		if (!normalized.ok) {
  			return Promise.resolve({ content: [{ type: "text", text: normalized.error }], isError: true, details: { mode: normalized.mode, results: [] } });
-@@ -7927,6 +8030,7 @@
+@@ -8003,6 +8106,7 @@
  			return Promise.resolve({ content: [{ type: "text", text: loaded.error }], isError: true, details: { mode: publicParams.action ? "management" : "workflow", results: [] } });
  		}
  		publicExecutions.add(loaded.params!);
@@ -3699,7 +3699,7 @@ diff -ruN -x .git a/src/runs/foreground/subagent-executor.ts b/src/runs/foregrou
  
 diff -ruN -x .git a/src/runs/shared/run-activity.ts b/src/runs/shared/run-activity.ts
 --- a/src/runs/shared/run-activity.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/runs/shared/run-activity.ts	2026-12-31 09:16:15.653337465 +0000
++++ b/src/runs/shared/run-activity.ts	2027-01-01 23:54:52.497206088 +0000
 @@ -0,0 +1,152 @@
 +import { safeTerminalText } from "../../shared/display-text.ts";
 +import type { AsyncStatus, TokenUsage } from "../../shared/types.ts";
@@ -3855,7 +3855,7 @@ diff -ruN -x .git a/src/runs/shared/run-activity.ts b/src/runs/shared/run-activi
 +}
 diff -ruN -x .git a/src/runs/shared/session-turns.ts b/src/runs/shared/session-turns.ts
 --- a/src/runs/shared/session-turns.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/runs/shared/session-turns.ts	2026-12-31 09:16:15.657337560 +0000
++++ b/src/runs/shared/session-turns.ts	2027-01-01 23:54:52.497206088 +0000
 @@ -0,0 +1,444 @@
 +/**
 + * The last turns of a child from its Pi session file: one parser for the terminal and
@@ -4303,7 +4303,7 @@ diff -ruN -x .git a/src/runs/shared/session-turns.ts b/src/runs/shared/session-t
 +}
 diff -ruN -x .git a/src/shared/caller-owned.ts b/src/shared/caller-owned.ts
 --- a/src/shared/caller-owned.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/shared/caller-owned.ts	2026-12-31 09:16:15.657337560 +0000
++++ b/src/shared/caller-owned.ts	2027-01-01 23:54:52.497206088 +0000
 @@ -0,0 +1,25 @@
 +/**
 + * Runs whose completion the calling code takes (RPC `callerOwned`): their outcome,
@@ -4331,8 +4331,8 @@ diff -ruN -x .git a/src/shared/caller-owned.ts b/src/shared/caller-owned.ts
 +	return `run ${runId} is owned by the calling code; resume it with callerOwned: true`;
 +}
 diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
---- a/src/shared/types.ts	2026-12-31 18:37:05.748130098 +0000
-+++ b/src/shared/types.ts	2026-12-31 09:16:15.657337560 +0000
+--- a/src/shared/types.ts	2027-01-01 23:54:52.373203083 +0000
++++ b/src/shared/types.ts	2027-01-01 23:54:52.501206185 +0000
 @@ -12,6 +12,8 @@
  import type { ResolvedSubagentCapabilityCeiling, SubagentCapabilityAudit } from "../runs/shared/capability-ceiling.ts";
  import type { AuthorityPolicyConfig } from "../policy/authority.ts";
@@ -4417,7 +4417,7 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
  }
  
  export interface ActiveAsyncCapacitySnapshot {
-@@ -2366,6 +2387,14 @@
+@@ -2368,6 +2389,14 @@
  export const INTERCOM_DETACH_RESPONSE_EVENT = "pi-intercom:detach-response";
  export const SUBAGENT_ASYNC_STARTED_EVENT = "subagent:async-started";
  export const SUBAGENT_ASYNC_COMPLETE_EVENT = "subagent:async-complete";
@@ -4432,7 +4432,7 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
  export const SUBAGENT_PROCESS_TERMINAL_EVENT = "subagent:process-terminal";
  export const SUBAGENT_FOREGROUND_COMPLETE_EVENT = "subagent:foreground-complete";
  export const SUBAGENT_CONTROL_EVENT = "subagent:control-event";
-@@ -2821,7 +2850,7 @@
+@@ -2825,7 +2854,7 @@
  export const WIDGET_ANIMATION_INTERVAL_MS = 1000;
  export const MAX_WIDGET_JOBS = 4;
  export const DEFAULT_SUBAGENT_MAX_DEPTH = 2;
@@ -4442,8 +4442,8 @@ diff -ruN -x .git a/src/shared/types.ts b/src/shared/types.ts
  export const DEFAULT_FORK_PREAMBLE =
  	"You are a delegated subagent running from a fork of the parent session. " +
 diff -ruN -x .git a/src/web/peer-open.ts b/src/web/peer-open.ts
---- a/src/web/peer-open.ts	2026-12-31 18:37:05.756130284 +0000
-+++ b/src/web/peer-open.ts	2026-12-31 10:11:12.398267102 +0000
+--- a/src/web/peer-open.ts	2027-01-01 23:54:52.385203373 +0000
++++ b/src/web/peer-open.ts	2027-01-01 23:54:52.501206185 +0000
 @@ -3,8 +3,9 @@
   * session out only after its model answers, so the opener entry goes into a ready file.
   */
@@ -4518,8 +4518,8 @@ diff -ruN -x .git a/src/web/peer-open.ts b/src/web/peer-open.ts
        `The session file of this session could not be written out (${opener.sessionFile});`
          + " no peer session was opened.",
 diff -ruN -x .git a/test/integration/async-execution.part-4.test.ts b/test/integration/async-execution.part-4.test.ts
---- a/test/integration/async-execution.part-4.test.ts	2026-12-31 09:16:15.113324524 +0000
-+++ b/test/integration/async-execution.part-4.test.ts	2026-12-31 09:16:15.657337560 +0000
+--- a/test/integration/async-execution.part-4.test.ts	2027-01-01 18:43:16.316095963 +0000
++++ b/test/integration/async-execution.part-4.test.ts	2027-01-01 23:54:52.501206185 +0000
 @@ -153,6 +153,9 @@
  		]);
  		assert.equal(report.samples[2].status.steps[1].turnCount, 1);
@@ -4541,8 +4541,8 @@ diff -ruN -x .git a/test/integration/async-execution.part-4.test.ts b/test/integ
  		assert.doesNotMatch(eventText, /"type":"needs_attention"/);
  		await waitForAsyncResultFile(id);
 diff -ruN -x .git a/test/integration/async-job-tracker.test.ts b/test/integration/async-job-tracker.test.ts
---- a/test/integration/async-job-tracker.test.ts	2026-12-31 09:16:15.113324524 +0000
-+++ b/test/integration/async-job-tracker.test.ts	2026-12-31 09:16:15.661337656 +0000
+--- a/test/integration/async-job-tracker.test.ts	2027-01-01 18:43:16.316095963 +0000
++++ b/test/integration/async-job-tracker.test.ts	2027-01-01 23:54:52.505206282 +0000
 @@ -4,7 +4,7 @@
  import { afterEach, describe, it } from "node:test";
  import { registerExternalJobProvider } from "../../src/api/external-job-provider.ts";
@@ -4604,8 +4604,8 @@ diff -ruN -x .git a/test/integration/async-job-tracker.test.ts b/test/integratio
  	it("coalesces close per-job status refreshes into one widget replacement", async () => {
  		const asyncRoot = createTempDir("pi-async-job-tracker-coalesce-");
 diff -ruN -x .git a/test/integration/intercom-result-delivery.test.ts b/test/integration/intercom-result-delivery.test.ts
---- a/test/integration/intercom-result-delivery.test.ts	2026-12-31 09:16:15.117324620 +0000
-+++ b/test/integration/intercom-result-delivery.test.ts	2026-12-31 09:16:15.661337656 +0000
+--- a/test/integration/intercom-result-delivery.test.ts	2027-01-01 18:43:16.320096062 +0000
++++ b/test/integration/intercom-result-delivery.test.ts	2027-01-01 23:54:52.505206282 +0000
 @@ -12,6 +12,7 @@
  import { waitForSubagents } from "../../src/runs/background/subagent-wait.ts";
  import { createRunFanoutBudget } from "../../src/runs/shared/run-fanout-budget.ts";
@@ -4683,7 +4683,7 @@ diff -ruN -x .git a/test/integration/intercom-result-delivery.test.ts b/test/int
  		const sourceAsyncDir = path.join(ASYNC_DIR, sourceRunId);
 diff -ruN -x .git a/test/unit/caller-owned-runs.test.ts b/test/unit/caller-owned-runs.test.ts
 --- a/test/unit/caller-owned-runs.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/caller-owned-runs.test.ts	2026-12-31 09:16:15.661337656 +0000
++++ b/test/unit/caller-owned-runs.test.ts	2027-01-01 23:54:52.505206282 +0000
 @@ -0,0 +1,444 @@
 +import assert from "node:assert/strict";
 +import { execFileSync } from "node:child_process";
@@ -5130,8 +5130,8 @@ diff -ruN -x .git a/test/unit/caller-owned-runs.test.ts b/test/unit/caller-owned
 +	});
 +});
 diff -ruN -x .git a/test/unit/inspector-authority-policy.test.ts b/test/unit/inspector-authority-policy.test.ts
---- a/test/unit/inspector-authority-policy.test.ts	2026-12-31 09:16:15.165325770 +0000
-+++ b/test/unit/inspector-authority-policy.test.ts	2026-12-31 09:16:15.661337656 +0000
+--- a/test/unit/inspector-authority-policy.test.ts	2027-01-01 18:43:16.372097345 +0000
++++ b/test/unit/inspector-authority-policy.test.ts	2027-01-01 23:54:52.505206282 +0000
 @@ -1,9 +1,12 @@
  import assert from "node:assert/strict";
 +import * as fs from "node:fs";
@@ -5256,7 +5256,7 @@ diff -ruN -x .git a/test/unit/inspector-authority-policy.test.ts b/test/unit/ins
  });
 diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.test.ts
 --- a/test/unit/peer-requests.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/peer-requests.test.ts	2026-12-31 09:16:15.665337752 +0000
++++ b/test/unit/peer-requests.test.ts	2027-01-01 23:54:52.509206379 +0000
 @@ -0,0 +1,1813 @@
 +import assert from "node:assert/strict";
 +import * as fs from "node:fs";
@@ -7073,7 +7073,7 @@ diff -ruN -x .git a/test/unit/peer-requests.test.ts b/test/unit/peer-requests.te
 +});
 diff -ruN -x .git a/test/unit/peer-session-address.test.ts b/test/unit/peer-session-address.test.ts
 --- a/test/unit/peer-session-address.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/peer-session-address.test.ts	2026-12-31 09:16:15.665337752 +0000
++++ b/test/unit/peer-session-address.test.ts	2027-01-01 23:54:52.509206379 +0000
 @@ -0,0 +1,241 @@
 +import assert from "node:assert/strict";
 +import { spawnSync } from "node:child_process";
@@ -7317,8 +7317,8 @@ diff -ruN -x .git a/test/unit/peer-session-address.test.ts b/test/unit/peer-sess
 +	});
 +});
 diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
---- a/test/unit/rpc.test.ts	2026-12-31 09:16:15.177326058 +0000
-+++ b/test/unit/rpc.test.ts	2026-12-31 09:16:15.665337752 +0000
+--- a/test/unit/rpc.test.ts	2027-01-01 18:43:16.384097641 +0000
++++ b/test/unit/rpc.test.ts	2027-01-01 23:54:52.509206379 +0000
 @@ -5,6 +5,7 @@
  import { describe, it } from "node:test";
  import type { AgentToolResult } from "@earendil-works/pi-agent-core";
@@ -7564,7 +7564,7 @@ diff -ruN -x .git a/test/unit/rpc.test.ts b/test/unit/rpc.test.ts
  
 diff -ruN -x .git a/test/unit/run-activity.test.ts b/test/unit/run-activity.test.ts
 --- a/test/unit/run-activity.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/run-activity.test.ts	2026-12-31 09:16:15.665337752 +0000
++++ b/test/unit/run-activity.test.ts	2027-01-01 23:54:52.509206379 +0000
 @@ -0,0 +1,114 @@
 +import assert from "node:assert/strict";
 +import { describe, it } from "node:test";
@@ -7681,8 +7681,8 @@ diff -ruN -x .git a/test/unit/run-activity.test.ts b/test/unit/run-activity.test
 +  });
 +});
 diff -ruN -x .git a/test/unit/run-status.test.ts b/test/unit/run-status.test.ts
---- a/test/unit/run-status.test.ts	2026-12-31 09:16:15.177326058 +0000
-+++ b/test/unit/run-status.test.ts	2026-12-31 09:16:15.665337752 +0000
+--- a/test/unit/run-status.test.ts	2027-01-01 18:43:16.388097740 +0000
++++ b/test/unit/run-status.test.ts	2027-01-01 23:54:52.509206379 +0000
 @@ -1739,3 +1739,132 @@
  		}
  	});
@@ -7818,7 +7818,7 @@ diff -ruN -x .git a/test/unit/run-status.test.ts b/test/unit/run-status.test.ts
 +});
 diff -ruN -x .git a/test/unit/runner-cache-tokens.test.ts b/test/unit/runner-cache-tokens.test.ts
 --- a/test/unit/runner-cache-tokens.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/runner-cache-tokens.test.ts	2026-12-31 09:16:15.665337752 +0000
++++ b/test/unit/runner-cache-tokens.test.ts	2027-01-01 23:54:52.509206379 +0000
 @@ -0,0 +1,166 @@
 +import assert from "node:assert/strict";
 +import * as fs from "node:fs";
@@ -7987,8 +7987,8 @@ diff -ruN -x .git a/test/unit/runner-cache-tokens.test.ts b/test/unit/runner-cac
 +  });
 +});
 diff -ruN -x .git a/test/unit/schemas.test.ts b/test/unit/schemas.test.ts
---- a/test/unit/schemas.test.ts	2026-12-31 09:16:15.181326154 +0000
-+++ b/test/unit/schemas.test.ts	2026-12-31 09:16:15.669337848 +0000
+--- a/test/unit/schemas.test.ts	2027-01-01 18:43:16.388097740 +0000
++++ b/test/unit/schemas.test.ts	2027-01-01 23:54:52.509206379 +0000
 @@ -379,7 +379,7 @@
  		const viewSchema = SubagentParams?.properties?.view;
  		assert.ok(viewSchema, "view schema should exist");
@@ -8023,7 +8023,7 @@ diff -ruN -x .git a/test/unit/schemas.test.ts b/test/unit/schemas.test.ts
  		assert.equal(serialized.split("Evidence policy;").length - 1, 1);
 diff -ruN -x .git a/test/unit/session-turns.test.ts b/test/unit/session-turns.test.ts
 --- a/test/unit/session-turns.test.ts	1970-01-01 00:00:00.000000000 +0000
-+++ b/test/unit/session-turns.test.ts	2026-12-31 09:16:15.669337848 +0000
++++ b/test/unit/session-turns.test.ts	2027-01-01 23:54:52.513206475 +0000
 @@ -0,0 +1,424 @@
 +import assert from "node:assert/strict";
 +import * as fs from "node:fs";
@@ -8450,8 +8450,8 @@ diff -ruN -x .git a/test/unit/session-turns.test.ts b/test/unit/session-turns.te
 +  });
 +});
 diff -ruN -x .git a/test/unit/supervisor-ui.test.ts b/test/unit/supervisor-ui.test.ts
---- a/test/unit/supervisor-ui.test.ts	2026-12-31 09:16:15.185326249 +0000
-+++ b/test/unit/supervisor-ui.test.ts	2026-12-31 09:16:15.669337848 +0000
+--- a/test/unit/supervisor-ui.test.ts	2027-01-01 18:43:16.396097937 +0000
++++ b/test/unit/supervisor-ui.test.ts	2027-01-01 23:54:52.513206475 +0000
 @@ -134,4 +134,44 @@
  		assert.match(text, /END_INTERVIEW/);
  		assert.doesNotMatch(text, /\[truncated\]/);
@@ -8498,8 +8498,8 @@ diff -ruN -x .git a/test/unit/supervisor-ui.test.ts b/test/unit/supervisor-ui.te
 +	});
  });
 diff -ruN -x .git a/test/unit/web-peer-open.test.ts b/test/unit/web-peer-open.test.ts
---- a/test/unit/web-peer-open.test.ts	2026-12-31 18:37:05.776130748 +0000
-+++ b/test/unit/web-peer-open.test.ts	2026-12-31 09:16:15.669337848 +0000
+--- a/test/unit/web-peer-open.test.ts	2027-01-01 23:54:52.409203954 +0000
++++ b/test/unit/web-peer-open.test.ts	2027-01-01 23:54:52.513206475 +0000
 @@ -112,7 +112,7 @@
      let persisted = 0;
      const persist = () => {

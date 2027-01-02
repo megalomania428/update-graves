@@ -26,7 +26,8 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 //   REALCOMPACT calls compact_context; anything else answers WORKER_DONE for the task,
 //   with the results of its tools after it and ACCEPTANCE_REPORT when asked.
 // - `parent`: while `<audit>.fork-on-notice` exists a completion notice launches a
-//   waiting web-fork child; a question with STAND_SUPERVISOR_ASK outside a launch only
+//   waiting web-fork child; while `<audit>.yield-on-notice` exists it calls
+//   yield_to_subsessions, then PARENT_WENT_ON when that did not end the run; a question with STAND_SUPERVISOR_ASK outside a launch only
 //   answers PARENT_SUPERVISED; BUSYSLEEP calls bash that holds as `busy`, then answers
 //   BUSY_DONE; a question card is answered with subagent_supervisor reply (a JSON answer
 //   when the card asks for a structured response, STAND_DECISION_YES otherwise), then
@@ -36,7 +37,7 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 //   STORE# answers STORED; ASKUSER asks ask_user, then ASKED; LAUNCHHOLD#<id> <json>
 //   calls the subagent tool with that json and then bash that holds as <id>; LAUNCH
 //   <json> calls the subagent tool with that json; CONTINUE#<id> [message] steers that
-//   child; PARALLEL runs two held web-worker children in a workflow; these report the
+//   child; PARALLEL runs two held web-worker children in a waiting workflow; these report the
 //   result of the subagent tool as PARENT_DONE. A completion notice («stopped working»,
 //   «stopped before it started working») answers PARENT_NOTIFIED; LISTSUBS calls
 //   list_subsessions, then PARENT_LISTED; SPAWNSUB starts a child with spawn_subsession of
@@ -261,6 +262,9 @@ export default function (pi: ExtensionAPI): void {
             ? [call('subagent', { async: false, agent: 'web-fork', task: 'RECALL on notice' })]
             : done()
         }
+        if (notice && flag('yield-on-notice')) {
+          return first ? [call('yield_to_subsessions', {})] : [text('PARENT_WENT_ON')]
+        }
         if (launched === undefined && held === null && lastUser.includes('STAND_SUPERVISOR_ASK')) {
           return [text('PARENT_SUPERVISED')]
         }
@@ -320,7 +324,7 @@ export default function (pi: ExtensionAPI): void {
             : done()
         }
         if (lastUser.includes('PARALLEL')) {
-          return delegated.length === 0 ? [call('subagent', { workflowScript: PARALLEL_SCRIPT })] : done()
+          return delegated.length === 0 ? [call('subagent', { workflowScript: PARALLEL_SCRIPT, async: false })] : done()
         }
         return [text(`PARENT_IDLE: ${lastUser.slice(0, 4000)}`)]
       }
