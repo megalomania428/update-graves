@@ -43,7 +43,9 @@ declare -A SRC_PACKS=(
     TestCreateRcloneStorage TestCreateStorage TestDependencies_Rclone
     TestDependencies_Embedding TestDownloadConfig TestEntryEncoding TestErrorCause_Rclone
     TestEntryExcludeByAttribute TestEntryList TestEntryOrder TestEntrySort
-    TestErasureCoding TestGCDStorage_ListFiles TestGetPassword TestImportEffects_Rclone
+    TestErasureCoding TestGetPassword TestImportEffects_Rclone TestRcloneDrive_Rclone
+    TestRcloneDriveRoot_Rclone TestRcloneDriveMove_Rclone TestBackupCycle_RcloneDrive
+    TestRcloneDriveDelete_Rclone TestNativeFossils_Rclone Test_readDriveTokenFile
     TestIsDeletable
     TestListEntries TestMatchPattern TestMetadataChunkNesting TestPersistRestore
     TestPruneAndResurrect TestPruneGhostSnapshots TestPruneMultipleHost

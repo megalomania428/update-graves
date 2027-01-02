@@ -17,9 +17,11 @@ The same is checked for `swift` with the server `swifttest` of `github.com/ncw/s
 
 `sftp` and `sftpc` are checked against an SSH server of the tests: the logins, `known_hosts`, lost connections, a server without `posix-rename@openssh.com`, and backup, prune and restore.
 
+`gcd` is checked against a stub of the Google Drive API: both kinds of the token file, shared drives and folders, a move over an existing file, and backup, prune and restore. The tests don't reach Google.
+
 The targets `bin-1` to `bin-4` build three platforms each, listed in `PLATFORMS_LIST` of their step, and `gomod` builds the GOPROXY archive, each in a separate job that renames the module in its own clone and restores the Go caches of the tests job, so a failed consumer check of `gomod` keeps the binaries published.
 
-Every job downloads `rclone-1_76_0-p003-goproxy.txz` of the release `rclone-v1.76.0p003` of this repository, pinned by its SHA-256 in `downloads` of `build.yaml`, and `prepare` requires `github.com/rclone/rclone v1.76.0`, replaces it with `rclone.invalid v1.76.0-p003` from that archive and runs `go mod tidy`, so the patches leave `go.mod` and `go.sum` of the upstream intact. The tidy raises the requirements that rclone shares with the upstream for the binaries and the module alike, for example `google.golang.org/api` from v0.21.0 to v0.304.0, which the Google Drive storage of the upstream is built with; the tests don't reach this service.
+Every job downloads `rclone-1_76_0-p003-goproxy.txz` of the release `rclone-v1.76.0p003` of this repository, pinned by its SHA-256 in `downloads` of `build.yaml`, and `prepare` requires `github.com/rclone/rclone v1.76.0`, replaces it with `rclone.invalid v1.76.0-p003` from that archive and runs `go mod tidy`, so the patches leave `go.mod` and `go.sum` of the upstream intact. The tidy raises the requirements that rclone shares with the upstream for the binaries and the module alike, for example `google.golang.org/api` from v0.21.0 to v0.304.0.
 
 A release has these assets, where `<version>` is the file-name form `3_3_0-p005`:
 
@@ -162,6 +164,57 @@ These things differ from the native storage:
 - A missing subdirectory has no entries instead of being an error, and a link to a directory is listed as a directory.
 - `sftp://<server>//` is the root of the file system of the server. The native storage crashed on it.
 
+## Google Drive storages
+
+The scheme `gcd` keeps its URLs, the key `gcd_token` and the layout of the storage, but works through the `drive` backend of rclone. Duplicacy 3.3.1 opens such a storage under the same URL, and the other way round. The options `rclone_*` don't apply to it, while the [`RCLONE_*` variables of the global flags](#list-of-patches) do.
+
+`gcd://<directory>` is a directory of the own drive and `gcd://<drive>@<directory>` that of the shared drive with this name. The part of the URL before its first `/` tells which of the two it is:
+
+- a name of a drive ends at the last `@` that has before it only ASCII letters, digits, `_-.!` and `@`, at least one of them, and after it at least one character;
+- without such an `@`, a part that ends with `@` is the name of the drive up to that `@`;
+- any other part belongs to a directory of the own drive.
+
+For example:
+
+- `gcd://team@dir` and `gcd://team@/dir` open `dir` on drive `team`. A first directory with `@` in its name, such as `a@b`, needs the slash: `gcd://team@/a@b`;
+- `gcd://team@ops@dir` opens `dir` on drive `team@ops`, but `gcd://team@ops@` and `gcd://team@ops@/dir` open drive `team`, so the root of `team@ops` can't be opened;
+- `gcd://Our drive@/dir` opens `dir` on drive `Our drive`, and `gcd://team@Ops West@/dir` opens drive `team`, so a drive `team@Ops West` can't be opened;
+- `gcd://@` is the root of the own drive, while `gcd://` is an error, as before.
+
+The key `gcd_token` is the path of a file, and a renewed token isn't written to it, as before:
+
+- the key of a service account goes to `service_account_credentials`, and two fields that Duplicacy adds to it, `scope` and `subject`, to `scope` and `impersonate`;
+  - with the scope `https://www.googleapis.com/auth/drive.appdata` the storage is in the folder of the application, `root_folder_id=appDataFolder`;
+- of another file `client_id`, `client_secret` and `token` go to the options of the same names, `end_point.AuthURL` to `auth_url` and `end_point.TokenURL` to `token_url`. `end_point.AuthStyle` has no option in rclone.
+
+The options are always `encoding=Raw`, `use_trash=false`, `acknowledge_abuse=true`, `upload_cutoff=32Mi` and `pacer_min_sleep=10ms`: a file is deleted for good and not moved to the trash, as before.
+
+With a service account the directory of `gcd://<name>` is first looked for among the folders shared with the account, and then on its own drive. That of `gcd://<drive>@<name>` is first looked for among the shared folders inside this drive, at any depth, and then in the root of the drive. A path with a slash, such as `gcd://<drive>@/<name>`, skips the shared folders.
+
+The fossils are in `fossils/` and `metadata-fossils/`. The directory of the storage, `chunks`, `snapshots` and `fossils` are created when the storage is opened.
+
+A Google document with the name of a directory of the path doesn't count as a file in its place: the directory is created beside it, and Duplicacy 3.3.1 may fail to open such a storage.
+
+A program that builds the library with `-race` and uses `gcd://` from several threads sees a data race in rclone, on a field that only the tests of rclone read. It doesn't affect the work.
+
+These things differ from the native storage:
+
+- A file moved to the name of an existing one replaces it, so `prune` leaves no second fossil of a chunk. If the old file can't be deleted, both stay, and the log has a warning.
+- An upload to the name of an existing file replaces its content, while the native storage added a second file.
+- Two shared drives with the same name are an error; the native storage took the first one.
+- The ID of a shared drive works only if the account may not list the drives, as before. Any other failure of this listing is an error and no longer makes the name an ID.
+- rclone compares the names of directories with the case, and the native storage didn't: write the directory in the URL exactly as on the drive, or `init` creates a new one.
+- A directory that leads to `.` or `..`, such as `a/..` or `../a`, is an error. The native storage created directories with such names: move the storage out of them on the drive.
+- A token file without `client_id`, `end_point.TokenURL` or a token is an error, and so is a `scope` that doesn't start with `https://www.googleapis.com/auth/`.
+- A storage sends 100 requests a second on average, and the native one had no limit. A short burst can be larger: `pacer_burst` is 100 by default.
+- This limit is fixed: the scheme `gcd` ignores the key `rclone_pacer_min_sleep`.
+- To change the limit, open the same files as `rclone://drive/<directory>` with the keys `fossil_dir=true` and `rclone_pacer_min_sleep`. That storage differs from `gcd`:
+  - the token and the other options come from the keys `rclone_*` and not from `gcd_token`;
+  - deleted files go to the trash, unless `rclone_use_trash` is `false`;
+  - a file moved to the name of an existing one doesn't replace it, and both stay.
+- The chunks are listed one directory after another and not by several threads, so `check`, `prune` and the first `backup` start later on a large storage.
+- The errors 401 and 408 and an exceeded daily or storage quota stop the command at once, not after minutes of retries. An exceeded rate and errors 5xx are still retried, but not a 429 without a reason, like an HTML page.
+
 ## rclone storages
 
 `rclone://<backend>/<path>` opens a storage on any backend of rclone. `<backend>` is the name of the backend in rclone, such as `s3`, `onedrive` or `sftp`; `gcs` stands for `google cloud storage` and `gphotos` for `google photos`. `<path>` is the root of the storage on the backend and may be empty.
@@ -241,7 +294,7 @@ Limitations:
 
 ### Fossils in separate directories
 
-A fossil is kept next to its chunk as `<chunk>.fsl`. With the key `fossil_dir` set to `true` it goes to `fossils/`, and that of a metadata chunk to `metadata-fossils/`, as in the native Google Drive and OneDrive storages. Set it to open a storage that they have written:
+A fossil is kept next to its chunk as `<chunk>.fsl`. With the key `fossil_dir` set to `true` it goes to `fossils/`, and that of a metadata chunk to `metadata-fossils/`, as in the storages of the scheme `gcd` and the native OneDrive storage. Set it to open such a storage:
 
 ```bash
 duplicacy set -storage my-storage -key fossil_dir -value true
@@ -267,7 +320,7 @@ The values of the inner options aren't hidden in errors, and `ask_password` of a
 
 - `rclone://b2` is not compatible with `b2://`: the native storage hides a file to make a fossil, while this one renames it. Don't open a storage of one with the other.
 - `dropbox`, `box`, `onedrive` and `yandex` don't replace an existing file when they move another one to its name: the move fails, and both files stay.
-- `drive` and `mega` keep both files under the same name after such a move.
+- `drive` and `mega` keep both files under the same name after such a move. Only the scheme `gcd` deletes the old one.
 - `cache` with a non-empty `tmp_upload_path` is not supported; see `006-rclone-storage` below.
 - `compress` and `chunker` over the `sftp` backend, and `union` with writes to several storages, should not be used:
   - `pkg/sftp`, the SFTP library of rclone `v1.76.0`, can lose the refusal of the server to write, for example on a full disk, and then a small file is silently truncated;
@@ -295,7 +348,7 @@ The values of the inner options aren't hidden in errors, and `ask_password` of a
 
   As in upstream, `check -chunks -rewrite` may leave the previous version of a replaced chunk file in the storage, so the storage may take more space after it.
 
-- `002-worker-errors` – a panic of a worker task or of a background goroutine of `Backup`, `Restore`, `CheckSnapshots`, `Diff`, `PruneSnapshots`, `ListSnapshots`, `ShowHistory`, `CopySnapshots` or `Benchmark` no longer exits the process from its goroutine: it is recorded and raised again by the operation in the goroutine that called it, unless the operation has already returned or panicked by itself, so the CLI exits with the same code and prints the panic of a worker no more than once, as upstream does, while a program embedding the library can recover it. This covers chunk uploads of `Backup`, which skip the queued uploads once an upload failure has been recorded and keep the first recorded failure, while later ones are not raised; chunk downloads of these operations, including the snapshot sequences downloaded through the operator of the snapshot manager, which skip the queued downloads once a task has failed and, unless failures are allowed, raise a failed download; the local and remote listing goroutines of `Backup` and `Restore`, the local listing of `Diff`, the verifying goroutines of `CheckSnapshots` and the goroutines in which a Google Drive storage lists the chunk directories, whose listing no longer blocks on a directory without an ID; and the delete, fossilize and resurrect tasks of `PruneSnapshots`, which raise their errors before the prune returns, so that no fossil collection is saved after such a failure, while a chunk that can't be deleted remains a warning. It also covers the chunk downloads and uploads of `CopySnapshots`, which keep the first failed chunk of either, raise it and stop adding and running chunks once a chunk of either has failed, and the uploading and downloading goroutines of `Benchmark`, which raise a failed chunk instead of reporting success. After such a failure no goroutine of the operation is left behind; these operations keep an operator that the snapshot manager had before them, but not its failures, nor the fossils collected by a prune, so `CheckSnapshots`, `Diff`, `PruneSnapshots`, `ListSnapshots` and `ShowHistory` no longer stop and remove it, and `PrintFile` stops and removes an operator that it has created, as the other operations do, while `CheckSnapshots`, `Diff`, `PruneSnapshots`, `ListSnapshots`, `ShowHistory`, `Backup`, `Restore` and `PrintFile` replace an operator stopped by an earlier operation, or clear the failures that an earlier operation has left on it, when they start, instead of blocking or reporting a failure of another operation, and `Restore` also no longer leaves a worker blocked by a chunk prefetched for a skipped file. `CopySnapshots` likewise keeps an operator that the source snapshot manager had before it, but not its failures, replaces a stopped one or clears the failures left on it when it starts, and stops the operator it has created to download the snapshot sequences, and its count of copied chunks, which the uploading goroutines increase, is updated atomically. With allowed failures a failed download remains a warning: `Restore` counts the failed files and `CheckSnapshots` reports the corrupted chunks as an error, and the worker no longer returns the broken chunk to the chunk pool after passing it to the receiver, which returns it too, so two workers can't get the same chunk. The local listing closes its channel also when it can't read the top directory, so that `Backup`, `Restore` and `Diff` don't block on it. After a failure the local listing of `Backup` and `Restore` stops at the entry that it is sending instead of listing the rest of the repository. The exported `(*Snapshot).ListLocalFiles` and `ListEntries` have got a parameter `stop <-chan struct{}`, where `nil` means a listing without a stop. The listing of a revision no longer returns a chunk to the chunk pool twice when the download of its next chunk fails, `Backup` closes the file of its list of entries on any exit unless `RunAtError` is set to save the incomplete snapshot with it, and a deferred cleanup of an operation that panics by itself, such as through `LogFunction`, no longer replaces the panic of the operation. An entry of the level `ERROR` or above is raised as an `Exception` also after a `LogFunction` that returns, as it is without one, so that an operation of a program that sets `LogFunction` stops at the error instead of going on with a wrong state, such as a backup that overwrites the latest revision because it can't be read. `SuppressLog` and the `-suppress` option hide only the entries up to `WARN`: an entry of the level `ERROR` or above is not hidden by them and stops the operation as well, so that the CLI no longer goes on after a suppressed error, such as a `check` that reports success although chunks are corrupted. The patch also fixes the five `go vet` findings of upstream: `net.JoinHostPort` for the SAMBA address, the timeout context of the Swift storage released when the storage can't be created, the `json` tags of `DataShards` and `ParityShards` written with double quotes and keeping their keys, and the discarded `fmt.Errorf` result in `CheckSnapshot`, whose entry check errors are still not returned, as in upstream.
+- `002-worker-errors` – a panic of a worker task or of a background goroutine of `Backup`, `Restore`, `CheckSnapshots`, `Diff`, `PruneSnapshots`, `ListSnapshots`, `ShowHistory`, `CopySnapshots` or `Benchmark` no longer exits the process from its goroutine: it is recorded and raised again by the operation in the goroutine that called it, unless the operation has already returned or panicked by itself, so the CLI exits with the same code and prints the panic of a worker no more than once, as upstream does, while a program embedding the library can recover it. This covers chunk uploads of `Backup`, which skip the queued uploads once an upload failure has been recorded and keep the first recorded failure, while later ones are not raised; chunk downloads of these operations, including the snapshot sequences downloaded through the operator of the snapshot manager, which skip the queued downloads once a task has failed and, unless failures are allowed, raise a failed download; the local and remote listing goroutines of `Backup` and `Restore`, the local listing of `Diff` and the verifying goroutines of `CheckSnapshots`; and the delete, fossilize and resurrect tasks of `PruneSnapshots`, which raise their errors before the prune returns, so that no fossil collection is saved after such a failure, while a chunk that can't be deleted remains a warning. It also covers the chunk downloads and uploads of `CopySnapshots`, which keep the first failed chunk of either, raise it and stop adding and running chunks once a chunk of either has failed, and the uploading and downloading goroutines of `Benchmark`, which raise a failed chunk instead of reporting success. After such a failure no goroutine of the operation is left behind; these operations keep an operator that the snapshot manager had before them, but not its failures, nor the fossils collected by a prune, so `CheckSnapshots`, `Diff`, `PruneSnapshots`, `ListSnapshots` and `ShowHistory` no longer stop and remove it, and `PrintFile` stops and removes an operator that it has created, as the other operations do, while `CheckSnapshots`, `Diff`, `PruneSnapshots`, `ListSnapshots`, `ShowHistory`, `Backup`, `Restore` and `PrintFile` replace an operator stopped by an earlier operation, or clear the failures that an earlier operation has left on it, when they start, instead of blocking or reporting a failure of another operation, and `Restore` also no longer leaves a worker blocked by a chunk prefetched for a skipped file. `CopySnapshots` likewise keeps an operator that the source snapshot manager had before it, but not its failures, replaces a stopped one or clears the failures left on it when it starts, and stops the operator it has created to download the snapshot sequences, and its count of copied chunks, which the uploading goroutines increase, is updated atomically. With allowed failures a failed download remains a warning: `Restore` counts the failed files and `CheckSnapshots` reports the corrupted chunks as an error, and the worker no longer returns the broken chunk to the chunk pool after passing it to the receiver, which returns it too, so two workers can't get the same chunk. The local listing closes its channel also when it can't read the top directory, so that `Backup`, `Restore` and `Diff` don't block on it. After a failure the local listing of `Backup` and `Restore` stops at the entry that it is sending instead of listing the rest of the repository. The exported `(*Snapshot).ListLocalFiles` and `ListEntries` have got a parameter `stop <-chan struct{}`, where `nil` means a listing without a stop. The listing of a revision no longer returns a chunk to the chunk pool twice when the download of its next chunk fails, `Backup` closes the file of its list of entries on any exit unless `RunAtError` is set to save the incomplete snapshot with it, and a deferred cleanup of an operation that panics by itself, such as through `LogFunction`, no longer replaces the panic of the operation. An entry of the level `ERROR` or above is raised as an `Exception` also after a `LogFunction` that returns, as it is without one, so that an operation of a program that sets `LogFunction` stops at the error instead of going on with a wrong state, such as a backup that overwrites the latest revision because it can't be read. `SuppressLog` and the `-suppress` option hide only the entries up to `WARN`: an entry of the level `ERROR` or above is not hidden by them and stops the operation as well, so that the CLI no longer goes on after a suppressed error, such as a `check` that reports success although chunks are corrupted. The patch also fixes the five `go vet` findings of upstream: `net.JoinHostPort` for the SAMBA address, the timeout context of the Swift storage released when the storage can't be created, the `json` tags of `DataShards` and `ParityShards` written with double quotes and keeping their keys, and the discarded `fmt.Errorf` result in `CheckSnapshot`, whose entry check errors are still not returned, as in upstream.
 
   The test of the deferred return of a chunk to the full pool fills the pool without blocking and checks with one thread, so that a second thread can't take a chunk from the full pool before the return logs, and it no longer hangs or fails on four CPUs, where the pool holds 64 chunks.
 
@@ -346,7 +399,7 @@ The values of the inner options aren't hidden in errors, and `ask_password` of a
 
   The signal handler of rclone is off, so an interrupt works as without rclone.
 
-  The CLI honors the `RCLONE_*` variables of the global flags of rclone, only for its rclone storages, the [S3 schemes](#s3-storages), [`gcs`, `azure`, `swift`, `storj` and `smb`](#gcs-azure-swift-storj-and-smb-storages) and [`sftp` and `sftpc`](#sftp-storages). These have an effect:
+  The CLI honors the `RCLONE_*` variables of the global flags of rclone, only for its rclone storages, the [S3 schemes](#s3-storages), [`gcs`, `azure`, `swift`, `storj` and `smb`](#gcs-azure-swift-storj-and-smb-storages), [`sftp` and `sftpc`](#sftp-storages) and [`gcd`](#google-drive-storages). These have an effect:
 
   - TLS and proxy: `RCLONE_CA_CERT`, `RCLONE_CLIENT_CERT`, `RCLONE_CLIENT_KEY`, `RCLONE_CLIENT_PASS`, `RCLONE_NO_CHECK_CERTIFICATE` and `RCLONE_HTTP_PROXY`;
   - connections: `RCLONE_CONTIMEOUT`, `RCLONE_TIMEOUT`, `RCLONE_EXPECT_CONTINUE_TIMEOUT`, `RCLONE_LOW_LEVEL_RETRIES`, `RCLONE_MAX_CONNECTIONS`, `RCLONE_TRANSFERS` and `RCLONE_CHECKERS`;
@@ -366,7 +419,7 @@ The values of the inner options aren't hidden in errors, and `ask_password` of a
 
   The `cache` backend with a non-empty `tmp_upload_path` is not supported, also inside wrapping backends. It reports success before the background upload ends, so a process exit can silently lose a backup. The upload honors `RCLONE_SIZE_ONLY`, `RCLONE_IGNORE_EXISTING`, `RCLONE_UPDATE` and `RCLONE_IMMUTABLE`, so the storage may keep an old file. rclone itself considers `cache` deprecated.
 
-  `RCLONE_NO_CHECK_CERTIFICATE=true` turns off the TLS verification of every rclone storage and S3 scheme of the CLI and of `gcs`, `azure` and `swift`, also when it was set for rclone itself.
+  `RCLONE_NO_CHECK_CERTIFICATE=true` turns off the TLS verification of every rclone storage and S3 scheme of the CLI and of `gcs`, `azure`, `swift` and `gcd`, also when it was set for rclone itself.
 
   `RCLONE_DUMP` together with `RCLONE_LOG_LEVEL=DEBUG` and `-d` writes HTTP requests and responses to the log: `auth` includes the authorization headers, `bodies` the content, and even without `auth` rclone hides only the headers `Authorization` and `X-Auth-Token`. Don't keep such a log.
 
@@ -380,9 +433,11 @@ The values of the inner options aren't hidden in errors, and `ask_password` of a
 
   The connections of an SFTP storage log in at the same time. Once the storage is opened, they take the passwords that opened it, don't ask again and try the method that has logged in first.
 
+  The scheme `gcd` opens that storage on the backend `drive`, as described in [Google Drive storages](#google-drive-storages). The native storage with `CreateGCDStorage`, `GCDStorage`, `GCDConfig`, `GCDFileMimeType`, `GCDDirectoryMimeType` and `GCDUserDrive` is removed.
+
   The module no longer requires `aws-sdk-go`, `goamz`, `cloud.google.com/go/storage` and the old Azure SDK, so `Exception.Err` holds the errors of `aws-sdk-go-v2` instead of `awserr` and those of the libraries of rclone for the other schemes.
 
-  Importing the library now registers the backends `s3`, `crypt`, `google cloud storage`, `azureblob`, `swift`, `storj`, `smb` and `sftp` of rclone, so `rclone://s3` and the like work in every program that embeds it. It still registers no other backend. Besides the packages of patch `006` the library imports these backends, `fs/config/configstruct`, `fs/fserrors`, `fs/fshttp`, `fs/hash` and `lib/encoder`.
+  Importing the library now registers the backends `s3`, `crypt`, `google cloud storage`, `azureblob`, `swift`, `storj`, `smb`, `sftp` and `drive` of rclone, so `rclone://s3` and the like work in every program that embeds it. It still registers no other backend. Besides the packages of patch `006` the library imports these backends, `fs/config/configstruct`, `fs/fserrors`, `fs/fshttp`, `fs/hash` and `lib/encoder`.
 
   The library doesn't configure the logger, the signal handlers or the accounting of rclone, which belong to the program. The `init` functions of the imported packages still set hooks such as `fs.ConfigFileGet` and `fs.StatsGroupFromContext`, and an upload of 200 MiB or more, which `s3` sends in parts, starts the signal handler of `lib/atexit`.
 
@@ -392,7 +447,7 @@ The values of the inner options aren't hidden in errors, and `ask_password` of a
 
   A listing that the server answers with 404, as for a missing bucket, is an error for these schemes and for `gcs`, `azure`, `swift` and `storj`: unlike on `rclone://`, it doesn't make the directory empty.
 
-  The access grant of `storj` is requested without the context of `RcloneContextFunction`; everything else of the five schemes and of `sftp` uses it, and `CreateStorage` calls the function once for each of them.
+  The access grant of `storj` is requested without the context of `RcloneContextFunction`; everything else of the five schemes, of `sftp` and of `gcd` uses it, and `CreateStorage` calls the function once for each of them.
 
   `UploadFile` of every rclone storage, `rclone://` included, tries a temporary failure, a lost SSH connection or the S3 error `XAmzContentSHA256Mismatch` up to four times, with a new temporary file on a backend that needs one, and logs `UPLOAD_RETRY`. The waits are 1, 2 and 4 seconds. It doesn't retry after `RequestCancel` or a failed move.
 
